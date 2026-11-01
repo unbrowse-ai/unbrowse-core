@@ -148,6 +148,42 @@ fn token_shaped(v: &str) -> bool {
     v.len() >= 16 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic()) && !v.chars().any(char::is_whitespace)
 }
 
+/// HTTP's representation and negotiation fields (RFC 9110 §8.3 to §8.6, §12.5): their values are media types, codings,
+/// languages and lengths, never credentials, so a token-shaped one (a multipart boundary) is no session's. Measured on
+/// 192 learned routes, every header the token rule refused was one of these (README of `unbrowse-detector`).
+fn representation_field(h: &str) -> bool {
+    ["content-type", "content-encoding", "content-language", "content-length", "accept", "accept-encoding", "accept-language"].iter().any(|f| h.eq_ignore_ascii_case(f))
+}
+
+/// The name a value sits under, as the detector reads it: a header's, query's, form's or cookie's key, a JSON
+/// pointer's last segment, a part's name. A path segment or a whole address has none.
+fn loc_name(loc: &Loc) -> &str {
+    match loc {
+        Loc::Query(k) | Loc::Header(k) | Loc::Form(k) | Loc::Cookie(k) => k,
+        Loc::Json(p) => p.rsplit('/').next().unwrap_or(p),
+        Loc::Part(n, _) => n,
+        Loc::Path(_) | Loc::Url => "",
+    }
+}
+
+/// A fixed value the walk saw no public source for, refused wherever it sits (R2.2): anywhere (query, path, body,
+/// header) when the pinned detector reads it, alone and under its field's name, as a credential; and in a header other
+/// than HTTP's representation fields when it is shaped like a token. The reason names the place and the pattern, never
+/// the value. A random value under a plain name in a path or query (an id) is kept: on the measured routes that rule
+/// would have refused one recipe in five, none of them carrying a credential. `detect` off skips the detector's part:
+/// a served body's bytes are read whole by the detector before `check` (`share::fetch`), and the devnet drive's forced
+/// listing (`leak::may_list_leaks`) skips it on purpose.
+fn unsourced(at: &str, loc: &Loc, value: &str, detect: bool) -> Result<(), String> {
+    if let Some(k) = unbrowse_detector::value_leaks(loc_name(loc), value.as_bytes()).filter(|_| detect) {
+        let p = unbrowse_detector::pattern(k).map(|p| p.name).unwrap_or("a credential");
+        return Err(refuse(format!("{at} carries a credential ({p}) the walk saw no public source for: it came from your session")));
+    }
+    if matches!(loc, Loc::Header(h) if !representation_field(h)) && token_shaped(value) {
+        return Err(refuse(format!("{at} carries a token the walk saw no public source for: it came from your session")));
+    }
+    Ok(())
+}
+
 /// The value's JSON type where the step's body records one.
 fn type_at(step: &Step, loc: &Loc) -> String {
     let found = match (&step.body, loc) {
@@ -176,12 +212,41 @@ fn bare_root(root: &str) -> String {
     }
 }
 
+/// The recipe for `route`, as it may be listed: compiled (`compile`), then refused if the pinned detector finds a
+/// credential in the exact bytes that would be published (R6.36, prevent). The reason names the pattern and never the
+/// value.
+pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
+    let recipe = compile(route)?;
+    leaks(&canonical(&recipe))?;
+    Ok(recipe)
+}
+
+/// What every refusal of the detector's starts with, so a caller can tell it from the compiler's own.
+pub const LEAK_REFUSAL: &str = "this route can't be shared: the credential detector";
+
+/// Refuses bytes the pinned detector flags, naming each pattern it matched (R6.36). The value is never repeated.
+pub fn leaks(bytes: &[u8]) -> Result<(), String> {
+    let hits = unbrowse_detector::scan(bytes);
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = hits.iter().filter_map(|h| unbrowse_detector::pattern(h.pattern)).map(|p| format!("{} ({})", p.name, p.family)).collect();
+    Err(format!("{LEAK_REFUSAL} ({}) found a credential in the body: {}. Nothing was listed; take it out of the route and list it again", unbrowse_detector::VERSION, names.join(", ")))
+}
+
 /// The recipe for `route`: everything a call needs, with every cookie, token, authorisation value, session value, value
 /// seen only once, vault reference and value the contributor typed removed (R2.10). A route learned from the owner's
 /// own browsing is shared the same way (spec §72.1, R2.13): the recipe carries placeholders, never the owner's session,
 /// and another user runs it under their own sign-in. Refused, with the reason, when it is a socket's, or its recording
-/// still carries a credential that removing would change the call around (R2.11).
-pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
+/// still carries a credential that removing would change the call around (R2.11). The detector isn't run on the whole
+/// body here: `of_route` runs it on the bytes this gives.
+pub fn compile(route: &store::Route) -> Result<Recipe, String> {
+    compile_with(route, true)
+}
+
+/// `compile`, with the detector's check of fixed values off when `detect` is false: only for a devnet drive that lists
+/// a leaking recipe on purpose (`leak::may_list_leaks`).
+pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String> {
     if route.socket.is_some() {
         return Err(refuse("a socket's opening frames can't be told apart from the session that sent them"));
     }
@@ -220,10 +285,12 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
                     loc if origin.is_none() && credential_field(loc) => {
                         return Err(refuse(format!("{at} carries a credential the site never served publicly")));
                     }
-                    Loc::Header(_) if origin.is_none() && token_shaped(value) => {
-                        return Err(refuse(format!("{at} carries a token the walk saw no public source for: it came from your session")));
+                    loc => {
+                        if origin.is_none() {
+                            unsourced(&at, loc, value, detect)?;
+                        }
+                        Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) }
                     }
-                    _ => Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) },
                 },
                 // Seen once with no source: never the route's. A header or cookie is the session's, as the learner
                 // takes it (`unbrowse_learn::graph::session_headers`); anything else becomes the caller's to supply.
@@ -302,8 +369,8 @@ pub fn check(r: &Recipe) -> Result<(), String> {
                 if seen_in.is_none() && credential_field(&f.loc) {
                     return Err(refuse(format!("{at} carries a credential the site never served publicly")));
                 }
-                if seen_in.is_none() && matches!(f.loc, Loc::Header(_)) && token_shaped(value) {
-                    return Err(refuse(format!("{at} carries a token with no public source")));
+                if seen_in.is_none() {
+                    unsourced(&at, &f.loc, value, false)?;
                 }
             }
         }

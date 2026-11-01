@@ -103,7 +103,38 @@ sol! {
             address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
             uint32 votes, uint32 accidental, bool closed, bytes32 broken
         );
+        function revealLeak(Listing calldata l, bytes calldata sig, bytes calldata publicValues, bytes calldata proof) external;
+        function leakOf(bytes32 digest) external pure returns (bytes32);
+        function verifier() external view returns (address);
+        function leakProgram() external view returns (bytes32);
+        event Leaked(
+            bytes32 indexed digest, bytes32 indexed entry, bytes32 indexed domainHash, address leaker, uint32 pattern,
+            uint32 version, address by, bool committed
+        );
     }
+}
+sol!(
+    /// SP1's mock verifier shape: takes only empty proofs. A devnet asked for it (`UNBROWSE_LEAK_VERIFIER=mock`, and
+    /// the node's own tests) deploys it, so a leak is proven by executing the leak program rather than proving it.
+    #[sol(rpc)]
+    SP1MockVerifier,
+    "contracts/SP1MockVerifier.json"
+);
+sol!(
+    /// SP1's Groth16 verifier (`fraud.proof_system`), as SP1 v6.10.0's circuit artifacts publish it.
+    #[sol(rpc)]
+    SP1VerifierGroth16,
+    "contracts/SP1VerifierGroth16.json"
+);
+
+/// The pinned leak program's verifying key (`unbrowse-leak-prover vkey`): the program, and so the detector version it
+/// runs (`fraud.detector`), that a leak proof must be a proof of. Rebuilt with the prover whenever the detector or the
+/// program changes, and checked against the prover's own answer in the prover's tests.
+pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
+
+/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one.
+fn leak_mock() -> bool {
+    cfg!(test) || std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
 }
 sol!(
     #[sol(rpc)]
@@ -595,6 +626,9 @@ impl Deployment {
 fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
     all.extend_from_slice(&RouteStakes::BYTECODE);
+    all.extend_from_slice(&SP1MockVerifier::BYTECODE);
+    all.extend_from_slice(&SP1VerifierGroth16::BYTECODE);
+    all.extend_from_slice(LEAK_PROGRAM.trim().as_bytes());
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
@@ -1025,9 +1059,20 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     // The route stakes' books (R6.24 to R6.27) name the Settlement this key deploys next, and Settlement's constructor
     // refuses books that name another: they are a contract of their own because Settlement's creation code has no room
     // for them under EIP-3860's limit.
+    // The leak proof's verifier (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock shape on a devnet
+    // asked for one. Made first, so the route stakes are still the key's next contract but one before Settlement.
+    let verifier = if leak_mock() {
+        made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?
+    } else {
+        made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?
+    };
+    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
-    let stakes = made("the route stakes", &crate::rpc::mined!(RouteStakes::deploy_builder(&p, me.create(nonce + 1), EPOCH), "deploy the route stakes"))?;
+    let stakes = made(
+        "the route stakes",
+        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, me.create(nonce + 1), EPOCH, verifier, program), "deploy the route stakes"),
+    )?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
@@ -2269,6 +2314,114 @@ pub async fn mark_broken(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     let tx = send!(court.markBroken(route_id.to_string(), version), "marking the version broken");
     log("Marked a route version broken", "list", None, &tx, None);
     Ok(tx)
+}
+
+// ── leaked credentials (R6.15 (b), R6.36)
+
+/// Whether this deployment's court checks leak proofs with SP1's mock verifier: then a leak is proven by executing the
+/// leak program, and its proof bytes are empty.
+pub async fn leak_verifier_is_mock(chain: &Chain) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let v = FraudCourt::new(court_of(&p, &d).await?, &p).verifier().call().await.map_err(|e| e.to_string())?;
+    let code = p.get_code_at(v).await.map_err(|e| e.to_string())?;
+    Ok(code == SP1MockVerifier::DEPLOYED_BYTECODE)
+}
+
+/// Commits to a leak proof of the body whose SHA-256 is `digest`: reveal it from the next epoch. The commitment names
+/// only the digest and this wallet, so it says nothing of the body.
+pub async fn leak_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), digest: FixedBytes<32>) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let key = court.leakOf(digest).call().await.map_err(|e| e.to_string())?;
+    let c = court.commitment(key, me).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.commit(c), "committing to the leak proof");
+    log("Committed to a leak proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
+    Ok(tx)
+}
+
+/// Reveals a leak proof: the listing that names the body, its signature, and the leak program's public values and
+/// proof. The first reveal forfeits the leaker's bond and takes the entry down.
+pub async fn leak_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), l: &ProofListing, sig: &str, public_values: &str, proof: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let values: Bytes = public_values.parse().map_err(|_| "public values are 0x and hex".to_string())?;
+    let proof: Bytes = proof.parse().map_err(|_| "a proof is 0x and hex".to_string())?;
+    let tx = send!(court.revealLeak(l.sol()?, sig_bytes(sig)?, values, proof), "revealing the leak proof");
+    log("Revealed a leak proof", "bond", None, &tx, Some("The leaker's bond is forfeited and the entry is taken down; the reporter's share is paid when the case closes".into()));
+    Ok(tx)
+}
+
+/// Closes a leak case once its window is over: the reporter's share goes to the earliest commitment revealed.
+pub async fn leak_close(chain: &Chain, keys: &(dyn KeyStore + Sync), digest: FixedBytes<32>) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let key = court.leakOf(digest).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.close(key), "closing the leak case");
+    log("Closed a leak case", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// A leak case as the court keeps it: the epoch it opened in, and whether it is closed. `None` while unproven.
+pub async fn leak_case(chain: &Chain, digest: FixedBytes<32>) -> Result<Option<(u64, bool)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let key = court.leakOf(digest).call().await.map_err(|e| e.to_string())?;
+    let c = court.cases(key).call().await.map_err(|e| e.to_string())?;
+    Ok((c.fraudster != Address::ZERO).then_some((c.opened, c.closed)))
+}
+
+/// Shows a signed listing under its posted root to `Listings` (anyone may), which credits its body's entry to its
+/// contributor if no earlier listing of it is credited (R2.18). A leak proof needs the entry: a leaked body is never
+/// paid for, so no claim credits it.
+pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
+    Ok(send!(ListingsDigest::new(ls, &p).show(vec![proven.shown()?]), "showing the listing"))
+}
+
+/// One proven leak, as the court's `Leaked` event names it.
+#[derive(Clone, Debug)]
+pub struct LeakEvent {
+    pub digest: FixedBytes<32>,
+    pub entry: FixedBytes<32>,
+    pub domain_hash: FixedBytes<32>,
+    pub leaker: Address,
+    pub pattern: u32,
+    pub by: Address,
+    pub block: u64,
+}
+
+/// The leaks proven in blocks `from` to the latest, and the latest block read.
+pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u64), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    use alloy::sol_types::SolEvent;
+    let court = court_of(&p, &d).await?;
+    let to = p.get_block_number().await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (a, b) in log_windows(from.max(d.block), to) {
+        let f = alloy::rpc::types::Filter::new().address(court).event_signature(FraudCourt::Leaked::SIGNATURE_HASH).from_block(a).to_block(b);
+        for l in p.get_logs(&f).await.map_err(|e| e.to_string())? {
+            let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) else { continue };
+            out.push(LeakEvent {
+                digest: ev.digest,
+                entry: ev.entry,
+                domain_hash: ev.domainHash,
+                leaker: ev.leaker,
+                pattern: ev.pattern,
+                by: ev.by,
+                block: l.block_number.unwrap_or(b),
+            });
+        }
+    }
+    Ok((out, to))
 }
 
 /// Commits a juror's vote on a case (R6.34), answering the salt to reveal it with.
