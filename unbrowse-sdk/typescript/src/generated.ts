@@ -156,6 +156,7 @@ export type DoResult =
       picked_by?: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
+      payment_refused?: PaymentRefused;
     }
   | {
       how: "network";
@@ -172,6 +173,7 @@ export type DoResult =
       next: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
+      payment_refused?: PaymentRefused;
     };
 export type Earning = { budget_unb: number; risk: string };
 export type Earnings = {
@@ -323,6 +325,7 @@ export type Passkey = {
 };
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
+export type PaymentRefused = { entry_id: string; error: string; why: string };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type ProofListing = {
   routeId: string;

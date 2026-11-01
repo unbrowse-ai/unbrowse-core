@@ -864,6 +864,9 @@
             },
             "network_skipped": {
               "$ref": "#/types/NetworkSkipped"
+            },
+            "payment_refused": {
+              "$ref": "#/types/PaymentRefused"
             }
           },
           "required": [
@@ -928,6 +931,9 @@
             },
             "network_skipped": {
               "$ref": "#/types/NetworkSkipped"
+            },
+            "payment_refused": {
+              "$ref": "#/types/PaymentRefused"
             }
           },
           "required": [
@@ -2149,6 +2155,27 @@
         "on",
         "never",
         "passkeys"
+      ],
+      "additionalProperties": false
+    },
+    "PaymentRefused": {
+      "title": "PaymentRefused",
+      "type": "object",
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry_id",
+        "error",
+        "why"
       ],
       "additionalProperties": false
     },
@@ -3915,7 +3942,7 @@
     },
     {
       "tool": "unbrowse_do",
-      "description": "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
+      "description": "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
       "method": "POST",
       "path": "/v1/do",
       "renamed": [],

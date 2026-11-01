@@ -93,6 +93,7 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
+        ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),
         ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
@@ -104,11 +105,11 @@ pub fn types() -> Map<String, Value> {
             "DoResult",
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
-                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped") }), &["route", "result"], true),
+                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
                 variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes() }),
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
-                    "network_skipped": r("NetworkSkipped") }), &["site", "page", "why", "next"], true),
+                    "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
             ] }),
         ),
         ("LearnedRoute", all(json!({ "route_id": s(), "what": s(), "inputs": list(s()), "write": yes() }))),
