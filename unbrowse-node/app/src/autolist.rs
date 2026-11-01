@@ -1,5 +1,6 @@
 //! Sharing the routes the node learns, by itself, with the owner able to say no (`share_routes`, a route's own
-//! `share`). Listing costs gas, so it is spent where it pays: in the default mode (`used`) a route is listed once the
+//! `share`). Listing writes nothing to the chain (R2.15): a listing is signed and spread, under a root this node posts
+//! or the reserve's poster posts for it (R2.20). In the default mode (`used`) a route is listed once the
 //! node's agents have shown they keep using it, the most used first, and in every mode the node lists a few routes a
 //! pass and a bounded number a day.
 //!
@@ -8,10 +9,14 @@
 //! - in `used` mode it has earned it ([`earned`]): passed on [`DAYS_EARNED`] different days, or [`RUNS_EARNED`] times;
 //! - nothing the owner said keeps it off: the mode isn't `off`, its own `share` isn't `false`, no host it reaches is
 //!   excluded, and it isn't one they delisted before (a delisted route comes back only when they share it again);
-//! - it can be shared at all: not learned from the owner's own browsing, not another contributor's body, and its body
-//!   carries nothing of the session (`recipe::of_route` refuses one that would, and that refusal stands);
+//! - the owner has signed in (R1.35), and the route was learned after: a route learned before the sign-in stays on
+//!   the node for good (R2.8, `Route::local`);
+//! - the owner has been shown which routes the node will share, before its first listing (`share_status`, R2.8);
+//! - it can be shared at all: not another contributor's body, and its body carries nothing of the session (a route
+//!   learned from the owner's own browsing is shared as its recipe, with placeholders, spec §72.1) (`recipe::of_route` refuses one that would, and that refusal stands);
 //! - the node can list: its key is unlocked, it is on the peer network, Settlement is deployed on its chain, and its
-//!   key can pay the gas. When it can't pay, it says so once and waits; the funds arriving resume it.
+//!   key can pay a root's gas, unless it sends its leaves to the reserve's poster, when it needs none (spec §76 item
+//!   2). When it can't pay, it says so once and waits; the funds arriving resume it.
 //!
 //! Turning sharing off delists nothing: what is listed stays until the owner delists it (`delist_route`, one route;
 //! `delist_all`, every one).
@@ -40,6 +45,10 @@ const RETRY_AFTER: u64 = 3_600;
 pub enum Waiting {
     /// Listed and live.
     Listed,
+    /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
+    Local { signed_in: bool },
+    /// It will be listed once the owner has seen which routes the node shares (`share_status`).
+    Preview,
     /// Sharing is off.
     Off,
     /// The owner keeps this route off the network, or delisted it before.
@@ -82,16 +91,30 @@ fn usage(r: &Route) -> (u64, u32, u64) {
     (r.stats.passed, r.stats.pass_days, r.stats.last_at.unwrap_or(0))
 }
 
-/// Where each route stands, and the routes that may be listed, most used first. Nothing here reads the chain: what
-/// the owner said, what the route is, and how it has been used.
-pub fn plan(routes: &[Route], s: &Settings) -> (Vec<String>, HashMap<String, Waiting>) {
+/// How long after the node told the owner which routes it will share (in its activity log and output) the first
+/// listing goes ahead when the owner hasn't looked: a node run from a shell alone is never stuck waiting.
+pub const PREVIEW_GRACE_SECS: u64 = 86_400;
+
+/// Whether the owner has been shown what the node shares: they looked (`share_status`), or were told a day ago.
+pub fn preview_done(s: &Settings, now: u64) -> bool {
+    s.share_previewed || s.share_preview_told.is_some_and(|t| now >= t + PREVIEW_GRACE_SECS)
+}
+
+/// What the owner is told once, before the first payout from a listed route (R1.35, R6.8): the bond fills from
+/// payouts, so it needs nothing up front.
+pub const BOND_NOTE: &str = "Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.";
+
+/// Where each route stands, and the routes that may be listed, most used first. `since` is when the owner signed in,
+/// `None` before they have. Nothing here reads the chain: what the owner said, what the route is, and how it has been
+/// used.
+pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>, HashMap<String, Waiting>) {
     let mut standing = HashMap::new();
     let mut ready: Vec<&Route> = Vec::new();
     for r in routes {
         let w = match (&r.listing, r.share) {
             (Some(l), _) if l.live => Some(Waiting::Listed),
+            _ if r.local_since(since) => Some(Waiting::Local { signed_in: since.is_some() }),
             _ if r.fetched.is_some() => Some(Waiting::NotShareable { reason: "its body is another contributor's listing".into() }),
-            _ if r.yours => Some(Waiting::NotShareable { reason: "it was learned from your own browsing and acts as you".into() }),
             (_, Some(false)) => Some(Waiting::OptedOut),
             // Delisted before and never shared again since: the owner's delist stands.
             (Some(_), None) => Some(Waiting::OptedOut),
@@ -111,6 +134,7 @@ pub fn plan(routes: &[Route], s: &Settings) -> (Vec<String>, HashMap<String, Wai
                 runs_needed: RUNS_EARNED,
             })
         });
+        let w = w.or_else(|| (!preview_done(s, store::now())).then_some(Waiting::Preview));
         match w {
             Some(w) => {
                 standing.insert(r.id.clone(), w);
@@ -146,7 +170,7 @@ fn today_path() -> std::path::PathBuf {
 }
 
 fn today() -> Today {
-    store::read_json::<Today>(&today_path()).on(store::now() / 86_400)
+    store::read_json::<Today>(&today_path(), &unbrowse_files::AUTOLIST).on(store::now() / 86_400)
 }
 
 /// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
@@ -180,6 +204,10 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if let Err(error) = node.chain.deployed() {
         return Some(Blocked::NoSettlement { error });
     }
+    // A node that sends its leaves to the reserve's poster lists with no gas at all.
+    if crate::reserve::endpoint().is_some() {
+        return None;
+    }
     match chain::gas_short(node.key().ok()?).await {
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
         // A chain that didn't answer: this pass lists nothing, the next asks again.
@@ -191,7 +219,8 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     let s = store::load_settings();
-    let (ready, _) = plan(&store::load_routes(), &s);
+    let (ready, standing) = plan(&store::load_routes(), &s, signed_in_since());
+    tell_preview(&s, &standing);
     let now = store::now();
     let ready: Vec<String> = {
         let st = state();
@@ -222,7 +251,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     for id in this_pass(&ready, s.list_per_day(), day.listed) {
         // Counted before the write: a listing that lands but answers an error still counts against the day.
         day.listed += 1;
-        let _ = store::write_json(&today_path(), &day);
+        let _ = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
         match crate::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);
@@ -250,7 +279,7 @@ fn said(b: &Blocked) -> String {
         Blocked::Locked => "the node's key isn't unlocked yet".into(),
         Blocked::NetworkOff => "the node is off the peer network (`unbrowse-node network on` joins)".into(),
         Blocked::NoSettlement { error } => format!("Settlement can't be used: {error}"),
-        Blocked::NoGas { message, .. } => format!("{message}; `unbrowse-node start-funds` signs you up for the funds to start"),
+        Blocked::NoGas { message, .. } => format!("{message}; a node that only earns needs a few cents of USDC once, for its identity"),
     }
 }
 
@@ -285,10 +314,57 @@ pub struct RouteView {
     pub standing: Waiting,
 }
 
+/// When the owner signed in on this node, if they have.
+fn signed_in_since() -> Option<u64> {
+    crate::link::signed_in_now().map(|l| l.linked)
+}
+
+/// Tells the owner once, in the activity log and the node's output, which routes it will share, when some are waiting
+/// on the preview and the owner hasn't looked: listing goes ahead `PREVIEW_GRACE_SECS` later unless they keep them
+/// private (R2.8, R2.14a).
+fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
+    if s.share_previewed || s.share_preview_told.is_some() {
+        return;
+    }
+    let mut waiting: Vec<&String> = standing.iter().filter(|(_, w)| **w == Waiting::Preview).map(|(id, _)| id).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    waiting.sort();
+    let list = waiting.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+    let note = format!("These routes will be shared in a day: {list}. `unbrowse-node share route <id> off`, or My routes in the window, keeps one private; `unbrowse-node share` shows them all.");
+    eprintln!("sharing: {note}");
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: "Routes it will share".into(),
+        kind: "share".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(note),
+    });
+    let mut s = store::load_settings();
+    s.share_preview_told = Some(store::now());
+    let _ = store::save_settings(&s);
+}
+
+/// The owner has seen which routes the node will share (`share_status`): the first listing may go (R2.8).
+pub fn previewed() {
+    let mut s = store::load_settings();
+    if !s.share_previewed {
+        s.share_previewed = true;
+        let _ = store::save_settings(&s);
+        retry_now();
+    }
+}
+
 pub fn view() -> View {
     let s = store::load_settings();
     let routes = store::load_routes();
-    let (ready, mut standing) = plan(&routes, &s);
+    let (ready, mut standing) = plan(&routes, &s, signed_in_since());
     let st = state();
     let day = today();
     let per_day = s.list_per_day();
@@ -400,8 +476,69 @@ mod tests {
         r
     }
 
+    /// Settings in mode `m`, the owner shown what the node shares.
     fn mode(m: ShareMode) -> Settings {
-        Settings { share_routes: m, ..Settings::default() }
+        Settings { share_routes: m, share_previewed: true, ..Settings::default() }
+    }
+
+    /// Signed in before every route in these tests was learned (`learned_at` 1).
+    const SIGNED_IN: Option<u64> = Some(0);
+
+    /// The first listing waits for the owner to see what is shared, or for a day after the node told them: a node run
+    /// from a shell alone isn't stuck.
+    #[test]
+    fn the_preview_is_seen_or_told_a_day_before() {
+        let now = 1_000_000;
+        let s = Settings { share_previewed: false, ..mode(ShareMode::Used) };
+        assert!(!preview_done(&s, now));
+        assert!(!preview_done(&Settings { share_preview_told: Some(now - 60), ..s.clone() }, now), "told a minute ago");
+        assert!(preview_done(&Settings { share_preview_told: Some(now - PREVIEW_GRACE_SECS), ..s.clone() }, now), "told a day ago");
+        assert!(preview_done(&Settings { share_previewed: true, ..s }, now), "looked");
+    }
+
+    /// A route learned from the owner's own browsing is listed by default after sign-in like any other (spec §72.1),
+    /// and the owner can keep it private.
+    #[test]
+    fn the_owners_own_routes_list_by_default_after_sign_in() {
+        let s = mode(ShareMode::Used);
+        let mut yours = route("y", "d.example", 9, 9);
+        yours.yours = true;
+        assert_eq!(plan(&[yours.clone()], &s, SIGNED_IN).0, ["y"]);
+        yours.share = Some(false);
+        assert_eq!(plan(&[yours], &s, SIGNED_IN).1["y"], Waiting::OptedOut);
+    }
+
+    /// No route is listed before the owner signs in, and a route learned before the sign-in never is, whatever the
+    /// owner says of it; one learned after is, once the owner has seen what the node shares (R1.35, R2.8).
+    #[test]
+    fn routes_stay_local_until_sign_in_and_list_by_default_after() {
+        let s = mode(ShareMode::All);
+        let mut before = route("before", "a.example", 9, 9);
+        before.learned_at = 100;
+        let mut after = route("after", "b.example", 9, 9);
+        after.learned_at = 300;
+        let (ready, standing) = plan(&[before.clone(), after.clone()], &s, None);
+        assert!(ready.is_empty(), "no one has signed in");
+        assert_eq!(standing["after"], Waiting::Local { signed_in: false });
+
+        let (ready, standing) = plan(&[before.clone(), after.clone()], &s, Some(200));
+        assert_eq!(ready, ["after"], "learned after the sign-in, listed by default");
+        assert_eq!(standing["before"], Waiting::Local { signed_in: true }, "learned before it, kept on the node");
+
+        // The mark made as a route is learned stands over the clock, and the owner can't share a local route.
+        let mut marked = after.clone();
+        marked.local = Some(true);
+        marked.share = Some(true);
+        assert!(plan(&[marked], &s, Some(200)).0.is_empty(), "learned before the sign-in, by its mark");
+        let mut unmarked = before.clone();
+        unmarked.local = Some(false);
+        assert_eq!(plan(&[unmarked], &s, Some(200)).0, ["before"], "learned after, by its mark");
+
+        // The first listing waits until the owner has been shown what will be shared.
+        let unseen = Settings { share_previewed: false, ..s };
+        let (ready, standing) = plan(&[after], &unseen, Some(200));
+        assert!(ready.is_empty());
+        assert_eq!(standing["after"], Waiting::Preview);
     }
 
     /// In `used` mode a route waits until the node's agents keep using it, and is listed from the run that crosses
@@ -410,7 +547,7 @@ mod tests {
     fn a_route_is_listed_once_its_use_crosses_the_threshold() {
         let s = mode(ShareMode::Used);
         let mut r = route("r", "shop.example", 1, 1);
-        let (ready, standing) = plan(std::slice::from_ref(&r), &s);
+        let (ready, standing) = plan(std::slice::from_ref(&r), &s, SIGNED_IN);
         assert!(ready.is_empty());
         assert!(matches!(standing["r"], Waiting::BelowThreshold { days: 1, runs: 1, .. }), "{:?}", standing["r"]);
         // Two more days of use.
@@ -418,22 +555,22 @@ mod tests {
             r.stats.passed_at(day * 86_400 + 5);
         }
         assert_eq!(r.stats.pass_days, 3);
-        assert_eq!(plan(std::slice::from_ref(&r), &s).0, ["r"], "three days earns it");
+        assert_eq!(plan(std::slice::from_ref(&r), &s, SIGNED_IN).0, ["r"], "three days earns it");
         // Or many runs in one day.
         let mut busy = route("b", "shop.example", 0, 0);
         for i in 0..RUNS_EARNED {
             busy.stats.passed_at(86_400 * 9 + i);
         }
         assert_eq!(busy.stats.pass_days, 1, "a burst is one day");
-        assert_eq!(plan(&[busy], &s).0, ["b"], "{RUNS_EARNED} runs earn it");
+        assert_eq!(plan(&[busy], &s, SIGNED_IN).0, ["b"], "{RUNS_EARNED} runs earn it");
     }
 
     /// The most used routes go first, so a node short of gas or at its cap spends it where agents spend theirs.
     #[test]
     fn the_most_used_routes_are_listed_first() {
         let routes = [route("few", "a.example", 5, 1), route("most", "b.example", 40, 9), route("some", "c.example", 12, 3)];
-        assert_eq!(plan(&routes, &mode(ShareMode::Used)).0, ["most", "some", "few"]);
-        assert_eq!(plan(&routes, &mode(ShareMode::All)).0, ["most", "some", "few"]);
+        assert_eq!(plan(&routes, &mode(ShareMode::Used), SIGNED_IN).0, ["most", "some", "few"]);
+        assert_eq!(plan(&routes, &mode(ShareMode::All), SIGNED_IN).0, ["most", "some", "few"]);
     }
 
     /// Each pass lists a few, and the day's cap holds whatever is waiting: the rest are said to wait for it.
@@ -459,7 +596,7 @@ mod tests {
         let s = mode(ShareMode::All);
         let fresh = route("fresh", "a.example", 0, 0);
         let once = route("once", "b.example", 1, 1);
-        let (ready, standing) = plan(&[fresh, once], &s);
+        let (ready, standing) = plan(&[fresh, once], &s, SIGNED_IN);
         assert_eq!(ready, ["once"]);
         assert_eq!(standing["fresh"], Waiting::NotRunYet, "a recording that never ran is never published");
     }
@@ -468,12 +605,12 @@ mod tests {
     #[test]
     fn off_lists_nothing() {
         let s = mode(ShareMode::Off);
-        let (ready, standing) = plan(&[route("r", "a.example", 50, 20)], &s);
+        let (ready, standing) = plan(&[route("r", "a.example", 50, 20)], &s, SIGNED_IN);
         assert!(ready.is_empty());
         assert_eq!(standing["r"], Waiting::Off);
         let mut mine = route("m", "a.example", 1, 1);
         mine.share = Some(true);
-        assert_eq!(plan(&[mine], &s).0, ["m"]);
+        assert_eq!(plan(&[mine], &s, SIGNED_IN).0, ["m"]);
     }
 
     /// The owner's exclusions and opt-outs, and the routes that can't be shared, keep a route off in every mode; a
@@ -489,32 +626,32 @@ mod tests {
         delisted.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: false });
         let mut listed = route("l", "c.example", 9, 9);
         listed.listing = Some(Listing { entry_id: "0x3".into(), tx: "0x4".into(), listed_at: 1, live: true });
-        let mut yours = route("y", "d.example", 9, 9);
-        yours.yours = true;
         let mut session = route("s", "e.example", 9, 9);
         // A body that would carry the contributor's session value is refused, not scrubbed.
         session.graph.steps[0].fields.push(serde_json::from_value(serde_json::json!({ "loc": { "in": "header", "key": "authorization" }, "class": "constant", "value": "Bearer abc.def", "origin": null })).unwrap());
-        let (ready, standing) = plan(&[excluded, opted, delisted.clone(), listed, yours, session], &s);
+        let (ready, standing) = plan(&[excluded, opted, delisted.clone(), listed, session], &s, SIGNED_IN);
         assert!(ready.is_empty(), "{ready:?}");
         assert_eq!(standing["x"], Waiting::Excluded { host: "api.private.example".into() });
         assert_eq!(standing["o"], Waiting::OptedOut);
         assert_eq!(standing["d"], Waiting::OptedOut, "a delist stands");
         assert_eq!(standing["l"], Waiting::Listed);
-        assert!(matches!(standing["y"], Waiting::NotShareable { .. }));
         assert!(matches!(&standing["s"], Waiting::NotShareable { reason } if !reason.is_empty()), "{:?}", standing["s"]);
         // Shared again by the owner, the delisted route is listed once more.
         delisted.share = Some(true);
-        assert_eq!(plan(&[delisted], &s).0, ["d"]);
+        assert_eq!(plan(&[delisted], &s, SIGNED_IN).0, ["d"]);
     }
 
     /// With no Settlement on the node's chain nothing is listed, and the owner is shown why.
     #[tokio::test]
     async fn no_listing_without_settlement() {
+        let _one = crate::testchain::one_at_a_time().await;
         let home = store::scratch_home("autolist-no-settlement");
-        let s = Settings { share_routes: ShareMode::All, ..Settings::default() };
+        let s = Settings { share_routes: ShareMode::All, share_previewed: true, ..Settings::default() };
         store::save_settings(&s).unwrap();
-        store::save_route(&route("r", "shop.example", 3, 2)).unwrap();
+        // Learned after the owner signed in.
+        store::save_route(&Route { local: Some(false), ..route("r", "shop.example", 3, 2) }).unwrap();
         let node = crate::testchain::node("autolist");
+        crate::testchain::sign_in(&node);
         assert!(tick(&node).await.is_empty());
         let v = view();
         assert!(matches!(v.blocked, Some(Blocked::NoSettlement { .. })), "{:?}", v.blocked);
@@ -536,8 +673,15 @@ mod tests {
         node.chain.start().await.expect("the devnet");
         store::save_settings(&Settings { share_routes: ShareMode::Used, list_per_day: Some(3), ..Settings::default() }).unwrap();
         for (id, passed, days) in [("light", 5, 1), ("heavy", 30, 6), ("middle", 9, 3), ("next", 7, 2), ("new", 1, 1)] {
-            store::save_route(&route(id, &format!("{id}.example"), passed, days)).unwrap();
+            // Learned after the owner signs in, below.
+            store::save_route(&Route { local: Some(false), ..route(id, &format!("{id}.example"), passed, days) }).unwrap();
         }
+        // Local until the owner signs in, and then not before they have seen what is shared.
+        assert!(tick(&node).await.is_empty(), "no one signed in");
+        crate::testchain::sign_in(&node);
+        assert!(tick(&node).await.is_empty(), "not shown yet");
+        assert!(matches!(view().routes[0].standing, Waiting::Preview | Waiting::Local { .. } | Waiting::BelowThreshold { .. }));
+        previewed();
         assert_eq!(tick(&node).await, ["heavy", "middle"], "the most used first, PER_TICK a pass");
         assert_eq!(tick(&node).await, ["next"], "the day's cap of three");
         assert!(tick(&node).await.is_empty(), "the cap holds");
@@ -552,7 +696,7 @@ mod tests {
         assert_eq!(store::load_route("heavy").unwrap().share, Some(false));
         assert!(!store::load_route("heavy").unwrap().listing.unwrap().live);
         assert_eq!(delist_all(&node).await.unwrap().len(), 2);
-        assert!(plan(&store::load_routes(), &store::load_settings()).0 == ["light"], "only the one never listed waits");
+        assert!(plan(&store::load_routes(), &store::load_settings(), SIGNED_IN).0 == ["light"], "only the one never listed waits");
         *STATE.lock().unwrap() = State::default();
     }
 }

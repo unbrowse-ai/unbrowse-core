@@ -109,6 +109,19 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 
 ## Operating rules
 
+- **An agent primitive is one entry.** Add or change one in `PRIMITIVES` (`unbrowse-node/app/src/api.rs`), never as
+  a hand-made `/v1` route or MCP tool: both are made from that list. Then rewrite `unbrowse-node/agent-api.json`
+  (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`) and give `unb` and
+  both SDKs what it adds; their tests read that file and fail until they have it.
+- **An owner command is one entry, too.** Add or change one in `OWNER_COMMANDS` (`unbrowse-node/app/src/commands.rs`),
+  never as an arm of its own: `owner()` runs it from there and the manifest carries it. Its entry says what it takes,
+  what it answers (named types in `apischema.rs`), and whether the web window may send it, which `window/src/door.zig`
+  judges by. Then rewrite `agent-api.json` the same way.
+- **Generated files are never edited by hand.** `unbrowse-sdk/codegen/generate.py` writes the SDKs' typed layers
+  (`typescript/src/generated.ts`, `python/src/unbrowse/_generated.py`) and the window's `door_commands.zig` from
+  `agent-api.json`: run it after rewriting the manifest (CI runs `--check`). On main, the SDK polish workflow drafts the
+  hand-written follow-ups (friendlier methods, READMEs, the skill) as a pull request.
+
 - **One identity end to end.** The browser mints under the same user agent the
   browserless client presents, so a clearance is bound to a name the stack
   owns and can honestly carry.
@@ -123,6 +136,24 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
   go before the calls whose answers assume that state.
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
+
+## Review: when to ping steefpls
+
+steefpls, 29 October 2026: "If its been reviewed and doesnt need my decision, merge. If its product direction, ping
+me." Lewis, 31 October 2026: ping him only for important decisions, not every open question, and not over and over.
+The papers repo's `AGENTS.md` says the same.
+
+- **Ping him only for an important decision.** Important means it sets the direction, it's hard to undo, and Lewis
+  hasn't decided it: what Unbrowse builds or sells and for whom, the launch gates, customer prices, the token's supply
+  and allocation, the fee split, the bond and the burn, and the constitution.
+- **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
+  adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
+  detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a
+  rule; a design or security trade-off; and a gap you found. Ask Lewis in the session.
+- **If you're unsure whether it's important, it isn't.** Ask Lewis; he brings steefpls in when it needs him.
+- **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed
+  there, and request his review. Never @-mention him in a follow-up comment, a rebase note, a status update or another
+  PR about the same decision: edit the description instead. Write his name without the `@` anywhere else.
 
 ## Anti-patterns
 

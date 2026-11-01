@@ -37,6 +37,48 @@ headless browser clears.
 
 Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
 
+## Sessions share a browser, each in its own tab (`native/actions.rs` `enter_tab`, `main.rs` `attach_tab_to_command`)
+
+The node runs one browser per site, in the site's profile, and several agents may browse the same site at once. Each
+agent's session gets its own tab: the CLI stamps `AGENT_BROWSER_TAB` onto every command as `"tab": "<label>"`, and the
+daemon, under its state lock, switches to the tab with that label before running the command, making it the first time
+the label is named (the browser's lone blank first page is taken rather than left over). Tab management (`tab_*`),
+`launch`, `close` and commands that touch no page run where they always did. What a tab's last snapshot numbered (its
+`@e` refs) and the frame it was in are parked under its label while another tab's command runs, and come back with it,
+so one session's commands never invalidate another's refs. While capture is on, a request from any of the browser's
+own tabs is recorded, not only the active tab's: a session's page keeps loading while another session's command runs.
+`BrowserManager::active_label` and `adopt_blank_active` are the two helpers this adds.
+
+- **A page a session's tab opens is that session's** (`enter_tab`, `session_page`). A popup, a `target=_blank` page
+  (`rel=noopener` too) or a 3-D Secure window is recorded with the page that opened it (`TargetInfo::opener_id`,
+  kept in `DaemonState::opened_from`), and a command naming the tab runs in the newest such page still open, else in the
+  tab itself. Once commands name tabs, a page found by event no longer becomes the active one under another session's
+  command (`BrowserManager::keep_active`). Only the browser's lone first page is taken for a new label, never a page a
+  session opened.
+- **Closing one tab never clears another's refs** (`handle_tab_close`). Refs and the frame are cleared only when the
+  page they were numbered on closes; the tab that becomes active then gets back what its session parked. Parked refs
+  carry the page they were made on and come back only to it.
+
+## The node's housekeeping never waits behind a long command (`native/actions.rs` `WhileBusy`, `native/daemon.rs` `handle_connection`)
+
+The daemon runs one command at a time under its state lock, and an agent's script may hold it for minutes. While it
+does, three requests are answered without it: `capture_forget` is queued and named before anything else is written
+(`capture::apply_queued`, run at the start of every command and every capture flush), so a secret the owner typed
+leaves the walk record before any later line is written; `tab_list` and `cdp_url` are answered as they were after the
+last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
+refused instead of launching a browser, which would have none of the site's launch settings.
+
+## Long scripts, and a client that outlasts the daemon's own timeout
+
+- `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s
+  (`core/src/cdp/client.rs` `COMMAND_TIMEOUT`, `send_command_within`; `BrowserManager::evaluate_within`). One that runs
+  past it is answered as such ("the script didn't finish within N s…"), while the CLI still listens.
+- The CLI's read timeout floor is the DevTools timeout plus 10 s (`core/src/connection.rs` `read_timeout_for`), not
+  30 s. At 30 s the client gave up at the same moment the daemon did, and a 30 s script surfaced as
+  "Failed to read: Resource temporarily unavailable (os error 35)", EAGAIN from the socket read on macOS.
+- A read that runs out of time says so (`connection.rs` `read_failed`): "the browser gave no answer within N s: it is
+  still busy with this command or one ahead of it, or the page has hung". It is not retried.
+
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
 A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.

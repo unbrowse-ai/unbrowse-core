@@ -120,36 +120,38 @@ fn own_cached(me: Address) -> Option<(std::time::Instant, Vec<Listing>)> {
 impl ServedListings {
     async fn read(&self) -> Option<Vec<Listing>> {
         let me = chain::owner_address(self.0.keys.as_ref()).ok()?;
-        let live: std::collections::HashMap<FixedBytes<32>, f64> = chain::listed_entries(&self.0.chain)
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|e| e.live && e.contributor == me)
-            .map(|e| (e.entry_id, e.fee))
-            .collect();
-        // Only what is signed and under a posted root spreads (R2.19); a delisted entry's listing no longer does.
+        let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok()?;
+        // Only what is signed and under a posted root spreads (R2.19), and only routes the owner keeps listed: one it
+        // delisted is withdrawn between nodes by no longer being spread, whether or not a claim ever credited it
+        // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
+        // and live. Before that, a listing spreads with no entry on the chain at all (R2.15).
+        let listed: std::collections::HashSet<String> =
+            store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id).collect();
         let book = listing::load_book(&self.0.chain);
         let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
-        let mut current = book.current();
+        let mut current: Vec<listing::Proven> = book.current().into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
         current.sort_by_key(|p| std::cmp::Reverse(posted_at(p.root)));
-        Some(
-            current
-                .into_iter()
-                .filter_map(|p| {
-                    let id = chain::entry_id(&p.listing.route_id);
-                    let fee = *live.get(&id)?;
-                    let signed = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES)?;
-                    Some(Listing {
-                        entry_id: format!("{id:#x}"),
-                        site: unbrowse_net::site_of(&p.listing.site)?,
-                        description: p.listing.terms.description.clone(),
-                        contributor: format!("{me:#x}"),
-                        fee,
-                        signed: Some(signed),
-                    })
-                })
-                .collect(),
-        )
+        let mut out = Vec::new();
+        for p in current {
+            let id = p.listing.entry();
+            match chain::entry_by_hash(&self.0.chain, id).await.ok()? {
+                Some((by, e)) if (by != me && by != wallet) || !e.live => continue,
+                _ => {}
+            }
+            let Ok(by) = listing::identity_key(&self.0.chain, &p.listing.agent_id).await else { continue };
+            let Ok((fee, _)) = listing::price(&self.0.chain, by, &p.listing).await else { continue };
+            let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
+            let Some(site) = unbrowse_net::site_of(&p.listing.site) else { continue };
+            out.push(Listing {
+                entry_id: format!("{id:#x}"),
+                site,
+                description: p.listing.terms.description.clone(),
+                contributor: format!("{by:#x}"),
+                fee,
+                signed: Some(signed),
+            });
+        }
+        Some(out)
     }
 
     /// Reads the node's own listings from the chain into `OWN`, unless the node's listings changed meanwhile.
@@ -224,7 +226,7 @@ pub fn registry(node: &Node) -> Result<Registries, String> {
 
 /// The node's key in the peer network, kept with the identity and slot it was placed for.
 #[derive(Default, Serialize, Deserialize)]
-struct PeerKey {
+pub(crate) struct PeerKey {
     identity: String,
     #[serde(default)]
     anchor: String,
@@ -236,7 +238,7 @@ struct PeerKey {
 /// The key for this identity's slot: the saved one if it still sits there, else a new one, ground once.
 fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, String> {
     let path = store::home().join("peer-key.json");
-    let saved: PeerKey = store::read_json(&path);
+    let saved: PeerKey = store::read_json(&path, &unbrowse_files::PEER_KEY);
     if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == INDEX && saved.bits == bits {
         if let Some(k) = hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()) {
             if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, INDEX, bits) {
@@ -247,7 +249,7 @@ fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, Strin
     let k = unbrowse_net::grind(identity, &anchor, INDEX, bits);
     let bytes = k.to_protobuf_encoding().map_err(|e| e.to_string())?;
     let saved = PeerKey { identity: identity.into(), anchor: hex::encode(anchor), index: INDEX, bits, key: hex::encode(bytes) };
-    store::write_json(&path, &saved)?;
+    store::write_json(&path, &unbrowse_files::PEER_KEY, &saved)?;
     Ok(k)
 }
 
@@ -265,13 +267,13 @@ fn choose_port(named: Option<&str>, saved: Option<u16>, free: impl Fn(u16) -> bo
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct PeerPort {
+pub(crate) struct PeerPort {
     port: u16,
 }
 
 fn peer_port() -> Result<u16, String> {
     let path = store::home().join("peer-port.json");
-    let saved: PeerPort = store::read_json(&path);
+    let saved: PeerPort = store::read_json(&path, &unbrowse_files::PEER_PORT);
     // Free for both transports on every interface: TCP and QUIC share the port.
     let free = |p: u16| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok();
     let fresh = || {
@@ -282,7 +284,7 @@ fn peer_port() -> Result<u16, String> {
     let named = std::env::var("UNBROWSE_PEER_PORT").ok();
     let (port, new) = choose_port(named.as_deref(), Some(saved.port), free, fresh)?;
     if new {
-        store::write_json(&path, &PeerPort { port })?;
+        store::write_json(&path, &unbrowse_files::PEER_PORT, &PeerPort { port })?;
     }
     Ok(port)
 }
@@ -300,7 +302,7 @@ fn announced(named: &str) -> Vec<Multiaddr> {
 
 /// What the node published last, and for which identity and peer.
 #[derive(Default, Serialize, Deserialize)]
-struct Published {
+pub(crate) struct Published {
     identity: String,
     peer_id: String,
     addrs: Vec<String>,
@@ -327,7 +329,7 @@ async fn publish(node: &Node, me: &str, registration: Option<&erc8004::Registrat
         erc8004::publish(node.keys.as_ref(), r, &node.info.name, peer, addrs).await?;
     }
     let identity = registration.map(|r| r.agent_id.clone()).unwrap_or_else(|| me.to_string());
-    store::write_json(&store::home().join("peer-published.json"), &Published { identity, peer_id: peer.to_string(), addrs: addrs.to_vec() })
+    store::write_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED, &Published { identity, peer_id: peer.to_string(), addrs: addrs.to_vec() })
 }
 
 /// What the node finds it can be reached at, once its interfaces have been reported: they come one at a time.
@@ -351,8 +353,9 @@ async fn settled_addresses(net: &Net) -> Vec<String> {
     addrs.iter().map(|a| a.to_string()).collect()
 }
 
-/// Joins the peer network as the owner's identity, serving the bodies it holds (`share::Served`), and announces every
-/// site the node has listed routes for and every body it serves.
+/// Joins the peer network as the owner's identity, serving the bodies it holds (`share::Served`) and watching for its
+/// peers' payers (`watchtower::Watch`), and announces every site the node has listed routes for and every body it
+/// serves.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     start_serving(node.clone(), Arc::new(crate::share::Served(node))).await
 }
@@ -390,10 +393,12 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies).await?;
+    let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
+    // Change notices from the nodes on the topics it watches make it read the chain again for their entries.
+    crate::share::hear_changes(node.clone(), &net);
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
-    let saved: Published = store::read_json(&store::home().join("peer-published.json"));
+    let saved: Published = store::read_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED);
     let peer = net.peer_id();
     let mut last = if saved.identity == identity_name && saved.peer_id == peer.to_string() { saved.addrs } else { vec![] };
     let started = std::time::Instant::now();
@@ -435,10 +440,14 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
 
     let n = net.clone();
     let seeder = node.clone();
-    let owner: Address = me.parse().map_err(|e| format!("{e}"))?;
-    let entries = chain::listed_entries(&node.chain).await.unwrap_or_default();
-    let sites: std::collections::BTreeSet<String> =
-        entries.iter().filter(|e| e.live && e.contributor == owner).filter_map(|e| unbrowse_net::site_of(&e.domain)).collect();
+    // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
+    // chain, which learns of a listing only at its first claim (R2.18).
+    let _: Address = me.parse().map_err(|e| format!("{e}"))?;
+    let sites: std::collections::BTreeSet<String> = store::load_routes()
+        .iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
+        .filter_map(|r| unbrowse_net::site_of(&r.site))
+        .collect();
     tokio::spawn(async move {
         // A provider record goes to the peers closest to the site's key, so the node waits until it knows some.
         for _ in 0..120 {
@@ -452,7 +461,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
                 eprintln!("peers: couldn't announce {site}: {e}");
             }
         }
-        // The bodies it serves, once the handle is the node's: its own routes' and those it fetched (R7.18).
+        // The bodies it serves, once the handle is the node's: its own routes' and those it fetched (R7.18), with the
+        // store brought within its bound first, so nothing it is about to let go is announced.
         for _ in 0..50 {
             if seeder.net.get().is_some() {
                 break;
@@ -460,8 +470,19 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         crate::share::provide_all(&seeder).await;
+        // The sites it lists, keeps or holds routes for: their change notices reach it in seconds.
+        crate::share::watch(&seeder).await;
     });
     Ok(net)
+}
+
+/// Leaves the peer network cleanly, if the node is on it (`Net::stop`): every record it provides is withdrawn and the
+/// peers that may hold them are told, signed, that it is leaving, all within a couple of seconds. Every graceful stop
+/// goes through here: a signal asking the node to stop, and an update's hand-over to the next release.
+pub async fn leave(node: &Node) {
+    if let Some(net) = node.net.get() {
+        net.stop().await;
+    }
 }
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
@@ -470,18 +491,21 @@ pub async fn listings_changed() {
     *OWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Announces a site the node has just listed a route for.
+/// Announces a site the node has just listed a route for, and watches it: the node's own notices for it go out on
+/// its topic.
 pub async fn provide(node: &Node, domain: &str) {
     listings_changed().await;
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");
     }
+    crate::share::watch(node).await;
 }
 
 /// How many routes the node may hold for others, from the `storage_gb` setting. A held listing is light metadata, so
 /// this is a generous per-route estimate rather than a true byte count (the pilot's stand-in; §7 leaves the accounting
-/// to the owner, R7.3).
+/// to the owner, R7.3). The route bodies the node keeps are counted in bytes, against the same setting, by the body
+/// store (`share::trim`): a held listing is a line in `held.json`, no body.
 fn max_held(storage_gb: f64) -> usize {
     const PER_ROUTE_KB: f64 = 64.0;
     ((storage_gb * 1_000_000.0 / PER_ROUTE_KB) as usize).max(1)
@@ -509,6 +533,9 @@ pub async fn hold_tick(node: &Arc<Node>) {
     if !RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&me) {
         match reconcile(node, me, &mut held).await {
             Ok(c) => {
+                if c {
+                    sut_reachable!("a node's held routes were reconciled with the holds the chain shows");
+                }
                 changed |= c;
                 RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).insert(me);
             }
@@ -545,6 +572,9 @@ pub async fn hold_tick(node: &Arc<Node>) {
             }
             // Held on the chain already (its record lost): the hold is recorded, not sent again to be refused.
             let on_chain = chain::is_holding(&node.chain, me, &r.entry_id).await.unwrap_or(false);
+            if on_chain {
+                sut_reachable!("a hold the chain already had was recorded instead of sent again", &serde_json::json!({ "entry": r.entry_id }));
+            }
             if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_err() {
                 continue;
             }
@@ -594,11 +624,12 @@ pub async fn hold_tick(node: &Arc<Node>) {
 
 /// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the
 /// hold. One the chain no longer shows held is gone whether or not this release was the one that ended it.
-async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
+pub(crate) async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
     let mut kept = Vec::new();
     for h in held {
         if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
             if chain::is_holding(&node.chain, me, &h.entry_id).await.unwrap_or(true) {
+                sut_reachable!("a hold whose release failed stayed on record to be released again", &serde_json::json!({ "entry": h.entry_id }));
                 eprintln!("holding: couldn't release {}, tried again next tick: {e}", h.entry_id);
                 kept.push(h);
             }
@@ -665,23 +696,25 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
 }
 
 /// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`): signed
-/// by its contributor identity's key, under a posted root, and listing an entry the chain holds live, as that
-/// contributor's, for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
+/// by its contributor identity's key and under a posted root; and, once a claim has credited the body's entry, the
+/// entry is live, that contributor's, and for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
 /// enough distinct identities answered to catch one leaving listings out.
 pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verified>, bool)> {
     let net = node.net.get()?;
     let site = query.split_whitespace().find_map(|w| unbrowse_net::site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))?;
     let found = net.find(&site).await.ok()?;
     let me = chain::owner_address(node.keys.as_ref()).ok();
+    // The owner's wallet's listings are this node's own too, when it lists under the wallet (spec §76.2 item 1).
+    let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
     let mut out = Vec::new();
     for l in found.listings {
         let Some(p) = l.signed.and_then(|v| serde_json::from_value::<listing::Proven>(v).ok()) else { continue };
         // The listing must be for the entry and site the answer files it under.
-        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", chain::entry_id(&p.listing.route_id)) != l.entry_id.to_lowercase() {
+        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
             continue;
         }
         let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
-        if Some(v.contributor) != me {
+        if Some(v.contributor) != me && Some(v.contributor) != wallet {
             node.share.saw(&v.proven);
             out.push(v);
         }
@@ -696,7 +729,7 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
         .into_iter()
         .filter_map(|v| {
             Some(network::NetworkRoute {
-                entry_id: format!("{:#x}", chain::entry_id(&v.proven.listing.route_id)),
+                entry_id: format!("{:#x}", v.entry()),
                 domain: unbrowse_net::site_of(&v.proven.listing.site)?,
                 description: v.proven.listing.terms.description.clone(),
                 contributor: format!("{:#x}", v.contributor),
@@ -788,13 +821,13 @@ mod tests {
     async fn light_mode_answers_no_queries_on_any_protocol() {
         let _home = store::scratch_home("light");
         let n = node(unbrowse_core::MemoryStore::default(), "l");
-        let entry = format!("{:#x}", chain::entry_id("held-route"));
         let held: listing::SignedListing = serde_json::from_value(serde_json::json!({
             "route_id": "held-route", "site": "shop.example", "content_id": format!("sha256:{}", "ab".repeat(32)), "agent_id": "7",
             "version": 1, "supersedes": null, "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
         }))
         .unwrap();
-        n.share.saw(&listing::Proven { listing: held, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] });
+        let entry = format!("{:#x}", held.entry());
+        n.share.saw(&listing::Proven { listing: held, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] });
         let record = store::HeldRoute { entry_id: entry.clone(), site: "shop.example".into(), contributor: "0xc".into(), description: "search the shop".into(), fee: 0.1, held_at: 1 };
         store::save_held(&[record]).unwrap();
         let mut set = store::load_settings();
@@ -917,7 +950,9 @@ mod tests {
                            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
         }))
         .unwrap();
-        store::save_route(&route).unwrap();
+        // Learned after a's owner signed in: listing needs the sign-in (R1.35).
+        crate::testchain::sign_in(&a);
+        store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
         crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
@@ -945,11 +980,11 @@ mod tests {
         // can't answer for, so finding the route means the registry admitted the peer.
         assert!(erc8004::registry_of(&a.chain).is_some(), "the devnet forks Arc testnet (this test needs the network)");
         let owner = chain::owner_address(a.keys.as_ref()).unwrap();
-        let r: erc8004::Registration = store::read_json(&store::home().join(format!("erc8004-{owner:#x}.json")));
+        let r: erc8004::Registration = store::read_json(&store::home().join(format!("erc8004-{owner:#x}.json")), &unbrowse_files::ERC8004);
         assert!(r.agent_id.parse::<u64>().is_ok(), "a registered as an ERC-8004 identity: {r:?}");
         let a_addr = format!("{:#x}", chain::owner_address(a.keys.as_ref()).unwrap());
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].entry_id, format!("{:#x}", chain::entry_id("route-flights")));
+        assert_eq!(routes[0].entry_id, format!("{:#x}", chain::test_entry("route-flights")));
         assert_eq!((routes[0].domain.as_str(), routes[0].contributor.as_str(), routes[0].fee), ("example.com", a_addr.as_str(), 0.5));
         assert!(!checked, "one identity answered");
         assert!(find(&a, "example.com").await.is_some_and(|(r, _)| r.is_empty()), "a node's own routes aren't network routes");
@@ -978,7 +1013,7 @@ mod tests {
         store::save_settings(&set).unwrap();
         hold_tick(&b).await;
         let held = store::load_held();
-        let entry_hex = format!("{:#x}", chain::entry_id("route-flights"));
+        let entry_hex = format!("{:#x}", chain::test_entry("route-flights"));
         assert_eq!(held.len(), 1, "b holds a's route");
         assert_eq!(held[0].entry_id, entry_hex);
         let b_me = chain::owner_address(b.keys.as_ref()).unwrap();

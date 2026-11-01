@@ -2,9 +2,13 @@
 //! comes from, and build the dependency graph that reproduces the route without recorded
 //! secrets.
 
+pub mod answer;
 pub mod client;
 pub mod decision;
 pub mod egress;
+pub mod fields;
+pub mod files;
+pub mod fresh;
 pub mod goal;
 pub mod graph;
 pub mod http;
@@ -28,6 +32,7 @@ pub mod solver;
 pub mod slots;
 pub mod tls;
 pub mod trace;
+pub mod upload;
 pub mod verify;
 pub mod walk;
 

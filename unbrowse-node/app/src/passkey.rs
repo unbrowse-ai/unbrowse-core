@@ -210,7 +210,7 @@ pub fn enabled() -> bool {
 
 /// The owner's settings kept in `dir`.
 fn settings_in(dir: &Path) -> store::Settings {
-    store::read_json(&dir.join("settings.json"))
+    store::read_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS)
 }
 
 fn enabled_in(dir: &Path) -> bool {
@@ -257,7 +257,7 @@ fn set_never_in(dir: &Path, site: &str, never: bool) -> Result<String, String> {
         s.passkeys_never.push(site.clone());
         s.passkeys_never.sort();
     }
-    store::write_json(&dir.join("settings.json"), &s)?;
+    store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &s)?;
     Ok(site)
 }
 
@@ -289,7 +289,7 @@ fn file(dir: &Path) -> PathBuf {
 
 /// Every passkey kept in `dir`.
 pub fn list_in(dir: &Path) -> Vec<Passkey> {
-    store::read_json(&file(dir))
+    store::read_json(&file(dir), &unbrowse_files::PASSKEYS)
 }
 
 /// The passkeys this node keeps, as the owner sees them.
@@ -323,7 +323,7 @@ fn keep(dir: &Path, sealer: &Sealer, s: &Secret, how: How) -> Result<Passkey, St
     seal_into(sealer, &mut p, s)?;
     all.retain(|k| k.id != id);
     all.push(p.clone());
-    store::write_json(&file(dir), &all)?;
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)?;
     Ok(p)
 }
 
@@ -344,7 +344,7 @@ fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64
     if used.is_some() {
         p.used = used;
     }
-    store::write_json(&file(dir), &all)
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)
 }
 
 /// Removes a passkey from `dir`'s vault.
@@ -352,7 +352,7 @@ pub fn remove_in(dir: &Path, id: &str) -> Result<View, String> {
     let mut all = list_in(dir);
     let i = all.iter().position(|p| p.id == id.trim()).ok_or("no such passkey: `unbrowse-node passkey list` names them")?;
     let gone = all.remove(i);
-    store::write_json(&file(dir), &all)?;
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)?;
     Ok(View::from(&gone))
 }
 
@@ -827,7 +827,35 @@ fn local(host: &str) -> bool {
 struct Page {
     session: String,
     authenticator: String,
+    /// How many of the site's passkeys the page's script was last told the authenticator holds.
+    held: Option<usize>,
+    /// The page script's id in the browser, so a new count replaces it.
+    script: Option<String>,
 }
+
+/// The page function the page script reports each passkey request through.
+const BINDING: &str = "__unbrowsePasskey";
+
+/// Runs in every page that has the authenticator, before the site's own scripts. Chrome's virtual authenticator never
+/// answers a passkey sign-in it holds no credential for: with no UI there is no one to pick another way, so the
+/// site's "Verifying it's you" waits for good and its "Try another way" never comes. With none held, such a request
+/// fails at once as a person's "cancel" would, and the site offers its other ways in. A passkey the site offers to
+/// make, and the autofill kind of sign-in (`mediation: "conditional"`), still go to the authenticator. Each request
+/// is reported (its shape, never a secret), so a site that refuses a passkey says what it asked for.
+const PAGE_GUARD: &str = r#"(()=>{try{window.__unbrowseHeld=HELD;const c=navigator.credentials;if(!c||c.__unbrowse)return;
+const say=o=>{try{window.__unbrowsePasskey&&window.__unbrowsePasskey(JSON.stringify(o))}catch(e){}};
+const brief=pk=>{const s=pk.authenticatorSelection||{};return{rp:pk.rpId||(pk.rp&&pk.rp.id),uv:pk.userVerification||s.userVerification,
+attachment:s.authenticatorAttachment,residentKey:s.residentKey||s.requireResidentKey,attestation:pk.attestation,hints:pk.hints,
+algs:(pk.pubKeyCredParams||[]).map(p=>p.alg),allow:(pk.allowCredentials||[]).length,exclude:(pk.excludeCredentials||[]).length,
+extensions:Object.keys(pk.extensions||{})}};
+const g=c.get.bind(c),m=c.create.bind(c);
+c.get=function(o){const pk=o&&o.publicKey;if(pk&&o.mediation!=='conditional'&&!(window.__unbrowseHeld>0)){
+say(Object.assign({op:'get',answer:'refused at once: the node holds no passkey here'},brief(pk)));
+return Promise.reject(new DOMException('The operation either timed out or was not allowed.','NotAllowedError'))}
+const p=g(o);if(pk)p.then(()=>say(Object.assign({op:'get',answer:'ok'},brief(pk))),e=>say(Object.assign({op:'get',answer:e.name+': '+e.message},brief(pk))));return p};
+c.create=function(o){const pk=o&&o.publicKey;const p=m(o);
+if(pk)p.then(r=>say(Object.assign({op:'create',answer:'ok'},brief(pk))),e=>say(Object.assign({op:'create',answer:e.name+': '+e.message},brief(pk))));return p};
+Object.defineProperty(c,'__unbrowse',{value:true})}catch(e){}})()"#;
 
 struct Watcher<'a> {
     cdp: CdpClient,
@@ -844,7 +872,8 @@ struct Watcher<'a> {
     refused: HashSet<String>,
 }
 
-const EVENTS: &[&str] = &["WebAuthn.credentialAdded", "WebAuthn.credentialAsserted", "Target.targetCreated", "Target.targetInfoChanged"];
+const EVENTS: &[&str] =
+    &["WebAuthn.credentialAdded", "WebAuthn.credentialAsserted", "Target.targetCreated", "Target.targetInfoChanged", "Runtime.bindingCalled"];
 
 async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, dir: &Path, ready: &std::sync::mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     let ws = match (ws, browser) {
@@ -869,6 +898,7 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
                     // authenticator off and take the credential with it.
                     "WebAuthn.credentialAdded" => w.added(&e.params["credential"]),
                     "Target.targetCreated" | "Target.targetInfoChanged" => w.consider(&e.params["targetInfo"]).await,
+                    "Runtime.bindingCalled" if e.params["name"] == BINDING => w.reported(e.params["payload"].as_str().unwrap_or_default()),
                     _ => {}
                 }
                 if e.method.starts_with("WebAuthn.") && w.reconcile().await.is_err() {
@@ -911,7 +941,40 @@ impl Watcher<'_> {
         let s = self.cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
         let session = s["sessionId"].as_str().ok_or("no session")?.to_string();
         let authenticator = self.arm(&session).await?;
-        Ok(Page { session, authenticator })
+        // The page script reports through a binding, which needs the page's Runtime on.
+        let _ = self.cdp.send_command("Runtime.enable", None, Some(&session)).await;
+        let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&session)).await;
+        let mut page = Page { session, authenticator, held: None, script: None };
+        let held = list_in(self.dir).iter().filter(|p| fits(&p.site, self.site())).count();
+        self.tell(&mut page, held).await;
+        Ok(page)
+    }
+
+    /// Tells a page's script how many of the site's passkeys the authenticator holds: in the page now, and in every
+    /// document it loads next.
+    async fn tell(&self, page: &mut Page, held: usize) {
+        if page.held == Some(held) {
+            return;
+        }
+        let source = PAGE_GUARD.replace("HELD", &held.to_string());
+        if let Some(old) = page.script.take() {
+            let _ = self.cdp.send_command("Page.removeScriptToEvaluateOnNewDocument", Some(json!({ "identifier": old })), Some(&page.session)).await;
+        }
+        if let Ok(r) = self.cdp.send_command("Page.addScriptToEvaluateOnNewDocument", Some(json!({ "source": source })), Some(&page.session)).await {
+            page.script = r["identifier"].as_str().map(String::from);
+        }
+        let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
+        page.held = Some(held);
+    }
+
+    /// A passkey request a page reported: its shape and how it ended, for the owner to read when a site refuses one.
+    fn reported(&self, payload: &str) {
+        let v: Value = serde_json::from_str(payload).unwrap_or_default();
+        let (op, answer) = (v["op"].as_str().unwrap_or("?"), v["answer"].as_str().unwrap_or("?"));
+        eprintln!("passkeys: {}: {op} -> {answer} {payload}", self.site());
+        if op == "create" || answer != "ok" {
+            note(self.dir, "Node", self.site(), &format!("Passkey {op} request: {answer}"), Some(payload.chars().take(600).collect()));
+        }
     }
 
     /// Turns on a page's virtual authenticator over `session`, and says its id. Chrome turns a page's authenticators
@@ -927,6 +990,15 @@ impl Watcher<'_> {
             "hasUserVerification": true,
             "isUserVerified": true,
             "automaticPresenceSimulation": true,
+            // What a platform authenticator offers today; a site asking for one of these on its new passkey
+            // otherwise gets an authenticator that looks older than any it trusts.
+            "hasPrf": true,
+            "hasLargeBlob": true,
+            "hasCredBlob": true,
+            "hasHmacSecret": true,
+            // Device-bound: the passkey lives on this node only, and says so (backup eligibility and state off).
+            "defaultBackupEligibility": false,
+            "defaultBackupState": false,
         });
         let a = self.cdp.send_command("WebAuthn.addVirtualAuthenticator", Some(json!({ "options": options })), Some(&session)).await?;
         Ok(a["authenticatorId"].as_str().ok_or("no authenticator")?.to_string())
@@ -1088,6 +1160,16 @@ impl Watcher<'_> {
                 self.heard.entry(p.id.clone()).or_insert(count);
             }
         }
+
+        // Every page's script learns what the authenticator now holds (all kept passkeys are loaded above).
+        let n = kept.len();
+        let targets: Vec<String> = self.pages.keys().cloned().collect();
+        for t in targets {
+            if let Some(mut page) = self.pages.remove(&t) {
+                self.tell(&mut page, n).await;
+                self.pages.insert(t, page);
+            }
+        }
         Ok(())
     }
 
@@ -1203,7 +1285,7 @@ mod tests {
         // A sealed credential moved onto another entry doesn't open.
         let mut all = list_in(&dir);
         all[0].id = "000000000000".into();
-        store::write_json(&file(&dir), &all).unwrap();
+        store::write_json(&file(&dir), &unbrowse_files::PASSKEYS, &all).unwrap();
         assert!(secrets_for(&dir, &sealer, "example.com").is_empty());
 
         assert!(remove_in(&dir, "000000000000").is_ok() && list_in(&dir).is_empty());
@@ -1237,7 +1319,7 @@ mod tests {
         assert_eq!(settings_in(&dir).passkeys_never, vec!["example.com".to_string()], "said once, kept once");
         set_never_in(&dir, "example.com", false).unwrap();
         assert!(allowed_in(&dir, "example.com").is_ok());
-        store::write_json(&dir.join("settings.json"), &store::Settings { passkeys: false, ..Default::default() }).unwrap();
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &store::Settings { passkeys: false, ..Default::default() }).unwrap();
         assert_eq!(allowed_in(&dir, "example.org").unwrap_err(), OFF, "off is off everywhere");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1458,6 +1540,39 @@ const signin = (n = 5) => tries(n, async (signal) => {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An authenticator holding none of the site's passkeys answers a passkey sign-in at once with "not allowed", as a
+    /// person's cancel would, so the site moves on to its other ways in (Google's "Verifying it's you" otherwise waits
+    /// for good). A passkey the site then offers to make still reaches the authenticator and is kept, and both
+    /// requests are reported in the activity log by their shape, with no credential in it.
+    #[test]
+    fn an_empty_authenticator_refuses_a_sign_in_at_once_and_still_enrols() {
+        let (dir, keys) = (temp("e2e-empty"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-empty");
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
+
+        let probe = "(async () => { for (let i = 0; i < 50 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            const t0 = performance.now(); try { await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'localhost', userVerification: 'required' } }); return 'answered'; } \
+            catch (e) { return e.name + ' ' + Math.round(performance.now() - t0); } })()";
+        let answer = run_on_page(&rt, &chrome.ws, &page, probe).expect("the page runs");
+        let (name, ms) = answer.split_once(' ').unwrap_or((&answer, "0"));
+        assert_eq!(name, "NotAllowedError", "{answer}");
+        assert!(ms.parse::<u64>().unwrap_or(u64::MAX) < 2000, "refused at once, not after a wait: {answer}");
+
+        let after_guard = "(async () => { for (let i = 0; i < 50 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); return register(); })()";
+        let registered = run_on_page(&rt, &chrome.ws, &page, after_guard).expect("the site still registers a passkey");
+        wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
+        wait_for("both requests reported", || {
+            let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default();
+            log.contains("Passkey get request: refused at once") && log.contains("Passkey create request: ok")
+        });
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
+        assert!(!log.contains(&registered), "the log holds no credential");
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A P-256 key made for these tests (PKCS#8 and its public key, base64url), and a P-384 one the authenticator
     /// can't sign with. Fixtures only: no site knows them.
     const P256_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQImqJmqdSbqyOcnAN-Ifwmczrin9qbfTxx-8Mo7AuGahRANCAAQG3gg1HpE2n-V5c6rNd6N1BgO0JVotAdG62MzBn2jNDyw5pXpVQ-_0NtIUtFS60OEkQ-LM6LNLrsk4UxnYMd3o";
@@ -1633,7 +1748,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
 
         // Off for every site.
         let dir = temp("off-vault");
-        store::write_json(&dir.join("settings.json"), &off()).unwrap();
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &off()).unwrap();
         assert_eq!(after_sign_in("localhost", &browser, &keys, dir.clone()).unwrap_err(), OFF);
         assert!(enrol_in("localhost", &browser, 5, &keys, dir.clone()).is_err(), "nor by hand");
         assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err(), "nothing answered the site's offer");

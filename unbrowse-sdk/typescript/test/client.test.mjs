@@ -13,6 +13,8 @@ import Default, {
   NodeUnavailableError,
   NodeConnectionError,
   NodeTimeoutError,
+  BrowserMissingError,
+  UnprocessableEntityError,
 } from "../dist/index.js";
 
 const TOKEN = "agent-token";
@@ -20,13 +22,34 @@ const seen = [];
 let server;
 let base;
 
+const lastSite = new Map();
+
+// What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status
+// a browser that couldn't do it always had.
+const MISSING = {
+  error: "this needs the node's browser: the node's browser isn't installed (neither its browser program nor a Chromium). To get it, run `unbrowse browser install` on the node's machine, or set UNBROWSE_BROWSER to the browser program",
+  code: "browser_missing",
+  browser: "missing",
+  missing: ["program", "chromium"],
+  install: "unbrowse browser install",
+  fetch: false,
+};
+// A node from before the browser was optional: whoami says nothing of the browser, and a 422 carries no code.
+const OLD_TOKEN = "old-node-token";
+
 function answer(req, body) {
   const url = new URL(req.url, "http://x");
-  if (req.headers.authorization !== `Bearer ${TOKEN}`) return [401, { error: "unknown, revoked or expired agent key" }];
+  const old = req.headers.authorization === `Bearer ${OLD_TOKEN}`;
+  if (req.headers.authorization !== `Bearer ${TOKEN}` && !old) return [401, { error: "unknown, revoked or expired agent key" }];
   const route = `${req.method} ${url.pathname}`;
+  if (old) {
+    if (route === "GET /v1/whoami") return [200, { agent: "claude", address: "0xabc", node: "old-mac" }];
+    if (route === "POST /v1/do") return [422, { error: "the walk failed: no Chrome" }];
+    return [404, { error: "no such route" }];
+  }
   switch (route) {
     case "GET /v1/whoami":
-      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac" }];
+      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
       if (url.searchParams.get("q") === "flights") {
@@ -51,20 +74,43 @@ function answer(req, body) {
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
       }
       if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
+      // No route does it, so the page is walked: a node without its browser says so, and so does one told never.
+      if (body.goal === "list new arrivals") {
+        if (body.browser === "never") return [422, { ...MISSING, error: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser", browser: "missing" }];
+        return [422, MISSING];
+      }
       if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
     }
     case "POST /v1/routes/hn-search/call":
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+    case "POST /v1/routes/list-rows/call": {
+      const truncated = { kept_bytes: 65400, total_bytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }], whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries" };
+      const fields = { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], more_total: 1, whole: false, add: "call again with fields" };
+      return [200, { ok: true, ms: 90, data: { items: [] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is", truncated, fields }];
+    }
     case "POST /v1/routes/post-listing/call":
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "GET /v1/logins":
-      return [200, { logins: [{ ref: "vault:example.com:me", site: "example.com" }] }];
+      return [200, {
+        logins: [{ ref: "vault:example.com:me", site: "example.com" }],
+        cards: [{ label: "visa", last4: "4242", number: "vault:card:visa:number", expiry: "vault:card:visa:expiry", month: "vault:card:visa:month",
+          year: "vault:card:visa:year", yy: "vault:card:visa:yy", cvv: "vault:card:visa:cvv", name: "vault:card:visa:name" }],
+      }];
+    case "POST /v1/report":
+      if (!body.kind || !body.summary) return [400, { error: "unbrowse_report needs kind" }];
+      return [200, {
+        report: "queued", why: "the relay didn't answer (offline?); the node keeps it and sends it later", fingerprint: "1392a3941a151c5e",
+        scrubbed: { query: 1 }, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
+      }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
-      const site = verb === "open" ? new URL(arg).hostname : body.site || "last.example";
+      if (body.session === "no-browser") return [422, MISSING];
+      // Like the node, a command naming no site acts on the site its own session browsed last.
+      const site = verb === "open" ? new URL(arg).hostname : body.site || lastSite.get(body.session) || "last.example";
+      lastSite.set(body.session, site);
       const reply = { site, output: `${verb} done` };
       if (verb === "click") {
         reply.learned = [{ route_id: "send-message", what: "send a message", inputs: ["text"], write: true }];
@@ -108,7 +154,7 @@ test("reads the token and address from the environment", async () => {
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
     const who = await new UnbrowseNode().whoami();
-    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac" });
+    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
     assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
   } finally {
     delete process.env.UNBROWSE_NODE;
@@ -136,11 +182,12 @@ test("search returns network routes with their fee, and says which are over the 
 
 test("do calls the route that does the goal, sending nothing about payment", async () => {
   // An older caller's paysUsd still compiles and is dropped: the node pays a route's fee itself.
-  const r = await node().do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
-  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" } });
+  const n = node();
+  const r = await n.do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
+  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, session: n.session });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
-  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
@@ -187,7 +234,21 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+});
+
+test("a call whose answer was cut down says where, how much, and where the whole of it is", async () => {
+  const r = await node().call("list-rows");
+  assert.deepEqual(r.truncated, {
+    keptBytes: 65400, totalBytes: 2900000, cuts: [{ at: "/items", kept: 70, total: 3000, unit: "items" }],
+    whole: "/home/me/.unbrowse/answers/1-list-rows.json", note: "The answer is 2832 KB, over the 64 KB a reply carries",
+  });
+});
+
+test("a call says which fields it handed back and lists the rest, and asks for more by path", async () => {
+  const r = await node().call("list-rows", {}, { fields: ["items[].title"] });
+  assert.deepEqual(last().body, { inputs: {}, fields: ["items[].title"] });
+  assert.deepEqual(r.fields, { returned: ["items[].id"], more: [{ path: "items[].title", kind: "long text", example: "x…" }], moreTotal: 1, whole: false });
 });
 
 test("a call that does not pass resolves with what to do next", async () => {
@@ -251,10 +312,54 @@ test("logins are references only", async () => {
   assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
 });
 
+test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
+  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
+  const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
+  assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });
+  assert.deepEqual(await old.capabilities(), { browser: "unknown", fetchesBrowser: false, browserOption: false });
+});
+
+test("a goal that needs the browser the node lacks throws BrowserMissingError, saying what and how", async () => {
+  await assert.rejects(node().do("list new arrivals", { url: "https://shop.example/new" }), (e) => {
+    assert.ok(e instanceof BrowserMissingError && e instanceof UnprocessableEntityError && e instanceof UnbrowseError);
+    assert.equal(e.name, "BrowserMissingError");
+    assert.equal(e.code, "browser_missing");
+    assert.equal(e.status, 422);
+    assert.equal(e.browser, "missing");
+    assert.deepEqual(e.missing, ["program", "chromium"]);
+    assert.equal(e.install, "unbrowse browser install");
+    assert.equal(e.fetches, false);
+    assert.match(e.message, /unbrowse browser install/);
+    return true;
+  });
+  assert.equal(last().body.browser, undefined, "auto, the default, isn't sent");
+  // An older node's 422 names no code: it stays the browser's UnprocessableEntityError it always was.
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("list new arrivals", { url: "https://shop.example/new" }), (e) => e instanceof UnprocessableEntityError && !(e instanceof BrowserMissingError) && e.code === "unprocessable");
+});
+
+test("do can keep a call off the browser, and won't ask that of a node that can't keep it", async () => {
+  const r = await node().do("search HN stories", { browser: "never" });
+  assert.equal(r.how, "called");
+  assert.equal(last().body.browser, "never");
+  await node().do("search HN stories", { browser: "if_present" });
+  assert.equal(last().body.browser, "if_present");
+  await assert.rejects(node().do("list new arrivals", { url: "https://shop.example/new", browser: "never" }), (e) => e instanceof BrowserMissingError && /browser: never/.test(e.message));
+  const before = seen.length;
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("search HN stories", { browser: "never" }), (e) => e.code === "unsupported" && /from before/.test(e.message));
+  assert.ok(!seen.slice(before).some((r) => r.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
+});
+
+test("the browser's methods throw BrowserMissingError on a node without it", async () => {
+  const b = node().browser({ session: "no-browser" });
+  await assert.rejects(b.open("https://shop.example/"), (e) => e instanceof BrowserMissingError && e.install === "unbrowse browser install");
+  await assert.rejects(b.snapshot(), BrowserMissingError);
+});
+
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {
   const b = node().browser({ site: "chat.example.com" });
   const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
-  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "" });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session });
   assert.equal(r.owner, "done");
   assert.equal(r.url, "https://chat.example.com/inbox");
   await b.askOwner("pass the check");
@@ -265,13 +370,13 @@ test("a browser asks the owner for what only they can do, and hears how it went"
 test("a browser keeps to its site and goal, and gathers what it learned", async () => {
   const b = node().browser({ goal: "send a message" });
   const opened = await b.open("https://chat.example.com/inbox");
-  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message" });
+  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: b.session });
   assert.equal(b.site, "chat.example.com");
   assert.equal(opened.routeForGoal.routeId, "send-message");
   assert.equal(b.routeForGoal.routeId, "send-message");
 
   await b.snapshot({ interactive: true, depth: 3, selector: "#main" });
-  assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message" });
+  assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message", session: b.session });
 
   await b.fill("@e4", "hello there");
   const clicked = await b.click("@e5");
@@ -297,6 +402,78 @@ test("a browser keeps to its site and goal, and gathers what it learned", async 
   assert.deepEqual(last().body.do, ["close"]);
 });
 
+test("each client browses in its own session, so two agents on one site each drive their own page", async () => {
+  const [a, b] = [node(), node()];
+  assert.ok(a.session && b.session && a.session !== b.session, "a session drawn fresh per client");
+  await a.browser().open("https://shop.example/a");
+  await b.browser().open("https://news.example/b");
+  assert.equal((await a.browse(["get", "url"])).site, "shop.example", "a's next command acts on a's page");
+  assert.equal(last().body.session, a.session);
+  await a.do("search HN stories");
+  assert.equal(last().body.session, a.session, "a page do opens is the client's session's too");
+  const named = new UnbrowseNode({ token: TOKEN, baseUrl: base, session: "checkout" });
+  assert.equal(named.session, "checkout");
+  await named.browser({ session: "other" }).snapshot();
+  assert.equal(last().body.session, "other", "a browser can name its own");
+});
+
+test("eval gives a long script its time", async () => {
+  const b = node().browser({ site: "shop.example" });
+  await b.eval("document.title");
+  assert.deepEqual(last().body.do, ["eval", "document.title"]);
+  await b.eval("await slow()", { timeoutMs: 120000 });
+  assert.deepEqual(last().body.do, ["eval", "--timeout", "120000", "await slow()"]);
+});
+
 test("the MCP server config points at /mcp with the token", () => {
   assert.deepEqual(node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
+});
+
+test("cards come from the vault as references, never numbers", async () => {
+  const cards = await new UnbrowseNode({ token: TOKEN, baseUrl: base }).cards();
+  assert.equal(last().url, "/v1/logins");
+  assert.deepEqual(cards.map((c) => [c.label, c.last4, c.number, c.cvv]), [["visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"]]);
+});
+
+test("a report goes in the API's names and comes back saying it was scrubbed and queued", async () => {
+  const r = await node().report({ kind: "wrong_data", summary: "returned another repo", expected: "treg", got: "firecrawl", routeId: "r1", url: "https://github.com/superdesigndev/treg?tab=1" });
+  assert.deepEqual(last().body, { kind: "wrong_data", summary: "returned another repo", expected: "treg", got: "firecrawl", route_id: "r1", url: "https://github.com/superdesigndev/treg?tab=1" });
+  assert.equal(last().url, "/v1/report");
+  assert.equal(r.report, "queued");
+  assert.equal(r.issue, null);
+  assert.equal(r.newIssue, false);
+  assert.deepEqual(r.scrubbed, { query: 1 });
+  assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
+});
+
+// The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and reach its
+// route: a primitive added to the node fails this until the SDK has it, and says how to call it here.
+test("every primitive the node has is reachable from the SDK", async () => {
+  const { readFileSync } = await import("node:fs");
+  const manifest = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
+  const node = new UnbrowseNode({ token: TOKEN, baseUrl: base });
+  // How to call each SDK method once; browser() opens nothing until it's used, so it's reached through browse().
+  const calls = {
+    search: () => node.search("x"),
+    do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
+    browse: () => node.browse(["snapshot"]),
+    browser: () => node.browser().snapshot(),
+    logins: () => node.logins(),
+    cards: () => node.cards(),
+    call: () => node.call("hn-search", { q: "x" }),
+    whoami: () => node.whoami(),
+    candidates: () => node.candidates(),
+    verify: () => node.verify("0x01", "0x02", 1),
+    report: () => node.report({ kind: "wrong_data", summary: "x", expected: "x", got: "y" }),
+  };
+  for (const p of manifest.primitives) {
+    for (const m of p.sdk) {
+      assert.equal(typeof node[m], "function", `the SDK has no ${m}() for ${p.tool}`);
+      assert.ok(calls[m], `add how to call ${m}() to this test (${p.tool})`);
+      const before = seen.length;
+      await calls[m]().catch(() => {});
+      const want = p.path.replace("{id}", "hn-search");
+      assert.ok(seen.slice(before).some((r) => r.method === p.method && new URL(r.url, "http://x").pathname === want), `${m}() reaches ${p.method} ${want}`);
+    }
+  }
 });

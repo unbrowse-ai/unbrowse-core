@@ -9,15 +9,24 @@ import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
+// The node's key waits on the Keychain until a test says it is unlocked.
+let keyLocked = true;
 const TOKEN = "owner-token";
 const seen = [];
 const streams = [];
 let server;
 let base;
 
+let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
 const COMMANDS = {
+  earn_from_use: (a) => {
+    // As the node does: on needs a budget above 0, which it never picks.
+    if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0)."];
+    settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
+    return { budget_unb: settings.auto_stake_unb, risk: "a fraud proof can take it" };
+  },
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
-  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" }),
+  settings: () => settings,
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
@@ -49,7 +58,8 @@ const COMMANDS = {
   passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
-    throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
+    if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
+    return { address: "0x1234567890AbcdEF1234567890aBcdef12345678", created: false };
   },
   wallet: () => {
     throw [400, "the chain isn't up"];
@@ -104,6 +114,16 @@ function reply(res, status, json) {
 }
 
 const owner = (token = TOKEN) => new UnbrowseOwner({ token, baseUrl: base });
+
+test("the node's address reads from its identity, with nothing of the chain's wallet", async () => {
+  keyLocked = false;
+  try {
+    assert.equal(await owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678");
+    assert.equal(last().url, "/owner/identity");
+  } finally {
+    keyLocked = true;
+  }
+});
 const last = () => seen[seen.length - 1];
 const until = async (check, ms = 3000) => {
   const end = Date.now() + ms;
@@ -192,21 +212,36 @@ test("passkeys and updates read as the node keeps them", async () => {
   assert.equal((await o.updateStatus()).latest, "13.2.0");
 });
 
-// Every command the client sends by name is one the node's owner door answers: the client follows the node's dispatch
-// (`owner` in unbrowse-node/app/src/main.rs), read from the source when this package sits in its repository.
-test("every command the client sends is one the node answers", { skip: !existsSync(nodeMain()) && "the node's source isn't beside this package" }, () => {
-  const main = readFileSync(nodeMain(), "utf8");
-  const body = main.slice(main.indexOf("pub async fn owner("), main.indexOf("_ => Err(OwnerError::Unknown)"));
-  const answered = new Set([...body.matchAll(/"([a-z_]+)"\s*(?:=>|\|)/g)].map((m) => m[1]));
-  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the dispatch was read");
-  const client = readFileSync(new URL("../dist/owner.js", import.meta.url), "utf8");
+// Every command the client sends by name is one the node's owner door answers: the client follows the node's commands
+// (`OWNER_COMMANDS` in unbrowse-node/app/src/commands.rs), read from the node's agent-api.json when this package sits in
+// its repository.
+test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
+  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const answered = new Set(api.owner.map((c) => c.command));
+  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
+  // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js).
+  const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../dist/${f}`, import.meta.url), "utf8")).join("\n");
   const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(sent.length > 40);
   assert.deepEqual(sent.filter((c) => !answered.has(c)), [], "commands the node doesn't answer");
 });
 
-function nodeMain() {
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "app", "src", "main.rs");
+// The other way round: every command the node answers has the method its entry names, and that method reaches it.
+test("every command the node answers has its method", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, async () => {
+  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const o = owner();
+  for (const c of api.owner) {
+    assert.equal(typeof o[c.sdk.ts], "function", `UnbrowseOwner has no ${c.sdk.ts}() for ${c.command}`);
+  }
+  // A command with no arguments goes out by its own name.
+  const before = seen.length;
+  for (const c of api.owner.filter((c) => !c.input.required?.length && !c.input.allOf)) await o[c.sdk.ts]().catch(() => {});
+  const reached = new Set(seen.slice(before).map((r) => r.url.replace(/^\/owner\//, "")));
+  assert.deepEqual(api.owner.filter((c) => !c.input.required?.length && !c.input.allOf && !reached.has(c.command)).map((c) => c.command), []);
+});
+
+function nodeApi() {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "agent-api.json");
 }
 
 test("the owner takes over a site's page, drives it and gives it back", async () => {
@@ -240,6 +275,16 @@ test("the per-fetch maximum is set by sending the settings back with it", async 
   const saved = await o.setMaxFetch(0.2);
   assert.deepEqual(last().body, { settings: { ...s, max_fetch_usdc: 0.2 } });
   assert.equal(saved.max_fetch_usdc, 0.2);
+});
+
+test("Earn from routes I use needs a budget, and the node never picks one", async () => {
+  const o = owner();
+  await assert.rejects(o.earnFromUse(true), (e) => e.code === "bad_request" && /needs a budget/.test(e.message));
+  await assert.rejects(o.setAutoStake(undefined), (e) => /needs a budget/.test(e.message));
+  const saved = await o.setAutoStake(5000);
+  assert.ok(seen.some((r) => r.url === "/owner/earn_from_use" && r.body.on === true && r.body.budget_unb === 5000));
+  assert.equal(saved.auto_stake_unb, 5000);
+  assert.equal((await o.setAutoStake(0)).auto_stake_unb, 0);
 });
 
 test("without a token nothing is signed, for a proxy that signs it", async () => {

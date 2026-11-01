@@ -91,7 +91,7 @@ pub fn url_like(s: &str) -> bool {
 }
 
 /// `X.Y.Z`, with an optional `-pre` of letters, digits, dots and dashes.
-fn is_version(s: &str) -> bool {
+pub fn is_version(s: &str) -> bool {
     let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
     let parts: Vec<&str> = core.split('.').collect();
     s.len() <= 32
@@ -207,16 +207,34 @@ fn new_install_id() -> String {
 }
 
 /// The saved choice, made on first use: on, with a fresh install id. Whether it was made just now.
+/// A choice a newer node saved is never read as on, nor written over: telemetry is off while that file stands.
 pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
-    let saved: Option<Saved> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let saved: Option<Saved> = match unbrowse_files::TELEMETRY.read_at(path) {
+        Ok(s) => s,
+        Err(r) if r.is_newer() => {
+            eprintln!("{}", r.message(path));
+            return (Saved { on: false, install_id: new_install_id() }, false);
+        }
+        Err(_) => None,
+    };
     match saved {
         Some(s) if is_install_id(&s.install_id) => (s, false),
         old => {
             let s = Saved { on: old.is_none_or(|o| o.on), install_id: new_install_id() };
-            let _ = store::write_json(path, &s);
+            let _ = store::write_json(path, &unbrowse_files::TELEMETRY, &s);
             (s, true)
         }
     }
+}
+
+/// This install's random id, made on first use (bug reports use it for the relay's daily count, never to name you).
+pub fn install_id() -> String {
+    load_or_create(&path()).0.install_id
+}
+
+/// Whether the owner's saved choice is on (the file; the environment may override it).
+pub fn saved_on() -> bool {
+    load_or_create(&path()).0.on
 }
 
 /// `UNBROWSE_TELEMETRY`'s say: `0`, `false`, `off` or `no` turns it off; `1`, `true`, `on` or `yes` turns it on.
@@ -264,7 +282,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
         Some(c @ ("on" | "off")) => {
             saved.on = c == "on";
-            match store::write_json(&file, &saved) {
+            match store::write_json(&file, &unbrowse_files::TELEMETRY, &saved) {
                 Ok(()) => {
                     println!("telemetry {c}; a running node takes it at its next start");
                     0
@@ -290,6 +308,9 @@ pub struct Config {
     pub every: Duration,
     /// The longest a send may take, connecting included.
     pub timeout: Duration,
+    /// Sends nothing until the owner has signed in: before that the node is local and nothing leaves the machine
+    /// (R1.35). What is counted meanwhile is dropped, never sent later.
+    pub wait_for_sign_in: bool,
 }
 
 impl Default for Config {
@@ -298,6 +319,7 @@ impl Default for Config {
             endpoint: std::env::var("UNBROWSE_TELEMETRY_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| ENDPOINT.into()),
             every: Duration::from_secs(60),
             timeout: Duration::from_secs(3),
+            wait_for_sign_in: true,
         }
     }
 }
@@ -367,6 +389,9 @@ impl Telemetry {
 fn ship(rx: mpsc::Receiver<Event>, config: Config) {
     let Ok(client) = reqwest::blocking::Client::builder().timeout(config.timeout).connect_timeout(config.timeout).build() else { return };
     let send = |batch: &[Event]| {
+        if config.wait_for_sign_in && crate::link::signed_in_now().is_none() {
+            return;
+        }
         let _ = client.post(&config.endpoint).json(&json!({ "events": batch })).send();
     };
     let mut batch: Vec<Event> = Vec::with_capacity(BATCH);
@@ -405,10 +430,11 @@ pub fn start(version: &str, dev: bool) {
     let t = Telemetry::new(on, &saved.install_id, version, Config::default());
     if t.on() {
         if first {
-            eprintln!("telemetry: this node sends Unbrowse anonymous usage counts: {WHAT}.");
+            eprintln!("telemetry: once you sign in, this node sends Unbrowse usage counts: {WHAT}. Before that it sends nothing.");
+            eprintln!("telemetry: once you link your wallet (signing in with Privy), the node's start, link and unlink events also name that wallet: it is your account, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
         } else {
-            eprintln!("telemetry: on (anonymous usage counts; {HOW_TO_STOP})");
+            eprintln!("telemetry: on (usage counts, and your wallet on start/link events once linked; {HOW_TO_STOP})");
         }
         t.record("node_start", None, "ok", None, None);
     } else {
@@ -444,7 +470,7 @@ mod tests {
     }
 
     fn fast(endpoint: String) -> Config {
-        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500) }
+        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500), wait_for_sign_in: false }
     }
 
     /// A worker that takes every request and keeps its body.
@@ -651,7 +677,7 @@ mod tests {
         let (b, again) = load_or_create(&file);
         assert!(!again);
         assert_eq!(a.install_id, b.install_id);
-        store::write_json(&file, &Saved { on: false, ..b }).unwrap();
+        store::write_json(&file, &unbrowse_files::TELEMETRY, &Saved { on: false, ..b }).unwrap();
         let (c, _) = load_or_create(&file);
         assert!(!c.on, "off stays off");
         assert_ne!(load_or_create(&dir.join("other.json")).0.install_id, a.install_id);

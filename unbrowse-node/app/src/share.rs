@@ -12,15 +12,22 @@
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
 //! and only bodies it holds: the routes it lists, and, unless the owner keeps it in light mode, the bodies it fetched
 //! and paid for (R7.18). Which providers a caller still asks, and which entries served nothing lately, it keeps in
-//! memory (`Share`): a restart starts both afresh.
+//! `Share`, saved under the node's home on every change (`Share::kept`): a restart still skips them, rather than
+//! learning again, one timeout each, which providers are gone.
+//!
+//! A delist or a reprice reaches the nodes that keep a copy or serve the site in seconds (`announce`, `on_change`): the
+//! contributor's node says so on the site's topic, and each node that watches it (`watch`) reads the chain again at
+//! once for the entries it names. The chain stays the truth: a notice makes a node read it, never changes anything by
+//! itself, and a node that heard nothing still reads it within `LIVE_FOR`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, FixedBytes};
+use unbrowse_learn::egress::Egress;
 use unbrowse_learn::Class;
-use unbrowse_net::{Bodies, FetchError, PeerId, Providers, Registry, Standing};
+use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Providers, Registry, Standing};
 
 use crate::{chain, listing, network, peers, recipe, store, Node};
 
@@ -36,13 +43,34 @@ pub struct Share {
     /// When the chain last showed each entry whose body this node keeps as live: a read route runs from its kept body
     /// for `LIVE_FOR` after that without asking the chain again.
     live: Mutex<HashMap<FixedBytes<32>, Instant>>,
+    /// The bodies, by content identifier, that go where a route this node didn't learn itself may not (R2.28), and
+    /// why: an entry that lists one is skipped, never paid for. Its providers served it, so it isn't dark; it is the
+    /// body that is bad, and a version never changes (R2.6).
+    refused: Mutex<HashMap<String, String>>,
+    /// When a change notice last made the node read the chain for each entry: a notice within `RECHECK_AFTER` of the
+    /// last read is one the read already answered.
+    rechecked: Mutex<HashMap<FixedBytes<32>, Instant>>,
 }
 
+/// The files the two schedules are kept in, under the node's home.
+pub const SET_ASIDE_FILE: &str = "set-aside.json";
+pub const DARK_FILE: &str = "dark-entries.json";
+
 impl Share {
-    /// Keeps a listing this node checked, the newest version of each entry.
+    /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
+    /// they were last saved under `home`, and saved there again on every change. A file that doesn't read is empty.
+    pub fn kept(home: &std::path::Path) -> Share {
+        Share {
+            providers: Mutex::new(Providers::open(home.join(SET_ASIDE_FILE))),
+            dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
+            ..Share::default()
+        }
+    }
+
+    /// Keeps a listing this node checked, the newest version of each entry (its body's, `SignedListing::entry`).
     pub fn saw(&self, p: &listing::Proven) {
         let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        let id = chain::entry_id(&p.listing.route_id);
+        let id = p.listing.entry();
         if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
             all.insert(id, p.clone());
         }
@@ -53,6 +81,12 @@ impl Share {
         let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
         let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
+    }
+
+    /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
+    pub(crate) fn entry_on(&self, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
+        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().find(|(_, p)| chain::route_key(&p.listing.route_id).ok() == Some(key)).map(|(e, _)| *e)
     }
 
     pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
@@ -82,8 +116,18 @@ impl Share {
     }
 
     /// Whether the chain showed `entry` live within `LIVE_FOR` of `now`.
-    fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
+    pub(crate) fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
+    }
+
+    /// Why the body `content_id` names is set aside, if it is.
+    pub fn refused(&self, content_id: &str) -> Option<String> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(content_id).cloned()
+    }
+
+    /// Sets aside the body `content_id` names: it goes where a route this node didn't learn itself may not.
+    pub fn set_aside(&self, content_id: &str, why: &str) {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert(content_id.to_string(), why.to_string());
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {
@@ -140,16 +184,28 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
             node.share.saw_live(entry, Instant::now());
             Ok(())
         }
-        Ok(_) => {
+        // No claim has credited the body's entry yet, so nothing on the chain can have delisted it: it is withdrawn, if
+        // at all, between nodes (R2.16).
+        Ok(None) => {
+            node.share.saw_live(entry, Instant::now());
+            Ok(())
+        }
+        Ok(Some(_)) => {
+            sut_reachable!("a kept copy of a delisted route was dropped instead of run", &serde_json::json!({ "entry": f.entry_id, "write": route.write }));
             node.share.forget_live(entry);
             drop_cached(node, route).await;
-            // The bytes go too, unless they are a body this node lists itself.
-            if !listing::load_book(&node.chain).listings.iter().any(|k| k.listing.content_id == f.content_id) {
+            // The bytes go too, unless they are a body this node lists itself or keeps for another entry.
+            let elsewhere = listing::load_book(&node.chain).listings.iter().any(|k| k.listing.content_id == f.content_id)
+                || store::load_routes().iter().any(|r| r.fetched.as_ref().is_some_and(|o| o.content_id == f.content_id));
+            if !elsewhere {
                 recipe::drop_body(&f.content_id);
             }
             Err(NotRun::Delisted)
         }
-        Err(e) if route.write => Err(NotRun::Unchecked(e)),
+        Err(e) if route.write => {
+            sut_reachable!("a kept route that writes didn't run while the chain couldn't say it is listed", &serde_json::json!({ "entry": f.entry_id }));
+            Err(NotRun::Unchecked(e))
+        }
         Err(_) => Ok(()),
     }
 }
@@ -177,9 +233,26 @@ pub async fn check_kept(node: &Node) {
 pub struct Dark {
     /// Dark epochs counted, and the last one.
     entries: HashMap<FixedBytes<32>, (u32, u64)>,
+    /// The file the schedule is kept in, if any.
+    kept: Option<std::path::PathBuf>,
+}
+
+/// One dark entry, as the file keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptDark {
+    entry: FixedBytes<32>,
+    count: u32,
+    last: u64,
 }
 
 impl Dark {
+    /// The schedule kept at `path` (`unbrowse_net::load_kept`: small, versioned, bounded, and empty when it doesn't
+    /// read), saved there on every change.
+    pub fn open(path: std::path::PathBuf) -> Dark {
+        let entries = unbrowse_net::load_kept::<KeptDark>(&path, &unbrowse_files::DARK_ENTRIES).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
+        Dark { entries, kept: Some(path) }
+    }
+
     /// `entry` was tried in `epoch` and no provider served it. An epoch counts once, however often it was tried.
     pub fn served_nothing(&mut self, entry: FixedBytes<32>, epoch: u64) {
         let (k, last) = self.entries.entry(entry).or_insert((0, 0));
@@ -188,10 +261,24 @@ impl Dark {
         }
         *k += 1;
         *last = epoch;
+        // Past the bound, the entries dark longest ago are forgotten first.
+        while self.entries.len() > unbrowse_net::MAX_KEPT {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, last))| *last).map(|(e, _)| *e) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.save();
     }
 
     pub fn served(&mut self, entry: FixedBytes<32>) {
-        self.entries.remove(&entry);
+        if self.entries.remove(&entry).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.kept else { return };
+        let items: Vec<KeptDark> = self.entries.iter().map(|(e, (count, last))| KeptDark { entry: *e, count: *count, last: *last }).collect();
+        unbrowse_net::save_kept(path, &unbrowse_files::DARK_ENTRIES, &items);
     }
 
     /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
@@ -213,41 +300,101 @@ impl Bodies for Served {
     }
 }
 
-/// The entry whose body `content_id` is, when this node serves it: a version of a route it lists (a version never
-/// changes, R2.6, so an older one is still that entry's body), or, unless the owner keeps the node in light mode, a
-/// body it fetched and paid for and keeps (R7.18).
-/// Returns the entry and its site.
-fn held(chain: &chain::Chain, content_id: &str) -> Option<(FixedBytes<32>, String)> {
-    let own = listing::load_book(chain).listings.into_iter().find(|k| k.listing.content_id == content_id).map(|k| (chain::entry_id(&k.listing.route_id), k.listing.site));
-    own.or_else(|| {
-        if store::load_settings().light {
-            return None;
+/// The entries this node serves the body `content_id` under, each with its site and whose it is: every version of a
+/// route it lists that names the body (a version never changes, R2.6, so an older one is still that entry's body), and,
+/// unless the owner keeps the node in light mode, every entry whose body it fetched and paid for and keeps (R7.18).
+/// Entries that list byte-identical bodies share one content id, so a body may serve several; the body is held once,
+/// by its content id, and each entry is paid for as itself.
+fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
+    let mut out: Vec<(FixedBytes<32>, String, Whose)> = Vec::new();
+    for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id) {
+        let entry = k.listing.entry();
+        if !out.iter().any(|(e, _, _)| *e == entry) {
+            out.push((entry, k.listing.site, Whose::Own));
         }
-        store::load_routes().into_iter().find_map(|r| {
-            let f = r.fetched.filter(|f| f.content_id == content_id)?;
-            Some((f.entry_id.parse().ok()?, r.site))
-        })
-    })
+    }
+    if !store::load_settings().light {
+        for r in store::load_routes() {
+            let Some(f) = r.fetched.filter(|f| f.content_id == content_id) else { continue };
+            let Ok(entry) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
+            if !out.iter().any(|(e, _, _)| *e == entry) {
+                out.push((entry, r.site, Whose::Fetched));
+            }
+        }
+    }
+    out
 }
 
-/// Releases a body this node holds against a payment for it (R3.11, R7.5): a body voucher for this entry and this
-/// body, covering the entry's fee, its agent authorised and unexpired, its payer's deposit covering it, its epoch
-/// current and its nonce unspent. The release is noted, so a passed line for the use is kept when it comes.
+/// Whose an entry a node serves a body under is: its own listing, another contributor's it fetched, or another
+/// contributor's whose signed listing names a body this node keeps for an entry it fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    Own,
+    Fetched,
+    Seen,
+}
+
+/// `entry`, when this node seeds the body `content_id` and the signed listing it read for `entry` names that body and
+/// still checks against the chain (its signer's, live, under a posted root). Never in light mode.
+async fn seen_under(node: &Node, content_id: &str, entry: FixedBytes<32>) -> Option<(FixedBytes<32>, String, Whose)> {
+    if store::load_settings().light {
+        return None;
+    }
+    let p = node.share.known(entry).filter(|p| p.listing.content_id == content_id)?;
+    let v = listing::verify(&node.chain, &p).await.ok()?;
+    Some((entry, v.proven.listing.site, Whose::Seen))
+}
+
+/// Releases a body this node holds against a payment for it (R3.11, R7.5): a body voucher for one of the entries this
+/// node serves the body under and for this body, covering that entry's fee, its agent authorised and unexpired, its
+/// payer's deposit covering it, its epoch current and its nonce unspent. Every check is made against the voucher's own
+/// entry: it must be live, and one of this node's own is still this node's on the chain. The release is noted, so a
+/// passed line for the use is kept when it comes.
 async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
     // The owner's pause stops what the node does for others as much as for its own agents.
     if store::load_settings().paused {
         return Err("the node is paused by its owner".into());
     }
-    let (entry, site) = held(&node.chain, content_id).ok_or("this node doesn't serve that body")?;
+    let under = held(&node.chain, content_id);
+    if under.is_empty() {
+        return Err("this node doesn't serve that body".into());
+    }
+    if crate::leak::taken_down(content_id) {
+        return Err("that body was proven to leak a credential and is taken down".into());
+    }
     let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
     let v = network::BodyVoucher::from_bytes(payment)?;
-    let (_, e) = chain::entry_by_hash(&node.chain, entry).await?.ok_or("the entry isn't on the chain")?;
-    if !e.live {
-        return Err("the entry is delisted".into());
+    // The entry is the one the voucher pays for, so long as its listing names this body; an entry whose listing
+    // names another is paid for with another body's voucher. A node that keeps the body for one entry also serves it
+    // for another whose signed listing it has read and checked and that names the same body: the body is the same
+    // bytes whichever entry lists it.
+    let (entry, site, whose) = match under.into_iter().find(|(e, _, _)| *e == v.entry_id) {
+        Some(u) => u,
+        None => seen_under(node, content_id, v.entry_id).await.ok_or("the voucher pays for an entry this node doesn't serve that body under")?,
+    };
+    // The listing the body is served under, checked as a caller checks it (`listing::verify`): signed and under a posted
+    // root, and, once a claim has credited the body's entry, credited to the same contributor and live. No claim may
+    // have shown it yet: a listing is on the chain only from its first claim (R2.18), so its server takes vouchers for
+    // it before then too, at its listed price (spec §76 item 2).
+    let me = chain::owner_address(node.keys.as_ref())?;
+    // This node's listings are credited to its own wallet, or to the owner's wallet it lists under (spec §76.2 item 1).
+    let ours = [me, listing::lister_wallet(&node.chain, node.keys.as_ref()).await?];
+    let p = match whose {
+        Whose::Own => listing::load_book(&node.chain).of_entry(entry),
+        _ => listing::held_listing(&node.chain, entry).or_else(|| node.share.known(entry)),
+    }
+    .ok_or("this node holds no posted listing of the entry")?;
+    let e = listing::verify(&node.chain, &p).await?;
+    if whose == Whose::Own && !ours.contains(&e.contributor) {
+        return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
-    let me = chain::owner_address(node.keys.as_ref())?;
+    // A body callers pay for is one the store keeps longest.
+    recipe::used_body(content_id, std::time::SystemTime::now());
     network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
+    // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
+    // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
+    let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -258,7 +405,10 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         ms: None,
         unb: Some(e.fee),
         tx: None,
-        note: Some("Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share".into()),
+        note: Some(format!(
+            "Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. {}",
+            if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
+        )),
     });
     let _ = node.events.emit("activity", ());
     Ok(bytes)
@@ -266,12 +416,16 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
 
 // ---- seeding ----
 
-/// Announces this node as a provider of a body (R7.18): one of its own routes' always, as their contributor; one it
-/// fetched unless the owner keeps it in light mode or off the network. The table refreshes the record every epoch
-/// until the node stops.
+/// Announces this node as a provider of a body (R7.18), only when it would serve it: one of its own routes' always, as
+/// their contributor; one it fetched unless the owner keeps it in light mode or off the network. Never a body set
+/// aside (`Share::set_aside`), which this node won't run and so doesn't hand on. The table refreshes the record every
+/// epoch until the node stops, or lets the body go (`trim`).
 pub async fn provide(node: &Node, content_id: &str, own: bool) {
     let Some(net) = node.net.get() else { return };
     if !own && store::load_settings().light {
+        return;
+    }
+    if node.share.refused(content_id).is_some() || crate::leak::taken_down(content_id) {
         return;
     }
     if let Err(e) = net.provide_body(content_id).await {
@@ -280,17 +434,122 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
 }
 
 /// Every body this node serves, announced as it joins: the current version of each route it lists live, and each body
-/// it fetched and keeps.
+/// it fetched and keeps, once the store is within its bound (`trim`). Only a body whose bytes are on disk is announced:
+/// a caller sent to a node that has let a body go pays for nothing and sets the node aside. A body is announced once by
+/// its content id, which every entry it serves is fetched by.
 pub async fn provide_all(node: &Node) {
+    trim(node).await;
+    let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
     let live: std::collections::HashSet<String> =
         store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id.clone()).collect();
+    let mut said = std::collections::HashSet::new();
     for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
-        provide(node, &p.listing.content_id, true).await;
+        if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
+            provide(node, &p.listing.content_id, true).await;
+        }
     }
     for r in store::load_routes() {
         if let Some(f) = r.fetched {
-            provide(node, &f.content_id, false).await;
+            if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
+                provide(node, &f.content_id, false).await;
+            }
         }
+    }
+}
+
+// ---- the body store ----
+
+/// How long a body this node's agents used stays pinned after its last use (or its fetch): a week, so a task an agent
+/// comes back to weekly never pays for the same body twice, while a body nobody here has used for longer is the first
+/// the store lets go once it is full. Its route runs from the copy until then, as before.
+pub const PINNED_FOR: u64 = 7 * 86_400;
+
+/// How long a body file that no listing or route names yet is pinned: whatever kept it (a publish, a fetch's `keep`)
+/// names it in the next moment, and the store must not let it go in between.
+pub const JUST_KEPT: u64 = 10 * 60;
+
+/// The node's store of route bodies as it stands on disk at `now` (seconds), each body with its footprint (its file and
+/// the route records made from it), when it was last used, and whether it is pinned (IPFS's pinning, R7.18 note):
+///
+/// - a body the node lists itself, any version of it (`listing::load_book`), is pinned: it is the node's own route,
+///   and its callers fetch it from here;
+/// - a body a route made from it was used within `PINNED_FOR` is pinned: this node's agents use it;
+/// - anything else is a cache, let go least recently used first once the store is over its bound (`trim`).
+///
+/// A body's last use is the latest of its file's time (when it was kept or last served to a paying caller,
+/// `recipe::used_body`), and the last call and the fetch of each route made from it. All of it is read from disk, so
+/// a restart accounts for the store exactly as before it.
+pub fn body_store(chain: &chain::Chain, now: u64) -> Vec<store::Stored> {
+    let own: std::collections::HashSet<String> = listing::load_book(chain).listings.into_iter().map(|k| k.listing.content_id).collect();
+    let mut by: HashMap<String, (store::Stored, bool)> = HashMap::new();
+    for (content_id, bytes, at) in recipe::kept_bodies() {
+        let pinned = own.contains(&content_id);
+        by.insert(content_id.clone(), (store::Stored { content_id, bytes, used_at: at, pinned }, false));
+    }
+    // A route made from a body counts toward it, even when the body's file is gone: it is the same body, kept to run.
+    for r in store::load_routes() {
+        let Some(f) = &r.fetched else { continue };
+        let used = r.stats.last_at.unwrap_or(0).max(f.fetched_at);
+        let (s, named) = by.entry(f.content_id.clone()).or_insert_with(|| (store::Stored { content_id: f.content_id.clone(), bytes: 0, used_at: 0, pinned: own.contains(&f.content_id) }, false));
+        s.bytes += store::route_bytes(&r.id);
+        s.used_at = s.used_at.max(used);
+        s.pinned |= now.saturating_sub(used) < PINNED_FOR;
+        *named = true;
+    }
+    by.into_values()
+        .map(|(mut s, named)| {
+            // A body no listing and no route names, kept a moment ago: what kept it is about to name it.
+            if !named && !own.contains(&s.content_id) && now.saturating_sub(s.used_at) < JUST_KEPT {
+                s.pinned = true;
+            }
+            s
+        })
+        .collect()
+}
+
+/// Keeps the store within `storage_gb` (`store::body_bound`): every body `store::over_bound` chooses, unpinned and least
+/// recently used first, is let go (`evict`). Run after each body kept, as the node joins, and on the background pass,
+/// so a lowered setting or a pin that lapsed takes effect within a minute. Returns the bodies let go.
+pub async fn trim(node: &Node) -> Vec<String> {
+    let bound = store::body_bound(store::load_settings().storage_gb);
+    let stored = body_store(&node.chain, store::now());
+    let out = store::over_bound(&stored, bound);
+    if out.is_empty() {
+        return out;
+    }
+    sut_reachable!("the body store let go of its least recently used bodies to stay within storage_gb", &serde_json::json!({ "bodies": out.len() }));
+    for content_id in &out {
+        evict(node, content_id).await;
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: format!("Let go of {} route bod{} nobody here used lately, to stay within storage", out.len(), if out.len() == 1 { "y" } else { "ies" }),
+        kind: "body".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("A route made from one is fetched again, and paid for, the next time an agent asks for it".into()),
+    });
+    let _ = node.events.emit("activity", ());
+    out
+}
+
+/// Lets a body go: the routes made from it, its bytes, and the node's provider record for it, so the table stops
+/// sending callers here for a body this node no longer holds (R7.18). A route made from it is fetched again, and paid
+/// for, the next time an agent asks for it.
+async fn evict(node: &Node, content_id: &str) {
+    for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.content_id == content_id)) {
+        let _ = store::delete_route(&r.id);
+        if let Some(entry) = r.fetched.as_ref().and_then(|f| f.entry_id.parse::<FixedBytes<32>>().ok()) {
+            node.share.forget_live(entry);
+        }
+    }
+    recipe::drop_body(content_id);
+    if let Some(net) = node.net.get() {
+        let _ = net.stop_providing_body(content_id).await;
     }
 }
 
@@ -304,10 +563,13 @@ pub fn cached(entry: &str) -> Option<store::Route> {
 }
 
 /// A fetched route that failed is let go: a version is reused only while it works (R3.12), and the next call fetches
-/// the entry's body afresh. The node stops seeding it.
+/// the entry's body afresh. The node stops seeding the body, unless it still serves it under another entry.
 pub async fn drop_cached(node: &Node, route: &store::Route) {
     let Some(f) = &route.fetched else { return };
     let _ = store::delete_route(&route.id);
+    if !held(&node.chain, &f.content_id).is_empty() {
+        return;
+    }
     if let Some(net) = node.net.get() {
         let _ = net.stop_providing_body(&f.content_id).await;
     }
@@ -316,7 +578,7 @@ pub async fn drop_cached(node: &Node, route: &store::Route) {
 /// The signed listing of `entry`, checked against the chain as it is now (R2.15, R3.9): the one this node read last
 /// (a search reads them), else found again from the peers that hold the entry's site.
 pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::Verified, String> {
-    if let Some(p) = node.share.known(entry) {
+    if let Some(p) = node.share.known(entry).or_else(|| listing::held_listing(&node.chain, entry)) {
         if let Ok(v) = listing::verify(&node.chain, &p).await {
             return Ok(v);
         }
@@ -326,9 +588,9 @@ pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::V
         .into_iter()
         .find(|e| e.entry_id == entry && e.live)
         .map(|e| e.domain)
-        .ok_or("the entry isn't live on the chain")?;
+        .ok_or("this node holds no listing of the entry, and no claim has credited it on the chain: search its site first")?;
     let (found, _) = peers::find_signed(node, &domain).await.ok_or("the node isn't on the peer network, so it can't read the entry's signed listing")?;
-    found.into_iter().find(|v| chain::entry_id(&v.proven.listing.route_id) == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
+    found.into_iter().find(|v| v.entry() == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
 }
 
 /// An entry's body, fetched and checked, as a route this node runs. Nothing of it is on disk yet: `keep` keeps it once
@@ -343,11 +605,14 @@ pub struct Got {
 
 /// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): some
 /// were asked and none served the listed body. A failure of the caller's own (its chain, its keys, its disk, no
-/// provider found to ask) says nothing about the entry and doesn't set it aside.
+/// provider found to ask) says nothing about the entry and doesn't set it aside. `refused` says the listed body was
+/// served and is one this node won't run (`recipe::goes_where_it_may`): its body is set aside, not dark, and the try
+/// is never made, so it makes no line (R2.28).
 #[derive(Debug)]
 pub struct NoBody {
     pub why: String,
     pub dark: bool,
+    pub refused: bool,
 }
 
 /// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
@@ -358,16 +623,21 @@ pub struct NoBody {
 /// (`keep`), so a crash, a refusal or a failed run between the two never leaves a body kept that no line paid for.
 pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got, NoBody> {
     // The caller's own failure, before any provider is asked or after one served the listed body.
-    let fail = |e: String| NoBody { why: e, dark: false };
+    let fail = |e: String| NoBody { why: e, dark: false, refused: false };
     let l = &v.proven.listing;
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
-    let entry = chain::entry_id(&l.route_id);
+    let entry = l.entry();
+    // A body proven to leak is never fetched or paid for again (R7.20).
+    if crate::leak::taken_down(content_id) {
+        return Err(NoBody { why: "the body was proven to leak a credential and is taken down".into(), dark: false, refused: true });
+    }
     let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
     let domain = chain::domain(&d);
-    let me = chain::owner_address(node.keys.as_ref()).map_err(fail)?;
     let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
+    // The voucher's payer: the owner's wallet once it granted this agent's key, else the node's own (spec §76.1).
+    let me = chain::payer_of(node.keys.as_ref(), agent, epoch).map_err(fail)?;
 
     let contributors: Vec<PeerId> = match peers::registry(node) {
         Ok(r) => r.identity(&l.agent_id).await.ok().flatten().map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
@@ -387,7 +657,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
 
     let mut why = Vec::new();
     for peer in asked {
-        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, d.fee_units(v.fee), epoch).map_err(fail)?;
+        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, v.fee_units, epoch).map_err(fail)?;
         let body = match net.fetch_body(peer, content_id, &voucher.to_bytes()).await {
             Ok(body) => body,
             // It answered, and wouldn't serve: what it said is the reason, and it isn't set aside for answering.
@@ -403,6 +673,16 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
                 continue;
             }
         };
+        // The listed bytes, whatever else they are, are read by the pinned detector before anything runs them (R6.36):
+        // a leak is set aside, never run, kept or paid for again, and recorded to prove.
+        if recipe::content_id(&body) == content_id {
+            if let Some(hit) = unbrowse_detector::scan(&body).first().copied() {
+                node.share.providers().served(content_id, peer);
+                crate::leak::found(node, &v.proven, &body, hit);
+                let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
+                return Err(NoBody { why: format!("the body leaks a credential ({name}): it is set aside, and this node reports it"), dark: false, refused: true });
+            }
+        }
         let recipe = match recipe::verify_body(&body, content_id) {
             Ok(r) => r,
             // Never used and never paid for: the line is written for a use, and this was none (R7.19).
@@ -413,7 +693,16 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
             }
         };
         node.share.providers().served(content_id, peer);
+        // The listed body, served as listed: if it goes where a route this node didn't learn itself may not, every
+        // provider serves the same, so it is set aside and no other is asked.
+        if let Err(why) = recipe::goes_where_it_may(&recipe, body_rule(content_id)) {
+            node.share.set_aside(content_id, &why);
+            return Err(NoBody { why, dark: false, refused: true });
+        }
         let route = recipe::into_route(recipe, l).map_err(fail)?;
+        // The payer keeps the listing it paid under, with its proof: its claim of the line carries it while no claim
+        // has credited the entry (R2.18, spec §76 item 2).
+        listing::remember(&node.chain, &v.proven);
         let server = if contributors.contains(&peer) {
             Some(v.contributor)
         } else {
@@ -425,17 +714,156 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         return Ok(Got { route, server, body });
     }
     // Every provider asked answered nothing, refused, or served another body: the entry served nothing.
-    Err(NoBody { why: why.join("; "), dark: true })
+    Err(NoBody { why: why.join("; "), dark: true, refused: false })
 }
 
 /// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
-/// it works (R3.12), and seeded (R7.18).
+/// it works (R3.12), and seeded (R7.18). It is pinned, having just been used, and the store lets go of what no longer
+/// fits beside it (`trim`).
 pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
     let Some(f) = &route.fetched else { return Ok(()) };
     recipe::save_body(body)?;
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
+    trim(node).await;
+    // A copy kept is a route whose delist this node must hear of.
+    watch(node).await;
     Ok(())
+}
+
+// ---- change notices ----
+
+/// How soon after a change notice made the node read the chain for an entry another may make it read again.
+const RECHECK_AFTER: Duration = Duration::from_secs(2);
+
+/// The sites whose change notices this node watches: those it lists live routes for, so it is on the topic its own
+/// notices go out on; those it keeps another contributor's body for; and those it holds routes for.
+pub fn watched_sites() -> Vec<String> {
+    let mut sites: Vec<String> = store::load_routes()
+        .into_iter()
+        .filter(|r| r.fetched.is_some() || r.listing.as_ref().is_some_and(|l| l.live))
+        .map(|r| r.site)
+        .chain(store::load_held().into_iter().map(|h| h.site))
+        .collect();
+    sites.sort();
+    sites.dedup();
+    sites
+}
+
+/// Watches the sites `watched_sites` names, and no others.
+pub async fn watch(node: &Node) {
+    if let Some(net) = node.net.get() {
+        if let Err(e) = net.watch(watched_sites()).await {
+            eprintln!("peers: couldn't watch the sites this node keeps routes for: {e}");
+        }
+    }
+}
+
+/// The notices that say this node changed `entries` on the chain, each `(site, entry)`: one a site, at most
+/// `MAX_CHANGED` entries each.
+fn notices(kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) -> Vec<Change> {
+    let mut by_site: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (site, entry) in entries {
+        let Some(site) = unbrowse_net::site_of(&site) else { continue };
+        let ids = by_site.entry(site).or_default();
+        let id = format!("{entry:#x}");
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    by_site
+        .into_iter()
+        .flat_map(|(site, ids)| ids.chunks(unbrowse_net::changes::MAX_CHANGED).map(|c| Change::now(&site, kind, c.to_vec())).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Says on each site's topic that this node changed `entries` on the chain, once the change has landed there: the
+/// nodes that keep or serve them read the chain again now rather than within `LIVE_FOR`. It runs in the background:
+/// a node that hears nothing reads the chain on its own schedule, so a notice that doesn't go out costs only time.
+pub fn announce(node: &Node, kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) {
+    let Some(net) = node.net.get().cloned() else { return };
+    let notices = notices(kind, entries);
+    tokio::spawn(async move {
+        for c in notices {
+            let site = c.site.clone();
+            if let Err(e) = net.publish_change(c).await {
+                eprintln!("peers: couldn't tell the nodes watching {site}: {e}");
+            }
+        }
+    });
+}
+
+/// Says on their sites' topics that this node's fee changed, which every entry it lists live charges.
+pub fn announce_reprice(node: &Node) {
+    let entries = store::load_routes()
+        .into_iter()
+        .filter_map(|r| r.listing.filter(|l| l.live).and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).map(|e| (r.site, e)))
+        .collect();
+    announce(node, ChangeKind::Repriced, entries);
+}
+
+/// A change notice from a node that counts: the chain is read again, now, for each entry it names that this node keeps
+/// a copy of or holds. A kept copy whose entry is delisted is dropped (`still_listed`); a held route whose entry is
+/// delisted is released, and one still live takes the fee the chain shows. Whatever the notice says, only what the
+/// chain says changes anything, so a notice for an entry still live, or one this node has nothing of, changes nothing.
+pub async fn on_change(node: &Node, heard: Heard) {
+    let now = Instant::now();
+    for id in &heard.change.entries {
+        let Ok(entry) = id.parse::<FixedBytes<32>>() else { continue };
+        {
+            let mut rechecked = node.share.rechecked.lock().unwrap_or_else(|e| e.into_inner());
+            if rechecked.get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < RECHECK_AFTER) {
+                continue;
+            }
+            rechecked.insert(entry, now);
+            if rechecked.len() > unbrowse_net::MAX_KEPT {
+                rechecked.retain(|_, at| now.saturating_duration_since(*at) < RECHECK_AFTER);
+            }
+        }
+        for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry))) {
+            node.share.forget_live(entry);
+            let read = store::Route { write: false, ..r };
+            if still_listed(node, &read).await == Err(NotRun::Delisted) {
+                eprintln!("peers: {} said its route {id} is delisted, and the chain agrees: the copy this node kept is dropped", heard.identity);
+            }
+        }
+        recheck_held(node, entry).await;
+    }
+}
+
+/// Reads the chain for a held route's entry: one delisted is released and no longer held, one still live takes the fee
+/// the chain shows. A chain that can't be read leaves it as it is.
+async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
+    let held = store::load_held();
+    let Some(h) = held.iter().find(|h| h.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry)).cloned() else { return };
+    let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { return };
+    let mut held = held;
+    match on_chain {
+        Some((_, e)) if e.live => {
+            if (h.fee - e.fee).abs() < 1e-12 {
+                return;
+            }
+            for x in held.iter_mut().filter(|x| x.entry_id == h.entry_id) {
+                x.fee = e.fee;
+            }
+        }
+        _ => {
+            let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
+            held.retain(|x| x.entry_id != h.entry_id);
+            held.extend(peers::release_all(node, me, vec![h]).await);
+        }
+    }
+    let _ = store::save_held(&held);
+}
+
+/// Hands every change notice the network reads to `on_change`, one at a time, for as long as the network runs.
+pub fn hear_changes(node: Arc<Node>, net: &unbrowse_net::Net) {
+    let Some(mut heard) = net.changes() else { return };
+    tokio::spawn(async move {
+        while let Some(h) = heard.recv().await {
+            on_change(&node, h).await;
+        }
+    });
 }
 
 /// What happens to an entry's tries: a body served brings it back to the ranking, none sets it aside.
@@ -449,11 +877,53 @@ pub fn tried(node: &Node, entry: FixedBytes<32>, epoch: u64, served: bool) {
 
 // ---- running another contributor's body ----
 
+/// Whose rule a route's calls run under (R2.28). A route this node learned itself is its own walk of the site: it
+/// runs under the owner's rule, Reach private networks included, which an owner sets for their intranet. A route made
+/// from another contributor's body is someone else's code: every request it makes, every redirect hop and every setup
+/// step goes over HTTPS to a public internet address, checked against the address resolved for the connection, and
+/// the owner's setting never applies to it.
+pub fn egress(route: &store::Route) -> Egress {
+    match &route.fetched {
+        Some(f) => body_rule(&f.content_id),
+        None => Egress::Own,
+    }
+}
+
+/// The rule a body fetched from another node runs under: someone else's.
+fn body_rule(content_id: &str) -> Egress {
+    match run_as_own_in_this_test(content_id) {
+        true => Egress::Own,
+        false => Egress::Foreign,
+    }
+}
+
+/// Bodies a test runs as if this node had learned them, by content identifier. A test's site is plain HTTP on this
+/// machine, which no route of someone else's may reach; a test that carries a body between nodes on one machine
+/// names it here. It is compiled into test builds only, so no setting, file or environment variable can reach it.
+#[cfg(test)]
+static OWN_IN_THIS_TEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn run_as_own_in_tests(content_id: &str) {
+    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).push(content_id.to_string());
+}
+
+#[cfg(test)]
+fn run_as_own_in_this_test(content_id: &str) -> bool {
+    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == content_id)
+}
+
+#[cfg(not(test))]
+fn run_as_own_in_this_test(_: &str) -> bool {
+    false
+}
+
 /// Whether a route made from another contributor's body may run here (R2.7, R2.27–R2.28): it sends this node's session
 /// values, and the secrets the vault fills in, only to hosts on the site the body lists, by registrable domain. A body
 /// can't send the caller's session for its site to a host that isn't the site's, and a host it builds at call time,
 /// which can't be checked before the call, never carries one. A step with no session value goes where the call takes
-/// it: the agent named the entry. Anything refused here is never sent, so it makes no line. A route this node learned
+/// it, the agent having named the entry, but never off HTTPS or the public internet (`egress`), which the transport
+/// holds every request of the route to. Anything refused here is never sent, so it makes no line. A route this node learned
 /// itself is the node's own walk of the site, and passes.
 pub fn bound(route: &store::Route) -> Result<(), String> {
     if route.fetched.is_none() {
@@ -482,6 +952,23 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A change is told once a site, every page of a site under its registrable name, each entry once, in notices that
+    /// fit the bound the network reads within.
+    #[test]
+    fn a_change_is_told_once_a_site_in_notices_within_the_bound() {
+        let e = |n: u64| FixedBytes::<32>::from(alloy::primitives::U256::from(n).to_be_bytes::<32>());
+        let mut entries = vec![("https://shop.example.com/items".to_string(), e(1)), ("example.com".to_string(), e(1)), ("other.example".to_string(), e(2))];
+        entries.extend((0..40).map(|n| ("www.example.com".to_string(), e(100 + n))));
+        entries.push(("not a site".to_string(), e(3)));
+        let told = notices(ChangeKind::Delisted, entries);
+        let sites: Vec<&str> = told.iter().map(|c| c.site.as_str()).collect();
+        assert_eq!(sites, ["example.com", "example.com", "other.example"]);
+        assert_eq!(told[0].entries.len() + told[1].entries.len(), 41, "each entry once");
+        for c in &told {
+            assert!(c.check(None, c.at).is_ok(), "{c:?}");
+        }
+    }
+
     /// An entry no provider served is off the ranking for the rest of that epoch and then one epoch, two, four and so
     /// on, doubling to 32; trying it again within an epoch counts that epoch once, and a body served brings it back.
     #[test]
@@ -505,6 +992,28 @@ mod tests {
         assert_eq!(d.off_until(FixedBytes::repeat_byte(2), 300), None, "another entry stands");
         d.served(e);
         assert_eq!(d.off_until(e, 300), None);
+    }
+
+    /// The schedules are kept under the node's home: a node that restarts still skips the entry that served nothing
+    /// and the provider it set aside, on the same schedule; a file that doesn't read is an empty schedule.
+    #[test]
+    fn a_restart_keeps_what_was_set_aside() {
+        let home = std::env::temp_dir().join(format!("unbrowse-share-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (e, peer) = (FixedBytes::repeat_byte(7), PeerId::random());
+        {
+            let share = Share::kept(&home);
+            share.served_nothing(e, 10);
+            share.providers().failed("sha256:aa", peer, 10);
+        }
+        let share = Share::kept(&home);
+        assert_eq!(share.off_until(e, 10), Some(12));
+        assert_eq!(share.providers().usable("sha256:aa", [peer], 10), Vec::<PeerId>::new());
+        share.served(e);
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a body served clears it on disk too");
+        std::fs::write(home.join(DARK_FILE), b"{\"v\":1,\"items\":[{\"entry\":").unwrap();
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a torn file is an empty schedule");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A fetch that fails for the caller's own reasons (here, it isn't on the peer network, and has no chain) asked no
@@ -531,10 +1040,12 @@ mod tests {
         }))
         .unwrap();
         let v = listing::Verified {
-            proven: listing::Proven { listing, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] },
+            proven: listing::Proven { listing, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] },
             contributor: Address::ZERO,
             fee: 0.01,
+            fee_units: alloy::primitives::U256::from(10_000_000_000_000_000u64),
             root_block: 1,
+            credited: false,
         };
         let e = fetch(&node, 0, &v).await.err().expect("no body");
         assert!(!e.dark, "{}", e.why);
@@ -544,7 +1055,7 @@ mod tests {
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
         r.fetched = Some(store::Fetched {
-            entry_id: format!("{:#x}", chain::entry_id("r1")),
+            entry_id: format!("{:#x}", chain::test_entry("r1")),
             route_id: "r1".into(),
             agent_id: "7".into(),
             content_id: format!("sha256:{}", "ab".repeat(32)),
@@ -583,6 +1094,37 @@ mod tests {
         assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
     }
 
+    /// A route made from another contributor's body runs under someone else's rule, HTTPS and the public internet
+    /// only, whatever the owner's setting; a route this node learned itself runs under the owner's.
+    #[test]
+    fn someone_elses_route_runs_under_someone_elses_rule() {
+        let fetched = fetched_route(serde_json::json!([step("https://shop.example.com/api/items", sid())]));
+        assert_eq!(egress(&fetched), Egress::Foreign);
+        let mut own = fetched.clone();
+        own.fetched = None;
+        assert_eq!(egress(&own), Egress::Own);
+    }
+
+    /// A served body that names plain HTTP or a private address is refused when it is checked, before it is kept:
+    /// a call of it would be refused anyway. One to a public HTTPS host passes.
+    #[test]
+    fn a_body_that_goes_inside_or_over_plain_http_is_refused_before_it_is_kept() {
+        let body = |url: &str| {
+            let r = fetched_route(serde_json::json!([step(url, serde_json::json!([]))]));
+            recipe::of_route(&store::Route { fetched: None, ..r }).unwrap()
+        };
+        for bad in ["http://shop.example.com/api/items", "https://127.0.0.1/api", "https://10.0.0.5/api", "https://192.168.1.1/api", "https://169.254.169.254/latest", "https://[::1]/api", "https://[::ffff:10.0.0.5]/api", "https://localhost/api"] {
+            let e = recipe::goes_where_it_may(&body(bad), Egress::Foreign).unwrap_err();
+            assert!(e.contains("HTTPS only") || e.contains("public"), "{bad}: {e}");
+        }
+        assert!(recipe::goes_where_it_may(&body("https://shop.example.com/api/items"), Egress::Foreign).is_ok());
+        // An entry whose body is set aside is skipped by content identifier; its providers aren't dark for it.
+        let share = Share::default();
+        share.set_aside("sha256:ab", "it goes over plain HTTP");
+        assert!(share.refused("sha256:ab").is_some() && share.refused("sha256:cd").is_none());
+        assert_eq!(share.off_until(FixedBytes::repeat_byte(1), 1), None);
+    }
+
     /// The chain's word that an entry is live stands for `LIVE_FOR` from when it was read, and no longer: a delist
     /// reaches a node that keeps the body within that bound, however often the route is called.
     #[test]
@@ -598,6 +1140,200 @@ mod tests {
         assert!(!share.live_lately(other, at), "one entry's answer is its own");
         share.forget_live(e);
         assert!(!share.live_lately(e, at));
+    }
+
+    // ---- the body store ----
+
+    /// A node of a test with a deployment to keep its book under, and no chain or network.
+    fn store_node() -> Arc<Node> {
+        let n = crate::testchain::node("store");
+        *n.chain.deployment.lock().unwrap() = Some(chain::Deployment::default());
+        n
+    }
+
+    /// A body of a call to the shop's `path`, kept as `keep` keeps one `ago` seconds before `now`: its bytes, and, when
+    /// `routed`, the route made from it, fetched and last called then. Its content id.
+    fn body_kept(path: &str, ago: u64, routed: bool, now: u64) -> String {
+        let at = now - ago;
+        let mut r = fetched_route(serde_json::json!([step(&format!("https://shop.example/api/{path}"), serde_json::json!([]))]));
+        let body = recipe::canonical(&recipe::of_route(&store::Route { fetched: None, ..r.clone() }).unwrap());
+        let content_id = recipe::save_body(&body).unwrap();
+        recipe::used_body(&content_id, std::time::UNIX_EPOCH + Duration::from_secs(at));
+        if routed {
+            r.id = format!("{path}-kept");
+            let f = r.fetched.as_mut().unwrap();
+            (f.content_id, f.entry_id, f.route_id, f.fetched_at) = (content_id.clone(), format!("{:#x}", chain::test_entry(path)), path.into(), at);
+            r.stats.last_at = Some(at);
+            store::save_route(&r).unwrap();
+        }
+        content_id
+    }
+
+    /// The node lists `content_id` itself, as `listing::publish` leaves its book.
+    fn listed_own(n: &Node, content_id: &str) {
+        let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
+            "route_id": "own", "site": "shop.example", "content_id": content_id, "agent_id": "7", "version": 1, "supersedes": null,
+            "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
+        }))
+        .unwrap();
+        listing::keep_book(&n.chain, &listing::Book { listings: vec![listing::Kept { listing, leaf: FixedBytes::ZERO, root: None }], roots: vec![] });
+    }
+
+    /// The bound that holds the store as it is less the footprint of `without`, as a `storage_gb` setting.
+    fn fits_without(n: &Node, without: &[&str]) -> f64 {
+        let s = body_store(&n.chain, store::now());
+        let bytes = |c: &str| s.iter().find(|x| x.content_id == c).map(|x| x.bytes).unwrap();
+        let bound = s.iter().map(|x| x.bytes).sum::<u64>() - without.iter().map(|c| bytes(c)).sum::<u64>();
+        (bound as f64 + 0.5) / 1e9
+    }
+
+    struct Nobody;
+
+    impl Registry for Nobody {
+        async fn identity(&self, _: &str) -> Result<Option<unbrowse_net::Identity>, String> {
+            Ok(None)
+        }
+        async fn seeds(&self) -> Vec<(PeerId, unbrowse_net::Multiaddr)> {
+            vec![]
+        }
+    }
+
+    struct NoListings;
+
+    impl unbrowse_net::Listings for NoListings {
+        async fn site(&self, _: &str) -> Vec<unbrowse_net::Listing> {
+            vec![]
+        }
+    }
+
+    /// Puts the node on a peer network of its own, on loopback, so what it provides can be read back from its table.
+    async fn alone(n: &Node) -> unbrowse_net::Net {
+        let rules = unbrowse_net::Rules { position_bits: 8, nodes_per_identity: 4 };
+        let key = unbrowse_net::grind("store", &[0; 32], 0, rules.position_bits);
+        let mut cfg = unbrowse_net::Config::new(unbrowse_net::Claim { identity: "store".into(), index: 0 });
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.announce_listen = true;
+        cfg.serve = unbrowse_net::Serve::Server;
+        cfg.rules = rules;
+        let net = unbrowse_net::Net::start(key, cfg, Arc::new(Nobody), Arc::new(NoListings)).await.unwrap();
+        n.net.set(net.clone()).ok();
+        net
+    }
+
+    async fn provides(net: &unbrowse_net::Net, content_id: &str) -> bool {
+        net.recorded_body_providers(content_id).await.contains(&net.peer_id())
+    }
+
+    /// Filling the store past `storage_gb` lets go of the least recently used unpinned bodies, just enough of them,
+    /// and each one let go is no longer provided, its route made from it gone with it. A body the node lists itself and
+    /// one its agents used within `PINNED_FOR` stay, though the first is the oldest of all.
+    #[tokio::test]
+    async fn a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it() {
+        let _home = store::scratch_home("body-store");
+        let n = store_node();
+        let (now, day) = (store::now(), 86_400);
+        let own = body_kept("own", 60 * day, false, now);
+        listed_own(&n, &own);
+        let orphan = body_kept("orphan", 50 * day, false, now);
+        let old = body_kept("old", 40 * day, true, now);
+        let mid = body_kept("mid", 20 * day, true, now);
+        let recent = body_kept("recent", day, true, now);
+        let pinned: Vec<(String, bool)> = {
+            let mut s: Vec<_> = body_store(&n.chain, now).into_iter().map(|s| (s.content_id, s.pinned)).collect();
+            s.sort();
+            s
+        };
+        let mut want = vec![(own.clone(), true), (orphan.clone(), false), (old.clone(), false), (mid.clone(), false), (recent.clone(), true)];
+        want.sort();
+        assert_eq!(pinned, want, "the node's own and the one used within the window are pinned");
+
+        let net = alone(&n).await;
+        for c in [&old, &mid, &recent] {
+            provide(&n, c, false).await;
+            assert!(provides(&net, c).await, "provided before");
+        }
+        // Within the bound, nothing goes.
+        assert!(trim(&n).await.is_empty());
+
+        // The bound holds everything but the two used longest ago that aren't pinned.
+        let gb = fits_without(&n, &[&orphan, &old]);
+        let mut s = store::load_settings();
+        s.storage_gb = gb;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [orphan.clone(), old.clone()], "least recently used first, and no more than fits");
+        assert!(!provides(&net, &old).await, "a body let go is no longer provided");
+        assert!(recipe::load_body(&old).is_none() && recipe::load_body(&orphan).is_none());
+        assert!(store::load_route("old-kept").is_none(), "the route made from it goes with it");
+        for c in [&own, &mid, &recent] {
+            assert!(recipe::load_body(c).is_some(), "kept");
+        }
+        assert!(provides(&net, &mid).await && provides(&net, &recent).await, "what is kept is still provided");
+        assert!(store::load_route("mid-kept").is_some());
+        assert!(store::read_activity(5).iter().any(|a| a.what.contains("Let go of 2 route bodies")));
+
+        // At no room at all only what is pinned stays, the node's own body however old.
+        s.storage_gb = 0.0;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [mid.clone()]);
+        assert!(recipe::load_body(&own).is_some() && recipe::load_body(&recent).is_some(), "pinned bodies survive");
+        assert!(provides(&net, &recent).await && !provides(&net, &mid).await);
+        net.stop().await;
+    }
+
+    /// The store's accounting is read from disk: a node that restarts finds the same bodies, the same footprints and
+    /// the same last uses, a serve to a paying caller among them, and lets go of the same body it would have.
+    #[tokio::test]
+    async fn a_restart_keeps_the_store_accounting_right() {
+        let home = store::scratch_home("body-store-restart");
+        let (now, day) = (store::now(), 86_400);
+        let sorted = |mut s: Vec<store::Stored>| {
+            s.sort_by(|a, b| a.content_id.cmp(&b.content_id));
+            s
+        };
+        let (before, a, b, gb) = {
+            let n = store_node();
+            let a = body_kept("a", 40 * day, true, now);
+            let b = body_kept("b", 30 * day, true, now);
+            // a was served a moment ago: it is the one used last now.
+            recipe::used_body(&a, std::time::SystemTime::now());
+            (sorted(body_store(&n.chain, now)), a.clone(), b.clone(), fits_without(&n, &[&b]))
+        };
+        assert!(before.iter().find(|s| s.content_id == a).unwrap().used_at >= now, "{before:?}");
+        store::use_home(&home);
+        let n = store_node();
+        assert_eq!(sorted(body_store(&n.chain, now)), before, "the same accounting after a restart");
+        let mut s = store::load_settings();
+        s.storage_gb = gb;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [b.clone()], "the body served last stays");
+        assert!(recipe::load_body(&a).is_some());
+        assert_eq!(body_store(&n.chain, now).len(), 1);
+    }
+
+    /// A node announces only the bodies it would serve: one whose bytes it holds, never one it set aside, and none it
+    /// fetched while in light mode.
+    #[tokio::test]
+    async fn a_node_announces_only_bodies_it_would_serve() {
+        let _home = store::scratch_home("body-store-announce");
+        let n = store_node();
+        let now = store::now();
+        let held = body_kept("held", 60, true, now);
+        let gone = body_kept("gone", 60, true, now);
+        recipe::drop_body(&gone);
+        let bad = body_kept("bad", 60, true, now);
+        n.share.set_aside(&bad, "it goes over plain HTTP");
+        let net = alone(&n).await;
+        provide_all(&n).await;
+        assert!(provides(&net, &held).await);
+        assert!(!provides(&net, &gone).await, "a route whose body isn't on disk");
+        assert!(!provides(&net, &bad).await, "a body set aside");
+        let mut s = store::load_settings();
+        s.light = true;
+        store::save_settings(&s).unwrap();
+        let later = body_kept("later", 60, true, now);
+        provide_all(&n).await;
+        assert!(!provides(&net, &later).await, "light mode seeds nothing it fetched");
+        net.stop().await;
     }
 
     // ---- a kept body whose entry is delisted ----
@@ -618,8 +1354,10 @@ mod tests {
         assert_eq!(store::changes_state(r.graph.steps.last().unwrap()), write);
         let body = recipe::canonical(&recipe::of_route(&r).unwrap());
         let content_id = recipe::save_body(&body).unwrap();
+        // The shop is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
+        run_as_own_in_tests(&content_id);
         r.fetched = Some(store::Fetched {
-            entry_id: format!("{:#x}", chain::entry_id(route_id)),
+            entry_id: format!("{:#x}", chain::test_entry(route_id)),
             route_id: route_id.into(),
             agent_id: "7".into(),
             content_id,
@@ -646,7 +1384,7 @@ mod tests {
 
     async fn call_kept(n: &Arc<Node>, agent: &crate::agents::Agent, route_id: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-        crate::api::do_call(n, agent, format!("{:#x}", chain::entry_id(route_id)), inputs).await
+        crate::api::do_call(n, agent, format!("{:#x}", chain::test_entry(route_id)), inputs).await
     }
 
     /// A contributor's delist reaches a node that kept the body and runs it from there: the chain's word that the
@@ -671,8 +1409,8 @@ mod tests {
         }
         assert_eq!(seen(), 2);
         let keys = n.keys.as_ref();
-        chain::delist_entry(&n.chain, keys, "route-items", "Search items").await.unwrap();
-        chain::delist_entry(&n.chain, keys, "route-orders", "Search items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, chain::test_entry("route-items"), "Search items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, chain::test_entry("route-orders"), "Search items").await.unwrap();
 
         // Within the bound the read still runs on the chain's last word; the write asks again and stops.
         call_kept(&n, &agent, "route-items").await.expect("within the bound");
@@ -681,7 +1419,7 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
         assert!(why.contains("delisted"), "{why}");
         assert_eq!(seen(), 3, "the site heard nothing");
-        assert!(store::load_route(&write.id).is_none() && cached(&format!("{:#x}", chain::entry_id("route-orders"))).is_none());
+        assert!(store::load_route(&write.id).is_none() && cached(&format!("{:#x}", chain::test_entry("route-orders"))).is_none());
 
         // Once the bound has passed, the read's next call asks too.
         n.share.age_live(LIVE_FOR);
@@ -690,6 +1428,52 @@ mod tests {
         assert_eq!(seen(), 3, "the site heard nothing");
         assert!(store::load_route(&read.id).is_none(), "the copy is dropped, so it isn't offered");
         assert!(recipe::load_body(&read.fetched.as_ref().unwrap().content_id).is_none(), "and its body");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Two listings of byte-identical bodies name one content id, and so one entry (`Listings.entryIdOf`, spec
+    /// §76.1): the node that lists them serves the body to a voucher for that entry, and refuses a voucher that names
+    /// another body's entry, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_body_listed_twice_is_one_entry_and_served_under_it() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("shared-body");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("shared");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
+
+        // One search listed twice under other words, and another call once.
+        let same = recipe::of_route(&search_route(1)).unwrap();
+        let other = recipe::of_route(&search_route(2)).unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &same, 0.01).await.unwrap().unwrap();
+        let b = listing::publish(&n.chain, keys, &n.info.name, "route-lookup", "Look up items", &same, 0.01).await.unwrap().unwrap();
+        let c = listing::publish(&n.chain, keys, &n.info.name, "route-other", "Search items", &other, 0.01).await.unwrap().unwrap();
+        let (cid, other_cid) = (a.listing.content_id.clone(), c.listing.content_id.clone());
+        assert_eq!(b.listing.content_id, cid, "byte-identical bodies have one content id");
+        assert_ne!(other_cid, cid);
+        let (entry, other_entry) = (chain::content_entry_id(&cid), chain::content_entry_id(&other_cid));
+        assert_eq!((a.listing.entry(), b.listing.entry()), (entry, entry), "and one entry");
+
+        let d = n.chain.deployed().unwrap();
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let pay = |entry, cid: &str| network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
+        let peer = PeerId::random();
+        let body = release(&n, peer, &cid, &pay(entry, &cid)).await.expect("the body's entry is served");
+        assert_eq!(recipe::content_id(&body), cid);
+        let why = release(&n, peer, &cid, &pay(other_entry, &cid)).await.expect_err("another body's entry");
+        assert!(why.contains("doesn't serve that body under"), "{why}");
+        let why = release(&n, peer, &other_cid, &pay(entry, &other_cid)).await.expect_err("another body's entry");
+        assert!(why.contains("doesn't serve that body under"), "{why}");
+        release(&n, peer, &other_cid, &pay(other_entry, &other_cid)).await.expect("the other body under its own entry");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -742,17 +1526,28 @@ mod tests {
         node: Arc<Node>,
         rt: Option<tokio::runtime::Runtime>,
         home: PathBuf,
+        /// The node as it ran before it came `back`: kept, since the chain it started runs on.
+        retired: Vec<Arc<Node>>,
     }
 
     impl Peer {
+        fn runtime(home: &Path) -> tokio::runtime::Runtime {
+            let h = home.to_path_buf();
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap()
+        }
+
         fn new(scratch: &Path, name: &str, api_port: u16) -> Peer {
             let home = scratch.join(name);
             std::fs::create_dir_all(&home).unwrap();
-            let h = home.clone();
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
-            let keys = unbrowse_core::MemoryStore::default();
+            let rt = Peer::runtime(&home);
+            let node = Peer::node(unbrowse_core::MemoryStore::default(), name, api_port);
+            Peer { node, rt: Some(rt), home, retired: vec![] }
+        }
+
+        /// A node under the key `keys` holds, or a new one.
+        fn node(keys: unbrowse_core::MemoryStore, name: &str, api_port: u16) -> Arc<Node> {
             let id = unbrowse_core::load_or_create(&keys).unwrap();
-            let node = Arc::new(Node {
+            Arc::new(Node {
                 keys: Box::new(keys),
                 identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
                 info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
@@ -762,8 +1557,7 @@ mod tests {
                 events: crate::api::Events::default(),
                 net: std::sync::OnceLock::new(),
                 share: Share::default(),
-            });
-            Peer { node, rt: Some(rt), home }
+            })
         }
 
         /// Runs `f` on this node, in its own home.
@@ -790,6 +1584,18 @@ mod tests {
         /// chain it started keeps running for the others.)
         fn leave(&mut self) {
             self.rt.take().unwrap().shutdown_background();
+        }
+
+        /// The node runs again, as itself, from the home it left, on the chain it was on: it still has to `join` the
+        /// network.
+        fn back(&mut self) {
+            let keys = unbrowse_core::MemoryStore::default();
+            let secret = unbrowse_core::KeyStore::get(self.node.keys.as_ref()).unwrap().unwrap();
+            unbrowse_core::KeyStore::set(&keys, &secret).unwrap();
+            let node = Peer::node(keys, &self.node.info.name, self.node.info.api_port);
+            self.retired.push(std::mem::replace(&mut self.node, node));
+            self.rt = Some(Peer::runtime(&self.home));
+            self.on(|n| async move { n.chain.start().await.expect("the same chain") });
         }
 
         /// Funds the node, and makes and authorises an agent key that may spend 100 UNB an epoch.
@@ -838,7 +1644,7 @@ mod tests {
         }
 
         fn receipts(&self, epoch: u64) -> Vec<chain::Receipt> {
-            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")))
+            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")), &unbrowse_files::RECEIPTS)
         }
     }
 
@@ -922,6 +1728,179 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
+    /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and verifies y's
+    /// route, and delegates to v, which verifies y's route too; p's agent pays both routes. Then x's earnings read:
+    /// from its routes, 55% of every line on its entry (nobody stakes there, so no pool takes part of it); from
+    /// verifying, what it collected from y's route pool; from delegating, what its delegation to v paid after v's
+    /// commission. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
+    /// the wallet's own totals. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
+    /// minutes (UNBROWSE_HOLD_SECS) afterwards with that folder as its home's stand-in (`owner.token`, `settings.json`), so a window can look.
+    /// `cargo test -p unbrowse-node-app earnings_show -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Anvil"]
+    fn earnings_show_routes_verifying_and_delegating_apart() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let scratch = std::env::temp_dir().join(format!("unbrowse-earnings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
+        std::env::set_var("UNBROWSE_DEVNET_PORT", free_port().to_string());
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        let door = free_port();
+        let x = Peer::new(&scratch, "x", door);
+        x.on(|n| async move { n.chain.start().await.expect("chain") });
+        let (y, v, p) = (Peer::new(&scratch, "y", 1), Peer::new(&scratch, "v", 2), Peer::new(&scratch, "p", 3));
+        for peer in [&y, &v, &p] {
+            share_devnet(&x.home, &peer.home);
+            peer.on(|n| async move { n.chain.start().await.expect("the same chain") });
+        }
+        for (peer, route) in [(&x, "route-x"), (&y, "route-y")] {
+            peer.on(move |n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+                chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+                chain::list_entry(&n.chain, keys, route, "shop.example", "Search items").await.unwrap();
+            });
+        }
+        let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
+        let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
+        let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
+        // x and v bond, stake on y's route and check it with a paid line of their own; v keeps a 20% commission.
+        let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
+        for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
+            let l = listing_y.clone();
+            peer.on(move |n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+                chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
+                chain::stake_route(&n.chain, keys, &format!("{ry:#x}"), 50_000.0).await.unwrap();
+                let epoch = chain::current_epoch(&n.chain).await.unwrap();
+                chain::add_network_receipt(agent.index, epoch, ey, None, 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+                chain::check_lines(&n.chain, keys, agent.index, epoch, ey, &l).await.unwrap().expect("a check");
+            });
+        }
+        v.on(|n| async move { chain::set_commission(&n.chain, n.keys.as_ref(), 20.0).await.unwrap() });
+        let v_addr = format!("{:#x}", v.me());
+        let va = v_addr.clone();
+        x.on(move |n| async move { chain::delegate(&n.chain, n.keys.as_ref(), &va, 50_000.0).await.unwrap() });
+        x.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
+
+        // p's agent pays x's route three times and y's route four times, and claims.
+        let pay = 0.01;
+        let lines_x = 3u64;
+        p.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            let epoch = chain::current_epoch(&n.chain).await.unwrap();
+            for (entry, k) in [(ex, lines_x), (ey, 4)] {
+                for _ in 0..k {
+                    chain::add_network_receipt(agent_p.index, epoch, entry, None, pay, true, 0.0, 100.0, 1_000.0).unwrap();
+                }
+            }
+            chain::claim(&n.chain, keys, agent_p.index, epoch, chain::ClaimWhen::Now).await.unwrap().expect("claimed");
+        });
+        let rk = format!("{ry:#x}");
+        let r2 = rk.clone();
+        v.on(move |n| async move { chain::collect_pool(&n.chain, n.keys.as_ref(), &r2).await.unwrap() });
+        let va = v_addr.clone();
+        let _ = (rk, va);
+        let (before, txs, earned) = x.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            let me = chain::owner_address(keys).unwrap();
+            let before = crate::earnings::of(&n.chain, me).await.unwrap();
+            let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
+            (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
+        });
+        assert!(before.verifying.uncollected > 0.0 && before.delegating.uncollected > 0.0, "to collect: {before:?}");
+        assert_eq!(before.verifying.earned + before.delegating.earned, 0.0, "nothing collected yet");
+        assert_eq!(txs.len(), 2, "one tap collects the route's pool and the delegation");
+        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12 && (earned.delegating.earned - before.delegating.uncollected).abs() < 1e-12, "what was to collect is what was collected");
+        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's and v's equal stakes; v's
+        // delegators hold 50,000 of its 300,000 bonded and take that share, its new commission waiting the unbonding delay.
+        assert!((earned.verifying.earned - 4.0 * 0.0055 * 0.3 / 2.0).abs() < 1e-12, "verifying {}", earned.verifying.earned);
+        assert!((earned.delegating.earned - 4.0 * 0.0055 * 0.3 / 2.0 * 50_000.0 / 300_000.0).abs() < 1e-12, "delegating {}", earned.delegating.earned);
+        println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
+
+        // From its routes: 55% of each line, in whole units, with no pool on its route.
+        let units = x.on(|n| async move { n.chain.deployed().unwrap().fee_units(0.01) });
+        let each = units * alloy::primitives::U256::from(55u8) / alloy::primitives::U256::from(100u8);
+        let want = x.on(move |n| async move { n.chain.deployed().unwrap().usdc_f(each * alloy::primitives::U256::from(lines_x)) });
+        assert!((earned.routes.earned - want).abs() < 1e-12, "routes {} want {want}", earned.routes.earned);
+        assert!(earned.verifying.earned > 0.0, "x collected y's pool");
+        assert!(earned.delegating.earned > 0.0, "x's delegation to v paid");
+        assert_eq!(earned.serving.earned, 0.0, "x served nothing");
+        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying), ("delegating", &earned.delegating)] {
+            let parts = l.vesting + l.withdrawable + l.withdrawn + l.to_bond;
+            assert!((parts - l.earned).abs() < 1e-12, "{name}: {parts} of {}", l.earned);
+            assert_eq!(l.uncollected, 0.0, "{name}: all collected");
+        }
+        let roles = [&earned.routes, &earned.serving, &earned.verifying, &earned.delegating];
+        let vesting: f64 = roles.iter().map(|l| l.vesting).sum();
+        assert!((vesting - earned.vesting).abs() < 1e-12, "the roles' vesting {vesting} is the wallet's {}", earned.vesting);
+        let withdrawable: f64 = roles.iter().map(|l| l.withdrawable).sum();
+        assert!((withdrawable - earned.withdrawable).abs() < 1e-12);
+
+        if let Ok(dir) = std::env::var("UNBROWSE_HOLD_FOR_WINDOW") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("owner.token"), "owner").unwrap();
+            let mut s = x.on(|_| async move { store::load_settings() });
+            s.api_port = door;
+            std::fs::write(dir.join("settings.json"), serde_json::to_string(&s).unwrap()).unwrap();
+            x.on(|n| async move {
+                crate::testchain::sign_in(&n);
+                // A node the window opens on is one that has run before: its key wasn't made this run.
+                let me = crate::identity(&n).unwrap().address;
+                *n.identity.write().unwrap() = Some(Ok(crate::IdentityView { address: me, created: false }));
+                tokio::spawn(async move { crate::api::serve(n, door, "owner".into()).await });
+            });
+            let secs = std::env::var("UNBROWSE_HOLD_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+            println!("x's owner API is on 127.0.0.1:{door} for {secs} seconds");
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A route this node learned itself is free to its own agents, listed or not (R3.12, R3.34): the node lists it,
+    /// its agent key can pay and its deposit could cover a line, and still a call of it writes no line, signs no
+    /// voucher, holds nothing under the cap and pays nothing. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn the_nodes_own_listed_route_is_free_to_its_own_agents() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("own-free");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let shop = shop();
+        let (n, agent) = listed("own", &["route-items"]).await;
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 100.0).await.unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, 0).await.unwrap();
+        // The node's own route, learned here, at the shop; its entry is the one `listed` put on the chain.
+        let mut own = kept(shop.port, "route-items", false);
+        store::delete_route(&own.id).unwrap();
+        own.id = "route-items".into();
+        own.fetched = None;
+        own.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::test_entry("route-items")), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&own).unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let (by, e) = chain::entry_by_hash(&n.chain, chain::test_entry("route-items")).await.unwrap().expect("listed");
+        assert!(by == me && e.live && e.fee > 0.0, "the node lists the route, at a fee");
+
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        for _ in 0..2 {
+            let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+            let r = crate::api::do_call(&n, &agent, "route-items".into(), inputs).await.expect("the own route runs");
+            assert_eq!((r["ok"].clone(), r["paid_usdc"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{r}");
+        }
+        assert_eq!(shop.seen.lock().unwrap().len(), 2);
+        assert!(chain::receipts(agent.index, epoch).unwrap().is_empty(), "no line");
+        assert!(chain::running_voucher(&n.chain, keys, agent.index, epoch).await.unwrap().is_none(), "no voucher");
+        assert_eq!(chain::agent_spend(&n.chain, keys, agent.index, epoch).await.unwrap().0, 0.0, "nothing spent");
+        assert_eq!(store::load_route("route-items").unwrap().stats.calls, 2, "the runs count toward its use");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A route travels as its body and runs on the caller, end to end on a local chain. Node a lists a route to a
     /// shop; b's agent asks for the search, and b finds a's signed listing, pays for the body, fetches it from a,
     /// checks it and runs it itself under its own session: the shop hears from b, and a gets the passed line naming it
@@ -968,13 +1947,20 @@ mod tests {
         route.stats.passed_at(store::now());
         let body = recipe::canonical(&recipe::of_route(&route).unwrap());
         let cid = recipe::content_id(&body);
+        // The shop is plain HTTP on this machine, which a route made from another node's body never reaches: the
+        // callers run this one body as if they had learned it (`run_as_own_in_tests`, compiled into tests only). Every
+        // other body, the changed one e serves among them, is held to HTTPS and the public internet as ever.
+        run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
             // Enough for the opening bond (in UNB) and the faucet's USDC besides.
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
-            store::save_route(&route).unwrap();
+            // Learned after its owner signed in, and the owner shown what it shares.
+            crate::testchain::sign_in(&n);
+            crate::autolist::previewed();
+            store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
             assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
             assert!(store::load_route("route-items").unwrap().listing.is_some_and(|l| l.live));
             let at = n.clone();
@@ -1002,7 +1988,8 @@ mod tests {
         }
 
         // Every caller reads a's signed listing by naming the shop's site, as a search does.
-        let entry = format!("{:#x}", chain::entry_id("route-items"));
+        // Entries are bodies' (`Listings.entryIdOf`): the one a's listing of this body is paid under.
+        let entry = format!("{:#x}", chain::content_entry_id(&cid));
         for p in [&b, &c, &d] {
             let found = p.on(|n| async move {
                 for _ in 0..90 {
@@ -1063,10 +2050,10 @@ mod tests {
         let lines = b.receipts(epoch);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
-        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::entry_id("route-items")), Some(vec![a_addr])));
-        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"));
+        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::content_entry_id(&cid)), Some(vec![a_addr])));
+        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"), &unbrowse_files::OWED);
         assert_eq!(owed.len(), 1, "a received the line");
-        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::entry_id("route-items"), vec![a_addr], true, b_addr));
+        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::content_entry_id(&cid), vec![a_addr], true, b_addr));
 
         // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing. The body is paid for
         // already, so it runs even once b's owner lets the node pay for no fetch.
@@ -1105,7 +2092,7 @@ mod tests {
             let cid = cid.clone();
             d.on(move |n| async move { held(&n.chain, &cid) })
         };
-        assert!(held_by_d.is_none());
+        assert!(held_by_d.is_empty());
 
         // b goes too, and e announces its changed copy: c is served it, refuses it, sets e aside, and the try is a
         // failed use that pays nothing. d, in light mode, isn't asked.
@@ -1143,24 +2130,68 @@ mod tests {
         assert_eq!(set_aside, (1, true));
         let lines = c.receipts(epoch);
         assert_eq!(lines.len(), 1);
-        assert!(!lines[0].passed && lines[0].amount == 0.0 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
+        // A failed line carries its fee and names no server: the free-failure cap decides at the claim whether it is
+        // charged (R4.21), and it pays no one either way.
+        assert!(!lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
         assert!(!c.home.join("bodies").exists() || std::fs::read_dir(c.home.join("bodies")).unwrap().next().is_none(), "the changed body is never kept");
         assert_eq!(shop.seen.lock().unwrap().len(), 4, "nothing reached the shop");
         // The entry served nothing this epoch, so c skips it now.
         let again = c.calls(&agent_c, &entry).expect_err("off the ranking");
         assert_eq!(again.0, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", again.1);
 
-        // a's owner delists the route. d kept a copy, and the chain showed the entry live when d fetched it: within
-        // LIVE_FOR, d still runs it from there. Once that has passed, d's next call asks the chain, hears it is
-        // delisted, sends the shop nothing and drops the copy.
-        let a_node = a.node.clone();
-        d.on(move |_| async move { chain::delist_entry(&a_node.chain, a_node.keys.as_ref(), "route-items", "Search items").await.unwrap() });
-        let r = d.calls(&agent_d, &entry).expect("within the bound");
+        // a comes back. d keeps a copy of a's route, so it watches the shop's site and meets a on its topic.
+        a.back();
+        a.join(door);
+        let site = unbrowse_net::site_of("shop.localtest.me").unwrap();
+        let d_peer = d.on(|n| async move { n.net.get().unwrap().peer_id() });
+        let met = {
+            let site = site.clone();
+            a.on(move |n| async move {
+                for _ in 0..90 {
+                    if n.net.get().unwrap().watchers(&site).await.contains(&d_peer) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                false
+            })
+        };
+        assert!(met, "d watches the site with a");
+
+        // A notice alone changes nothing: a says the entry is delisted while the chain still lists it. d reads the
+        // chain again, finds it live, and still runs its copy.
+        {
+            let (site, entry) = (site.clone(), entry.clone());
+            a.on(move |n| async move { n.net.get().unwrap().publish_change(unbrowse_net::Change::now(&site, unbrowse_net::ChangeKind::Delisted, vec![entry])).await.unwrap() });
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = d.calls(&agent_d, &entry).expect("the chain still lists it");
         assert_eq!((r["ok"].clone(), r["network"]["cached"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{r}");
         assert_eq!(shop.seen.lock().unwrap().len(), 5);
-        d.on(|n| async move { n.share.age_live(LIVE_FOR) });
+
+        // a's owner delists the route, and a's node says so on the site's topic. d kept a copy, and the chain showed
+        // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
+        // once instead, and drops the copy within seconds. Its next call sends the shop nothing.
+        let t = std::time::Instant::now();
+        a.on(|n| async move { crate::delist_route(&n, "route-items".into()).await.unwrap() });
+        let dropped = {
+            let entry = entry.clone();
+            d.on(move |_| async move {
+                for _ in 0..100 {
+                    if cached(&entry).is_none() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                false
+            })
+        };
+        assert!(dropped, "d dropped its copy on hearing of the delist");
+        println!("d dropped its copy {:?} after a delisted", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(15), "within seconds, not LIVE_FOR: {:?}", t.elapsed());
         let (status, why) = d.calls(&agent_d, &entry).expect_err("delisted");
-        assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{why}");
+        assert!(why.contains("delisted"), "{why}");
         assert_eq!(shop.seen.lock().unwrap().len(), 5, "nothing reached the shop");
         let gone = {
             let entry = entry.clone();
