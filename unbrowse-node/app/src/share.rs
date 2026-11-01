@@ -1432,12 +1432,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Two entries list byte-identical bodies, so one content id names both. The node that lists them serves the body
-    /// to a voucher for either, each checked as its own entry, and a voucher for an entry whose listing names another
-    /// body is refused, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
+    /// Two listings of byte-identical bodies name one content id, and so one entry (`Listings.entryIdOf`, spec
+    /// §76.1): the node that lists them serves the body to a voucher for that entry, and refuses a voucher that names
+    /// another body's entry, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Anvil"]
-    async fn every_listed_entry_is_served_even_when_its_body_is_shared() {
+    async fn a_body_listed_twice_is_one_entry_and_served_under_it() {
         let _one = crate::testchain::one_at_a_time().await;
         let home = crate::testchain::home("shared-body");
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
@@ -1450,40 +1450,30 @@ mod tests {
         let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
         chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
 
-        // Two entries for one call (a search, and the same search listed again under other words), and a third for
-        // another call.
+        // One search listed twice under other words, and another call once.
         let same = recipe::of_route(&search_route(1)).unwrap();
         let other = recipe::of_route(&search_route(2)).unwrap();
-        for id in ["route-items", "route-lookup", "route-other"] {
-            chain::list_entry(&n.chain, keys, id, "shop.localtest.me", "Search items").await.unwrap();
-        }
         let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &same, 0.01).await.unwrap().unwrap();
         let b = listing::publish(&n.chain, keys, &n.info.name, "route-lookup", "Look up items", &same, 0.01).await.unwrap().unwrap();
         let c = listing::publish(&n.chain, keys, &n.info.name, "route-other", "Search items", &other, 0.01).await.unwrap().unwrap();
         let (cid, other_cid) = (a.listing.content_id.clone(), c.listing.content_id.clone());
         assert_eq!(b.listing.content_id, cid, "byte-identical bodies have one content id");
         assert_ne!(other_cid, cid);
+        let (entry, other_entry) = (chain::content_entry_id(&cid), chain::content_entry_id(&other_cid));
+        assert_eq!((a.listing.entry(), b.listing.entry()), (entry, entry), "and one entry");
 
         let d = n.chain.deployed().unwrap();
         let epoch = chain::current_epoch(&n.chain).await.unwrap();
         let me = chain::owner_address(keys).unwrap();
-        let pay = |route: &str, cid: &str| {
-            network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, chain::test_entry(route), cid, d.fee_units(0.01), epoch).unwrap().to_bytes()
-        };
+        let pay = |entry, cid: &str| network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, entry, cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
         let peer = PeerId::random();
-        for route in ["route-items", "route-lookup"] {
-            let body = release(&n, peer, &cid, &pay(route, &cid)).await.unwrap_or_else(|e| panic!("{route}: {e}"));
-            assert_eq!(recipe::content_id(&body), cid, "{route}");
-        }
-        let why = release(&n, peer, &cid, &pay("route-other", &cid)).await.expect_err("route-other's listing names another body");
+        let body = release(&n, peer, &cid, &pay(entry, &cid)).await.expect("the body's entry is served");
+        assert_eq!(recipe::content_id(&body), cid);
+        let why = release(&n, peer, &cid, &pay(other_entry, &cid)).await.expect_err("another body's entry");
         assert!(why.contains("doesn't serve that body under"), "{why}");
-        let why = release(&n, peer, &other_cid, &pay("route-items", &other_cid)).await.expect_err("route-items' listing names another body");
+        let why = release(&n, peer, &other_cid, &pay(entry, &other_cid)).await.expect_err("another body's entry");
         assert!(why.contains("doesn't serve that body under"), "{why}");
-        // Each entry is still checked as itself: one delisted is refused, the other still served.
-        chain::delist_entry(&n.chain, keys, chain::test_entry("route-lookup"), "Look up items").await.unwrap();
-        let why = release(&n, peer, &cid, &pay("route-lookup", &cid)).await.expect_err("delisted");
-        assert!(why.contains("delisted"), "{why}");
-        release(&n, peer, &cid, &pay("route-items", &cid)).await.expect("the other entry stands");
+        release(&n, peer, &other_cid, &pay(other_entry, &other_cid)).await.expect("the other body under its own entry");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1998,7 +1988,8 @@ mod tests {
         }
 
         // Every caller reads a's signed listing by naming the shop's site, as a search does.
-        let entry = format!("{:#x}", chain::test_entry("route-items"));
+        // Entries are bodies' (`Listings.entryIdOf`): the one a's listing of this body is paid under.
+        let entry = format!("{:#x}", chain::content_entry_id(&cid));
         for p in [&b, &c, &d] {
             let found = p.on(|n| async move {
                 for _ in 0..90 {
@@ -2059,10 +2050,10 @@ mod tests {
         let lines = b.receipts(epoch);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
-        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::test_entry("route-items")), Some(vec![a_addr])));
+        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::content_entry_id(&cid)), Some(vec![a_addr])));
         let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"), &unbrowse_files::OWED);
         assert_eq!(owed.len(), 1, "a received the line");
-        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::test_entry("route-items"), vec![a_addr], true, b_addr));
+        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::content_entry_id(&cid), vec![a_addr], true, b_addr));
 
         // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing. The body is paid for
         // already, so it runs even once b's owner lets the node pay for no fetch.
@@ -2139,7 +2130,9 @@ mod tests {
         assert_eq!(set_aside, (1, true));
         let lines = c.receipts(epoch);
         assert_eq!(lines.len(), 1);
-        assert!(!lines[0].passed && lines[0].amount == 0.0 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
+        // A failed line carries its fee and names no server: the free-failure cap decides at the claim whether it is
+        // charged (R4.21), and it pays no one either way.
+        assert!(!lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
         assert!(!c.home.join("bodies").exists() || std::fs::read_dir(c.home.join("bodies")).unwrap().next().is_none(), "the changed body is never kept");
         assert_eq!(shop.seen.lock().unwrap().len(), 4, "nothing reached the shop");
         // The entry served nothing this epoch, so c skips it now.
