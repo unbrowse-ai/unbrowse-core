@@ -22,8 +22,10 @@ export function ownerToken(home = nodeHome()): string | undefined {
   }
 }
 
-/** The node's port: `api_port` in its settings, else 7788. */
+/** The node's port: `UNBROWSE_PORT`, else `api_port` in its settings, else 7788. */
 export function nodePort(home = nodeHome()): number {
+  const named = Number(process.env.UNBROWSE_PORT);
+  if (Number.isInteger(named) && named > 0 && named < 65536) return named;
   try {
     const port = JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).api_port;
     return Number.isInteger(port) && port > 0 ? port : 7788;

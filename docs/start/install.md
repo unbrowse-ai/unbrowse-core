@@ -15,15 +15,17 @@ Every command is in [CLI.md](../CLI.md).
 ## 1. Ways to install
 
 Each release ([`.github/workflows/release.yml`](../../.github/workflows/release.yml)) builds the same four programs for
-every machine: `unbrowse-node` (the node), `unb` (its shell client), `agent-browser` (the browser it walks with) and
-`unbrowse-window` (the window). They look for each other beside themselves, so they stay in one folder.
+every machine: `unbrowse-node` (the node), `unb` (its shell client), `agent-browser` (the browser program it drives pages
+with) and `unbrowse-window` (the window). They look for each other beside themselves, so they stay in one folder. The
+browser program is an add-on: npm and the wheels leave it out, and the node fetches it, with Chrome for Testing when
+there's no Chromium, the first time a goal needs a browser ([the-browser.md](../guides/the-browser.md)).
 
 | Way | What you get | The agent skill | The `unbrowse` command |
 |---|---|---|---|
-| `npm install -g unbrowse` | the four programs for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill | put in `~/.claude/skills/unbrowse` when `~/.claude` exists (`cli.ts` `postinstall`) | yes |
+| `npm install -g unbrowse` | the node, `unb` and the window for this machine, as the optional dependency `@unbrowse/<platform>-<arch>`, plus the client and the skill; no browser | put in `~/.claude/skills/unbrowse` when `~/.claude` exists (`cli.ts` `postinstall`) | yes |
 | The release's wheel, `unbrowse-<v>-py3-none-<machine>.whl` | the same, for Python | not placed: run `unbrowse skill` | yes |
 | `unbrowse-<v>-py3-none-any.whl` | the Python client alone, for any other machine | not placed | yes, but it finds no programs |
-| The Mac disk image or `Unbrowse-<v>-macos-<arch>.zip` | `Unbrowse.app`: the window, with the node, `unb` and the browser in `Contents/MacOS` | copy [`skills/unbrowse`](../../skills/unbrowse) by hand | no |
+| The Mac disk image or `Unbrowse-<v>-macos-<arch>.zip` | `Unbrowse.app`: the window, with the node and `unb` in `Contents/MacOS`; the browser comes when a goal needs it | copy [`skills/unbrowse`](../../skills/unbrowse) by hand | no |
 | `unbrowse-<v>-<os>-<arch>.tar.gz` or `.zip` | the four programs in a folder, with a README (`.github/scripts/package-programs.sh`) | copy it by hand | no |
 
 The wheels are attached to the GitHub release; nothing is published to PyPI ([OPERATIONS.md §10](../OPERATIONS.md#10-known-gaps)).
@@ -46,7 +48,7 @@ README says, or from a terminal: `xattr -dr com.apple.quarantine /Applications/U
 
 | Need | Why | Without it |
 |---|---|---|
-| A Chromium browser | the node walks and browses in one (`app/src/browsers.rs`): the one chosen in Settings, else the Chrome for Testing it downloaded, else Chrome, else any other Chromium browser installed | it downloads Chrome for Testing when it starts (`browsers::download`) |
+| A Chromium browser, and the browser program | only to learn a page or browse one: the node walks and browses in a Chromium (`app/src/browsers.rs`): the one chosen in Settings, else the Chrome for Testing it downloaded, else Chrome, else any other Chromium browser installed | search, calls and the owner's commands work; a goal that needs the browser fetches it first (`fetch_browser`) or answers `browser_missing` ([the-browser.md](../guides/the-browser.md)) |
 | Foundry's Anvil at `~/.foundry/bin/anvil` | the devnet, the default chain, is an Anvil the node starts (`chain.rs` `start_devnet`) | the chain says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a node on a live Arc network doesn't need it |
 | GTK 4, or 3 | the window, on Linux | the node runs; only the window doesn't open ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#the-window-doesnt-open-linux)) |
 

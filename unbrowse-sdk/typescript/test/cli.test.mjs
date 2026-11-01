@@ -21,6 +21,9 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
     args: ["session", "import", "github.com", "--from", "cookies.txt"],
   });
   assert.deepEqual(route(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
+  // The browser add-on is the node's to fetch and keep.
+  assert.deepEqual(route(["browser", "install"]), { program: "unbrowse-node", args: ["browser", "install"] });
+  assert.deepEqual(route(["browser", "remove", "--chromium"]), { program: "unbrowse-node", args: ["browser", "remove", "--chromium"] });
   assert.deepEqual(route(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
   assert.deepEqual(route(["share", "used"]), { program: "unbrowse-node", args: ["share", "used"] });
   assert.deepEqual(route(["sign-in"]), { program: "unbrowse-node", args: ["sign-in"] });

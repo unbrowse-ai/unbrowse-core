@@ -53,6 +53,20 @@ async function world() {
 
 const read = (dir, f) => JSON.parse(readFileSync(join(dir, f), "utf8"));
 
+test("a release names its browser add-on's packages beside the node's, and one without names none", async () => {
+  const { dir, opts, empty } = await world();
+  const d = dist(dir, "13.7.0");
+  const m = read(d, "manifest.json");
+  m.browsers = { "linux-x64": { name: "@unbrowse/browser-linux-x64", integrity: `sha512-${Buffer.from("browser").toString("base64")}` } };
+  writeFileSync(join(d, "manifest.json"), JSON.stringify(m));
+  const out = join(dir, "with-browser");
+  await main(["release", "13.7.0", d, "--from", empty, "--out", out, ...opts]);
+  assert.deepEqual(read(out, "targets.json").signed.releases["13.7.0"].browsers, m.browsers);
+  const old = join(dir, "old");
+  await main(["release", "13.5.0", dist(dir, "13.5.0"), "--from", empty, "--out", old, ...opts]);
+  assert.equal(read(old, "targets.json").signed.releases["13.5.0"].browsers, undefined);
+});
+
 test("the canonical bytes sort every key and drop space, as the node's do", () => {
   assert.equal(canonical({ b: [1, { z: "é\n", a: null }], a: true }), '{"a":true,"b":[1,{"a":null,"z":"é\\n"}]}');
 });

@@ -300,6 +300,15 @@
       ],
       "additionalProperties": false
     },
+    "BrowserState": {
+      "title": "BrowserState",
+      "type": "string",
+      "enum": [
+        "present",
+        "missing",
+        "installing"
+      ]
+    },
     "Browsers": {
       "title": "Browsers",
       "type": "object",
@@ -330,6 +339,18 @@
             "string",
             "null"
           ]
+        },
+        "program": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/types/BrowserState"
+        },
+        "fetch": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -337,7 +358,10 @@
         "chosen",
         "found",
         "downloading",
-        "download_error"
+        "download_error",
+        "program",
+        "state",
+        "fetch"
       ],
       "additionalProperties": false
     },
@@ -2874,6 +2898,9 @@
         "auto_update": {
           "type": "boolean"
         },
+        "fetch_browser": {
+          "type": "boolean"
+        },
         "update_channel": {
           "type": [
             "string",
@@ -2933,6 +2960,7 @@
         "peer_network",
         "light",
         "auto_update",
+        "fetch_browser",
         "update_channel",
         "passkeys",
         "passkeys_never",
@@ -3822,6 +3850,12 @@
         },
         "node": {
           "type": "string"
+        },
+        "browser": {
+          "$ref": "#/types/BrowserState"
+        },
+        "browser_fetch": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -3886,6 +3920,7 @@
       "path": "/v1/do",
       "renamed": [],
       "args": [
+        "browser",
         "goal",
         "inputs",
         "session",
@@ -3919,6 +3954,15 @@
           "session": {
             "type": "string",
             "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."
+          },
+          "browser": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "if_present",
+              "never"
+            ],
+            "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."
           }
         },
         "required": [
@@ -4131,7 +4175,7 @@
     },
     {
       "tool": "unbrowse_whoami",
-      "description": "Which agent key this is: its name, its address and the node it reaches. Use it to check you are connected to the node you mean before anything else.",
+      "description": "Which agent key this is: its name, its address and the node it reaches, and whether that node has its browser (browser: present, missing or installing; browser_fetch: whether it fetches the browser itself when a goal needs it). Use it to check you are connected to the node you mean before anything else.",
       "method": "GET",
       "path": "/v1/whoami",
       "renamed": [],
@@ -4450,7 +4494,7 @@
     },
     {
       "command": "browsers",
-      "description": "The browser the node walks and browses in, and the Chromium browsers on this machine it could use instead.",
+      "description": "The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch).",
       "input": {
         "type": "object",
         "properties": {},
@@ -4794,7 +4838,7 @@
     },
     {
       "command": "download_browser",
-      "description": "Starts downloading Chrome for Testing for the node; a browser event says when it ends.",
+      "description": "Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends.",
       "input": {
         "type": "object",
         "properties": {},
@@ -5817,6 +5861,9 @@
                 "type": "boolean"
               },
               "auto_update": {
+                "type": "boolean"
+              },
+              "fetch_browser": {
                 "type": "boolean"
               },
               "update_channel": {

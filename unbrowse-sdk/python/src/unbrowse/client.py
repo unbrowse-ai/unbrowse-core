@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 from . import _generated as wire
 from ._generated import primitive_request
 from .browser import Browser
-from .models import BrowseReply, CallResult, Card, DoResult, Login, ReportResult, Route, Whoami
+from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, Login, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -43,6 +43,8 @@ class UnbrowseError(Exception):
     - ``not_found`` (404): no such route; or nothing does the goal yet and no ``url`` was given
     - ``conflict`` (409): routes on more than one site do the goal: give ``url`` to say which
     - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
+    - ``browser_missing`` (422, named by the node): the goal needs the node's browser and the node has none (or the
+      call said ``browser="never"``); ``BrowserMissingError`` says what's missing and how to get it
     - ``unavailable`` (503): the node is paused by its owner, or waiting for Keychain access
     - ``unreachable`` / ``timeout`` (status 0): the node isn't running, or didn't answer in time
     """
@@ -88,6 +90,41 @@ class UnprocessableEntityError(UnbrowseError):
     """422: the browser or the learner couldn't do it; the message says why."""
 
 
+class BrowserMissingError(UnprocessableEntityError):
+    """422 with the node's code ``browser_missing``: what was asked needs the node's browser (to learn a page, or to
+    drive one by hand), and the node lacks it or the call said ``browser="never"``. Everything else works without it:
+    search, calls of routes the node holds or fetches, whoami. ``install`` says how to get it (``unbrowse browser
+    install``); ``fetches`` is whether the node fetches it by itself when a goal needs it. Also an
+    ``UnprocessableEntityError``, which is what code written before the browser was optional catches."""
+
+    def _field(self, name: str) -> Any:
+        return self.body.get(name) if isinstance(self.body, dict) else None
+
+    @property
+    def browser(self) -> str:
+        """The browser as the node saw it: ``missing``, ``installing`` (fetching it now: try again in a minute) or
+        ``present``."""
+        b = self._field("browser")
+        return b if b in ("present", "installing") else "missing"
+
+    @property
+    def missing(self) -> List[str]:
+        """The parts missing: ``program`` (the browser program, for driving a page) and ``chromium`` (for any page)."""
+        m = self._field("missing")
+        return [str(x) for x in m] if isinstance(m, list) else []
+
+    @property
+    def install(self) -> str:
+        """How to get it, on the node's machine."""
+        i = self._field("install")
+        return i if isinstance(i, str) else "unbrowse browser install"
+
+    @property
+    def fetches(self) -> bool:
+        """Whether the node fetches the browser itself the first time a goal needs it."""
+        return self._field("fetch") is True
+
+
 class NodeUnavailableError(UnbrowseError):
     """503: the node is paused by its owner, or waiting for Keychain access."""
 
@@ -108,6 +145,7 @@ _CLASSES = {
     "not_found": NotFoundError,
     "conflict": ConflictError,
     "unprocessable": UnprocessableEntityError,
+    "browser_missing": BrowserMissingError,
     "unavailable": NodeUnavailableError,
     "unreachable": NodeConnectionError,
     "timeout": NodeTimeoutError,
@@ -134,6 +172,9 @@ class UnbrowseNode:
     ``session`` is the browsing session this client's pages belong to: each session has its own tab in a site's
     browser on the node, so agents browsing the same site at once each read and drive their own page, even on one key.
     It defaults to one drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
+
+    ``auto_start`` (``True``, or the options ``start`` takes as a dict) starts the node on this machine on the first
+    request when none answers, as ``Unbrowse.start()`` does; ``close()`` stops it again.
     """
 
     def __init__(
@@ -142,17 +183,71 @@ class UnbrowseNode:
         base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
         session: Optional[str] = None,
+        auto_start: Union[bool, Mapping[str, Any]] = False,
     ):
-        self.base_url = (base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE).rstrip("/")
+        named = base_url or os.environ.get("UNBROWSE_NODE")
+        self.base_url = (named or DEFAULT_NODE).rstrip("/")
         self._token = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
         self.timeout = timeout
         self.session = session or uuid.uuid4().hex
+        self._started: Any = None
+        self._caps: Optional[Capabilities] = None
+        # The address goes to the start only when it was named; a token only when it was given.
+        self._auto: Optional[Dict[str, Any]] = None
+        if auto_start:
+            self._auto = {**({"base_url": named} if named else {}), **({"token": token} if token else {}), **(dict(auto_start) if isinstance(auto_start, Mapping) else {})}
+
+    @classmethod
+    def start(cls, **opts: Any) -> "UnbrowseNode":
+        """The node on this machine, started when none is running: the ``unbrowse-node`` program the package brought
+        (or ``UNBROWSE_BIN``'s, or ``program``), with no window, waited for until it answers, and an agent token read
+        from it when none is given. No browser is needed: the node serves search, calls and whoami without one.
+        ``close()`` stops a node this started and leaves one that was running already. Without a node program, it says
+        how to get one.
+
+        Takes ``home`` (``UNBROWSE_HOME``), ``port`` (``UNBROWSE_PORT``), ``program``, ``token``, ``base_url``,
+        ``ready_timeout`` (seconds, 60), ``env`` (more environment for the node), ``output`` (``"ignore"`` or
+        ``"inherit"``), and the client's ``timeout`` and ``session``.
+        """
+        from .start import bring
+
+        client_opts = {k: opts.pop(k) for k in ("timeout", "session") if k in opts}
+        base_url, token, started = bring(**opts)
+        node = cls(token=token, base_url=base_url, **client_opts)
+        node._started = started
+        return node
+
+    def close(self) -> None:
+        """Stops the node this client started (``start``, ``auto_start``); a node that was running already is left."""
+        started, self._started = self._started, None
+        if started is not None:
+            started.stop()
+
+    def __enter__(self) -> "UnbrowseNode":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def _ensure_started(self) -> None:
+        if self._auto is None or self._started is not None:
+            return
+        from .start import bring
+
+        opts, self._auto = self._auto, None
+        try:
+            base_url, token, started = bring(**opts)
+        except Exception:
+            self._auto = opts
+            raise
+        self.base_url, self._token, self._started, self._caps = base_url.rstrip("/"), token, started, None
 
     def __repr__(self) -> str:
         # Never the token.
         return f"UnbrowseNode(base_url={self.base_url!r})"
 
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
+        self._ensure_started()
         if not self._token:
             raise error_for(
                 "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
@@ -169,7 +264,16 @@ class UnbrowseNode:
     def whoami(self) -> Whoami:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
-        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""))
+        fetch = r.get("browser_fetch")
+        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None)
+
+    def capabilities(self) -> Capabilities:
+        """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
+        ``unknown`` for a node from before the browser was optional), whether it fetches it itself when a goal needs
+        it, and whether it takes ``do``'s ``browser`` option. Search and calls never need the browser; learning a page
+        and driving one do."""
+        w = self.whoami()
+        return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None)
 
     def candidates(self) -> Dict[str, Any]:
         """Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
@@ -197,6 +301,7 @@ class UnbrowseNode:
         url: Optional[str] = None,
         inputs: Optional[Mapping[str, Value]] = None,
         *,
+        browser: Optional[str] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -213,10 +318,27 @@ class UnbrowseNode:
         the page is open in the node's browser for you to drive. A write that fails is answered as it failed, never
         retried another way: read ``result.retry``.
 
+        ``browser`` says whether this may use the node's browser, which only learning a page and driving one need:
+        ``"auto"`` (the default, what the node has always done: the browser when the goal needs it, fetched first when
+        the node lacks it and its owner lets it), ``"if_present"`` (only a browser the node has already) or ``"never"``
+        (only a route, another contributor's route or a plain request). A goal that needs a browser this rules out,
+        or that the node lacks, raises ``BrowserMissingError``. A node from before this option can't honour
+        ``"never"``, so the client refuses to send it there rather than let that node open its browser.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
+        if browser not in (None, "auto", "if_present", "never"):
+            raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        if browser == "never":
+            # A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+            if self._caps is None:
+                self._caps = self.capabilities()
+            if not self._caps.browser_option:
+                raise error_for("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported")
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if browser in ("if_present", "never"):
+            args["browser"] = browser  # type: ignore[typeddict-item]
         return DoResult.of(self._primitive("unbrowse_do", dict(args)))
 
     def call(
@@ -330,7 +452,10 @@ def _send(base_url: str, token: Optional[str], method: str, path: str, body: Opt
         text = e.read().decode("utf-8", "replace")
         parsed = _json(text)
         why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
-        raise error_for(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
+        # A code the node names (``browser_missing``) says more than the status; a node from before codes names none.
+        named = parsed.get("code") if isinstance(parsed, dict) else None
+        code = named if isinstance(named, str) and named in _CLASSES else CODES.get(e.code, f"http_{e.code}")
+        raise error_for(str(why), e.code, code, parsed if parsed is not None else text) from None
     except urllib.error.URLError as e:
         if isinstance(e.reason, (socket.timeout, TimeoutError)):
             raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None

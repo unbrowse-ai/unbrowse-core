@@ -452,21 +452,20 @@ pub fn session_of(site: &str) -> String {
     name
 }
 
-/// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
-/// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
-/// browsing through it would teach the node nothing.
+/// The browser engine's CLI, the browser add-on's program (`browsers.rs`): `UNBROWSE_BROWSER` when it names one, else
+/// `agent-browser` beside the node (an install from before the browser was an add-on), else the one the node
+/// installed (`unbrowse browser install`), else the CLI built beside the engine the node links. Never the PATH's: an
+/// `agent-browser` there may be a build without capture, and browsing through it would teach the node nothing.
 pub(crate) fn binary() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
-        return Ok(PathBuf::from(p));
-    }
-    let name = format!("agent-browser{}", std::env::consts::EXE_SUFFIX);
+    let name = crate::browsers::program_file();
+    let named = std::env::var_os("UNBROWSE_BROWSER").map(PathBuf::from);
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&name)));
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../unbrowse-browser/cli/target");
-    [beside, Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
+    [named, beside, Some(crate::browsers::addon_program()), Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
         .into_iter()
         .flatten()
         .find(|p| p.is_file())
-        .ok_or_else(|| "the node can't find its browser: set UNBROWSE_BROWSER to the agent-browser binary".into())
+        .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
 }
 
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
