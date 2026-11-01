@@ -34,10 +34,12 @@ Run the `claude mcp add` line from the key's setup:
 claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
 ```
 
-Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` derives that
-agent's token from the root key on this machine, checks the agent is live on the node, and runs
-`claude mcp add --scope user --transport http unbrowse <node>/mcp` with it (`app/src/bin/unb.rs` `connect`). The key
-must already exist.
+Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
+if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
+key wherever the node keeps it: the Keychain, or `~/.unbrowse/root.key` on a Linux machine with no keystore), checks
+the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it
+(`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
+`npm i -g unbrowse && unbrowse connect` works on a fresh machine.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).

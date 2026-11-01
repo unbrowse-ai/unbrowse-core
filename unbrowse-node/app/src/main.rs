@@ -1416,7 +1416,10 @@ fn agent_token_cli(args: &[String]) -> i32 {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
     }) else {
-        eprintln!("no live agent key{} yet: the node makes its first one once it has started", index.map(|i| format!(" {i}")).unwrap_or_default());
+        match index {
+            Some(i) => eprintln!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
+            None => eprintln!("no live agent key yet: the node makes its first one once it has started"),
+        }
         return 3;
     };
     let root = match root_store().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).map_err(|e| e.to_string())) {
