@@ -592,7 +592,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     })
     .map_err(|e| format!("couldn't build the route: {e}"))?;
     if let Some(step) = graph.steps.last_mut() {
-        drop_cursors(step, &cursors);
+        drop_cursors(step, &cursors, &target);
         // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
         step.on_load = on_load && (200..300).contains(&target.status) && target.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && !target.echoes_its_request();
     }
@@ -699,11 +699,18 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     (first, cursors)
 }
 
-/// Leaves the paging cursors out of the step: out of its fields, and out of its JSON body, so the call asks for
-/// the first page.
-fn drop_cursors(step: &mut unbrowse_learn::Step, cursors: &[unbrowse_learn::Loc]) {
+/// Keeps the paging cursors at the first call's values, so the call asks for the first page: a value the site
+/// requires (a chart's `timeframe`, which changed as the page's tabs were clicked) is still sent. A cursor in a JSON
+/// body is left out of it.
+fn drop_cursors(step: &mut unbrowse_learn::Step, cursors: &[unbrowse_learn::Loc], first: &unbrowse_learn::Exchange) {
     use unbrowse_learn::{Body, Loc};
-    step.fields.retain(|f| !cursors.contains(&f.loc));
+    let firsts = unbrowse_learn::slots::slots(first);
+    step.fields.retain(|f| !cursors.contains(&f.loc) || !matches!(f.loc, Loc::Json(_)));
+    for f in step.fields.iter_mut().filter(|f| cursors.contains(&f.loc)) {
+        if let Some(s) = firsts.iter().find(|s| s.loc == f.loc) {
+            f.class = unbrowse_learn::graph::Class::Constant { value: s.value.clone(), origin: None };
+        }
+    }
     if let Some(Body::Json { template, types }) = step.body.as_mut() {
         for c in cursors {
             if let Loc::Json(pointer) = c {
@@ -867,7 +874,7 @@ fn names_it(text: &str, thing: &str) -> bool {
 /// the goal asks for that has a look of its own (a price, a link, a day), and names what it is about, the thing the
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
-fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String]) -> Option<String> {
+fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str) -> Option<String> {
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
     if !h.has_shapes() {
@@ -877,7 +884,12 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String]) -> Option<
     if short_for_a_list(&h, goal, asked) && !e.is_main_document() {
         return Some(format!("its answer is {} records, not a list", h.records));
     }
-    let (subject, capitals) = named_things(page, goal);
+    let (mut subject, capitals) = named_things(page, goal);
+    // A page the site sent elsewhere names its thing by the site's own word too (`/prices/ethereum` lands on
+    // `/prices/ether`, whose calls say Ether).
+    if !subject.is_empty() && !landed.is_empty() {
+        subject.extend(named_things(landed, goal).0.into_iter().filter(|t| !subject.contains(t)).collect::<Vec<_>>());
+    }
     if subject.is_empty() && capitals.is_empty() {
         return None;
     }
@@ -887,10 +899,48 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String]) -> Option<
         let named = capitals.iter().filter(|t| names_it(&text, t)).count();
         return (named < capitals.len()).then(|| format!("its answer names {named} of {}", capitals.join(", ").to_uppercase()));
     }
-    if !subject.is_empty() && !subject.iter().chain(&capitals).any(|t| names_it(&text, t)) && asks_for_itself(e, &subject) != Some(true) {
+    // A call that asks for the thing by name answers about it without saying it back, unless it answers with a list
+    // of other things (a ranking that holds the coin on one page and not on the next).
+    if !subject.is_empty() && !subject.iter().chain(&capitals).any(|t| names_it(&text, t)) && (asks_for_itself(e, &subject) != Some(true) || h.records >= 2) {
         return Some(format!("its answer never names {}", subject.join(" or ")));
     }
+    // A list answers a page for one thing only when one of its records is that thing: a ranking of others that names
+    // it elsewhere (a heading, a tag) is about something else.
+    if !subject.is_empty() && h.records >= 2 && e.json_body().is_some_and(|v| lists_others(&v, &subject)) {
+        return Some(format!("its records never name {}", subject.join(" or ")));
+    }
     None
+}
+
+/// Whether an answer's longest list of records has none that names any of `subject`.
+fn lists_others(v: &serde_json::Value, subject: &[String]) -> bool {
+    fn longest<'v>(v: &'v serde_json::Value, depth: usize, best: &mut Option<&'v Vec<serde_json::Value>>) {
+        match v {
+            serde_json::Value::Array(a) => {
+                if a.iter().filter(|x| x.is_object()).count() >= 2 && best.is_none_or(|b| a.len() > b.len()) {
+                    *best = Some(a);
+                }
+                if depth < 5 {
+                    a.iter().take(50).for_each(|x| longest(x, depth + 1, best));
+                }
+            }
+            serde_json::Value::Object(o) if depth < 5 => o.values().for_each(|x| longest(x, depth + 1, best)),
+            _ => {}
+        }
+    }
+    let mut best = None;
+    longest(v, 0, &mut best);
+    best.is_some_and(|records| !records.iter().any(|r| { let t = r.to_string().to_lowercase(); subject.iter().any(|s| names_it(&t, s)) }))
+}
+
+/// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
+fn landed(trace: &Trace) -> String {
+    trace
+        .exchanges
+        .iter()
+        .find(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https") && (200..300).contains(&e.status))
+        .map(|e| e.url.to_string())
+        .unwrap_or_default()
 }
 
 /// Whether an answer is too short to be the list a goal asks for, with nothing searched, of things with a look of their
@@ -925,7 +975,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
-        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) && fails_goal(e, goal, &view.url, query_values).is_none() {
+        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) && fails_goal(e, goal, &view.url, query_values, &landed(trace)).is_none() {
             held.push((h, score, i, reasons));
         }
     }
@@ -939,14 +989,15 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     let one = wants_one(goal) && !subject.is_empty();
     // Of the calls that ask for it by itself, the site's data call over the page that renders it.
     // A call for a part of it (`/repos/react/react/pulls`) comes after one that doesn't name it at all.
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, usize, usize) {
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
         if one {
-            (itself, itself && !e.is_main_document(), names != Some(false), h.shaped > 0, h.covered.len(), h.echoes as usize)
+            // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
+            (itself, itself && !e.is_main_document(), names != Some(false), h.shaped > 0, !e.is_main_document(), h.covered.len(), h.echoes as usize)
         } else {
-            (h.echoes, false, false, h.shaped > 0, h.shaped, h.covered.len())
+            (h.echoes, false, false, h.shaped > 0, false, h.shaped, h.covered.len())
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -1171,7 +1222,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             .collect(),
     });
     // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
-    let passes = |i: usize| fails_goal(&trace.exchanges[i], goal, url, &query_values).is_none();
+    let passes = |i: usize| fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace)).is_none();
     let (index, by, reasons) = match model_pick(trace, &view, goal).filter(|&i| passes(i)) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => match rule_pick(trace, &view, goal, &query_values, scores) {
@@ -1821,7 +1872,7 @@ fn learn_from_session(
             });
             // A page read for a stated goal keeps only a call whose answer answers it (`fails_goal`); with no goal
             // stated, what was read off the page says which call filled it.
-            let passes = |i: usize| goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values).is_none());
+            let passes = |i: usize| goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none());
             match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
                 None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
@@ -1987,7 +2038,7 @@ mod tests {
         }
         match rule_pick(&trace, &view, &goal, &values, scores) {
             Ok((i, reasons)) => println!("PICK {} {}{}  ({})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
-            Err(e) => match document_answer(&trace).filter(|&i| fails_goal(&trace.exchanges[i], &goal, &url, &values).is_none()) {
+            Err(e) => match document_answer(&trace).filter(|&i| fails_goal(&trace.exchanges[i], &goal, &url, &values, &landed(&trace)).is_none()) {
                 Some(i) => println!("PICK {} {}{}  (the page itself)", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path()),
                 None => println!("NONE {e}"),
             },
@@ -2089,10 +2140,10 @@ mod tests {
         let settings = walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!({"plan": {"priceTier": 3, "pageSize": 20, "region": "eu", "flags": ["a", "b"]}}).to_string(), false);
         let others: Vec<serde_json::Value> = ["Solana", "Cardano", "Tron", "Litecoin", "Polkadot"].iter().map(|n| serde_json::json!({"name": n, "price": "1.5"})).collect();
         let others = walked("GET", "https://api.ex.example/v1/trending", &serde_json::json!({"data": others}).to_string(), false);
-        assert!(fails_goal(&settings, goal, "https://ex.example/prices/bitcoin", &[]).is_some());
-        assert!(fails_goal(&others, goal, "https://ex.example/prices/bitcoin", &[]).is_some());
+        assert!(fails_goal(&settings, goal, "https://ex.example/prices/bitcoin", &[], "").is_some());
+        assert!(fails_goal(&others, goal, "https://ex.example/prices/bitcoin", &[], "").is_some());
         let btc = walked("GET", "https://api.ex.example/v1/ticker?pair=BTCUSD", &serde_json::json!({"pair": "BTCUSD", "name": "Bitcoin", "last_price": "77950.1"}).to_string(), false);
-        assert_eq!(fails_goal(&btc, goal, "https://ex.example/prices/bitcoin", &[]), None);
+        assert_eq!(fails_goal(&btc, goal, "https://ex.example/prices/bitcoin", &[], ""), None);
         assert!(picked("https://ex.example/prices/bitcoin", goal, vec![settings, others]).is_err(), "nothing passes: the page needs browsing");
     }
 
@@ -2106,10 +2157,10 @@ mod tests {
         };
         let partial = walked("GET", "https://ex.example/api/etf", &rows(&["BTC", "ETH", "IBIT", "FBTC", "ARKB"]), false);
         let all = walked("GET", "https://ex.example/api/markets", &rows(&["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA"]), false);
-        assert!(fails_goal(&partial, goal, "https://ex.example/prices", &[]).is_some());
-        assert_eq!(fails_goal(&all, goal, "https://ex.example/prices", &[]), None);
+        assert!(fails_goal(&partial, goal, "https://ex.example/prices", &[], "").is_some());
+        assert_eq!(fails_goal(&all, goal, "https://ex.example/prices", &[], ""), None);
         let config = walked("GET", "https://ex.example/api/config", &rows(&["A", "B", "C"]), false);
-        assert!(fails_goal(&config, "list crypto prices with name and price", "https://ex.example/prices", &[]).is_some());
+        assert!(fails_goal(&config, "list crypto prices with name and price", "https://ex.example/prices", &[], "").is_some());
     }
 
     /// A path is read by its words: `read` names nothing in `unread-message-count`.
