@@ -571,7 +571,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
-        match do_call(node, a, route.id.clone(), inputs).await {
+        match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
                 return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
             }
@@ -649,7 +649,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 let _ = store::retire_route(&old.id);
             }
             let inputs = inputs_for(&route, &url, body.inputs);
-            let r = do_call(node, a, route.id.clone(), inputs).await?;
+            let r = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await?;
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": r })
         }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
@@ -772,7 +772,7 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
             continue;
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
-        match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal)).await {
+        match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal), body.fields.clone()).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
                 let reputation = reputation_json(&ranking, &entry);
                 let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
@@ -1117,6 +1117,11 @@ async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Resul
 /// whose body this node fetched before runs from that copy, with no new payment (R3.12); else its body is fetched and
 /// its fee paid by the node, within the key's cap and the owner's per-fetch maximum (`call_entry`).
 pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<Value, Fail> {
+    do_call_fields(node, a, id, inputs, Vec::new()).await
+}
+
+/// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
+pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -1126,8 +1131,8 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
     match route {
-        Some(route) => run_route(node, a, route, inputs, None).await,
-        None => call_entry(node, a, &id, inputs, "", false).await,
+        Some(route) => run_route(node, a, route, inputs, None, fields).await,
+        None => call_entry(node, a, &id, inputs, "", false, fields).await,
     }
 }
 
@@ -1169,7 +1174,7 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
 /// node that served the body, and nothing the call sends or gets back passes through it. A try no node serves a body
 /// for is a failed use of the entry: its line pays nothing and the entry is set aside (R7.11). `page` is the page the
 /// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
-pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
+pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool, fields: Vec<String>) -> Result<Value, Fail> {
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
     // The chain holds the entry once a claim has shown a listing of its body (R2.18); until then it holds nothing, and
     // the signed listing alone says whose it is (`share::listing_of`, below). A credited entry must be live.
@@ -1313,7 +1318,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         &serde_json::json!({ "entry": entry_hex, "write": got.route.write, "reads_only": reads_only })
     );
     sut_sometimes!(got.route.write, "a network route that writes was fetched and run for a goal that asks for a change", &serde_json::json!({ "entry": entry_hex }));
-    run_route(node, a, got.route, inputs, Some(paying)).await
+    run_route(node, a, got.route, inputs, Some(paying), fields).await
 }
 
 /// Runs a route on this node, under the owner's session and the checks every call gets: the owner's exclusions, the
@@ -1325,7 +1330,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// node that served it, and a passed one goes to the contributor. A fetched route run again from the cache pays
 /// nothing; one that fails is let go, so the next call fetches the entry afresh. A call the rule refused was never
 /// made: it makes no line, and its body is set aside.
-async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
+async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
     let (inputs, ignored) = bind_inputs(&route, inputs);
     // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
@@ -1357,7 +1362,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     node.events.tell("call", &started);
     let frames = heal_frames(node, &id);
     let run = route.clone();
-    let r = tokio::task::spawn_blocking(move || run::call_watched(run, &inputs, &who, Some(frames)))
+    let r = tokio::task::spawn_blocking(move || run::call_watched(run, &inputs, &who, Some(frames), &fields))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
@@ -1418,7 +1423,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     }
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
-    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated });
+    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields });
     if !ignored.is_empty() {
         out["ignored_inputs"] = json!(ignored);
         out["inputs"] = json!(route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
@@ -1575,7 +1580,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1583,6 +1588,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." },
                 "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
+                "fields": { "type": "array", "items": { "type": "string" }, "description": "Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. [\"items[].rating\"]; a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need." },
                 "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." }
             },
             "required": ["goal"]
@@ -1592,7 +1598,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser") };
+                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields") };
                 do_goal(node, a, body).await
             })
         },
@@ -1644,19 +1650,20 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
+        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again. data holds the fields the route's goal names and each record's name; fields.more lists the rest by path: add the ones you need with fields, or [\"*\"] for the whole answer.",
         schema: || json!({
             "type": "object",
             "properties": {
                 "route_id": { "type": "string" },
-                "inputs": { "type": "object", "additionalProperties": { "type": "string" } }
+                "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                "fields": { "type": "array", "items": { "type": "string" }, "description": "Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. [\"items[].rating\"]; a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need." }
             },
             "required": ["route_id"]
         }),
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| Box::pin(async move { do_call(node, a, text_arg(&args, "route_id"), strings(args.get("inputs"))).await }),
+        run: |node, a, args| Box::pin(async move { do_call_fields(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
     },
     Primitive {
         tool: "unbrowse_verify_candidates",
@@ -1739,6 +1746,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
 ];
 
 /// A string argument, empty when it isn't one.
+/// A list of strings an agent passed (`fields`); a lone string is a list of one.
+fn list_arg(args: &Value, k: &str) -> Vec<String> {
+    match args.get(k) {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    }
+}
+
 fn text_arg(args: &Value, k: &str) -> String {
     args.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
@@ -1846,6 +1862,9 @@ pub(crate) struct DoBody {
     /// Whether this may use the browser (`browsers::Use`): `auto`, `if_present` or `never`; empty is `auto`.
     #[serde(default)]
     browser: String,
+    /// The answer's fields to get besides the route's defaults, by path, or `*` for all of it (`unbrowse_learn::fields`).
+    #[serde(default)]
+    fields: Vec<String>,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
 }

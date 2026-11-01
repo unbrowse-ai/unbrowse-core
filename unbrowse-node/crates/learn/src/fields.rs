@@ -1,0 +1,481 @@
+//! An answer, field by field, and the part of it a call hands back. A site answers with everything its page needs
+//! (ids, flags, images, tracking, every record's every attribute), and an agent reads all of it as tokens. A route
+//! knows what it was learned for, so a call hands back the fields its goal asks for, the records' names, and what
+//! says back the caller's search; the reply lists every other field by its path, and the agent adds the ones it
+//! wants on its next call, or asks for the whole answer.
+//!
+//! A path names a field the same way in every record: `items[].title` is each item's title, `byId{}.price` the price
+//! of every record of an object keyed by id, `total` a field of the answer itself, `[].name` each name of an answer
+//! that is a list. Nothing here knows a site: it reads the goal's words, the shapes values come in, and the answer's
+//! own structure.
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::goal::{self, Shape};
+
+/// A field of an answer: its path, what kind of value it holds, and one of its values, cut short.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Field {
+    pub path: String,
+    /// `text`, `long text`, `number`, `true/false`, `money`, `link`, `date`, `list`, `object` or `empty`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+}
+
+/// Asks for the whole answer, in a call's `fields`.
+pub const ALL: &str = "*";
+
+/// An answer this small is handed back whole: trimming it saves less than listing what was left out costs.
+pub const WHOLE_UNDER: usize = 3 * 1024;
+
+/// The most fields a call hands back by default.
+const MOST_DEFAULTS: usize = 16;
+
+/// How many records of a list are read for its fields: records are alike, and a field the first ones lack is rare.
+const RECORDS_READ: usize = 24;
+
+/// The most paths read from one answer.
+const MOST_PATHS: usize = 600;
+
+/// A text this long is a body, not a value to scan: a description, an article, a page's text.
+const LONG_TEXT: usize = 160;
+
+/// Words a record's own name is kept under, wherever it is asked for: what tells one record from the next.
+const NAMES: [&str; 9] = ["name", "title", "symbol", "ticker", "slug", "label", "id", "url", "link"];
+
+/// Every field of `answer`, by path, in the order the answer gives them.
+pub fn paths(answer: &Value) -> Vec<Field> {
+    let mut out: Vec<Field> = Vec::new();
+    walk(answer, "", 0, &mut out);
+    out
+}
+
+fn join(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+/// An object of records keyed by their ids (`{"a1": {...}, "b2": {...}}`): five or more members, nearly all objects
+/// alike enough to share a key. Its keys are values, not field names, so a path reads every record through `{}`.
+fn keyed_records(map: &Map<String, Value>) -> bool {
+    let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
+    if records.len() < 5 || records.len() * 5 < map.len() * 4 {
+        return false;
+    }
+    let first: std::collections::BTreeSet<&String> = records[0].keys().collect();
+    let alike = records.iter().filter(|r| r.keys().any(|k| first.contains(k))).count();
+    alike * 5 >= records.len() * 4
+}
+
+fn walk(v: &Value, prefix: &str, depth: usize, out: &mut Vec<Field>) {
+    if out.len() >= MOST_PATHS {
+        return;
+    }
+    if depth > 12 {
+        note(out, prefix, v);
+        return;
+    }
+    match v {
+        Value::Object(map) if keyed_records(map) => {
+            let each = format!("{prefix}{{}}");
+            for r in map.values().take(RECORDS_READ) {
+                walk(r, &each, depth + 1, out);
+            }
+        }
+        Value::Object(map) if map.is_empty() => note(out, prefix, v),
+        Value::Object(map) => {
+            for (k, x) in map {
+                walk(x, &join(prefix, k), depth + 1, out);
+            }
+        }
+        Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
+            let each = format!("{prefix}[]");
+            for i in items.iter().take(RECORDS_READ) {
+                walk(i, &each, depth + 1, out);
+            }
+        }
+        _ => note(out, prefix, v),
+    }
+}
+
+/// One value at `path`: a new field, or a better sighting of one already seen (a value where the first record had
+/// none).
+fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
+    let path = if path.is_empty() { "." } else { path };
+    let (kind, example) = kind_of(v);
+    match out.iter_mut().find(|f| f.path == path) {
+        Some(f) if f.kind == "empty" && kind != "empty" => {
+            f.kind = kind;
+            f.example = example;
+        }
+        Some(_) => {}
+        None => out.push(Field { path: path.to_string(), kind, example }),
+    }
+}
+
+fn kind_of(v: &Value) -> (&'static str, Option<String>) {
+    match v {
+        Value::Null => ("empty", None),
+        Value::Bool(b) => ("true/false", Some(b.to_string())),
+        Value::Number(n) => ("number", Some(n.to_string())),
+        Value::String(s) if s.trim().is_empty() => ("empty", None),
+        Value::String(s) => {
+            let kind = if s.chars().count() > LONG_TEXT {
+                "long text"
+            } else if goal::money(s) {
+                "money"
+            } else if goal::link(s) {
+                "link"
+            } else if goal::date(s) {
+                "date"
+            } else {
+                "text"
+            };
+            (kind, Some(cut(s, 48)))
+        }
+        Value::Array(a) if a.is_empty() => ("empty", None),
+        Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(4).cloned().collect()).to_string(), 48))),
+        Value::Object(_) => ("object", None),
+    }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= n {
+        s
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+fn name_words(key: &str) -> Vec<String> {
+    goal::key_words(key)
+}
+
+/// A field's own name: the last key of its path (`items[].price.amount` is `amount`, under `price`).
+fn leaf(path: &str) -> &str {
+    let last = path.rsplit('.').next().unwrap_or(path);
+    last.trim_end_matches("[]").trim_end_matches("{}")
+}
+
+/// The keys a path passes through, without the records' marks: `items[].price.amount` is items, price, amount.
+fn keys(path: &str) -> Vec<&str> {
+    path.split('.').map(|k| k.trim_end_matches("[]").trim_end_matches("{}")).filter(|k| !k.is_empty()).collect()
+}
+
+/// The list of records a path sits in: everything up to its last `[]` or `{}` (`items[].price.amount` is in
+/// `items[]`), or the answer itself.
+fn records_of(path: &str) -> &str {
+    match path.rfind("[]").into_iter().chain(path.rfind("{}")).max() {
+        Some(at) => &path[..at + 2],
+        None => "",
+    }
+}
+
+/// Whether `word` (a goal's) names the field: a key inside its record (`items[].price.amount` is price, amount), by the
+/// key's own words, plural or not. The list's own name (`markets` in `markets[].ticker`) names every record, not one
+/// of their fields.
+fn names(path: &str, word: &str) -> bool {
+    let want = singular(word);
+    let inside = &path[records_of(path).len()..];
+    keys(inside).iter().any(|k| name_words(k).iter().any(|w| singular(w) == want))
+}
+
+fn singular(w: &str) -> &str {
+    match w.strip_suffix('s') {
+        Some(s) if s.chars().count() >= 3 && !s.ends_with('s') => s,
+        _ => w,
+    }
+}
+
+/// The fields a call hands back by default, for a route that does `goal` and was asked `asked` (its inputs' values):
+/// every field the goal names, by a key of its path or, for a field with a look of its own (a price, a link, a day),
+/// by values of that look; then each matching record's name; then what says back the caller's search. An answer the
+/// goal names nothing in hands back the first fields of its records, so a call is never empty by default.
+pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<String> {
+    let wanted = goal::fields(goal_text);
+    let asked: Vec<String> = asked.iter().map(|a| a.to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
+    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object").collect();
+    let mut keep: Vec<&str> = Vec::new();
+    // The goal's own fields: named by a key, or shown by a look of their own.
+    for f in &usable {
+        let by_name = wanted.iter().any(|w| names(&f.path, &w.word));
+        let by_look = wanted.iter().any(|w| match w.shape {
+            Shape::Money => f.kind == "money",
+            Shape::Link => f.kind == "link",
+            Shape::Date => f.kind == "date",
+            Shape::Plain => false,
+        });
+        if (by_name || by_look) && f.kind != "long text" {
+            keep.push(&f.path);
+        }
+    }
+    // What says back the search: a record's name for it.
+    for f in &usable {
+        if f.kind != "long text" && f.example.as_deref().is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()))) {
+            keep.push(&f.path);
+        }
+    }
+    // The records the goal's fields sit in, and each one's name beside them.
+    let mut lists: Vec<&str> = keep.iter().map(|p| records_of(p)).collect();
+    lists.sort();
+    lists.dedup();
+    if keep.is_empty() {
+        // Nothing named: the answer's main list (the one with most fields), else the answer itself.
+        let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for f in &usable {
+            *by_list.entry(records_of(&f.path)).or_default() += 1;
+        }
+        let main = by_list.iter().max_by_key(|(l, n)| (**n, std::cmp::Reverse(l.len()))).map(|(l, _)| *l).unwrap_or("");
+        lists = vec![main];
+        keep.extend(usable.iter().filter(|f| records_of(&f.path) == main && f.kind != "long text" && f.kind != "list").take(8).map(|f| f.path.as_str()));
+    }
+    // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
+    for list in &lists {
+        let named = NAMES.iter().filter_map(|n| {
+            usable.iter().find(|f| records_of(&f.path) == *list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text")
+        });
+        keep.extend(named.take(2).map(|f| f.path.as_str()));
+    }
+    // In the answer's order, each once, at most the default count.
+    let mut out: Vec<String> = Vec::new();
+    for f in fields {
+        if keep.contains(&f.path.as_str()) && !out.contains(&f.path) {
+            out.push(f.path.clone());
+        }
+    }
+    out.truncate(MOST_DEFAULTS);
+    out
+}
+
+/// A path read as keys and records: `items[].price` is `items`, each, `price`.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Key(String),
+    Each,
+}
+
+fn steps(path: &str) -> Vec<Step> {
+    let mut out = Vec::new();
+    if path == "." {
+        return out;
+    }
+    for part in path.split('.') {
+        let mut k = part;
+        let mut marks = 0;
+        while let Some(s) = k.strip_suffix("[]").or_else(|| k.strip_suffix("{}")) {
+            k = s;
+            marks += 1;
+        }
+        if !k.is_empty() {
+            out.push(Step::Key(k.to_string()));
+        }
+        out.extend(std::iter::repeat_n(Step::Each, marks));
+    }
+    out
+}
+
+#[derive(Default, Debug)]
+struct Tree {
+    whole: bool,
+    keys: Vec<(String, Tree)>,
+    each: Option<Box<Tree>>,
+}
+
+impl Tree {
+    fn add(&mut self, steps: &[Step]) {
+        match steps.split_first() {
+            None => self.whole = true,
+            Some((Step::Each, rest)) => self.each.get_or_insert_with(Default::default).add(rest),
+            Some((Step::Key(k), rest)) => match self.keys.iter_mut().find(|(n, _)| n == k) {
+                Some((_, t)) => t.add(rest),
+                None => {
+                    let mut t = Tree::default();
+                    t.add(rest);
+                    self.keys.push((k.clone(), t));
+                }
+            },
+        }
+    }
+
+    fn keep(&self, v: &Value) -> Option<Value> {
+        if self.whole {
+            return Some(v.clone());
+        }
+        match v {
+            Value::Object(map) => {
+                let mut out = Map::new();
+                if let Some(each) = &self.each {
+                    for (k, x) in map {
+                        if let Some(x) = each.keep(x) {
+                            out.insert(k.clone(), x);
+                        }
+                    }
+                }
+                for (k, t) in &self.keys {
+                    if let Some(x) = map.get(k).and_then(|x| t.keep(x)) {
+                        out.insert(k.clone(), x);
+                    }
+                }
+                (!out.is_empty()).then_some(Value::Object(out))
+            }
+            Value::Array(items) => {
+                let each = self.each.as_deref()?;
+                Some(Value::Array(items.iter().map(|i| each.keep(i).unwrap_or(Value::Null)).collect()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `answer` with only the fields at `keep`, in the answer's own structure: lists keep every record, each with only
+/// those fields. A path that names an object or a list keeps it whole. Nothing kept is `{}`.
+pub fn project(answer: &Value, keep: &[String]) -> Value {
+    if keep.iter().any(|k| k == ALL) {
+        return answer.clone();
+    }
+    let mut tree = Tree::default();
+    for k in keep {
+        tree.add(&steps(k));
+    }
+    tree.keep(answer).unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+/// What a call hands back of an answer, and what it left out: `returned` the paths kept, `more` every other field
+/// (path, kind, a value), `whole` when the answer came back whole.
+#[derive(Clone, Debug, Serialize)]
+pub struct Shown {
+    pub returned: Vec<String>,
+    /// The fields left out, those beside the returned ones first, at most `MORE_LISTED`.
+    pub more: Vec<Field>,
+    /// How many fields were left out in all.
+    pub more_total: usize,
+    pub whole: bool,
+    /// How to ask for more, when something was left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add: Option<&'static str>,
+}
+
+/// The most left-out fields a reply lists.
+pub const MORE_LISTED: usize = 60;
+
+const ADD: &str = "data holds the fields in returned. To get others, call again with fields: the paths you want from more (a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer.";
+
+/// The part of `answer` a call hands back: the whole of it when it is small or `asked_for` holds `*`; else the
+/// route's `defaults` and the fields the caller added in `asked_for`. A path the caller added that the answer
+/// doesn't hold is kept anyway: the next answer may hold it.
+pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Value, Shown) {
+    let all = paths(answer);
+    let small = answer.to_string().len() < WHOLE_UNDER;
+    if small || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
+        return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None });
+    }
+    let mut keep: Vec<String> = defaults.to_vec();
+    for a in asked_for {
+        let a = a.trim();
+        if !a.is_empty() && !keep.iter().any(|k| k == a) {
+            keep.push(a.to_string());
+        }
+    }
+    let kept = project(answer, &keep);
+    let covered = |p: &str| keep.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
+    let lists: Vec<&str> = keep.iter().map(|k| records_of(k)).collect();
+    let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty").collect();
+    // Beside what came back first (the same records' other fields), then the rest, each in the answer's order.
+    more.sort_by_key(|f| !lists.contains(&records_of(&f.path)));
+    let more_total = more.len();
+    more.truncate(MORE_LISTED);
+    (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(ADD) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn markets() -> Value {
+        let m = |t: &str, ask: &str, rules: &str| {
+            json!({"ticker": t, "title": format!("Fed above {t}?"), "yes_ask_dollars": ask, "no_ask_dollars": "0.99", "volume_fp": "356.00",
+                   "rules_primary": rules, "price_ranges": [{"start": "0.00", "end": "1.00", "step": "0.01"}], "result": ""})
+        };
+        let long = "If the upper bound of the target federal funds rate published on the Federal Reserve's official website is greater than this level following the meeting, then the market resolves to Yes.";
+        json!({"cursor": "CgwI", "markets": [m("T6.00", "0.56", long), m("T5.75", "0.61", long), m("T5.50", "0.67", long)]})
+    }
+
+    #[test]
+    fn every_record_shares_one_path_per_field() {
+        let p: Vec<String> = paths(&markets()).into_iter().map(|f| f.path).collect();
+        assert!(p.contains(&"markets[].ticker".to_string()));
+        assert!(p.contains(&"markets[].price_ranges[].step".to_string()));
+        assert_eq!(p.iter().filter(|x| x.as_str() == "markets[].ticker").count(), 1);
+        // An object keyed by ids reads every record through {}.
+        let keyed = json!({"result": {"XBT": {"c": ["1"], "v": "2"}, "ETH": {"c": ["1"], "v": "2"}, "SOL": {"c": ["1"], "v": "2"},
+            "XRP": {"c": ["1"], "v": "2"}, "DOGE": {"c": ["1"], "v": "2"}}});
+        let p: Vec<String> = paths(&keyed).into_iter().map(|f| f.path).collect();
+        assert_eq!(p, ["result{}.c", "result{}.v"]);
+    }
+
+    #[test]
+    fn a_call_hands_back_what_its_goal_names_and_each_records_name() {
+        let d = defaults(&paths(&markets()), "list open markets for an event series with their yes ask price", &[]);
+        assert!(d.contains(&"markets[].yes_ask_dollars".to_string()), "{d:?}");
+        assert!(d.contains(&"markets[].ticker".to_string()), "{d:?}");
+        // A long text is never handed back unasked.
+        assert!(!d.iter().any(|p| p.ends_with("rules_primary")), "{d:?}");
+    }
+
+    #[test]
+    fn a_price_is_found_by_its_look_when_no_key_names_it() {
+        let shop = json!({"results": [{"name": "Hades", "cost": {"formatted": "$24.99"}, "img": "a.png", "id": 1},
+            {"name": "Hades II", "cost": {"formatted": "$29.99"}, "img": "b.png", "id": 2}, {"name": "Hades OST", "cost": {"formatted": "$9.99"}, "img": "c.png", "id": 3}]});
+        let d = defaults(&paths(&shop), "search the store for a game and get its price", &["hades".into()]);
+        assert!(d.contains(&"results[].cost.formatted".to_string()), "{d:?}");
+        assert!(d.contains(&"results[].name".to_string()), "{d:?}");
+        assert!(!d.contains(&"results[].img".to_string()), "{d:?}");
+    }
+
+    #[test]
+    fn projection_keeps_the_structure_and_every_record() {
+        let kept = project(&markets(), &["markets[].ticker".into(), "markets[].price_ranges[].step".into()]);
+        assert_eq!(kept, json!({"markets": [
+            {"ticker": "T6.00", "price_ranges": [{"step": "0.01"}]},
+            {"ticker": "T5.75", "price_ranges": [{"step": "0.01"}]},
+            {"ticker": "T5.50", "price_ranges": [{"step": "0.01"}]}]}));
+        // A path naming an object keeps it whole; `*` keeps everything.
+        assert_eq!(project(&markets(), &["markets".into()]), json!({"markets": markets()["markets"]}));
+        assert_eq!(project(&markets(), &[ALL.into()]), markets());
+        // A root list.
+        assert_eq!(project(&json!([{"a": 1, "b": 2}, {"a": 3, "b": 4}]), &["[].a".into()]), json!([{"a": 1}, {"a": 3}]));
+    }
+
+    #[test]
+    fn what_was_left_out_is_listed_and_can_be_added() {
+        let big = json!({"markets": (0..40).map(|i| json!({"ticker": format!("T{i}"), "yes_ask_dollars": "0.5", "volume_fp": "1.00",
+            "rules_primary": "a long rule that nobody asked for, repeated so that the answer is big enough to trim down for the agent"})).collect::<Vec<_>>()});
+        let d = defaults(&paths(&big), "list markets with yes ask price", &[]);
+        let (kept, s) = shown(&big, &d, &[]);
+        assert!(!s.whole && kept.to_string().len() * 3 < big.to_string().len());
+        assert!(s.more.iter().any(|f| f.path == "markets[].volume_fp"));
+        let (kept, s) = shown(&big, &d, &["markets[].volume_fp".into()]);
+        assert_eq!(kept["markets"][0]["volume_fp"], "1.00");
+        assert!(!s.more.iter().any(|f| f.path == "markets[].volume_fp"));
+        // A small answer comes back whole.
+        let (kept, s) = shown(&json!({"price": "1"}), &d, &[]);
+        assert!(s.whole && kept == json!({"price": "1"}));
+    }
+
+    #[test]
+    fn names_are_read_by_their_words() {
+        assert_eq!(name_words("last_price_dollars"), ["last", "price", "dollars"]);
+        assert_eq!(name_words("yesAskDollars"), ["yes", "ask", "dollars"]);
+        assert!(names("data.coinInfo.price", "prices"));
+        assert!(names("results[].full_price.amount", "price"));
+        assert!(!names("markets[].close_time", "markets"), "a list's name is not its records' field");
+        assert!(!names("data.pageProps.budget", "get"));
+    }
+}
