@@ -122,7 +122,7 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     a.go(.access);
     t.settle(1);
     try std.testing.expect(t.containsText("never wait for you"));
-    try std.testing.expect(t.containsText("up to 0.05 USDC a fetch"));
+    try std.testing.expect(t.containsText("up to $0.05 a fetch"));
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
@@ -188,15 +188,15 @@ test "a new agent key's setup is shown once and wiped on close" {
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
-    try t.clickText("New agent key");
+    try t.clickText("Add agent");
     t.settle(1);
     try t.clickText("Claude Code"); // the name field's placeholder
     t.typeText("Claude Code");
-    try t.clickText("Create key");
+    try t.clickText("Add the agent");
     try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_usdc\":5,\"days\":30}"));
     a.done(.{ .tag = .agent_create, .label = "create", .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"UNBROWSE_AGENT_TOKEN=secret-setup\"}", .arena = arena.allocator() });
     t.settle(1);
-    try std.testing.expect(t.hasText("Claude Code's key is ready"));
+    try std.testing.expect(t.hasText("Claude Code is ready"));
     try std.testing.expect(t.containsText("secret-setup"));
     snap(&t, "test-new-key");
     t.settle(2);
@@ -243,7 +243,7 @@ test "a login's code key is kept by reference, and the toggle saves private_netw
     try std.testing.expect(t.hasText("Reach private networks"));
 }
 
-test "the recovery phrase is shown on ask and wiped on hide; a restore says what it kept" {
+test "the backup key is shown on ask in Settings, Security, and wiped on hide; a restore says what it kept" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -254,10 +254,11 @@ test "the recovery phrase is shown on ask and wiped on hide; a restore says what
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 2800 });
     defer t.deinit();
-    a.go(.wallet);
+    a.go(.settings);
+    a.security_open = true;
     t.settle(1);
-    try std.testing.expect(t.containsText("These 24 words are this node's root key."));
-    try t.clickText("Show recovery phrase");
+    try std.testing.expect(t.containsText("These 24 words are your node's backup key."));
+    try t.clickText("Show the words");
     try std.testing.expectEqualStrings("wallet_phrase {}", a.store.lastLog());
     const words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
     a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"" ++ words ++ "\"", .arena = arena.allocator() });
@@ -273,12 +274,12 @@ test "the recovery phrase is shown on ask and wiped on hide; a restore says what
     a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"" ++ words ++ "\"", .arena = arena.allocator() });
     a.go(.vault);
     try std.testing.expect(a.phrase == null);
-    a.go(.wallet);
+    a.go(.settings);
     t.settle(1);
 
-    try t.clickText("Restore from phrase");
+    try t.clickText("Restore from the words");
     t.settle(1);
-    try std.testing.expect(t.hasText("Restoring replaces this node's key. The current key is kept in your Keychain, not deleted."));
+    try std.testing.expect(t.hasText("Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted."));
     try t.clickText("word word word …");
     t.typeText(words);
     t.settle(1);
@@ -636,44 +637,33 @@ test "routes say whether each is shared and why one waits; a route can be kept o
     try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
 }
 
-test "a node that can't pay its gas says plainly what USDC it needs; sharing is announced once" {
+test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
     a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
-    // As the node's `funding` answers on a live chain: `identity_usdc` is set there.
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"site\":\"https://unbrowse.ai\",\"identity_usdc\":0.05,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":null,\"fund_usdc\":null}");
+    // As the node's `money` answers for an empty node: one amount, no breakdown.
+    a.store.put(.money, money_empty);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
-    try std.testing.expect(t.hasText("USDC for your node"));
-    try std.testing.expect(t.containsText("needs about 0.05 USDC once, to register its identity"));
+    try std.testing.expect(t.hasText("Add $0.80 to start"));
+    try std.testing.expect(!t.containsText("gas"));
+    try t.clickText("Add funds");
+    try std.testing.expectEqualStrings("add_funds {}", a.store.lastLog());
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
 
-test "a node whose agents pay others is told the deposit to send" {
-    const a = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(a);
-    a.init(std.testing.allocator, null, null);
-    defer a.deinit();
-    load(a);
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"site\":\"https://unbrowse.ai\",\"identity_usdc\":0.05,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":0,\"fund_usdc\":0.75}");
-    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
-    defer t.deinit();
-    t.settle(1);
-    try std.testing.expect(t.hasText("USDC for your node"));
-    try std.testing.expect(t.hasText("Your agents pay others from a deposit: send about 0.75 USDC and the node deposits 0.50 of it, keeping the rest for gas."));
-}
+const money_empty = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.80\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.80&nonce=n1\",\"payments\":\"open\"," ++
+    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.00\",\"security_hold\":\"0.00\"}}";
 
-test "the node's address shows and copies with no Settlement deployed, from the wallet, the sidebar and the USDC step" {
+test "the node's address shows and copies with no Settlement deployed, from Money's Advanced, the sidebar and Already have USDC?" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -684,19 +674,23 @@ test "the node's address shows and copies with no Settlement deployed, from the 
     // A live network with no Settlement: the chain's wallet reply has nothing, and the funding step asks for gas.
     a.store.put(.wallet, "{}");
     a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null}");
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":null}");
+    a.store.put(.money, money_empty);
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     t.settle(1);
-    // The USDC step on the overview names the address to fund, and the sidebar shows it shortened.
+    // "Already have USDC?" on the overview's start step names the address to send it to, and the sidebar shows it
+    // shortened.
+    try t.clickText("Already have USDC?");
+    t.settle(1);
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0x1234…5678"));
     try t.clickText("Copy address");
     t.settle(0.5);
     try std.testing.expectEqualStrings(me, t.clipboard.items);
     a.go(.wallet);
+    a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("This node's address"));
     try std.testing.expect(t.hasText(me));
@@ -720,12 +714,13 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
     a.go(.wallet);
+    a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.containsText("0.500 USDC a fetch"));
     a.open(.pricing);
     a.fields[0].set("0.5");
     t.settle(1);
-    try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is burned"));
+    try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is a network fee"));
     try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
     try std.testing.expect(!t.containsText("UNB a fetch"));
 }
@@ -789,7 +784,7 @@ test "a node that isn't signed in offers Sign in, which opens the website's sign
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2200 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("Sign in to the network"));
+    try std.testing.expect(t.hasText("Sign in with email or Google"));
     try t.clickText("Sign in");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
@@ -799,9 +794,11 @@ test "a node that isn't signed in offers Sign in, which opens the website's sign
     try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
     try t.clickText("Start again");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
-    // On the wallet screen too, until signed in; then the wallet shows, with a way to sign out.
+    // On Settings, Your account, too, until signed in; then the account shows, with a way to sign out. Money's
+    // Advanced shows the account's address.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     a.go(.wallet);
+    a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Not signed in: your node stays local until you sign in"));
     try t.clickText("Sign in");
@@ -825,6 +822,8 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
     defer t.deinit();
     a.go(.settings);
+    // Verifying sits under Settings' Advanced fold.
+    a.settings_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Off until you give a budget above 0. It starts at 0, and the node never picks one."));
     const before = a.store.log.items.len;
@@ -859,6 +858,7 @@ test "earnings show your routes, verifying and delegating apart, and one tap col
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.go(.wallet);
+    a.money_advanced = true;
     a.store.put(.earnings, earnings_some);
     t.settle(1);
     try std.testing.expect(t.hasText("From your routes"));
@@ -866,7 +866,7 @@ test "earnings show your routes, verifying and delegating apart, and one tap col
     try std.testing.expect(!t.hasText("From delegating"));
     try std.testing.expect(!t.hasText("From serving"));
     try std.testing.expect(t.hasText("0.0165"));
-    try std.testing.expect(t.containsText("Every payout vests for 14 days"));
+    try std.testing.expect(t.containsText("Every payout is on hold for 14 days"));
     try t.clickText("Collect 0.0033 USDC");
     try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
     // Collected, and a delegation that paid: its row shows; nothing to collect now.
@@ -879,7 +879,7 @@ test "earnings show your routes, verifying and delegating apart, and one tap col
     try std.testing.expectEqual(before, a.store.log.items.len);
 }
 
-test "the bond, verifying and delegating are explained where their controls are" {
+test "the security hold, verifying and delegating are explained where their controls are, under Advanced" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -890,22 +890,26 @@ test "the bond, verifying and delegating are explained where their controls are"
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
-    try std.testing.expect(t.hasText("Your bond"));
-    try std.testing.expect(t.containsText("Your bond is UNB locked behind your identity."));
-    try std.testing.expect(t.containsText("It comes back 30 days after you stop listing."));
-    try std.testing.expect(t.hasText("Delegate to a verifier"));
+    try std.testing.expect(!t.hasText("Security hold"));
+    a.money_advanced = true;
+    t.settle(1);
+    try std.testing.expect(t.hasText("Security hold"));
+    try std.testing.expect(t.containsText("Your security hold is UNB points held behind your identity."));
+    try std.testing.expect(t.containsText("It comes back 30 days after you stop sharing routes."));
+    try std.testing.expect(t.hasText("Delegate UNB points to a verifier"));
     try std.testing.expect(t.containsText("You share its route fees after its commission"));
-    try std.testing.expect(t.containsText("a fraud proof that takes its stake takes delegated UNB with it"));
+    try std.testing.expect(t.containsText("a fraud proof that takes its stake takes delegated points with it"));
     a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
     a.go(.settings);
+    a.settings_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.containsText("Stake is bond put on a route."));
+    try std.testing.expect(t.containsText("Stake is hold put on a route."));
     try std.testing.expect(t.containsText("share 30% of what its learner earns"));
-    try std.testing.expect(t.containsText("spending at most 0.25 USDC a day on checks"));
+    try std.testing.expect(t.containsText("spending at most $0.25 a day on checks"));
     try std.testing.expect(t.containsText("all its backers together lose at most 10 times the fraudster's own bond"));
 }
 
-test "before the wallet's grant runs out the wallet asks to renew it in one step" {
+test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -917,14 +921,15 @@ test "before the wallet's grant runs out the wallet asks to renew it in one step
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.go(.wallet);
+    a.money_advanced = true;
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
     t.settle(1);
     try std.testing.expect(!t.containsText("runs out on"));
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(1);
-    try std.testing.expect(t.containsText("Your wallet's grant to this node's agents runs out on"));
-    try std.testing.expect(t.containsText("After that they pay from this node's own deposit."));
+    try std.testing.expect(t.containsText("Your account's permission for this node's agents to spend from it runs out on"));
+    try std.testing.expect(t.containsText("After that they pay from this node's own balance."));
     try t.clickText("Renew");
     try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
     a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
