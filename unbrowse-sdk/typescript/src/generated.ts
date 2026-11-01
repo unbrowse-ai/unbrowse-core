@@ -721,7 +721,7 @@ export interface OwnerCommandTypes {
     result: ChainStatus;
   };
   check_route: {
-    args: { id: string };
+    args: { id: string; inputs?: Record<string, string> | null };
     result: Checked;
   };
   choose_browser: {
@@ -1158,9 +1158,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"chain_status">>("chain_status");
   }
 
-  /** Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. */
-  checkRoute(id: string): Promise<Checked> {
-    return this.command<OwnerResult<"check_route">>("check_route", { id });
+  /** Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2). */
+  checkRoute(id: string, inputs?: Record<string, string> | null): Promise<Checked> {
+    return this.command<OwnerResult<"check_route">>("check_route", { id, inputs });
   }
 
   /** Uses one of the browsers found, by its path, or with null lets the node pick again. */

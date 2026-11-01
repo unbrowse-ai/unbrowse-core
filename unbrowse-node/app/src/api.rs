@@ -1086,7 +1086,14 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
+    // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named. A
+    // contributor that is an owner's wallet runs no node of its own: its nodes serve and claim for it (spec §76.2 item 1).
+    let to = u.server.unwrap_or(u.contributor);
+    let mut sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{to:#x}")).await;
+    if sent.is_err() && to != u.contributor {
+        sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await;
+    }
+    if let Err(e) = sent {
         note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
     }
     Ok((line, note))

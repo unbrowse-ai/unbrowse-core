@@ -123,8 +123,8 @@ sol!(
 sol! {
     /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
     /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
-    /// the earliest listing of its content (R2.18); where an entry's credited listing sits; and the public note that a
-    /// node serves an entry (`holdRoute`), kept there for room in Settlement.
+    /// the earliest listing of its content (R2.18); and where an entry's credited listing sits. The public note that a
+    /// node serves an entry (`holdRoute`) is on `RouteStakes`, for room in Settlement's creation code.
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     interface ListingsDigest {
@@ -168,10 +168,6 @@ sol! {
         ) external;
         function placeOf(bytes32 entryId) external view returns (address contributor, uint64 rootBlock, uint24 leaf);
         function entryIdOf(string calldata contentId) external pure returns (bytes32);
-        function holdRoute(bytes32 routeId) external;
-        function releaseHold(bytes32 routeId) external;
-        function holding(address holder, bytes32 routeId) external view returns (bool);
-        event HoldStarted(address indexed holder, bytes32 indexed routeId);
         event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint64 rootBlock, uint24 leaf, address previous);
     }
 }
@@ -2547,7 +2543,7 @@ pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> R
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    ListingsDigest::new(listings_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
+    RouteStakes::new(stakes_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
 }
 
 /// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
@@ -2556,12 +2552,12 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let at = listings_of(&p, &d).await?;
-    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
-    let s = ListingsDigest::new(at, &p);
+    let at = stakes_of(&p, &d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(RouteStakes::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
+    let s = RouteStakes::new(at, &p);
     let mut out = std::collections::HashSet::new();
     for l in logs(&p, filter, d.block, None).await? {
-        let Ok(ev) = ListingsDigest::HoldStarted::decode_log(&l.inner) else { continue };
+        let Ok(ev) = RouteStakes::HoldStarted::decode_log(&l.inner) else { continue };
         if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
             out.insert(ev.routeId);
         }
@@ -2574,7 +2570,7 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
 pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let s = ListingsDigest::new(listings_of(&p, &d).await?, &p);
+    let s = RouteStakes::new(stakes_of(&p, &d).await?, &p);
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
     let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
     Ok(tx)
@@ -3751,7 +3747,8 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<St
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    for o in owed.iter().filter(|o| backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
+    // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
+    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
         if !s.spentLine(spent_key(&o.voucher(), line_leaf(&o.line()))).call().await.map_err(|e| e.to_string())? {
             return Ok(Some(format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch)));
         }

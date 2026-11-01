@@ -1346,9 +1346,9 @@ class OwnerCommands:
         """Whether the chain is up, the network the node runs on, and the contracts it uses there."""
         return self.command("chain_status")
 
-    def check_route(self, id: str) -> Checked:
-        """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse."""
-        return self.command("check_route", {"id": id})
+    def check_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> Checked:
+        """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2)."""
+        return self.command("check_route", _args({"id": id}, inputs=inputs))
 
     def choose_browser(self, path: Optional[str] = None) -> Browsers:
         """Uses one of the browsers found, by its path, or with null lets the node pick again."""
