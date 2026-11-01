@@ -165,7 +165,7 @@ fn needs(a: *App, c: *ui.Context) void {
     };
     if (chain_err) |e| {
         sep(c, &first);
-        const it = look.item(c, "chain", "The local chain didn't start", e);
+        const it = look.item(c, "chain", a.chainDownWord(), e);
         it.right();
         it.end();
     }

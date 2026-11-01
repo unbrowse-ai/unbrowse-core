@@ -314,7 +314,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "escrow_wait": int(), "delegate": s(), "chain_id": int(),
                 "block": int(), "code": s() })),
         ),
-        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")) }))),
+        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")), "settlement_missing": yes() }))),
         (
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),

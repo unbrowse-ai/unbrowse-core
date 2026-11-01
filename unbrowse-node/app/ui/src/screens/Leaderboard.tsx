@@ -19,7 +19,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Leaderboard</PageHeaderTitle>
-            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Earnings are USDC; test USDC on the local chain.</PageHeaderDescription>
+            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Earnings are USDC.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>

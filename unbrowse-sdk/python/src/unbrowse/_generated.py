@@ -199,6 +199,7 @@ class ChainStatus(TypedDict):
     rpc: str
     network: str
     deployment: Optional[Deployment]
+    settlement_missing: bool
 
 
 class Checked(TypedDict):

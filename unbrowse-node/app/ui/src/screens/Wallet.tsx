@@ -19,6 +19,7 @@ import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
 import { Advanced } from "../parts/Advanced";
 import { amount, count, date, duration, short } from "../lib/money";
+import { isDevnet, payments } from "../lib/payments";
 
 type Move = "faucet" | "deposit" | "withdraw" | "bond" | "unbond" | null;
 
@@ -83,7 +84,7 @@ export function Wallet() {
     return (
       <>
         <Header />
-        <p className="type-body text-text-2">{node.chain.data?.error ? `The local chain didn't start: ${node.chain.data.error}` : "Starting the local chain…"}</p>
+        <p className="type-body text-text-2">{notUp(node.chain.data)}</p>
         <Advanced description="Your node's key, identity and recovery phrase">
           <IdentityPanel settlement={null} meta={null} />
           <RecoveryPhrase onRestored={() => w.reload()} />
@@ -103,7 +104,7 @@ export function Wallet() {
       <Header
         actions={
           <>
-            <Button variant="secondary" onClick={() => setMove("faucet")}>Get test USDC and UNB</Button>
+            {isDevnet(node.chain.data) && <Button variant="secondary" onClick={() => setMove("faucet")}>Get test USDC and UNB</Button>}
             <Button onClick={() => setMove("deposit")}>Add to deposit</Button>
           </>
         }
@@ -304,6 +305,19 @@ export function Wallet() {
       />
     </>
   );
+}
+
+/** Why the money isn't up, in the chain's own terms: the devnet's local chain, or a live network's payments. */
+function notUp(c: Parameters<typeof payments>[0]): string {
+  if (isDevnet(c)) return c?.error ? `The local chain didn't start: ${c.error}` : "Starting the local chain…";
+  switch (payments(c)) {
+    case "not_open":
+      return "Payments aren't open on this network yet. Your node still learns and calls routes for your agents; paid routes and earnings start once they are.";
+    case "offline":
+      return `Payments offline: ${c?.error ?? "the network doesn't answer"}. The node tries again by itself.`;
+    default:
+      return "Connecting to the network…";
+  }
 }
 
 function Header({ actions }: { actions?: React.ReactNode }) {

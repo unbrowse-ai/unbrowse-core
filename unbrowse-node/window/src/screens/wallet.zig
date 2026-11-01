@@ -19,7 +19,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (!a.chainUp()) {
         const h = look.header(c, "Wallet", description);
         h.end();
-        look.body(c, if (a.chainError()) |e| c.print("The local chain didn't start: {s}", .{e}) else "Starting the local chain…");
+        look.body(c, if (a.chainError()) |e| c.print("{s}: {s}", .{ a.chainDownWord(), e }) else a.chainDownWord());
         // The key doesn't wait on the chain: its address can be copied to fund it, and it can be written down or
         // brought back, with the chain down.
         identity(a, c, "", "");
@@ -30,7 +30,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const h = look.header(c, "Wallet", description);
         defer h.end();
-        if (look.secondary(c, "Get test USDC and UNB", .{ .size = .md })) openMove(a, .faucet, w);
+        if (a.devnet() and look.secondary(c, "Get test USDC and UNB", .{ .size = .md })) openMove(a, .faucet, w);
         if (look.primary(c, "Add to deposit", .{ .size = .md })) openMove(a, .deposit, w);
     }
     if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
