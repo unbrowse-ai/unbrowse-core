@@ -397,7 +397,7 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
     const r = ui.div(c).row().wFull().gap(16).itemsCenter();
     defer r.end();
     const col = ui.div(c).column().grow().gap(2);
-    look.label(c, if (w.fee > 0) c.print("{s} USDC a fetch, for every route you list", .{fmt.usdcd(fa, w.fee, 3)}) else "No fee yet: set one to list routes");
+    look.label(c, if (w.fee > 0) c.print("{s} USDC a fetch, for every route you list", .{fmt.usdcd(fa, w.fee, 3)}) else "No fee set on the chain: each listing carries its own price");
     look.small(c, if (w.pricing.auto) c.print("Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down a tenth if fewer or none. Last epoch: {d} paid fetches.", .{w.pricing.lines}) else "One write on the chain reprices every listed route at once.");
     col.end();
     if (look.secondary(c, if (w.fee > 0) "Change price" else "Set price", .{})) {
