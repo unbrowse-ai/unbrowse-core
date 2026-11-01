@@ -414,9 +414,12 @@ loginctl enable-linger "$USER"        # keep it running when nobody is logged in
 systemctl --user status unbrowse-node
 ```
 
-- **One node only.** A second node (the window starting one, a supervisor restarting while one serves) leaves
-  `owner.token` naming the wrong process and the window locked out ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). With
-  the service running, use the window and CLI against it; don't start another.
+- **One node only.** A second node (a supervisor restarting while one serves, a node started by hand beside the
+  service) leaves `owner.token` naming the wrong process and the window locked out
+  ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). With the service running, use the window and CLI against it; don't start
+  another. The window starts a node only when it found none running: a node it found (the service's) is never
+  replaced by one of its own when it goes away, so `systemctl --user restart unbrowse-node` brings the service's back.
+  Windows before this rule did start one, and it held port 7788 while the service crash-looped.
 - **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
   system keystore (`main.rs`, `root_store`). Back up the recovery phrase, or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
 - **Logs.** The node writes only to standard error, so under systemd it is the journal:
