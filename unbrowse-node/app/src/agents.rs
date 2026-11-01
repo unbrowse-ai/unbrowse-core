@@ -136,6 +136,10 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
     if name.trim().is_empty() {
         return Err("give the agent a name".into());
     }
+    // A name that starts like a flag is a command line's option read as a name (`agent new --help`).
+    if name.trim().starts_with('-') {
+        return Err(format!("{} looks like an option, not a name: give the agent a name", name.trim()));
+    }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;

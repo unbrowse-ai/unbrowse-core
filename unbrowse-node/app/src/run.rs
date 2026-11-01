@@ -35,6 +35,10 @@ pub struct CallResult {
     /// None when `data` is the whole answer.
     #[serde(default)]
     pub truncated: Option<Truncated>,
+    /// Which of the answer's fields `data` carries, and every other one the caller can add by its path
+    /// (`unbrowse_learn::fields`). None when the call failed.
+    #[serde(default)]
+    pub fields: Option<unbrowse_learn::fields::Shown>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -127,20 +131,21 @@ impl CallEvent {
 /// `route` called with `inputs`, with a heal's re-walk (if the site has drifted) showing its pictures to `frames`.
 /// The route runs as the caller was shown it and the vault was checked against: this record, not whatever is on
 /// disk by the time it runs.
-pub fn call_watched(route: store::Route, inputs: &crate::vault::Filled, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
-    call_with(route, inputs, who, frames)
+/// `fields` are the answer's fields the caller adds to the route's defaults, by path, or `*` for the whole answer.
+pub fn call_watched(route: store::Route, inputs: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, fields: &[String]) -> Result<CallResult, String> {
+    call_with(route, inputs, who, frames, fields)
 }
 
 /// Calls route `id` with `inputs` for `who`. Blocking.
 #[cfg(test)]
 pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
-    call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None)
+    call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None, &[])
 }
 
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
-fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
+fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String]) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
@@ -223,13 +228,30 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // Nothing the call hands back, or keeps, says a secret the vault filled in: it says the reference.
     let scrub = Scrub(&filled.secrets);
     let mut truncated = None;
+    let mut shown = None;
+    // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
+    let mut learned_fields = None;
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
-            let (v, cut) = fit_reply(scrub.json(v), REPLY_BUDGET);
+            let v = scrub.json(v);
+            let defaults = if route.fields.is_empty() {
+                // What the caller asked for says which records answer it: a search's value is said back by them.
+                let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+                let d = unbrowse_learn::fields::defaults(&unbrowse_learn::fields::paths(&v), &route.what, &asked);
+                if !d.is_empty() && v.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
+                    learned_fields = Some(d.clone());
+                }
+                d
+            } else {
+                route.fields.clone()
+            };
+            let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+            shown = Some(s);
+            let (v, cut) = fit_reply(v, REPLY_BUDGET);
             truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
                 let whole = keep_whole(&route.id, &all);
                 let note = format!(
-                    "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{} Or ask the route for less: a smaller page or a narrower query.",
+                    "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{} Or ask the route for less: fewer fields, a smaller page or a narrower query.",
                     total_bytes / 1024,
                     REPLY_BUDGET / 1024,
                     whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
@@ -240,7 +262,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    record(&route, socket_before, ok, ms, whole.clone());
+    record(&route, socket_before, ok, ms, whole.clone(), learned_fields);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -259,7 +281,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -272,9 +294,12 @@ fn writes(route: &store::Route) -> bool {
 /// The call's mark on the route as it is on disk now, not as it was when the call began: its stats, and the socket
 /// a heal found unless the record's socket changed meanwhile. A route deleted while the call ran stays deleted, and
 /// a listing set or ended meanwhile stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>) {
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     let _ = store::update_route(&route.id, |now| {
+        if let Some(f) = fields.filter(|_| now.fields.is_empty()) {
+            now.fields = f;
+        }
         now.stats.calls += 1;
         if ok {
             now.stats.passed_at(store::now());
@@ -542,7 +567,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -656,7 +681,16 @@ mod tests {
         assert!(r.truncated.is_none());
 
         read_route("big", &format!("http://127.0.0.1:{port}/big"));
+        // By default a call hands back each record's short fields only, so the answer fits whole, and the long texts
+        // left out are listed for the caller to add.
         let r = call("big", &HashMap::new(), "You").unwrap();
+        assert!(r.ok && r.truncated.is_none(), "{:?}", r.truncated);
+        assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 3000);
+        let shown = r.fields.as_ref().expect("the fields it handed back");
+        assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
+        // Asked for the whole of it, the answer is over a reply, and is cut.
+        let route = store::load_route("big").unwrap();
+        let r = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()]).unwrap();
         assert!(r.ok, "{:?}", r.error);
         let t = r.truncated.expect("a cut answer says so");
         let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();
@@ -680,12 +714,12 @@ mod tests {
         store::save_route(&r).unwrap();
         // The call began with `r`; meanwhile the owner delisted it.
         store::update_route("r1", |now| now.listing.as_mut().unwrap().live = false).unwrap();
-        record(&r, None, true, 10, None);
+        record(&r, None, true, 10, None, None);
         let now = store::load_route("r1").unwrap();
         assert!(!now.listing.unwrap().live);
         assert_eq!(now.stats.calls, 1);
         store::delete_route("r1").unwrap();
-        record(&r, None, true, 10, None);
+        record(&r, None, true, 10, None, None);
         assert!(store::load_route("r1").is_none());
     }
 }
