@@ -116,13 +116,26 @@ async fn renew_due(node: St<'_>, w: Address) -> Option<u64> {
     soonest
 }
 
+/// Whether a key pays from the owner's wallet's deposit rather than the node's own: only while the wallet grants it
+/// and that deposit can cover a call (`free`, what the wallet's deposit holds, at least `need`, the most one fetch
+/// costs). A key never pays from a deposit that can't cover it: a grant from a wallet with nothing deposited leaves the
+/// key on the node's own deposit, which the node keeps filled (`top_up`), and it moves to the wallet's once the wallet
+/// deposits.
+pub fn pays_from_wallet(granted: bool, free: f64, need: f64) -> bool {
+    granted && free + 1e-9 >= need
+}
+
 /// Which payer each live key names from here, by the chain: the owner's wallet while it grants the key (live, not
-/// revoked, not expired), else the node's own. A switch takes effect from the next voucher epoch when the key already
-/// has lines in this one, so a stream keeps the payer it began under. Run with the keys' upkeep (`agents::keep_granted`),
-/// and whenever the owner looks (`grant`, `list`), so a grant the wallet just sent is taken at once.
+/// revoked, not expired) and its deposit can cover a call (`pays_from_wallet`), else the node's own. A switch takes
+/// effect from the next voucher epoch when the key already has lines in this one, so a stream keeps the payer it began
+/// under. Run each background pass, with the keys' upkeep (`agents::keep_granted`), and whenever the owner looks
+/// (`grant`, `list`), so a grant the wallet just sent is taken at once.
 pub async fn follow(node: St<'_>) {
     let Ok(w) = wallet(node) else { return };
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
+    // A deposit that couldn't be read leaves every key's payer as it is, until a pass that can read it.
+    let Ok(free) = chain::spendable_usdc(&node.chain, w).await else { return };
+    let need = store::load_settings().max_fetch();
     // Asked once for each grant that is about to run out: renew it in one step (§76.2 item 3).
     if let Some(e) = renew_due(node, w).await {
         let told = store::home().join("renew-told.json");
@@ -147,7 +160,7 @@ pub async fn follow(node: St<'_>) {
         let Ok(agent) = a.address.parse::<Address>() else { continue };
         let Ok(g) = chain::grant_of(&node.chain, w, agent).await else { continue };
         let live = g.is_some_and(|(_, e)| e == 0 || e > store::now());
-        let want = live.then_some(w);
+        let want = pays_from_wallet(live, free, need).then_some(w);
         if a.pays_from() == want {
             continue;
         }
@@ -159,8 +172,8 @@ pub async fn follow(node: St<'_>) {
                 who: "This node".into(),
                 site: String::new(),
                 what: match want {
-                    Some(_) => format!("{} pays from your wallet's deposit", a.name),
-                    None => format!("{} pays from this node's own deposit again", a.name),
+                    Some(_) => format!("{} pays from your account's balance", a.name),
+                    None => format!("{} pays from this node's own balance", a.name),
                 },
                 kind: "key".into(),
                 result: "done".into(),
@@ -168,8 +181,9 @@ pub async fn follow(node: St<'_>) {
                 unb: None,
                 tx: None,
                 note: Some(match want {
-                    Some(w) => format!("Your wallet {w:#x} granted its key; from epoch {from}"),
-                    None => format!("Your wallet's grant of its key ended; from epoch {from}"),
+                    Some(w) => format!("Your account {w:#x} allowed this agent to spend from its deposit; from epoch {from}"),
+                    None if live => format!("Your account {w:#x} allows this agent, but its deposit of {free} USDC can't cover a call of up to {need} USDC, so the agent pays from this node's own deposit; from epoch {from}"),
+                    None => format!("Your account's grant of this agent ended; from epoch {from}"),
                 }),
             }),
             Err(e) => eprintln!("owner's nodes: {}: {e}", a.name),
@@ -238,6 +252,17 @@ mod tests {
         assert!(!covers(Some((20.0, 100)), 5.0, 100), "another cap");
     }
 
+    /// A key pays from the wallet's deposit only while the wallet grants it and the deposit can cover a call at the
+    /// owner's per-fetch maximum; otherwise it pays from the node's own.
+    #[test]
+    fn a_key_pays_from_a_deposit_that_can_cover_it() {
+        assert!(pays_from_wallet(true, 10.0, 0.05), "granted, and the deposit covers a call");
+        assert!(pays_from_wallet(true, 0.05, 0.05), "exactly one call's worth");
+        assert!(!pays_from_wallet(true, 0.0, 0.05), "granted from an empty deposit: the node's own");
+        assert!(!pays_from_wallet(true, 0.04, 0.05), "less than one call");
+        assert!(!pays_from_wallet(false, 10.0, 0.05), "not granted");
+    }
+
     /// A key pays from the wallet from the epoch it switched in, and a stream already begun keeps the payer it began
     /// under: its earlier epochs still name the node's own wallet.
     #[test]
@@ -289,15 +314,21 @@ mod tests {
         link::set_node(&crate::identity(&a).unwrap().address);
         a.chain.start().await.expect("the devnet");
         chain::faucet(&a.chain, &wallet_keys, 20.0).await.unwrap();
-        chain::deposit(&a.chain, &wallet_keys, 10.0).await.unwrap();
         let ka = agents::ensure_first(a.keys.as_ref(), 0).unwrap().unwrap();
         testchain::sign_in_as(&a, &owner);
         agents::keep_granted(&a).await;
         let now = chain::current_epoch(&a.chain).await.unwrap();
-        assert_eq!(chain::payer_of(a.keys.as_ref(), ka.index, now).unwrap(), chain::owner_address(a.keys.as_ref()).unwrap(), "its own deposit until the wallet grants the key");
+        let own = chain::owner_address(a.keys.as_ref()).unwrap();
+        assert_eq!(chain::payer_of(a.keys.as_ref(), ka.index, now).unwrap(), own, "its own deposit until the wallet grants the key");
+        // The wallet grants the key before it has deposited anything: the key stays on the node's own deposit (which
+        // the node keeps filling: `the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys`).
         let g = grant(&a).await.unwrap();
-        assert_eq!((g.calls.len(), g.deposit_usdc), (1, 10.0), "one call: a's key at its cap");
+        assert_eq!((g.calls.len(), g.deposit_usdc), (1, 0.0), "one call: a's key at its cap, from an empty deposit");
         send_from_wallet(g).await;
+        agents::keep_granted(&a).await;
+        assert_eq!(chain::payer_of(a.keys.as_ref(), ka.index, now).unwrap(), own, "a grant from an empty deposit leaves the key on the node's own");
+        // Once the wallet deposits, the key moves to its deposit.
+        chain::deposit(&a.chain, &wallet_keys, 10.0).await.unwrap();
         agents::keep_granted(&a).await;
         assert_eq!(chain::payer_of(a.keys.as_ref(), ka.index, now).unwrap(), owner.address(), "a pays from the wallet's deposit");
         assert!(grant(&a).await.unwrap().calls.is_empty(), "nothing more to send");
