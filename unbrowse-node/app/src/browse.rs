@@ -1684,17 +1684,18 @@ mod tests {
         assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
     }
 
-    /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask.
+    /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask. Its
+    /// site is its own: asks live in one list for the whole process, and another test asking on the same site races it.
     #[test]
     fn opening_a_closed_site_ends_an_ask_with_no_page() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let waiting = rt.spawn(crate::hands::ask("gone.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
-        while !crate::hands::asks().iter().any(|a| a.site == "gone.example") {
+        let waiting = rt.spawn(crate::hands::ask("closed-site.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+        while !crate::hands::asks().iter().any(|a| a.site == "closed-site.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = act(&args(&["open", "https://gone.example/"]), Some("gone.example"), "agent", "1:");
+        let _ = act(&args(&["open", "https://closed-site.example/"]), Some("closed-site.example"), "agent", "1:");
         assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
-        assert!(crate::hands::busy("gone.example").is_none());
+        assert!(crate::hands::busy("closed-site.example").is_none());
     }
 
     #[test]
