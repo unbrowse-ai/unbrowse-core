@@ -111,6 +111,7 @@ sol! {
             bytes32 indexed digest, bytes32 indexed entry, bytes32 indexed domainHash, address leaker, uint32 pattern,
             uint32 version, address by, bool committed
         );
+        event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
     }
 }
 sol!(
@@ -2386,7 +2387,8 @@ pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &
     Ok(send!(ListingsDigest::new(ls, &p).show(vec![proven.shown()?]), "showing the listing"))
 }
 
-/// One proven leak, as the court's `Leaked` event names it.
+/// One proven leak, as the court's `Leaked` event names it, or one skill proven to call a website (`SkillCallsSite`,
+/// R6.15 (c)): both take the contributor's entries on the route down (R6.36), so the node takes the body down alike.
 #[derive(Clone, Debug)]
 pub struct LeakEvent {
     pub digest: FixedBytes<32>,
@@ -2396,9 +2398,11 @@ pub struct LeakEvent {
     pub pattern: u32,
     pub by: Address,
     pub block: u64,
+    /// A skill proven to call a website, not a leak: no pattern, no domain.
+    pub skill: bool,
 }
 
-/// The leaks proven in blocks `from` to the latest, and the latest block read.
+/// The leaks and the skills calling a website proven in blocks `from` to the latest, and the latest block read.
 pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u64), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
@@ -2407,18 +2411,36 @@ pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u6
     let to = p.get_block_number().await.map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for (a, b) in log_windows(from.max(d.block), to) {
-        let f = alloy::rpc::types::Filter::new().address(court).event_signature(FraudCourt::Leaked::SIGNATURE_HASH).from_block(a).to_block(b);
+        let f = alloy::rpc::types::Filter::new()
+            .address(court)
+            .event_signature(vec![FraudCourt::Leaked::SIGNATURE_HASH, FraudCourt::SkillCallsSite::SIGNATURE_HASH])
+            .from_block(a)
+            .to_block(b);
         for l in p.get_logs(&f).await.map_err(|e| e.to_string())? {
-            let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) else { continue };
-            out.push(LeakEvent {
-                digest: ev.digest,
-                entry: ev.entry,
-                domain_hash: ev.domainHash,
-                leaker: ev.leaker,
-                pattern: ev.pattern,
-                by: ev.by,
-                block: l.block_number.unwrap_or(b),
-            });
+            let block = l.block_number.unwrap_or(b);
+            if let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) {
+                out.push(LeakEvent {
+                    digest: ev.digest,
+                    entry: ev.entry,
+                    domain_hash: ev.domainHash,
+                    leaker: ev.leaker,
+                    pattern: ev.pattern,
+                    by: ev.by,
+                    block,
+                    skill: false,
+                });
+            } else if let Ok(ev) = FraudCourt::SkillCallsSite::decode_log(&l.inner) {
+                out.push(LeakEvent {
+                    digest: ev.digest,
+                    entry: ev.entry,
+                    domain_hash: FixedBytes::ZERO,
+                    leaker: ev.author,
+                    pattern: 0,
+                    by: ev.by,
+                    block,
+                    skill: true,
+                });
+            }
         }
     }
     Ok((out, to))
