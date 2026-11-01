@@ -150,12 +150,16 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     look.rule(c);
     {
         const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
-        const it = look.item(c, "owner-wallet", "Your wallet", if (owner.len > 0) "" else "Not linked: sign in with Privy");
+        const it = look.item(c, "owner-wallet", "Your wallet", if (owner.len > 0) "" else "Not signed in: your node stays local until you sign in");
         defer it.end();
         if (owner.len > 0) look.mono(c, owner, null);
         it.right();
         copyButton(a, c, "Copy", owner, "Copied your wallet's address");
+        if (owner.len > 0) {
+            if (look.ghost(c, "Sign out", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        }
     }
+    signIn(a, c);
     if (settlement.len > 0) {
         look.rule(c);
         const it = look.item(c, "settlement", "Settlement contract", "");
@@ -163,6 +167,31 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
         look.mono(c, settlement, null);
         it.right();
     }
+}
+
+/// Signing in to the network (R1.35), while the owner hasn't: a button that opens the website's sign-in in the owner's
+/// browser (`link_start`), and, while the node waits for it, that it is waiting, with a way to start again. Why the
+/// last one failed shows under it. The node says when the sign-in lands (its `identity` event), and the window reads
+/// `link_status` again then. Nothing when signed in.
+pub fn signIn(a: *App, c: *ui.Context) void {
+    const l = a.store.get(.link_status) orelse return;
+    if (l.owner != null) return;
+    ui.key(c, "sign-in");
+    const b = look.pad(c);
+    defer b.end();
+    if (l.waiting) {
+        look.body(c, "Waiting for you to sign in in your browser…");
+        look.small(c, "Sign in with email or Google, or your own wallet, on the page that opened. Closed it? Start again.");
+    } else {
+        look.body(c, "Sign in to use other people's routes and earn from yours. Until you do, your node is local: nothing leaves this machine.");
+    }
+    if (l.@"error") |e| look.failText(c, e);
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    const busy = a.store.isBusy("link_start");
+    if (l.waiting) {
+        if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+    } else if (look.primary(c, "Sign in", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
@@ -481,7 +510,7 @@ fn newKey(a: *App, c: *ui.Context) void {
     }
     const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = "New agent key", .description = "Derived from your root key; the agent never sees the root key. Its cap and expiry are set on the chain, which enforces them too.", .ok = "", .cancel = "", .width = 480 }) orelse return;
     if (a.fields[1].len == 0 and a.fields[2].len == 0) {
-        a.fields[1].set("100");
+        a.fields[1].set("5");
         a.fields[2].set("30");
     }
     const rows = [_]struct { []const u8, []const u8, []const u8 }{

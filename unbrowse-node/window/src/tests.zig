@@ -126,7 +126,7 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
-test "Earn from routes I use is off by default, says its risk, and saves into the node's own settings" {
+test "Earn from routes I use is off by default, says its risk, and turns on through the node with the budget given" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -142,8 +142,8 @@ test "Earn from routes I use is off by default, says its risk, and saves into th
     try std.testing.expect(t.hasText(@import("screens/settings.zig").autoStakeRisk));
     a.auto_stake_field.set("5000");
     t.settle(1);
-    try t.clickText("Save budget");
-    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"auto_stake_unb\":") != null);
+    try t.clickText("Turn on");
+    try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":5000}", a.store.lastLog());
 }
 
 test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
@@ -193,7 +193,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     try t.clickText("Claude Code"); // the name field's placeholder
     t.typeText("Claude Code");
     try t.clickText("Create key");
-    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":100,\"days\":30}"));
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":5,\"days\":30}"));
     a.done(.{ .tag = .agent_create, .label = "create", .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"UNBROWSE_AGENT_TOKEN=secret-setup\"}", .arena = arena.allocator() });
     t.settle(1);
     try std.testing.expect(t.hasText("Claude Code's key is ready"));
@@ -643,7 +643,8 @@ test "a node that can't pay its gas says plainly what USDC it needs; sharing is 
     defer a.deinit();
     load(a);
     a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\"}");
+    // As the node's `funding` answers on a live chain: `identity_usdc` is set there.
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"site\":\"https://unbrowse.ai\",\"identity_usdc\":0.05,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":null,\"fund_usdc\":null}");
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
@@ -651,7 +652,7 @@ test "a node that can't pay its gas says plainly what USDC it needs; sharing is 
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
     try std.testing.expect(t.hasText("USDC for your node"));
-    try std.testing.expect(t.hasText("needs about 0.05 USDC once, to register its identity"));
+    try std.testing.expect(t.containsText("needs about 0.05 USDC once, to register its identity"));
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
@@ -775,4 +776,69 @@ test "a route call's payment has no page: the ask shows what the call sends, and
     try t.clickText("Decline");
     t.settle(0.5);
     try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false}", a.store.lastLog());
+}
+
+test "a node that isn't signed in offers Sign in, which opens the website's sign-in, and says while it waits" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Sign in to the network"));
+    try t.clickText("Sign in");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    // Waiting on the browser, with why the last one failed: the owner can start again.
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Waiting for you to sign in in your browser…"));
+    try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
+    try t.clickText("Start again");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    // On the wallet screen too, until signed in; then the wallet shows, with a way to sign out.
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Not signed in: your node stays local until you sign in"));
+    try t.clickText("Sign in");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Sign in"));
+    try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
+    try t.clickText("Sign out");
+    try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
+}
+
+test "Earn from routes I use starts at 0 and goes on only with a budget the owner gives" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Off until you give a budget above 0. It starts at 0, and the node never picks one."));
+    const before = a.store.log.items.len;
+    // At 0, nothing to turn on: the button waits for a budget.
+    _ = t.clickText("Turn off") catch {};
+    try std.testing.expectEqual(before, a.store.log.items.len);
+    a.auto_stake_field.set("2500");
+    t.settle(1);
+    try t.clickText("Turn on");
+    try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
+    // On, 0 turns it off, with no budget sent.
+    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
+    a.auto_stake_field.set("0");
+    t.settle(1);
+    try t.clickText("Turn off");
+    try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
 }
