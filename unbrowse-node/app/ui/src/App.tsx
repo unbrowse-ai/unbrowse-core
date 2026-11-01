@@ -10,7 +10,8 @@ import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
 import { Browser } from "./screens/Browser";
 import { Routes } from "./screens/Routes";
-import { Wallet } from "./screens/Wallet";
+import { Money } from "./screens/Money";
+import { payments, PAYMENTS_WORD } from "./lib/payments";
 import { Vault } from "./screens/Vault";
 import { Access } from "./screens/Access";
 import { ActivityLog } from "./screens/Activity";
@@ -22,7 +23,7 @@ const areas = [
   { id: "node", label: "Node" },
   { id: "browser", label: "Browser" },
   { id: "routes", label: "My routes" },
-  { id: "wallet", label: "Wallet" },
+  { id: "money", label: "Money" },
   { id: "vault", label: "Vault" },
   { id: "access", label: "Agent access" },
   { id: "activity", label: "Activity" },
@@ -34,7 +35,8 @@ export type AreaId = (typeof areas)[number]["id"];
 
 function useArea(): [AreaId | "welcome", (a: AreaId) => void] {
   const read = () => {
-    const id = window.location.hash.slice(1);
+    // #wallet is the Money screen's name from before, kept for links to it.
+    const id = window.location.hash.slice(1) === "wallet" ? "money" : window.location.hash.slice(1);
     if (id === "welcome") return "welcome" as const;
     return (areas.some((a) => a.id === id) ? id : "node") as AreaId;
   };
@@ -59,8 +61,9 @@ export function App() {
 
   const current = areas.find((a) => a.id === area)!;
   const paused = node.settings.data?.paused ?? false;
-  const mood = paused ? "sleepy" : node.chain.data?.error ? "nervous" : "neutral";
-  const state = paused ? "Paused" : node.chain.data?.error ? "Chain unavailable" : "Online";
+  const pay = payments(node.chain.data);
+  const mood = paused ? "sleepy" : pay === "offline" ? "nervous" : "neutral";
+  const state = paused ? "Paused" : pay === "offline" ? PAYMENTS_WORD.offline : "Online";
 
   const nav = (
     <nav aria-label="Areas" className="flex flex-col gap-0.5">
@@ -81,8 +84,8 @@ export function App() {
     </nav>
   );
 
-  const network = node.chain.data?.network ?? "devnet";
-  const chainBadge = node.chain.data?.up ? (network === "devnet" ? "Local devnet, test tokens" : network) : node.chain.data?.error ? "Chain unavailable" : "Starting the chain";
+  // Test mode on the devnet, nothing while payments run on a live network, and why when they don't.
+  const chainBadge = pay === "open" ? null : pay === "not_open" ? "Payments not open yet" : PAYMENTS_WORD[pay];
 
   return (
     <div className="app-frame flex min-h-dvh">
@@ -110,7 +113,7 @@ export function App() {
             </BreadcrumbList>
           </Breadcrumb>
           <div className="ms-auto flex items-center gap-2">
-            <Badge status={node.chain.data?.error ? "warn" : undefined}>{chainBadge}</Badge>
+            {chainBadge && <Badge status={pay === "offline" ? "warn" : undefined}>{chainBadge}</Badge>}
           </div>
         </header>
 
@@ -127,7 +130,7 @@ export function App() {
             {area === "node" && <Overview go={go} />}
             {area === "browser" && <Browser />}
             {area === "routes" && <Routes />}
-            {area === "wallet" && <Wallet />}
+            {area === "money" && <Money />}
             {area === "vault" && <Vault />}
             {area === "access" && <Access />}
             {area === "activity" && <ActivityLog />}

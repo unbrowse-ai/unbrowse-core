@@ -20,6 +20,14 @@ export type GasShort = W.GasShort;
  * deposit against the floor it keeps and what to send to reach it; and how USDC on another chain reaches it.
  */
 export type Funding = W.Funding;
+/**
+ * The Money screen, in dollars: one balance, what agents can spend, the smallest top-up that starts the node, each
+ * agent's daily limit and spend today, earnings, and the page that adds funds. Every sum is a decimal string of USDC,
+ * but `earnings.security_hold`, in UNB points.
+ */
+export type Money = W.Money;
+/** The page that adds funds, opened in the owner's browser. */
+export type AddFunds = W.AddFunds;
 /** Which routes the node lists by itself: those agents keep using, every one, or none. */
 export type ShareMode = W.ShareMode;
 /** What keeps the node from listing anything now. */
