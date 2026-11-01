@@ -4,7 +4,8 @@ How a website someone browses becomes a call an agent can make without a browser
 served and paid for across a network of nodes.
 
 This is the map. The one-rule strategy and the hard-won pattern are in [AGENTS.md](../AGENTS.md); each directory's
-own `README.md` is the detail. Diagrams render on GitHub (Mermaid).
+own `README.md` is the detail, and [docs/README.md](README.md) lists every doc and the order to read them in.
+Diagrams render on GitHub (Mermaid).
 
 - [1. The idea in one paragraph](#1-the-idea-in-one-paragraph)
 - [2. The pieces](#2-the-pieces)
@@ -55,7 +56,7 @@ flowchart TB
 
     peers["Other nodes<br/>Kademlia DHT, route bodies"]
     chain["Settlement contracts<br/>Arc / local devnet"]
-    tele["Telemetry worker<br/>anonymous usage"]
+    tele["Telemetry worker<br/>anonymous usage, bug reports"]
 
     agent --> sdk --> api
     win --> owner
@@ -74,8 +75,13 @@ flowchart TB
 | [`unbrowse-sdk/`](../unbrowse-sdk) | `unbrowse` for npm + PyPI: the node, its browser, the skill, the client | TS, Python |
 | [`unbrowse-settlement/`](../unbrowse-settlement) | The contracts that pay contributors, sites, holders and the network | Solidity |
 | [`unbrowse-node/crates/net`](../unbrowse-node/crates/net) | The peer network: Kademlia keyed by site, route bodies by content id | Rust |
-| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events | JavaScript |
+| [`unbrowse-node/crates/files`](../unbrowse-node/crates/files) | The format and version of every file the node writes | Rust |
+| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues | JavaScript |
 | [`skills/`](../skills) | Agent skills that teach an agent to use the node | Markdown |
+| [`antithesis/`](../antithesis) | The Antithesis harness: nodes, a chain and a site in containers, with a workload and the properties it checks | Docker, Python, shell |
+
+The site's worker, which serves the owner's sign-in at `/link` and its relay, is a separate repository
+(`unbrowse-landing`); the node reaches it at `UNBROWSE_SITE`.
 
 ---
 
@@ -152,9 +158,21 @@ later presents.
 
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse`. Two faces: the **agent API**
 (`/v1/*` + MCP `/mcp`, with an agent's token) and the **owner API** (`/owner/*`, with the owner's token — only the
-window). On Linux the window is a native Zig/GTK app that speaks to `/owner` directly; on macOS the web window uses the
-TypeScript SDK's owner client. The owner token is minted fresh on every node start and the window re-reads it per
-request.
+window). The window is native on every platform (Zig on nanoui, GTK on Linux) and speaks to `/owner` directly; on a
+Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK's owner client
+(`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
+request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
+
+**At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
+the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
+picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
+macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network once the chain, Settlement and the key are ready (`health::to_join`) and
+runs the claim loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
+
+**On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
+`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session),
+`profiles/` (each site's browser profile), `devnet/` (the local chain), `versions/` (unpacked releases) and
+`owner.token` (readable only by the owner).
 
 ```mermaid
 flowchart TB
@@ -163,8 +181,8 @@ flowchart TB
         scr["script via unbrowse-sdk"]
     end
     subgraph ownerside["Owner (owner token)"]
-        zig["Window — native (Linux)"]
-        web["Window — web/SDK (macOS)"]
+        zig["Window — native"]
+        web["Window — web, --web (macOS)"]
     end
 
     cc -->|MCP /mcp| api
@@ -283,29 +301,89 @@ sequenceDiagram
     C->>P: /unbrowse/body/1 + a body voucher
     P->>Ch: verify the voucher pays this entry's fee
     P-->>C: the body bytes
-    Note over C: check bytes == content id (R7.19),<br/>keep it, make it a local route
-    Note over C: reused with no new payment while it works;<br/>the use's receipt line names P as holder
+    Note over C: check bytes == content id (R7.19),<br/>make it a local route, run it
+    Note over C: the use's receipt line names P as its server, which earns P the serving share.<br/>Kept only once that line passes, then reused with no new payment while it works
 ```
 
 Providers that fail or serve mismatched bytes are set aside for that body on a doubling schedule. libp2p carries it
-(Kademlia, relay, DCUtR hole-punching over TCP/QUIC).
+(Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Holding a route on chain (`holdRoute`) isn't needed to be paid
+for serving it: since #60 a line pays the server it names (`share.rs`, `api.rs` `bill`).
+
+The whole network, its protocols, their bounds and timeouts, NAT, light mode and what a node does when the chain or a
+peer stops answering: [NETWORK.md](NETWORK.md).
+
+### Sharing by itself
+
+The node lists the routes it learns without being asked (`autolist.rs`), within limits set by gas: in the default
+`used` mode a route is listed once the node's agents have used it successfully on 3 days or 5 times, the most used
+first, at most 2 a minute and 5 a day; `all` lists every route that has run once, 20 a day; `off` lists none. A route
+is never listed if it was learned from the owner's own browsing, is another contributor's body, reaches an excluded
+site, was kept off by the owner, or its body would carry anything of the session (`recipe::of_route`). What a body
+holds, how a listing is signed and checked, and how a caller pays for, keeps and runs one: [SHARING.md](SHARING.md).
 
 ---
 
 ## 8. On chain: the money
 
 Fees settle on **Arc** (an EVM network) or on a **local devnet** — Anvil, state in `~/.unbrowse/devnet`, that forks Arc
-testnet so the ERC-8004 registries sit at their real addresses. The node deploys test USDC and UNB tokens, a stand-in
-UNB/USDC pool and the **LeanSettlement** contract on the devnet; on a live network every node shares the contracts
-named in the network file. Fees settle in **USDC**, the one entry bond per wallet in **UNB** (spec §41). On a live chain
-each signer pays its own gas in Arc's native USDC; a devnet is only ever cheaper. What each write costs, where a fee
-goes and how a new owner gets the funds to start: [MONEY.md](MONEY.md).
+testnet so the ERC-8004 registries sit at their real addresses. On the devnet the node deploys a test USDC, a test UNB,
+a stand-in UNB/USDC pool, the route stakes and the **LeanSettlement** contract; on a live
+network every node shares the contracts named in its network file (`unbrowse-node/app/networks/<name>.json`), which an
+operator deploys once with `unbrowse-node chain deploy` ([OPERATIONS.md](OPERATIONS.md)). On Arc, Settlement is built on
+Arc's own USDC. On Arc mainnet it is built on UNB's existing pool and token, which the repository's `arc-mainnet.json` doesn't
+name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_UNB`, and UNB's v4 pool by its key, `UNBROWSE_ARC_MAINNET_V4_*`, which the deploy puts the adapter `V4UnbPool` over), and a
+mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**, the one entry bond per wallet
+in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
+A devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner
+starts: [MONEY.md](MONEY.md). Neither Arc network file names a deployment yet.
+
+### Writing to the chain
+
+Every chain call the node makes goes through `app/src/rpc.rs`, which replaces alloy's `ProviderBuilder` under the same
+name:
+
+- **Timeouts.** Each request is bounded to 30 s and each connect to 10 s; a sent write is waited on for 60 s
+  (`REQUEST_TIMEOUT`, `CONNECT_TIMEOUT`, `RECEIPT_TIMEOUT`). One RPC that never answers can no longer hold a claim pass,
+  and every pass after it, for good.
+- **Finality.** A write counts once its block is final, not when its receipt arrives (`rpc::finalized`, inside
+  `mined!`): the chain's `finalized` block has reached it and it is still the block at its height. A write a reorg
+  drops before then is an error, and its caller records nothing. Reads that decide a write already happened (a spent
+  line, a hold) are made at the final block (`rpc::SETTLED`). Arc's blocks are final as they are committed, so on Arc
+  this costs a read or two; the devnet's Anvil runs with `--slots-in-an-epoch 0` so its blocks are too.
+- **The write lock.** The node's key sends one write at a time (`WRITING`), each with the nonce the chain gives it as it
+  is sent, so the claim loop, an owner command and an address republish never take the same nonce.
+- **Paying.** Before each write on a live network the node checks it can pay that write's own gas estimate at twice
+  the gas price (`chain::short_of`). If it can't, the write isn't sent and the node says where to get gas.
+- **Batches.** The calls of one write go as one transaction through Arc's Multicall3From, which keeps the key as each
+  call's sender, where the batch runs as a call there (`rpc::batch`); elsewhere each call is its own transaction.
+
+### Paying your own way
+
+There is no sponsor and no account contract (spec §76). Every write is paid by the node's own key, a plain EOA, in
+USDC on Arc. A node that only earns needs a few cents once for its identity; when its key can't pay its gas, the
+sign-in page offers the owner one USDC transfer from their own wallet (`fund=<chain id>`, `link::page`). A deposit is
+one call under USDC's EIP-3009 authorisation, with no approval (`chain::deposit`). The owner's side:
+[ONBOARDING.md](ONBOARDING.md); the numbers: [MONEY.md §5](MONEY.md#5-paying-your-own-way).
+
+### Decimals and claim timing
+
+Each token counts in its own decimals: Settlement's USDC in what its deployment records (`Deployment.usdc_decimals`, read
+from the token: 6 for Arc's USDC as an ERC-20, 18 for a devnet's test USDC unless `UNBROWSE_DEVNET_USDC_DECIMALS` says
+otherwise), UNB and the native gas in 18. A fee rounds up; a cap, a deposit or a withdrawal rounds down
+([MONEY.md §6](MONEY.md#6-decimals)).
+
+Claims go once they pay for their gas: each minute the payer's node claims an agent's lines for an epoch once their gas
+at the chain's price is at most a tenth of what they pay (`claim_gas_share`), once they fill a batch of 40, and whatever
+they pay on the first pass after their epoch ends (`chain::claim_due`, `CLAIM_GAS`). A serving node claims the lines
+naming it only once their window is half over and the payer hasn't (`chain::claim_owed`)
+([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
 
 ### The flow
 
 Payers deposit USDC. Their agents sign **running EIP-712 vouchers** off chain: no transaction per call. Each passed
 receipt line is claimed straight from the payer's deposit, with its Merkle proof and the agent's signature; there are
-no epochs to post and no council to wait for. The payer's node claims its agents' lines once a minute.
+no epochs to post and no council to wait for. The payer's node claims its agents' lines once a claim is worth its
+gas, and always on the first pass after their epoch ends ([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
 
 ```mermaid
 sequenceDiagram
@@ -317,10 +395,12 @@ sequenceDiagram
 
     Owner->>SC: deposit(USDC)
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
-    Note over Agent: each paid fetch adds a receipt line;<br/>the agent key signs a running voucher
+    Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
+    SC->>SC: draw each fee from the payer's deposit
     SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
-    SC->>Pool: buy UNB for short bonds and for the burn
+    SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
+    Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
     Note over SC: earnings vest 14 epochs, then withdrawVested
 ```
 
@@ -339,16 +419,16 @@ pie showData
 | Share | Who | Notes |
 |---|---|---|
 | 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
-| 30% | the website, per domain | escrow; paid by `claimEscrow` once an owner is bound to the domain |
+| 30% | the website, per domain | escrow; released by `releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
+| 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
 
-**What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
+**What the contract enforces:** a deposit moves only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
 epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
 parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action
-that costs gas or tokens, what it costs measured, and the start grant are in [MONEY.md](MONEY.md). Contract detail in
+that costs gas or tokens, what it costs measured, and how a node pays its own way are in [MONEY.md](MONEY.md). Contract detail in
 [`unbrowse-settlement/`](../unbrowse-settlement).
 
 ---
@@ -371,6 +451,16 @@ flowchart TB
     ask --> callit
     callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>55/30/5/5/5 split"]
 ```
+
+### Under faults: the Antithesis harness
+
+[`antithesis/`](../antithesis) runs nodes, a chain and a site in containers under Antithesis's fault injection, with a
+workload that learns, lists, fetches and pays, and checks properties of the network and the money paths. Inside the
+node, the `antithesis` Cargo feature (off by default) compiles in the SDK's assertions at the places the harness can't
+see from outside (`app/src/antithesis.rs`, `crates/net/src/antithesis.rs`): for example that a network route that
+writes never runs for a goal that only reads, and that a fetched body is kept only with a passed line. Without the
+feature each assertion is nothing. `antithesis-coverage` adds the coverage runtime. How to build and run it:
+[TESTING.md](TESTING.md); the property catalog is in `antithesis/scratchbook/`.
 
 Read next: [AGENTS.md](../AGENTS.md) for the pattern and the operating rules, then the directory you are changing —
 each has its own `README.md`.

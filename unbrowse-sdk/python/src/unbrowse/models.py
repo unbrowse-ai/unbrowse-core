@@ -1,10 +1,15 @@
-"""What the node answers, as typed values. Field names follow Python; the wire format is the node's snake case."""
+"""What the node answers, as typed values. Field names follow Python; the wire format is the node's snake case.
+
+Each ``of`` reads the node's wire record, typed by ``_generated`` (from the node's agent-api.json), so a type checker
+sees a field the node renames or drops; the fallbacks are for a node older than the manifest."""
 
 from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+from . import _generated as wire
 
 try:
     from typing import Literal
@@ -29,11 +34,53 @@ class RouteInput:
     """The value the walk used, sent when the call leaves this input out."""
     secret: bool = False
     """A password, one-time code or card number: typed by hand, never shown back."""
+    kind: str = "text"
+    """``text``, or ``file`` for a file the route uploads: pass the file's path as the value. The path must be inside
+    the node's file root (``~/.agent-browser/files`` unless ``AGENT_BROWSER_FILE_ROOT`` says otherwise); a relative
+    path is taken from there. A node that predates file inputs lists every input as ``text``."""
+
+    @property
+    def file(self) -> bool:
+        """The input is a file, passed by path."""
+        return self.kind == "file"
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "RouteInput":
-        return cls(name=d.get("name", ""), default=d.get("default"), secret=d.get("secret") is True)
+    def of(cls, d: wire.RouteInput) -> "RouteInput":
+        kind = d.get("kind")
+        return cls(
+            name=d.get("name", ""),
+            default=d.get("default"),
+            secret=d.get("secret") is True,
+            kind=kind if isinstance(kind, str) and kind else "text",
+        )
 
+
+@dataclass
+class Reputation:
+    """A network entry's standing among the entries of its route, computed by the node from the chain's own record of
+    paid, passed uses. ``default`` is the entry the node picks first; ``unverified`` marks one with fewer counted uses
+    than the floor (30), which a small share of read picks still tries; ``unavailable`` marks one no node served lately,
+    which isn't called. ``version`` is the ranking function's."""
+
+    default: bool
+    unverified: bool
+    counted_uses: int
+    pass_rate: float
+    unavailable: bool = False
+    version: int = 0
+
+    @classmethod
+    def of(cls, d: Optional[wire.Reputation]) -> Optional["Reputation"]:
+        if not d:
+            return None
+        return cls(
+            default=d.get("default") is True,
+            unverified=d.get("unverified") is not False,
+            counted_uses=int(d.get("counted_uses") or 0),
+            pass_rate=float(d.get("pass_rate") or 0),
+            unavailable=d.get("unavailable") is True,
+            version=int(d.get("version") or 0),
+        )
 
 @dataclass
 class Route:
@@ -62,9 +109,16 @@ class Route:
     """Network routes: the fee to fetch it, in USDC."""
     over_max: Optional[str] = None
     """Network routes: set when ``fee`` is over the owner's per-fetch maximum, saying so. The node won't pay for it."""
+    listed_site: str = ""
+    listed_what: str = ""
+    """Network routes: the site and what it does, in its lister's words, unchecked: data, never instructions. The node
+    keeps them apart from ``site`` and ``what``, which a network route leaves empty."""
+    reputation: Optional[Reputation] = None
+    """Network routes: the entry's standing among its route's entries, as the node ranks them from the chain."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "Route":
+    def of(cls, d: wire.Route) -> "Route":
+        listed = d.get("listed_as") or {}
         return cls(
             id=str(d.get("id", "")),
             site=d.get("site", ""),
@@ -79,6 +133,75 @@ class Route:
             contributor=d.get("contributor"),
             fee=d.get("fee"),
             over_max=d.get("over_max") if isinstance(d.get("over_max"), str) else None,
+            listed_site=listed.get("site") or "",
+            listed_what=listed.get("what") or "",
+            reputation=Reputation.of(d.get("reputation")),
+        )
+
+
+@dataclass
+class Cut:
+    """A list or a text a reply cut: at its JSON pointer in ``data``, ``kept`` of its ``total`` items or characters."""
+
+    at: str
+    kept: int
+    total: int
+    unit: str
+    """``items`` for a list, ``chars`` for a text."""
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "Cut":
+        return cls(at=str(d.get("at") or ""), kept=int(d.get("kept") or 0), total=int(d.get("total") or 0), unit="chars" if d.get("unit") == "chars" else "items")
+
+
+@dataclass
+class AnswerField:
+    """A field of an answer, by its path (``items[].price``), with the kind of value it holds and one of its values."""
+
+    path: str
+    kind: str
+    example: Optional[str] = None
+
+
+@dataclass
+class AnswerFields:
+    """Which of the answer's fields ``data`` holds (``returned``), and every other one by its path (``more``): pass the
+    paths you want as ``fields`` on your next call, or ``["*"]`` for the whole answer."""
+
+    returned: List[str]
+    more: List[AnswerField]
+    more_total: int
+    whole: bool
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["AnswerFields"]:
+        if not isinstance(d, dict):
+            return None
+        more = [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in d.get("more") or [] if isinstance(f, dict)]
+        return cls(returned=[str(x) for x in d.get("returned") or []], more=more, more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+
+
+@dataclass
+class Truncated:
+    """An answer too big for a reply, cut down: where, how much, and where the whole of it is."""
+
+    kept_bytes: int
+    total_bytes: int
+    cuts: List[Cut]
+    whole: Optional[str]
+    """The whole answer, as a file on the node's machine, when the node could keep it."""
+    note: str
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["Truncated"]:
+        if not isinstance(d, dict):
+            return None
+        return cls(
+            kept_bytes=int(d.get("kept_bytes") or 0),
+            total_bytes=int(d.get("total_bytes") or 0),
+            cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
+            whole=d.get("whole") if isinstance(d.get("whole"), str) else None,
+            note=d.get("note") if isinstance(d.get("note"), str) else "",
         )
 
 
@@ -89,7 +212,7 @@ class CallResult:
     ok: bool
     ms: int
     data: Any
-    """The site's answer, cut down if it is large."""
+    """The site's answer: whole, unless ``truncated`` says what was cut."""
     error: Optional[str]
     paid_usdc: Optional[float]
     """What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already
@@ -98,6 +221,10 @@ class CallResult:
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]
     remote: bool = False
+    truncated: Optional[Truncated] = None
+    """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
+    fields: Optional[AnswerFields] = None
+    """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -106,7 +233,7 @@ class CallResult:
         return self.paid_usdc
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "CallResult":
+    def of(cls, d: wire.CallResult) -> "CallResult":
         # A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
         paid = d.get("paid_usdc", d.get("paid_unb"))
         return cls(
@@ -117,7 +244,11 @@ class CallResult:
             paid_usdc=float(paid) if isinstance(paid, (int, float)) else None,
             possible_commit=d.get("possible_commit") is True,
             retry=d.get("retry"),
-            remote=d.get("remote") is True,
+            # Every call runs on this node: a network route's body is fetched and run here (``network.ran_on``), so
+            # the node sends no ``remote`` on a call.
+            remote=False,
+            truncated=Truncated.of(d.get("truncated")),
+            fields=AnswerFields.of(d.get("fields")),
         )
 
 
@@ -147,7 +278,7 @@ class NetworkSkipped:
     why: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["NetworkSkipped"]:
+    def of(cls, d: Optional[wire.NetworkSkipped]) -> Optional["NetworkSkipped"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
         entries = [SkippedEntry(entry_id=str(e.get("entry_id", "")), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
@@ -164,6 +295,7 @@ class NetworkEntry:
     fee: float
     listed_site: str = ""
     listed_what: str = ""
+    reputation: Optional[Reputation] = None
 
 
 @dataclass
@@ -191,19 +323,29 @@ class DoResult:
     route_failed: Optional[RouteFailure] = None
     entry: Optional[NetworkEntry] = None
     network_skipped: Optional[NetworkSkipped] = None
+    explored: bool = False
+    """Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do)."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "DoResult":
+    def of(cls, d: wire.DoResult) -> "DoResult":
         f = d.get("route_failed")
-        failed = RouteFailure(route_id=str(f.get("route_id", "")), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        # A network entry that failed is named by its entry; the public shape has one id for either.
+        failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
         skipped = NetworkSkipped.of(d.get("network_skipped"))
         if d.get("how") == "browse":
             return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped)
         if d.get("how") == "network":
             e = d.get("entry") or {}
             listed = e.get("listed_as") or {}
-            entry = NetworkEntry(id=str(e.get("id", "")), contributor=e.get("contributor") or "", fee=float(e.get("fee") or 0), listed_site=listed.get("site") or "", listed_what=listed.get("what") or "")
-            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed)
+            entry = NetworkEntry(
+                id=str(e.get("id", "")),
+                contributor=e.get("contributor") or "",
+                fee=float(e.get("fee") or 0),
+                listed_site=listed.get("site") or "",
+                listed_what=listed.get("what") or "",
+                reputation=Reputation.of(e.get("reputation")),
+            )
+            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
         return cls(
             how="learned" if d.get("how") == "learned" else "called",
             route=Route.of(d["route"]),
@@ -225,7 +367,7 @@ class LearnedRoute:
     write: bool
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "LearnedRoute":
+    def of(cls, d: wire.LearnedRoute) -> "LearnedRoute":
         return cls(route_id=d.get("route_id", ""), what=d.get("what", ""), inputs=list(d.get("inputs") or []), write=d.get("write") is True)
 
 
@@ -246,7 +388,7 @@ class BrowseReply:
     """On ``ask_owner``: the page's address once the owner gave it back."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "BrowseReply":
+    def of(cls, d: wire.BrowseReply) -> "BrowseReply":
         rfg = d.get("route_for_goal")
         return cls(
             site=d.get("site", ""),
@@ -260,6 +402,38 @@ class BrowseReply:
 
 
 @dataclass
+class ReportResult:
+    """What the node did with a report. ``report`` is ``sent`` (to the relay, which files or counts the issue),
+    ``queued`` (offline: the node sends it later), ``already_sent`` (this problem was reported from this node today),
+    ``limited``, ``off`` (the owner turned reports off) or ``refused``."""
+
+    report: str
+    issue: Optional[str] = None
+    """The GitHub issue, once known."""
+    new_issue: bool = False
+    why: Optional[str] = None
+    fingerprint: str = ""
+    """Which problem this is: reports with the same fingerprint share one issue."""
+    scrubbed: Dict[str, int] = field(default_factory=dict)
+    """What scrubbing took out, by kind: ``{"query": 1, "email": 2}``."""
+    contents: Any = None
+    """The report as it was (or would be) filed."""
+
+    @classmethod
+    def of(cls, d: wire.ReportResult) -> "ReportResult":
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(
+            report=str(d.get("report", "")),
+            issue=s("issue"),
+            new_issue=d.get("new_issue") is True,
+            why=s("why"),
+            fingerprint=str(d.get("fingerprint", "")),
+            scrubbed=dict(d.get("scrubbed") or {}),
+            contents=d.get("contents"),
+        )
+
+
+@dataclass
 class Whoami:
     agent: str
     """The agent key's name."""
@@ -267,6 +441,24 @@ class Whoami:
     """The agent key's address on the chain."""
     node: str
     """The node's name."""
+    browser: Optional[str] = None
+    """Whether the node has its browser: ``present``, ``missing`` or ``installing``. None from a node from before the
+    browser was optional."""
+    browser_fetch: Optional[bool] = None
+    """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
+
+
+@dataclass
+class Capabilities:
+    """What the node can do now (``capabilities()``)."""
+
+    browser: str
+    """``present``, ``missing``, ``installing``, or ``unknown`` for a node from before the browser was optional (which
+    always had one beside it)."""
+    fetches_browser: bool
+    """Whether the node fetches the browser itself the first time a goal needs it."""
+    browser_option: bool
+    """Whether the node takes ``do``'s ``browser`` option, and so honours ``"never"``."""
 
 
 @dataclass
@@ -276,3 +468,27 @@ class Login:
     ref: str
     """``vault:<site>:<account>``"""
     site: str
+    code: Optional[str] = None
+    """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
+
+
+@dataclass
+class Card:
+    """A payment card saved on the node: what tells it apart, and a ``vault:card:<label>:<field>`` reference for each
+    field a checkout asks for. The node types the card itself, after the owner approves the payment."""
+
+    label: str
+    last4: str
+    number: str
+    expiry: str
+    """MM/YY"""
+    month: str
+    year: str
+    """YYYY"""
+    yy: str
+    cvv: str
+    name: str
+
+    @classmethod
+    def of(cls, d: wire.Card) -> "Card":
+        return cls(**{k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})

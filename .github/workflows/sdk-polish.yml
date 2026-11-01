@@ -1,0 +1,108 @@
+# When the node's API changes on main, the generator rewrites the SDKs' typed layers and the window's command lists
+# (unbrowse-sdk/codegen/generate.py), and Claude drafts what a generator can't: a friendlier method where a new
+# primitive or command deserves one, the READMEs' tables, and the unbrowse skill. It opens a pull request for a
+# person to review; nothing it does lands on main by itself.
+name: SDK polish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - unbrowse-node/agent-api.json
+  workflow_dispatch:
+    inputs:
+      before:
+        description: "The commit to compare agent-api.json with (empty: the commit before this one)"
+        required: false
+        default: ""
+
+# One draft at a time: a second change to the API waits for the first run to finish.
+concurrency:
+  group: sdk-polish
+  cancel-in-progress: false
+
+jobs:
+  # claude-code-action runs only on events it knows (workflow_dispatch, not push), so a push that changes the spec
+  # hands over to a dispatch of this workflow. A dispatch made with the workflow's own token still starts a run, as the
+  # github-actions bot, which the polish step has to allow.
+  hand-over:
+    if: github.event_name == 'push'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      actions: write # to dispatch this workflow
+    steps:
+      - name: Dispatch the polish run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: gh workflow run sdk-polish.yml --repo "$GITHUB_REPOSITORY" --ref main -f before="$BEFORE"
+
+  polish:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write # to push the pull request's branch
+      pull-requests: write # to open the pull request
+      id-token: write # how claude-code-action gets its GitHub token, as in claude.yml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Enough history to compare the manifest with what it was before this push.
+          fetch-depth: 20
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
+
+      - name: Install the TypeScript SDK's tools
+        working-directory: unbrowse-sdk/typescript
+        run: npm ci
+
+      # The generated files are the generator's: written here, never by Claude's hand.
+      - name: Rewrite the generated files
+        run: python unbrowse-sdk/codegen/generate.py
+
+      - name: Run Claude Code
+        uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The hand-over's dispatch runs as the github-actions bot; the action refuses a bot's run otherwise.
+          allowed_bots: github-actions
+          prompt: |
+            The node's machine-readable API, unbrowse-node/agent-api.json, changed on main (commit ${{ github.sha }}).
+            The generator (unbrowse-sdk/codegen/generate.py) has already rewritten the files it owns:
+            unbrowse-sdk/typescript/src/generated.ts, unbrowse-sdk/python/src/unbrowse/_generated.py and
+            unbrowse-node/window/src/door_commands.zig. Those files are the generator's: never edit them by hand.
+            If one looks wrong, the fix belongs in the node's registries or in generate.py, and you say so in the
+            pull request rather than patching the output.
+
+            Read AGENTS.md and CLAUDE.md first and follow them. Then:
+
+            1. Compare the spec change:
+               `git diff ${{ inputs.before || 'HEAD~1' }} ${{ github.sha }} -- unbrowse-node/agent-api.json`.
+               List the primitives, owner commands and types that were added, removed or changed.
+            2. Where a new or changed agent primitive or owner command deserves a friendlier form than the generated
+               method, add it in the hand-written layer: unbrowse-sdk/typescript/src/client.ts, owner.ts, types.ts,
+               owner-types.ts, and unbrowse-sdk/python/src/unbrowse/client.py, models.py, owner.py. Keep every
+               existing public name, signature and field working. A new agent primitive needs its SDK methods (its
+               `sdk` names) in both clients, and each client's test that every primitive is reachable needs how to
+               call it.
+            3. Update the tables in unbrowse-sdk/typescript/README.md and unbrowse-sdk/python/README.md, and
+               skills/unbrowse/SKILL.md for anything an agent uses (agent primitives, never the owner's commands).
+            4. Run both SDKs' tests from the repository's root and make them pass:
+               `npm --prefix unbrowse-sdk/typescript test`,
+               `python -m unittest discover -s unbrowse-sdk/python/tests -t unbrowse-sdk/python/tests`, and
+               `python unbrowse-sdk/codegen/generate.py --check`.
+            5. `git checkout -b sdk-polish/<short sha>`, commit (no Co-Authored-By or "Generated with" trailers),
+               `git push origin sdk-polish/<short sha>`, and open a pull request against main with `gh pr create`,
+               saying what changed in the spec and what you added for it. You can't push anywhere else. If nothing
+               needs a hand-written change and the generator changed nothing, open no pull request and say why.
+          claude_args: >-
+            --allowedTools "Read,Write,Edit,Glob,Grep,Bash(git diff:*),Bash(git status:*),Bash(git log:*),Bash(git checkout -b sdk-polish/:*),Bash(git add:*),Bash(git commit:*),Bash(git push origin sdk-polish/:*),Bash(gh pr create:*),Bash(gh pr view:*),Bash(npm --prefix unbrowse-sdk/typescript test),Bash(npm --prefix unbrowse-sdk/typescript run:*),Bash(python unbrowse-sdk/codegen/generate.py:*),Bash(python -m unittest discover:*)"

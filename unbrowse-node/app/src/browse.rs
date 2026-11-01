@@ -28,6 +28,7 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("screenshot", &["--full", "--annotate"]),
     ("wait", &["--text", "--url", "--load", "--fn", "--timeout"]),
     ("find", &["--name", "--exact"]),
+    ("eval", &["--timeout"]),
 ];
 
 /// What the commands that ask the page something may ask: the page's own facts, never the browser's (its DevTools
@@ -47,15 +48,187 @@ fn runs_script(args: &[String]) -> bool {
     }
 }
 
-/// The site the agent last browsed, for a command that names none.
-static LAST: Mutex<Option<String>> = Mutex::new(None);
+/// The site each browsing session last browsed, for a command that names none: (session, site), newest last.
+static LAST: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// How many sessions' last sites are kept: a client that makes a session per run never grows it past this.
+const LAST_KEPT: usize = 512;
+
+/// A session's tab in a site's browser, as the node notes it: which tab, whose, and when it last acted.
+struct Held {
+    site: String,
+    tab: String,
+    /// The browsing session the tab is; empty for a tab the browser had open when the node first looked (it restarted
+    /// since).
+    session: String,
+    at: std::time::Instant,
+}
+
+/// The tabs sessions hold in each site's browser, the one that acted last at the end: the owner's window shows a
+/// site's last one. Kept in memory only: a node that restarts finds the browsers' tabs by name again ([`sweep`]).
+static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+/// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
+/// tab (an MCP session, an SDK client) leaves no page open for good.
+const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
+/// longest without acting.
+const TABS_PER_SITE: usize = 8;
+
+/// How often the node looks over a site's tabs for ones gone idle, at most.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The tab a browsing session has in each site's browser. A session is one agent's own run of commands
+/// (`api::browse_session`: the agent's key, and the MCP session or the session it names); it gets its own tab in the
+/// site's browser the first time it acts there, and every command it gives acts on that tab. Tabs share the site's
+/// profile, so a login holds across sessions; the page is each session's own. A tab's name is drawn from the session
+/// and says nothing of it.
+pub fn tab_of(session: &str) -> String {
+    use sha3::{Digest, Keccak256};
+    format!("u{}", hex::encode(&Keccak256::digest(session.as_bytes())[..8]))
+}
+
+/// Notes that `session`'s tab acted on `site`'s browser last.
+fn in_front(site: &str, session: &str) {
+    let tab = tab_of(session);
+    let mut tabs = TABS.lock().unwrap();
+    tabs.retain(|h| !(h.site == site && h.tab == tab));
+    tabs.push(Held { site: site.to_string(), tab, session: session.to_string(), at: std::time::Instant::now() });
+}
+
+/// Brings `session`'s tab on `site` to the front: the one the owner's window shows, as for an agent asking them.
+pub fn to_front(site: &str, session: &str) {
+    in_front(site, session);
+}
+
+/// The tab of `site`'s browser the owner sees: the one whose session acted there last.
+pub fn front_tab(site: &str) -> Option<String> {
+    TABS.lock().unwrap().iter().rev().find(|h| h.site == site).map(|h| h.tab.clone())
+}
+
+/// Which of a site's sessions' tabs close before the tab `tab` acts: each that has gone [`TAB_IDLE`] without acting,
+/// and, when `tab` is new and the browser holds [`TABS_PER_SITE`] already, the ones that have gone longest without
+/// acting until there is room. `open` is each open tab with how long it has gone without acting. Never `tab`
+/// itself, nor `asked` (the tab an ask waiting on the owner is about).
+fn to_close(open: &[(String, std::time::Duration)], tab: &str, asked: Option<&str>) -> Vec<String> {
+    let mut stay: Vec<&(String, std::time::Duration)> = open.iter().filter(|(t, _)| t != tab).collect();
+    let mut close: Vec<String> = Vec::new();
+    stay.retain(|(t, idle)| {
+        let idle_out = *idle >= TAB_IDLE && Some(t.as_str()) != asked;
+        if idle_out {
+            close.push(t.clone());
+        }
+        !idle_out
+    });
+    if !open.iter().any(|(t, _)| t == tab) {
+        stay.sort_by_key(|(_, idle)| std::cmp::Reverse(*idle));
+        for (t, _) in stay.iter() {
+            // The tabs left open, which the new one joins.
+            if open.len() - close.len() < TABS_PER_SITE {
+                break;
+            }
+            if Some(t.as_str()) != asked {
+                close.push(t.clone());
+            }
+        }
+    }
+    close
+}
+
+/// Looks over `site`'s browser before the tab `tab` acts there: closes the sessions' tabs that went idle, and makes
+/// room under the cap for a new one ([`to_close`]). At most once a [`SWEEP_EVERY`], and always before a new tab is
+/// made.
+fn sweep(site: &str, tab: &str) {
+    static SWEPT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+    let new = !TABS.lock().unwrap().iter().any(|h| h.site == site && h.tab == tab);
+    {
+        let mut swept = SWEPT.lock().unwrap();
+        let due = swept.iter().find(|(s, _)| s == site).is_none_or(|(_, at)| at.elapsed() >= SWEEP_EVERY);
+        if !(new || due) || !door(site).exists() {
+            return;
+        }
+        swept.retain(|(s, _)| s != site);
+        swept.push((site.to_string(), std::time::Instant::now()));
+    }
+    let Some(labels) = tab_labels(site) else { return };
+    let heal = heal_tab();
+    let now = std::time::Instant::now();
+    let open: Vec<(String, std::time::Duration)> = {
+        let mut tabs = TABS.lock().unwrap();
+        labels
+            .into_iter()
+            .filter(|l| *l != heal)
+            .map(|l| {
+                // A tab the node has no note of (it restarted since) counts from now.
+                if !tabs.iter().any(|h| h.site == site && h.tab == l) {
+                    tabs.insert(0, Held { site: site.to_string(), tab: l.clone(), session: String::new(), at: now });
+                }
+                let idle = tabs.iter().find(|h| h.site == site && h.tab == l).map_or(std::time::Duration::ZERO, |h| now.duration_since(h.at));
+                (l, idle)
+            })
+            .collect()
+    };
+    let asked = crate::hands::asking_tab(site);
+    for t in to_close(&open, tab, asked.as_deref()) {
+        if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
+            let mut tabs = TABS.lock().unwrap();
+            let session = tabs.iter().find(|h| h.site == site && h.tab == t).map(|h| h.session.clone()).unwrap_or_default();
+            tabs.retain(|h| !(h.site == site && h.tab == t));
+            drop(tabs);
+            if !session.is_empty() {
+                forget_session(site, &session);
+            }
+        }
+    }
+}
+
+/// Forgets what the node noted of `session` on `site`: its tab there has closed.
+fn forget_session(site: &str, session: &str) {
+    LEARNED.lock().unwrap().retain(|(s, w, _)| !(s == site && w == session));
+    GOALS.lock().unwrap().retain(|(s, w, _)| !(s == site && w == session));
+    LAST.lock().unwrap().retain(|(w, s)| !(w == session && s == site));
+    TABS.lock().unwrap().retain(|h| !(h.site == site && h.session == session));
+}
+
+/// The tab of `site`'s browser the owner's window shows: while an agent's ask waits on them, the asking session's,
+/// whichever session's command acted there since; else the one whose session acted there last.
+pub fn shown_tab(site: &str) -> Option<String> {
+    crate::hands::asking_tab(site).or_else(|| front_tab(site))
+}
+
+/// The other sessions' tabs open in `site`'s browser. The node's own tab for healing a route is nobody's session.
+fn others(site: &str, tab: &str) -> usize {
+    let heal = heal_tab();
+    TABS.lock().unwrap().iter().filter(|h| h.site == site && h.tab != tab && h.tab != heal).count()
+}
+
+/// The browsing session the node opens a page in to heal a route (`socket::call`): its own tab of the site's browser,
+/// never the page an agent is driving there, closed once the heal is done ([`heal_done`]).
+pub const HEAL: &str = "node:heal";
+
+/// The tab [`HEAL`] browses in.
+fn heal_tab() -> String {
+    tab_of(HEAL)
+}
+
+/// The node is done healing a route on `site`: its tab closes, and the browser with it when no session has a tab
+/// there.
+pub fn heal_done(site: &str) {
+    let site = site_of(site);
+    if door(&site).exists() {
+        let _ = close(&site, &heal_tab());
+    }
+    forget_session(&site, HEAL);
+}
 
 /// The sites whose browser agents have opened since the node started, oldest first: the ones the owner can take
 /// over from the window.
 static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What the agent said it is doing on each site: what the node names the routes it learns there.
-static GOALS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// What each session said it is doing on each site, (site, session, goal), the newest last: what the node names the
+/// routes it learns there.
+static GOALS: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+const GOALS_KEPT: usize = 512;
 
 /// What the agent read off each site's pages (a snapshot, a value, a script's answer), newest last, with when: the
 /// call whose answer holds it is the one that answered the page. Kept in memory only, never logged.
@@ -80,14 +253,14 @@ fn unsaid(site: &str, text: String) -> String {
 /// anywhere, which no scrubbing of what comes back can stop. Once the browser is on another address (the sign-in
 /// went through, or the agent opened something else), or the page holds no password field any more (an app that
 /// signs in without changing its address takes the form away), scripts run again.
-fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
+fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
     if !runs_script(args) {
         return Ok(());
     }
     if !FILLED.lock().unwrap().iter().any(|(s, ..)| s == site) {
         return Ok(());
     }
-    let ask = |what: &[&str]| cli(site).ok()?.args(what).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let now = ask(&["get", "url"]).unwrap_or_default();
     if holds_a_secret(site, &now, || ask(&["get", "count", "input[type=password]"])) {
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it: a script could read it. Submit the form or open another page first".into());
@@ -105,8 +278,8 @@ fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Optio
     if here.is_empty() {
         return false;
     }
-    // A code, and anything the owner typed by hand, may sit in a field no count can tell from any other.
-    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.as_str() == crate::hands::BY_OWNER);
+    // A code, a card, and anything the owner typed by hand, may sit in a field no count can tell from any other.
+    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.starts_with("vault:card:") || name.as_str() == crate::hands::BY_OWNER);
     drop(filled);
     now.is_empty() || code || password_fields().as_deref() != Some("0")
 }
@@ -139,21 +312,28 @@ pub fn reads(site: &str) -> Vec<(f64, String)> {
 static TYPED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 const TYPED_KEPT: usize = 8;
 
-/// The routes learned from browsing each site since its browser opened. Each browse reply names them, so the agent
-/// calls a route as soon as it exists instead of clicking through its flow again.
-static LEARNED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The routes each session's browsing learned on each site since it opened its tab there, (site, session, route).
+/// Each browse reply names its own session's, so the agent calls a route as soon as its steps made one instead of
+/// clicking through the flow again, and never hears of a route another session's steps made.
+static LEARNED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+/// How many (site, session, route) notes are kept, the oldest going first.
+const LEARNED_KEPT: usize = 1024;
 
-/// Notes a route learned (or found already known) from browsing `site`.
-pub fn note_learned(site: &str, id: &str) {
+/// Notes a route `session`'s browsing of `site` learned (or found already known).
+pub fn note_learned(site: &str, session: &str, id: &str) {
     let mut learned = LEARNED.lock().unwrap();
-    if !learned.iter().any(|(s, i)| s == site && i == id) {
-        learned.push((site.to_string(), id.to_string()));
+    if !learned.iter().any(|(s, w, i)| s == site && w == session && i == id) {
+        learned.push((site.to_string(), session.to_string(), id.to_string()));
+        let n = learned.len();
+        if n > LEARNED_KEPT {
+            learned.drain(..n - LEARNED_KEPT);
+        }
     }
 }
 
-/// The routes learned from browsing `site` since its browser opened, oldest first.
-pub fn learned(site: &str) -> Vec<String> {
-    LEARNED.lock().unwrap().iter().filter(|(s, _)| s == site).map(|(_, i)| i.clone()).collect()
+/// The routes `session`'s browsing of `site` learned since it opened its tab there, oldest first.
+pub fn learned(site: &str, session: &str) -> Vec<String> {
+    LEARNED.lock().unwrap().iter().filter(|(s, w, _)| s == site && w == session).map(|(.., i)| i.clone()).collect()
 }
 
 /// Waits for what a command set off to land. A request carrying something typed on the site ends the wait as soon
@@ -222,24 +402,33 @@ pub fn typed_on(site: &str) -> bool {
     TYPED.lock().unwrap().iter().any(|(s, _)| s == site)
 }
 
-/// Forgets what browsing `site` learned and what was typed there: its browser closed.
-pub fn forget_learned(site: &str) {
-    LEARNED.lock().unwrap().retain(|(s, _)| s != site);
-    TYPED.lock().unwrap().retain(|(s, _)| s != site);
-}
-
-/// Remembers what the agent is doing on `site`.
-pub fn set_goal(site: &str, goal: &str) {
-    let mut goals = GOALS.lock().unwrap();
-    goals.retain(|(s, _)| s != site);
-    if !goal.trim().is_empty() {
-        goals.push((site.to_string(), goal.trim().to_string()));
+/// Forgets what `session`'s browsing of `site` learned: it closed its tab. Once the site's whole browser has closed,
+/// what was typed there goes too.
+pub fn forget_learned(site: &str, session: &str) {
+    LEARNED.lock().unwrap().retain(|(s, w, _)| !(s == site && w == session));
+    if !TABS.lock().unwrap().iter().any(|h| h.site == site) {
+        LEARNED.lock().unwrap().retain(|(s, ..)| s != site);
+        TYPED.lock().unwrap().retain(|(s, _)| s != site);
     }
 }
 
-/// What the agent last said it is doing on `site`.
+/// Remembers what `session` is doing on `site`.
+pub fn set_goal(site: &str, session: &str, goal: &str) {
+    let mut goals = GOALS.lock().unwrap();
+    goals.retain(|(s, w, _)| !(s == site && w == session));
+    if !goal.trim().is_empty() {
+        goals.push((site.to_string(), session.to_string(), goal.trim().to_string()));
+        let n = goals.len();
+        if n > GOALS_KEPT {
+            goals.drain(..n - GOALS_KEPT);
+        }
+    }
+}
+
+/// What the session that spoke last said it is doing on `site`: the learner's flow on a site is one, and is named
+/// for the latest goal given there.
 pub fn goal_of(site: &str) -> Option<String> {
-    GOALS.lock().unwrap().iter().find(|(s, _)| s == site).map(|(_, g)| g.clone())
+    GOALS.lock().unwrap().iter().rev().find(|(s, ..)| s == site).map(|(.., g)| g.clone())
 }
 
 /// Where every browsing session's log lands: the node's to learn from, beside its other data.
@@ -263,26 +452,25 @@ pub fn session_of(site: &str) -> String {
     name
 }
 
-/// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
-/// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
-/// browsing through it would teach the node nothing.
+/// The browser engine's CLI, the browser add-on's program (`browsers.rs`): `UNBROWSE_BROWSER` when it names one, else
+/// `agent-browser` beside the node (an install from before the browser was an add-on), else the one the node
+/// installed (`unbrowse browser install`), else the CLI built beside the engine the node links. Never the PATH's: an
+/// `agent-browser` there may be a build without capture, and browsing through it would teach the node nothing.
 pub(crate) fn binary() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
-        return Ok(PathBuf::from(p));
-    }
-    let name = format!("agent-browser{}", std::env::consts::EXE_SUFFIX);
+    let name = crate::browsers::program_file();
+    let named = std::env::var_os("UNBROWSE_BROWSER").map(PathBuf::from);
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&name)));
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../unbrowse-browser/cli/target");
-    [beside, Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
+    [named, beside, Some(crate::browsers::addon_program()), Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
         .into_iter()
         .flatten()
         .find(|p| p.is_file())
-        .ok_or_else(|| "the node can't find its browser: set UNBROWSE_BROWSER to the agent-browser binary".into())
+        .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
 }
 
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
-/// named, else the last one browsed.
-fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::Url>), String> {
+/// named, else the last one `session` browsed.
+fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(String, Option<url::Url>), String> {
     let verb = args.first().ok_or("say what to do, e.g. [\"open\", \"https://example.com\"] or [\"snapshot\", \"-i\"]")?;
     if !COMMANDS.contains(&verb.as_str()) {
         return Err(format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")));
@@ -312,14 +500,15 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
             return Err("the node's browser browses the web, never this machine's own services".into());
         }
     }
-    // A vault login is typed by the node, into its own field: anywhere else its name would go to the page as text.
-    if args.iter().enumerate().any(|(n, a)| crate::vault::Ref::parse(a).is_some() && !(verb == "fill" && n == 2 && args.len() == 3)) {
-        return Err("a vault login goes in with fill <ref> vault:<site>:<account>, one field at a time".into());
+    // A vault login or card is typed by the node, into its own field: anywhere else its name would go to the page as
+    // text.
+    if args.iter().enumerate().any(|(n, a)| crate::vault::is_ref(a) && !(verb == "fill" && n == 2 && args.len() == 3)) {
+        return Err("a vault login or card goes in with fill <ref> vault:…, one field at a time".into());
     }
     let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
         (Some(u), _) => u.host_str().map(site_of),
         (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
-        (None, None) => LAST.lock().unwrap().clone(),
+        (None, None) => LAST.lock().unwrap().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone()),
     }
     .filter(|s| !s.is_empty())
     .ok_or("open a page first: [\"open\", \"https://…\"]")?;
@@ -348,16 +537,28 @@ fn this_machine(u: &url::Url) -> bool {
     }
 }
 
-/// Which site a command acts on, once it is known to be one an agent may give.
-pub fn site(args: &[String], site: Option<&str>) -> Result<String, String> {
-    site_for(args, site).map(|(s, _)| s)
+/// Which site a command of `session`'s acts on, once it is known to be one an agent may give.
+pub fn site(args: &[String], site: Option<&str>, session: &str) -> Result<String, String> {
+    site_for(args, site, session).map(|(s, _)| s)
 }
 
-/// Runs one command in the node's browser for `who`, and returns what the browser printed (a snapshot, a value,
-/// a confirmation). The first page of a site opens headless in the site's profile: no window appears unless
-/// the door needs a person.
-pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, String> {
-    let (site, opened) = site_for(args, site)?;
+/// Notes the site `session` browsed last.
+fn browsed(session: &str, site: &str) {
+    let mut last = LAST.lock().unwrap();
+    last.retain(|(w, _)| w != session);
+    last.push((session.to_string(), site.to_string()));
+    let n = last.len();
+    if n > LAST_KEPT {
+        last.drain(..n - LAST_KEPT);
+    }
+}
+
+/// Runs one command in the node's browser for `who`, in `session`'s own tab of the site's browser, and returns what
+/// the browser printed (a snapshot, a value, a confirmation). The first page of a site opens headless in the site's
+/// profile: no window appears unless the door needs a person. `close` closes the session's tab, and the browser with
+/// it once no other session has a tab there.
+pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
+    let (site, opened) = site_for(args, site, session)?;
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
     if args.first().is_some_and(|c| c == "open") && !crate::hands::held(&site) && cdp_of(&site).is_none() {
@@ -372,36 +573,49 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
         return Err("the node is paused by its owner".into());
     }
     excluded(&settings, &site)?;
-    no_script_near_a_login(&site, args)?;
+    let tab = tab_of(session);
+    no_script_near_a_login(&site, &tab, args)?;
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
     }
-    let out = cli(&site)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
-    if args.first().is_some_and(|v| v == "close") {
-        closed(&sockets(), &site);
-        OPENED.lock().unwrap().retain(|s| s != &site);
-    } else if out.status.success() {
-        let mut opened = OPENED.lock().unwrap();
-        if !opened.contains(&site) {
-            opened.push(site.clone());
+    let closes = args.first().is_some_and(|v| v == "close");
+    let out = if closes {
+        close(&site, &tab)?
+    } else {
+        // Tabs gone idle close, and a new one finds room, before this one acts.
+        if session != HEAL {
+            sweep(&site, &tab);
         }
-    }
-    *LAST.lock().unwrap() = Some(site.clone());
-    let text = unsaid(&site, String::from_utf8_lossy(&out.stdout).trim_end().to_string());
-    let err = unsaid(&site, String::from_utf8_lossy(&out.stderr).trim_end().to_string());
+        let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
+        if out.ok {
+            let mut opened = OPENED.lock().unwrap();
+            if !opened.contains(&site) {
+                opened.push(site.clone());
+            }
+            drop(opened);
+            // The node's own heal is never the page the owner is shown.
+            if session != HEAL {
+                in_front(&site, session);
+            }
+        }
+        out
+    };
+    browsed(session, &site);
+    let out = Said { out: unsaid(&site, out.out), err: unsaid(&site, out.err), ..out };
+    let (text, err) = (out.out.trim_end().to_string(), out.err.trim_end().to_string());
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
         site: site.clone(),
         what: described(args),
         kind: "browse".into(),
-        result: if out.status.success() { "done" } else { "failed" }.into(),
+        result: if out.ok { "done" } else { "failed" }.into(),
         ms: None,
         unb: None,
         tx: None,
-        note: (!out.status.success()).then(|| err.chars().take(200).collect()),
+        note: (!out.ok).then(|| err.chars().take(200).collect()),
     });
-    if !out.status.success() {
+    if !out.ok {
         return Err(if err.is_empty() { text } else { err });
     }
     if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
@@ -425,6 +639,88 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
         }
     }
     Ok(text)
+}
+
+/// What the browser said to one command: whether it did it, and what it printed.
+struct Said {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+impl Said {
+    fn of(o: std::process::Output) -> Said {
+        Said { ok: o.status.success(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    }
+}
+
+/// What `close` from a session closes.
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    /// The session's own tab: other sessions still have theirs.
+    Tab,
+    /// Nothing: the session has no tab there, and other sessions do.
+    Nothing,
+    /// The site's whole browser: no other session has a tab in it.
+    Browser,
+}
+
+/// What `close` from the session whose tab is `tab` closes, given the labels of the tabs the site's browser has open
+/// (`None` when it couldn't say) and how many other sessions' tabs the node noted there. A tab another session holds
+/// keeps the browser open, whether or not this session has one of its own: closing never takes another session's
+/// page. The node's own tab for healing a route (`heal_tab`) is nobody's session.
+fn closing(labels: Option<&[String]>, tab: &str, others_noted: usize) -> Closing {
+    let Some(labels) = labels else {
+        return if others_noted > 0 { Closing::Nothing } else { Closing::Browser };
+    };
+    let heal = heal_tab();
+    let others = labels.iter().any(|l| l != tab && *l != heal);
+    match (labels.iter().any(|l| l == tab), others) {
+        (_, false) => Closing::Browser,
+        (true, true) => Closing::Tab,
+        (false, true) => Closing::Nothing,
+    }
+}
+
+/// `close` from the session whose tab is `tab`: its own tab while another session has one, else the site's browser.
+fn close(site: &str, tab: &str) -> Result<Said, String> {
+    let running = door(site).exists();
+    let labels = running.then(|| tab_labels(site)).flatten();
+    let what = if running { closing(labels.as_deref(), tab, others(site, tab)) } else { Closing::Browser };
+    match what {
+        Closing::Tab => {
+            let out = Said::of(run(site, None, &["tab", "close", tab])?);
+            if out.ok {
+                TABS.lock().unwrap().retain(|h| !(h.site == site && h.tab == tab));
+                return Ok(Said { out: format!("Closed this session's tab. {site}'s browser stays open for the other sessions browsing it."), ..out });
+            }
+            Ok(out)
+        }
+        Closing::Nothing => {
+            TABS.lock().unwrap().retain(|h| !(h.site == site && h.tab == tab));
+            Ok(Said { ok: true, out: format!("This session has no tab open in {site}'s browser, so nothing was closed: other sessions' tabs stay open."), err: String::new() })
+        }
+        Closing::Browser => {
+            let out = Said::of(run(site, Some(tab), &["close"])?);
+            closed(&sockets(), site);
+            OPENED.lock().unwrap().retain(|s| s != site);
+            TABS.lock().unwrap().retain(|h| h.site != site);
+            Ok(out)
+        }
+    }
+}
+
+/// An eval's `--timeout <ms>` where the browser reads it, before the script, wherever the agent put it.
+fn script_timeout_first(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    if args.first().map(String::as_str) == Some("eval") {
+        if let Some(at) = args.iter().position(|a| a == "--timeout").filter(|at| *at > 1 && at + 1 < args.len()) {
+            let ms = args.remove(at + 1);
+            args.remove(at);
+            args.splice(1..1, ["--timeout".to_string(), ms]);
+        }
+    }
+    args
 }
 
 /// Refuses a site the owner excluded. The site's browser goes anywhere on the site, so a host of it that was excluded
@@ -455,19 +751,20 @@ fn frame_site(r: &crate::vault::Ref) -> String {
 /// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
 /// frame inside the right page gets nothing. The password goes to
 /// the browser over its own socket, never on a command line, and the walk record says the login's name instead.
-pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
         return Err("the node is paused by its owner".into());
     }
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
-    let (site, _) = site_for(args, site)?;
+    let (site, _) = site_for(args, site, session)?;
+    let tab = tab_of(session);
     if let Some(why) = crate::hands::busy(&site) {
         return Err(why);
     }
     excluded(&settings, &site)?;
     let target = &args[1];
-    let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
+    let page = run(&site, Some(&tab), &["get", "url"])?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
     let at = url::Url::parse(&page).ok().and_then(|u| Some(format!("{}://{}", u.scheme(), u.host_str()?))).ok_or("open the login page first")?;
     if !r.fits_page(&page) {
@@ -482,7 +779,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
     let on = frame_site(&r);
-    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on }));
+    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "tab": tab }));
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -506,7 +803,8 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
             filled.drain(..n - FILLED_KEPT);
         }
     }
-    *LAST.lock().unwrap() = Some(site.clone());
+    browsed(session, &site);
+    in_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
     let mut typed = TYPED.lock().unwrap();
     typed.push((site, r.name()));
@@ -517,18 +815,133 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     Ok(format!("Filled {target} with {}", r.name()))
 }
 
-/// Has `site`'s browser name `value` in its walk record, in what it already wrote and from now on: for a value the
-/// learner found the site only checks. A browser that isn't running has nothing open to rewrite; its record is
-/// read again only by the learner, which keeps no secret's value.
-pub fn forget(site: &str, value: &str) {
-    if door(site).exists() {
-        let _ = send(site, serde_json::json!({ "id": format!("forget-{}", store::now()), "action": "capture_forget", "value": value }));
-    }
+/// The card field a command fills, if it is `fill <target> vault:card:…`.
+pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
+    (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
 }
 
-/// One request to a site's browser over its socket, as the CLI sends it: for what must never be on a command line.
+/// The site of the page `session`'s tab of `site`'s browser shows, if it came over https: the only page a card goes
+/// into.
+pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), String> {
+    let page = run(site, Some(&tab_of(session)), &["get", "url"])?;
+    let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
+    let u = url::Url::parse(&page).map_err(|_| "open the checkout page first")?;
+    let host = u.host_str().ok_or("open the checkout page first")?;
+    if u.scheme() != "https" {
+        return Err(format!("this page is on {}://{host}: a card goes only into a page that came over https", u.scheme()));
+    }
+    Ok((site_of(host), page))
+}
+
+/// Fills a card field from the vault into `target`, for `who`, with no confirmation from the node (R1.31: what to ask
+/// its user before paying is the agent's call). Only into a page that came over https (`checkout_site`). The node types the value itself, and only into a field
+/// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
+/// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
+/// browser says back says the reference where the page shows the number, the expiry or the code.
+pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err("the node is paused by its owner".into());
+    }
+    let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
+    let (site, _) = site_for(args, site, session)?;
+    let tab = tab_of(session);
+    if let Some(why) = crate::hands::busy(&site) {
+        return Err(why);
+    }
+    excluded(&settings, &site)?;
+    let target = &args[1];
+    let (on, page) = checkout_site(&site, session)?;
+    let keep = crate::vault_keep(Ok(keys))?;
+    let value = crate::vault::card_value(&keep, &r)?;
+    // The number, code and expiry go in under their reference, so the walk record and every request after say it
+    // instead. A month, a year or a name goes in as itself: naming it would rename every "12" the record holds.
+    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": value.as_str(), "site": on, "tab": tab });
+    if r.field.is_secret() {
+        cmd["as"] = serde_json::json!(r.name());
+    }
+    let sent = send(&site, cmd);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.to_string(),
+        site: site.clone(),
+        what: format!("Filled {} from {} into {target}", r.field.name(), r.shown()?),
+        kind: "vault".into(),
+        result: if sent.is_ok() { "done" } else { "failed" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
+    });
+    sent?;
+    if r.field.is_secret() {
+        // The number as the page may show it back too: in groups of four.
+        let mut said = vec![value.to_string()];
+        if r.field == unbrowse_core::CardField::Number {
+            said.push(value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "));
+        }
+        let mut filled = FILLED.lock().unwrap();
+        for v in said {
+            filled.retain(|(s, p, ..)| !(s == &site && p == &v));
+            filled.push((site.clone(), v, r.name(), page.clone()));
+        }
+        let n = filled.len();
+        if n > FILLED_KEPT {
+            filled.drain(..n - FILLED_KEPT);
+        }
+    }
+    browsed(session, &site);
+    in_front(&site, session);
+    // What a request carries of this typing: the reference for a named field, the value itself for the others.
+    let mut typed = TYPED.lock().unwrap();
+    typed.push((site, if r.field.is_secret() { r.name() } else { value.to_string() }));
+    let n = typed.len();
+    if n > TYPED_KEPT {
+        typed.drain(..n - TYPED_KEPT);
+    }
+    Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// Has `site`'s browser name `value` in its walk record, in what it already wrote and from now on: for a secret the
+/// owner typed by hand, or a value the learner found the site only checks. A browser that isn't running has nothing
+/// open to rewrite; its record is read again only by the learner, which keeps no secret's value. This is the node's
+/// own housekeeping: it never waits behind the agents' commands on the site ([`send_now`]), a browser busy with a
+/// long one names it before it writes anything else, and an attempt that fails is tried again. Err says the record
+/// may still hold it.
+pub fn forget(site: &str, value: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for wait in [0, 250, 1000] {
+        if !door(site).exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        let cmd = serde_json::json!({ "id": format!("forget-{}", store::now()), "action": "capture_forget", "value": value });
+        match send_now(site, cmd, FORGET_WAIT) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!("{site}'s browser didn't take the value out of its walk record: {last}"))
+}
+
+/// How long one try at [`forget`] waits for the browser's answer. A browser busy with another command answers at
+/// once (the value is named before it writes anything else), so a wait this long is a browser that hung.
+const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One request to a site's browser over its socket, as the CLI sends it, in its turn behind other sessions' commands:
+/// for what must never be on a command line.
 fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
+    let gate = gate(&format!("site:{site}"));
+    let _turn = take_turn(&gate, site)?;
+    send_now(site, cmd, std::time::Duration::from_secs(60))
+}
+
+/// One request to a site's browser over its socket now, waiting up to `wait` for its answer: for the node's own
+/// housekeeping (a secret to forget, the browser's tabs and DevTools address), which never waits its turn behind
+/// the agents' commands. A browser busy with one answers these without waiting for it. Never launches a browser.
+fn send_now(site: &str, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader, Write};
+    cmd["noLaunch"] = serde_json::json!(true);
     let not_running = || "open the login page first: the site's browser isn't running".to_string();
     #[cfg(unix)]
     let mut stream = std::os::unix::net::UnixStream::connect(door(site)).map_err(|_| not_running())?;
@@ -537,7 +950,7 @@ fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String>
         let port: u16 = std::fs::read_to_string(door(site)).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
         std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(wait));
     stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| format!("the node's browser didn't take it: {e}"))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).map_err(|e| format!("the node's browser didn't answer: {e}"))?;
@@ -628,8 +1041,9 @@ fn on_its_own(cmd: &mut Command, home: &Path) -> Result<(), String> {
 
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
 /// first command starts the session's browser (the one `browsers` picks), and a browser started without capture
-/// would record nothing for the node to learn.
-fn cli(site: &str) -> Result<Command, String> {
+/// would record nothing for the node to learn. With a `tab`, the command acts on that tab of the browser, made the
+/// first time it is named; without, on whichever tab the browser has in front.
+fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     let (dir, sockets) = (capture_dir(), sockets());
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::create_dir_all(&sockets);
@@ -639,38 +1053,192 @@ fn cli(site: &str) -> Result<Command, String> {
     let mut cmd = Command::new(std::path::absolute(&binary).unwrap_or(binary));
     on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
+    in_tab(&mut cmd, tab);
     cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::home().join("profiles"), site));
     Ok(cmd)
+}
+
+/// Has the browser run `cmd` in `tab`: the CLI names it on the command (`AGENT_BROWSER_TAB`), and the browser switches
+/// to that tab, making it the first time, before running it. Never inherited: `on_its_own` drops what the node was
+/// started with.
+fn in_tab(cmd: &mut Command, tab: Option<&str>) {
+    match tab {
+        Some(tab) => cmd.env("AGENT_BROWSER_TAB", tab),
+        None => cmd.env_remove("AGENT_BROWSER_TAB"),
+    };
+}
+
+/// How long a command waits its turn at a site's browser, behind other sessions' commands, before saying it's busy.
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// How long the first command of a site's browser waits for a walk already working in the site's profile to end.
+const PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// One lock per name: a site's browser (`site:<site>`), a profile (`profile:<path>`).
+fn gate(name: &str) -> std::sync::Arc<Mutex<()>> {
+    static GATES: Mutex<Vec<(String, std::sync::Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+    let mut gates = GATES.lock().unwrap();
+    if let Some((_, g)) = gates.iter().find(|(n, _)| n == name) {
+        return g.clone();
+    }
+    let g = std::sync::Arc::new(Mutex::new(()));
+    gates.push((name.to_string(), g.clone()));
+    g
+}
+
+/// Holds `gate` once it is free, waiting up to `most`.
+fn hold(gate: &Mutex<()>, most: std::time::Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+    let since = std::time::Instant::now();
+    loop {
+        match gate.try_lock() {
+            Ok(held) => return Some(held),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(_) if since.elapsed() < most => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Waits this command's turn at `site`'s browser. The browser runs one command at a time; waiting here instead of
+/// at its socket keeps another session's long command from running out the time this one's answer is given.
+fn take_turn<'a>(gate: &'a Mutex<()>, site: &str) -> Result<std::sync::MutexGuard<'a, ()>, String> {
+    hold(gate, TURN_WAIT).ok_or_else(|| format!("{site}'s browser was busy with other sessions' commands for {} s: try again shortly", TURN_WAIT.as_secs()))
+}
+
+/// Runs one command of the browser CLI on `site`'s browser, in `tab`, in its turn. The first command, which starts the
+/// browser, waits for a walk working in the profile it opens (`hold_profile`): the profile opens in one browser at a
+/// time.
+fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
+    let gate = gate(&format!("site:{site}"));
+    let _turn = take_turn(&gate, site)?;
+    let _profile = (!door(site).exists()).then(|| hold_profile(&launch_profile(site)));
+    cli(site, tab)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))
+}
+
+/// The profile `site`'s browser runs in, or starts in.
+fn launch_profile(site: &str) -> PathBuf {
+    PathBuf::from(&launch(&sockets(), &store::home().join("profiles"), site)[1])
+}
+
+/// The profiles held now by a browser launched in them (`hold_profile`).
+static PROFILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Holds the profile at `profile` while a browser launched in it works: a walk (`learn::walk_as`), or a site's
+/// browser while it starts. Another that wants the profile waits for it (up to `PROFILE_WAIT`) instead of failing on
+/// the profile's lock, and goes ahead after that, as it would have.
+pub fn hold_profile(profile: &Path) -> ProfileHeld {
+    let since = std::time::Instant::now();
+    let mut held = PROFILES.lock().unwrap_or_else(|p| p.into_inner());
+    while held.iter().any(|p| p == profile) {
+        let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else { return ProfileHeld(None) };
+        held = PROFILE_FREED.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+    }
+    held.push(profile.to_path_buf());
+    ProfileHeld(Some(profile.to_path_buf()))
+}
+
+/// A profile held by [`hold_profile`], given back when dropped.
+pub struct ProfileHeld(Option<PathBuf>);
+
+impl Drop for ProfileHeld {
+    fn drop(&mut self) {
+        if let Some(profile) = self.0.take() {
+            let mut held = PROFILES.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(at) = held.iter().position(|p| *p == profile) {
+                held.remove(at);
+            }
+            PROFILE_FREED.notify_all();
+        }
+    }
+}
+
+/// The DevTools address of a browser already running in the profile at `profile`, if one is: the node's browser for
+/// the site, else any other the profile is open in (one a walk left open for a person), found by the address the
+/// browser writes into its profile. A walk works in it, in a tab of its own, since the profile opens in one browser at
+/// a time.
+pub fn browser_in(host: &str, profile: &Path) -> Option<String> {
+    cdp_of(host).or_else(|| listening_in(profile))
+}
+
+/// The DevTools address the browser running in `profile` wrote there (`DevToolsActivePort`: its port, then its
+/// path), when a browser answers at it as that one.
+fn listening_in(profile: &Path) -> Option<String> {
+    use std::io::{Read, Write};
+    let written = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
+    let mut lines = written.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next()?.trim().to_string();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    stream.write_all(format!("GET /json/version HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).ok()?;
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    let ws = format!("ws://127.0.0.1:{port}{path}");
+    // Another process that took the port since answers with another browser's address, or none.
+    answer.contains(&path).then_some(ws)
+}
+
+/// The tabs `site`'s browser has open, as it lists them (`label`, `targetId`, `url`, `title`). Asking never starts a
+/// browser.
+fn tabs(site: &str) -> Option<Vec<serde_json::Value>> {
+    if !door(site).exists() {
+        return None;
+    }
+    let data = send_now(site, serde_json::json!({ "id": format!("tabs-{}", store::now()), "action": "tab_list" }), ASK_WAIT).ok()?;
+    data.get("tabs")?.as_array().cloned()
+}
+
+/// How long the node's own questions to a browser (its tabs, its DevTools address) wait for an answer. A browser busy
+/// with an agent's command answers them as they were after its last one.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The labels of the tabs `site`'s browser has open: the sessions' tabs.
+fn tab_labels(site: &str) -> Option<Vec<String>> {
+    Some(tabs(site)?.iter().filter_map(|t| t["label"].as_str().map(String::from)).collect())
+}
+
+/// What `site`'s browser says of the tab named `tab` (its `targetId`, `url`, `title`), when it has one. Asking never
+/// starts a browser, nor makes the tab.
+fn tab_info(site: &str, tab: &str) -> Option<serde_json::Value> {
+    tabs(site)?.into_iter().find(|t| t["label"] == tab)
+}
+
+/// The DevTools target of the tab named `tab` in `site`'s browser, when it has one: the page the owner's window shows
+/// for the session that tab is.
+pub fn target_of(site: &str, tab: &str) -> Option<String> {
+    tab_info(site, tab)?["targetId"].as_str().map(String::from)
 }
 
 /// The cookies the node's browser holds now, each with the domain it was set for: the session a route learned from
 /// this browsing runs with. Asking never starts a browser that isn't running.
 pub fn cookies(site: &str) -> Vec<(String, String, String)> {
-    if !sockets().join(format!("{}.sock", session_of(site))).exists() {
+    if !door(site).exists() {
         return Vec::new();
     }
-    let Ok(mut cmd) = cli(site) else { return Vec::new() };
-    let Ok(out) = cmd.args(["--json", "cookies", "get"]).output() else { return Vec::new() };
+    let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return Vec::new() };
     unbrowse_learn::mint::cookies_of(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
 /// works in it, since the site's profile can only be open in one browser at a time.
+///
+/// The node's own question: it never waits behind the agents' commands on the site ([`send_now`]).
 pub fn cdp_of(site: &str) -> Option<String> {
     let site = site_of(site);
-    if !sockets().join(format!("{}.sock", session_of(&site))).exists() {
+    if !door(&site).exists() {
         return None;
     }
-    let out = cli(&site).ok()?.args(["get", "cdp-url"]).output().ok()?;
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && url.starts_with("ws")).then_some(url)
+    let data = send_now(&site, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).ok()?;
+    data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).map(String::from)
 }
 
 /// The profile the node's browser for a site is running in, when one is running: a profile is open in one browser at
 /// a time, so anything else that writes to it goes through that browser.
 pub fn profile_in_use(site: &str) -> Option<PathBuf> {
     let site = site_of(site);
-    if !sockets().join(format!("{}.sock", session_of(&site))).exists() {
+    if !door(&site).exists() {
         return None;
     }
     let p = std::fs::read_to_string(profile_file(&sockets(), &site)).ok()?;
@@ -682,23 +1250,272 @@ pub fn open_sites() -> Vec<String> {
     OPENED.lock().unwrap().iter().filter(|s| door(s).exists()).cloned().collect()
 }
 
-/// The address of the page open in `site`'s browser. Asking never starts a browser that isn't running.
-pub fn page_url(site: &str) -> Option<String> {
+/// The address of the page open in `tab` of `site`'s browser, else in the tab it has in front. Asking never starts
+/// a browser that isn't running, nor makes the tab.
+pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
     if !door(site).exists() {
         return None;
     }
-    let out = cli(site).ok()?.args(["get", "url"]).output().ok()?;
-    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && url.starts_with("http")).then_some(url)
+    let url = match tab {
+        Some(tab) => tab_info(site, tab)?["url"].as_str()?.to_string(),
+        None => {
+            let out = run(site, None, &["get", "url"]).ok().filter(|o| o.status.success())?;
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    };
+    url.starts_with("http").then_some(url)
 }
 
-/// The last site browsed, if any.
-pub fn last_site() -> Option<String> {
-    LAST.lock().unwrap().clone()
+/// The site `session` browsed last, if any.
+pub fn last_site(session: &str) -> Option<String> {
+    LAST.lock().unwrap().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone())
 }
 
 #[cfg(test)]
 mod tests {
+    /// Each browsing session has its own tab, named so the browser takes it as a label, and every command of the
+    /// session names it; a command for no session names none, never one the node was started with.
+    #[test]
+    fn each_session_acts_in_its_own_tab() {
+        let (a, b) = (super::tab_of("1:mcp:aaa"), super::tab_of("1:mcp:bbb"));
+        assert_ne!(a, b);
+        assert_ne!(super::tab_of("1:x"), super::tab_of("2:x"), "one name on two keys");
+        for t in [&a, &b] {
+            assert!(t.starts_with(|c: char| c.is_ascii_alphabetic()) && t.chars().all(|c| c.is_ascii_alphanumeric()), "{t}");
+            assert!(!t.contains("mcp"), "a tab's name says nothing of its session");
+        }
+        let env = |tab: Option<&str>| {
+            let mut cmd = std::process::Command::new("agent-browser");
+            super::in_tab(&mut cmd, tab);
+            cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_TAB").map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env(Some(&a)), Some(Some(a.clone())));
+        assert_eq!(env(None), Some(None), "removed, not inherited");
+    }
+
+    /// A command that names no site acts on the site its own session browsed last, never the one another session did.
+    #[test]
+    fn a_command_naming_no_site_acts_where_its_own_session_was() {
+        super::browsed("7:mcp:one", "one.example");
+        super::browsed("7:mcp:two", "two.example");
+        assert_eq!(super::site_for(&args(&["get", "url"]), None, "7:mcp:one").unwrap().0, "one.example");
+        assert_eq!(super::site_for(&args(&["get", "url"]), None, "7:mcp:two").unwrap().0, "two.example");
+        assert!(super::site_for(&args(&["get", "url"]), None, "7:mcp:three").is_err(), "a session that browsed nothing opens a page first");
+        assert_eq!(super::last_site("7:mcp:one").as_deref(), Some("one.example"));
+    }
+
+    /// A browse reply names the routes its own session's browsing learned, never another session's on the same site;
+    /// one session closing its tab forgets only its own.
+    #[test]
+    fn a_route_one_session_learned_is_never_named_to_another() {
+        let site = "learned.example";
+        super::in_front(site, "8:a");
+        super::in_front(site, "8:b");
+        super::note_learned(site, "8:a", "read-archive");
+        super::note_learned(site, "8:b", "post-listing");
+        super::note_learned(site, "8:a", "read-archive");
+        assert_eq!(super::learned(site, "8:a"), ["read-archive"]);
+        assert_eq!(super::learned(site, "8:b"), ["post-listing"]);
+        assert!(super::learned(site, "8:c").is_empty());
+        super::TABS.lock().unwrap().retain(|h| !(h.site == site && h.tab == super::tab_of("8:a")));
+        super::forget_learned(site, "8:a");
+        assert!(super::learned(site, "8:a").is_empty());
+        assert_eq!(super::learned(site, "8:b"), ["post-listing"], "the other session's stays");
+    }
+
+    /// Goals are each session's: one session closing (its goal cleared) leaves another's in place, and the learner
+    /// names the site's flow for the latest given.
+    #[test]
+    fn a_session_clearing_its_goal_leaves_anothers() {
+        let site = "goals.example";
+        super::set_goal(site, "9:a", "read archived snapshots");
+        super::set_goal(site, "9:b", "post a listing");
+        assert_eq!(super::goal_of(site).as_deref(), Some("post a listing"));
+        super::set_goal(site, "9:b", "");
+        assert_eq!(super::goal_of(site).as_deref(), Some("read archived snapshots"));
+    }
+
+    /// The owner's window shows the tab of the session that acted on the site last, or asked for the owner.
+    #[test]
+    fn the_owner_sees_the_tab_of_the_session_that_asked() {
+        let site = "front.example";
+        assert_eq!(super::front_tab(site), None);
+        super::in_front(site, "10:a");
+        super::in_front(site, "10:b");
+        assert_eq!(super::front_tab(site), Some(super::tab_of("10:b")));
+        super::to_front(site, "10:a");
+        assert_eq!(super::front_tab(site), Some(super::tab_of("10:a")));
+        assert_eq!(super::others(site, &super::tab_of("10:a")), 1);
+    }
+
+    /// While an agent's ask waits on the owner, the window shows the asking session's tab, though another session's
+    /// command (one already under way when the ask came) acted on the site since; once the ask is answered, the last
+    /// to act is shown again.
+    #[test]
+    fn while_an_ask_waits_the_owner_sees_the_asking_sessions_tab() {
+        let site = "asking.example";
+        super::in_front(site, "12:a");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let asking = super::tab_of("12:a");
+        let waiting = rt.spawn(async move { crate::hands::ask("asking.example", Some(&asking), "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}).await });
+        while !crate::hands::asks().iter().any(|a| a.site == site) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        super::in_front(site, "12:b");
+        assert_eq!(super::shown_tab(site), Some(super::tab_of("12:a")), "the asking session's page, not the last to act");
+        crate::hands::answer(site, crate::hands::Answer::Done);
+        rt.block_on(waiting).unwrap();
+        assert_eq!(super::shown_tab(site), Some(super::tab_of("12:b")));
+    }
+
+    /// `close` from a session closes its own tab while another session has one, and closes nothing when it has no
+    /// tab there itself: never the browser other sessions' pages are open in. The node's heal tab is nobody's.
+    #[test]
+    fn close_never_closes_the_browser_under_another_sessions_tab() {
+        use super::Closing;
+        let (mine, other, heal) = (super::tab_of("13:a"), super::tab_of("13:b"), super::heal_tab());
+        let labels = |l: &[&String]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::closing(Some(&labels(&[&mine, &other])), &mine, 0), Closing::Tab);
+        assert_eq!(super::closing(Some(&labels(&[&other])), &mine, 0), Closing::Nothing, "no tab of its own: nothing, not the browser");
+        assert_eq!(super::closing(Some(&labels(&[&other])), &mine, 1), Closing::Nothing);
+        assert_eq!(super::closing(Some(&labels(&[&mine])), &mine, 0), Closing::Browser, "the last session closes the browser");
+        assert_eq!(super::closing(Some(&labels(&[&mine, &heal])), &mine, 0), Closing::Browser, "the heal tab keeps nothing open");
+        assert_eq!(super::closing(Some(&[]), &mine, 0), Closing::Browser);
+        assert_eq!(super::closing(None, &mine, 1), Closing::Nothing, "a browser that can't list its tabs, with others noted, stays");
+        assert_eq!(super::closing(None, &mine, 0), Closing::Browser);
+        // The heal tab is never another session's.
+        let site = "heal.example";
+        super::in_front(site, super::HEAL);
+        assert_eq!(super::others(site, &mine), 0);
+    }
+
+    /// A session's tab that went unused for a while closes; past the cap, a new session's tab takes the place of the
+    /// one unused longest. Never the tab acting now, nor the one an ask waiting on the owner is about.
+    #[test]
+    fn idle_tabs_close_and_a_site_holds_a_few() {
+        use std::time::Duration;
+        let idle = super::TAB_IDLE;
+        let open = |n: usize, f: &dyn Fn(usize) -> Duration| (0..n).map(|i| (format!("t{i}"), f(i))).collect::<Vec<_>>();
+        assert_eq!(super::to_close(&open(3, &|i| if i == 1 { idle } else { Duration::ZERO }), "t0", None), ["t1"]);
+        assert!(super::to_close(&open(3, &|_| idle), "t0", Some("t1")).iter().all(|t| t != "t0" && t != "t1"), "acting and asked stay");
+        let full = open(super::TABS_PER_SITE, &|i| Duration::from_secs(i as u64));
+        assert_eq!(super::to_close(&full, "new", None), [format!("t{}", super::TABS_PER_SITE - 1)], "the one unused longest makes room");
+        assert!(super::to_close(&full, "t0", None).is_empty(), "a tab already open needs no room");
+        assert!(super::to_close(&open(super::TABS_PER_SITE - 1, &|_| Duration::from_secs(5)), "new", None).is_empty());
+    }
+
+    /// The node's own housekeeping (a secret the owner typed, taken out of the walk record) never waits its turn
+    /// behind the agents' commands on the site, and a browser that doesn't take it is said, never passed over.
+    #[cfg(unix)]
+    #[test]
+    fn forgetting_a_secret_never_waits_behind_the_agents_commands() {
+        use std::io::{BufRead, BufReader, Write};
+        // A short home: a socket's path has to fit in a few dozen bytes.
+        let home = std::path::PathBuf::from(format!("/tmp/ubf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        crate::store::use_home(&home);
+        let site = "f.example";
+        std::fs::create_dir_all(super::sockets()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(super::door(site)).unwrap();
+        let heard = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            s.write_all(b"{\"success\":true,\"data\":{\"named\":null,\"queued\":true}}\n").unwrap();
+            line
+        });
+        // An agent's long command holds the site's turn.
+        let gate = super::gate(&format!("site:{site}"));
+        let _agents = gate.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = home.clone();
+        std::thread::spawn(move || {
+            crate::store::use_home(&h);
+            let _ = tx.send(super::forget(site, "Owner-Typed-77"));
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(Ok(())), "answered without waiting for the agents' turn");
+        let sent: serde_json::Value = serde_json::from_str(&heard.join().unwrap()).unwrap();
+        assert_eq!((sent["action"].as_str(), sent["value"].as_str(), sent["noLaunch"].as_bool()), (Some("capture_forget"), Some("Owner-Typed-77"), Some(true)));
+        // Nothing answers at the browser's socket any more: the secret may still be in the record, and that is said.
+        assert!(super::forget(site, "Owner-Typed-77").is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What the node notes per session stays bounded however many sessions come and go.
+    #[test]
+    fn per_session_notes_stay_bounded() {
+        for n in 0..(super::LAST_KEPT + 50) {
+            super::browsed(&format!("14:{n}"), "bounded.example");
+        }
+        assert!(super::LAST.lock().unwrap().len() <= super::LAST_KEPT);
+        assert_eq!(super::last_site(&format!("14:{}", super::LAST_KEPT + 49)).as_deref(), Some("bounded.example"), "the newest stay");
+        for n in 0..(super::LEARNED_KEPT + 50) {
+            super::note_learned("bounded.example", &format!("14:{n}"), "r");
+        }
+        assert!(super::LEARNED.lock().unwrap().len() <= super::LEARNED_KEPT);
+        super::in_front("bounded.example", "14:gone");
+        super::note_learned("bounded.example", "14:gone", "r2");
+        super::set_goal("bounded.example", "14:gone", "read");
+        super::forget_session("bounded.example", "14:gone");
+        assert!(super::learned("bounded.example", "14:gone").is_empty());
+        assert!(!super::TABS.lock().unwrap().iter().any(|h| h.session == "14:gone"));
+    }
+
+    /// An eval's `--timeout <ms>` goes where the browser reads it, before the script, wherever the agent put it.
+    #[test]
+    fn an_evals_timeout_goes_before_its_script() {
+        let want = args(&["eval", "--timeout", "60000", "await slow()"]);
+        assert_eq!(super::script_timeout_first(&args(&["eval", "await slow()", "--timeout", "60000"])), want);
+        assert_eq!(super::script_timeout_first(&want), want);
+        assert_eq!(super::script_timeout_first(&args(&["eval", "1"])), args(&["eval", "1"]));
+        assert_eq!(super::script_timeout_first(&args(&["wait", "--text", "x", "--timeout", "5"])), args(&["wait", "--text", "x", "--timeout", "5"]));
+        assert!(super::site_for(&args(&["eval", "--timeout", "60000", "1"]), Some("a.example"), "").is_ok());
+    }
+
+    /// A browser that wants a profile another holds waits for it to be given back, instead of failing on the
+    /// profile's lock; one held past the wait goes ahead as it would have.
+    #[test]
+    fn a_second_browser_waits_for_the_profile_instead_of_failing_on_its_lock() {
+        let profile = std::env::temp_dir().join(format!("unbrowse-profile-hold-{}", std::process::id()));
+        let first = super::hold_profile(&profile);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = profile.clone();
+        let second = std::thread::spawn(move || {
+            let held = super::hold_profile(&p2);
+            tx.send(held.0.is_some()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second waits while the first holds it");
+        drop(first);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "and has it once given back");
+        second.join().unwrap();
+        let other = super::hold_profile(&profile.join("other"));
+        assert!(other.0.is_some(), "another profile is never held up");
+    }
+
+    /// A browser already running in a profile is found by the address it wrote there, and only when the browser
+    /// answering at that port is the one that wrote it.
+    #[test]
+    fn a_browser_running_in_a_profile_is_found_by_the_address_it_wrote() {
+        use std::io::{Read, Write};
+        let profile = std::env::temp_dir().join(format!("unbrowse-profile-port-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&profile);
+        assert_eq!(super::listening_in(&profile), None, "no browser wrote one");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten().take(2) {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"webSocketDebuggerUrl\": \"ws://127.0.0.1/devtools/browser/abc\"}");
+            }
+        });
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/abc\n")).unwrap();
+        assert_eq!(super::listening_in(&profile), Some(format!("ws://127.0.0.1:{port}/devtools/browser/abc")));
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/other\n")).unwrap();
+        assert_eq!(super::listening_in(&profile), None, "another browser took the port");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
     #[test]
     fn a_request_carrying_what_was_typed_is_one_that_landed() {
         let line = |u: &str, body: &str| format!(r#"{{"type":"exchange","entry":{{"request":{{"url":"{u}","postData":{{"text":{body}}}}}}}}}"#);
@@ -768,7 +1585,7 @@ mod tests {
         // A site's name stays what it was where nothing but dots separates its labels.
         assert_eq!(session_of("shop.co.uk"), "browse_shop_co_uk");
         // A name that holds no site is no session at all.
-        assert!(site_for(&args(&["snapshot"]), Some("/")).is_err());
+        assert!(site_for(&args(&["snapshot"]), Some("/"), "").is_err());
     }
 
     /// The browser CLI runs on the node's settings alone: no agent-browser variable this process inherited, nor a
@@ -806,13 +1623,34 @@ mod tests {
         FILLED.lock().unwrap().push(("d.example".into(), "492039".into(), "vault:code:d.example:me".into(), page.into()));
         assert!(holds_a_secret("d.example", page, || Some("0".into())), "no password field, and still the code");
         assert!(!holds_a_secret("d.example", "https://d.example/home", || Some("0".into())), "another address: the code went with the page");
-        assert!(no_script_near_a_login("d.example", &args(&["click", "@e1"])).is_ok(), "only scripts");
-        assert!(no_script_near_a_login("d.example", &args(&["wait", "--text", "Welcome"])).is_ok(), "a wait on text runs none");
+        assert!(no_script_near_a_login("d.example", "t", &args(&["click", "@e1"])).is_ok(), "only scripts");
+        assert!(no_script_near_a_login("d.example", "t", &args(&["wait", "--text", "Welcome"])).is_ok(), "a wait on text runs none");
         assert_eq!(unsaid("d.example", "code: 492039".into()), "code: vault:code:d.example:me");
         // A password's page lets scripts back once its password field has gone.
         FILLED.lock().unwrap().push(("e.example".into(), "Zq9-pass".into(), "vault:e.example:me".into(), "https://e.example/login".into()));
         assert!(holds_a_secret("e.example", "https://e.example/login", || Some("1".into())));
         assert!(!holds_a_secret("e.example", "https://e.example/login", || Some("0".into())));
+    }
+
+    /// A card sits in an ordinary field, like a code: the checkout page runs no script while the agent is on it, and
+    /// what comes back says the reference where the page shows the number, whole or in groups of four.
+    #[test]
+    fn no_script_runs_where_a_card_was_typed() {
+        let page = "https://f.example/checkout";
+        for v in ["4242424242424242", "4242 4242 4242 4242"] {
+            FILLED.lock().unwrap().push(("f.example".into(), v.into(), "vault:card:visa:number".into(), page.into()));
+        }
+        assert!(holds_a_secret("f.example", page, || Some("0".into())));
+        assert!(!holds_a_secret("f.example", "https://f.example/thanks", || Some("0".into())), "the card went with the page");
+        assert_eq!(unsaid("f.example", "Card 4242 4242 4242 4242 (4242424242424242)".into()), "Card vault:card:visa:number (vault:card:visa:number)");
+    }
+
+    /// A card reference goes in only as `fill <target> <ref>`: anywhere else its name would go to the page as text.
+    #[test]
+    fn a_card_reference_goes_in_only_by_fill() {
+        assert_eq!(card_fill(&args(&["fill", "@e4", "vault:card:visa:number"])).map(|r| r.name()), Some("vault:card:visa:number".into()));
+        assert!(card_fill(&args(&["fill", "@e4", "vault:github.com:me"])).is_none());
+        assert!(site_for(&args(&["type", "@e4", "vault:card:visa:number"]), Some("f.example"), "").is_err());
     }
 
     /// What the owner typed by hand into a secret field (`hands`) never comes back to an agent, and no agent script
@@ -836,11 +1674,11 @@ mod tests {
     #[test]
     fn an_agent_waits_while_the_owner_has_the_page() {
         let held = tokio::runtime::Runtime::new().unwrap();
-        let waiting = held.spawn(crate::hands::ask("busy.example", "sign in", "agent", std::time::Duration::from_secs(30), |_| {}));
+        let waiting = held.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
         while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent").unwrap_err();
+        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent", "1:").unwrap_err();
         assert!(refused.contains("waiting on the owner"), "{refused}");
         crate::hands::answer("busy.example", crate::hands::Answer::Done);
         assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
@@ -850,11 +1688,11 @@ mod tests {
     #[test]
     fn opening_a_closed_site_ends_an_ask_with_no_page() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let waiting = rt.spawn(crate::hands::ask("gone.example", "sign in", "agent", std::time::Duration::from_secs(30), |_| {}));
+        let waiting = rt.spawn(crate::hands::ask("gone.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
         while !crate::hands::asks().iter().any(|a| a.site == "gone.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = act(&args(&["open", "https://gone.example/"]), Some("gone.example"), "agent");
+        let _ = act(&args(&["open", "https://gone.example/"]), Some("gone.example"), "agent", "1:");
         assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
         assert!(crate::hands::busy("gone.example").is_none());
     }
@@ -880,7 +1718,7 @@ mod tests {
     /// A vault login goes into one field by fill, never as text anywhere else, where the page would get its name.
     #[test]
     fn a_vault_login_goes_in_only_by_fill() {
-        let refused = |a: &[&str]| site_for(&args(a), Some("a.example")).is_err();
+        let refused = |a: &[&str]| site_for(&args(a), Some("a.example"), "").is_err();
         assert!(!refused(&["fill", "@e3", "vault:a.example:me"]));
         assert!(vault_fill(&args(&["fill", "@e3", "vault:a.example:me"])).is_some());
         assert!(refused(&["type", "@e3", "vault:a.example:me"]));
@@ -892,38 +1730,38 @@ mod tests {
     /// An agent drives pages; the browser, its profile and its session are the node's.
     #[test]
     fn an_agent_drives_the_page_never_the_browser() {
-        let (site, opened) = site_for(&args(&["open", "https://www.shop.co.uk/item/1"]), None).unwrap();
+        let (site, opened) = site_for(&args(&["open", "https://www.shop.co.uk/item/1"]), None, "").unwrap();
         assert_eq!(site, "shop.co.uk");
         assert!(opened.is_some());
-        assert_eq!(site_for(&args(&["snapshot", "-i"]), Some("www.shop.co.uk")).unwrap().0, "shop.co.uk");
-        assert!(site_for(&args(&["open", "https://a.example", "--profile", "/tmp/x"]), None).is_err());
-        assert!(site_for(&args(&["click", "@e1", "--cdp", "9222"]), Some("a.example")).is_err());
-        assert!(site_for(&args(&["auth", "login", "x"]), Some("a.example")).is_err());
-        assert!(site_for(&args(&["open", "file:///etc/passwd"]), None).is_err());
-        assert!(site_for(&args(&["scroll", "down", "-500"]), Some("a.example")).is_ok(), "a negative number is no flag");
+        assert_eq!(site_for(&args(&["snapshot", "-i"]), Some("www.shop.co.uk"), "").unwrap().0, "shop.co.uk");
+        assert!(site_for(&args(&["open", "https://a.example", "--profile", "/tmp/x"]), None, "").is_err());
+        assert!(site_for(&args(&["click", "@e1", "--cdp", "9222"]), Some("a.example"), "").is_err());
+        assert!(site_for(&args(&["auth", "login", "x"]), Some("a.example"), "").is_err());
+        assert!(site_for(&args(&["open", "file:///etc/passwd"]), None, "").is_err());
+        assert!(site_for(&args(&["scroll", "down", "-500"]), Some("a.example"), "").is_ok(), "a negative number is no flag");
         // Every argument is read as the browser reads it: a number hides no flag after it, and a value's place holds none.
         for after in ["--session", "--executable-path", "--profile", "--cdp", "--config"] {
-            assert!(site_for(&args(&["scroll", "down", "-1", after, "x"]), Some("a.example")).is_err(), "{after}");
-            assert!(site_for(&args(&["snapshot", "-s", after, "x"]), Some("a.example")).is_err(), "{after}");
+            assert!(site_for(&args(&["scroll", "down", "-1", after, "x"]), Some("a.example"), "").is_err(), "{after}");
+            assert!(site_for(&args(&["snapshot", "-s", after, "x"]), Some("a.example"), "").is_err(), "{after}");
         }
-        assert!(site_for(&args(&["scroll", "-.", "--session", "x"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["scroll", "-.", "--session", "x"]), Some("a.example"), "").is_err());
         // A flag is what its own command makes of it: a snapshot's depth is a wait's download path.
-        assert!(site_for(&args(&["snapshot", "-d", "3"]), Some("a.example")).is_ok());
-        assert!(site_for(&args(&["wait", "-d", "/tmp/x"]), Some("a.example")).is_err());
-        assert!(site_for(&args(&["click", "@e1", "--timeout", "5"]), Some("a.example")).is_err());
-        assert!(site_for(&args(&["wait", "--text", "Sent", "--timeout", "5000"]), Some("a.example")).is_ok());
-        assert!(site_for(&args(&["screenshot", "--full", "--annotate"]), Some("a.example")).is_ok());
+        assert!(site_for(&args(&["snapshot", "-d", "3"]), Some("a.example"), "").is_ok());
+        assert!(site_for(&args(&["wait", "-d", "/tmp/x"]), Some("a.example"), "").is_err());
+        assert!(site_for(&args(&["click", "@e1", "--timeout", "5"]), Some("a.example"), "").is_err());
+        assert!(site_for(&args(&["wait", "--text", "Sent", "--timeout", "5000"]), Some("a.example"), "").is_ok());
+        assert!(site_for(&args(&["screenshot", "--full", "--annotate"]), Some("a.example"), "").is_ok());
         // Flags that narrow what a command finds act on the page, not the browser.
-        assert!(site_for(&args(&["find", "role", "button", "click", "--name", "Submit", "--exact"]), Some("a.example")).is_ok());
+        assert!(site_for(&args(&["find", "role", "button", "click", "--name", "Submit", "--exact"]), Some("a.example"), "").is_ok());
         // `--state` reads like wait's, but the browser takes it as a saved session to load: it picks the session.
-        assert!(site_for(&args(&["wait", "#spinner", "--state", "/tmp/other-session.json"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["wait", "#spinner", "--state", "/tmp/other-session.json"]), Some("a.example"), "").is_err());
     }
 
     /// An agent asks the page about itself, never the browser about its own address: that address is the whole
     /// browser, every command the node holds back included.
     #[test]
     fn an_agent_never_learns_where_the_browser_listens() {
-        let on = |a: &[&str]| site_for(&args(a), Some("a.example"));
+        let on = |a: &[&str]| site_for(&args(a), Some("a.example"), "");
         assert!(on(&["get", "cdp-url"]).is_err());
         assert!(on(&["get", "url"]).is_ok() && on(&["get", "text", "@e1"]).is_ok() && on(&["get", "count", "input"]).is_ok());
         assert!(on(&["is", "visible", "@e1"]).is_ok());
@@ -936,10 +1774,10 @@ mod tests {
     #[test]
     fn an_agent_never_opens_this_machines_own_services() {
         for page in ["http://127.0.0.1:9333/", "http://127.8.0.1/", "http://[::1]:80/", "http://0.0.0.0:8080/", "http://localhost:3000/", "http://app.localhost./", "http://[::ffff:127.0.0.1]/"] {
-            assert!(site_for(&args(&["open", page]), None).is_err(), "{page}");
+            assert!(site_for(&args(&["open", page]), None, "").is_err(), "{page}");
         }
-        assert!(site_for(&args(&["open", "https://shop.example/"]), None).is_ok());
-        assert!(site_for(&args(&["goto", "http://localhost.shop.example/"]), None).is_ok(), "a name that only starts with it is the web's");
+        assert!(site_for(&args(&["open", "https://shop.example/"]), None, "").is_ok());
+        assert!(site_for(&args(&["goto", "http://localhost.shop.example/"]), None, "").is_ok(), "a name that only starts with it is the web's");
     }
 
     /// A host the owner excluded excludes its whole site's browser, which goes anywhere on the site.

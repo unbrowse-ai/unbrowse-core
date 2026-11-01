@@ -110,6 +110,9 @@ pub struct TargetInfo {
     pub url: String,
     pub attached: Option<bool>,
     pub browser_context_id: Option<String>,
+    /// Unbrowse fork: the target that opened this one (a popup's opener), when one did.
+    #[serde(default)]
+    pub opener_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

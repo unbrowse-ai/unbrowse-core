@@ -3,13 +3,21 @@ pragma solidity 0.8.28;
 
 /// @title Bond
 /// @notice The one-bond-per-wallet economics of spec §33.2, as pure functions matching the machine-checked proofs in
-///         `formal/UnbEconomy.lean` §4: the network bond price's reaction to join pressure, the stake-independent
-///         capacity, claim vesting, the fraud forfeit, and the zero-stake fill (half of each claim withheld into the
-///         bond until it meets the price). Amounts are a token's smallest unit; shares are basis points, rounded down.
+///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`: the network bond price's reaction to join pressure,
+///         the stake-independent capacity, claim vesting, the fraud forfeit, the zero-stake fill (half of each claim
+///         withheld into the bond until it meets the base price), and the split of a line's contributor share between
+///         the serving entry and its route's pool (R6.25, R6.26). Amounts are a token's smallest unit; shares are basis
+///         points, rounded down.
 library Bond {
     uint256 internal constant BPS = 10_000;
     /// @notice Half of a claim, the most the zero-stake fill withholds (proof `withheld`).
     uint256 internal constant WITHHOLD_BPS = 5_000;
+    /// @notice The serving entry's share of a line's contributor share, 70% (R6.25, `route_pool.entry_share`); the rest
+    ///         goes to the route's pool.
+    uint256 internal constant ENTRY_SHARE_BPS = 7_000;
+    /// @notice The fixed-point scale of a route's running sum (R6.26, `K`). Large enough that a unit of a 6-decimal USDC
+    ///         pooled over a billion UNB of stake still moves the sum.
+    uint256 internal constant ACC_SCALE = 1e36;
 
     /// @notice Join pressure for an epoch: joins, each proven fraud counted as ten (proof `joinPressure`).
     function joinPressure(uint256 joins, uint256 frauds) internal pure returns (uint256) {
@@ -72,36 +80,6 @@ library Bond {
         return joined < current ? joined : current;
     }
 
-    /// @notice `ceil(a / d)`, and 0 when `d == 0` (`UnbShare.ceilDiv`, Nat division).
-    function ceilDiv(uint256 a, uint256 d) internal pure returns (uint256) {
-        if (d == 0) return 0;
-        return (a + d - 1) / d;
-    }
-
-    /// @notice How much of its base price a wallet has filled, in bps, capped at one bond; a wallet with no base counts
-    ///         as fully filled (`UnbShare.fillWeight`). Stake above a full bond never counts.
-    function fillWeight(uint256 stake, uint256 base) internal pure returns (uint256) {
-        if (base == 0) return BPS;
-        uint256 w = stake * BPS / base;
-        return w < BPS ? w : BPS;
-    }
-
-    /// @notice The clean fees per filled bond `φ̄` (bps-scaled): all earners' clean fees over the sum of their filled
-    ///         shares (`UnbShare.refFees`). Zero when no bond is filled.
-    function refFees(uint256 feesSum, uint256 weightSum) internal pure returns (uint256) {
-        if (weightSum == 0) return 0;
-        return feesSum * BPS / weightSum;
-    }
-
-    /// @notice A wallet's bond target: at least its base price `b`, more for a wallet whose clean fees `fees` are above
-    ///         the clean fees per filled bond `fbar` (R6.22, `UnbShare.target`). `m` (bps) is the share multiple; reads
-    ///         no price, so scaling every fee by one factor leaves it unchanged. `fbar == 0` (no bond filled) gives one
-    ///         bond, `b`.
-    function target(uint256 b, uint256 m, uint256 fbar, uint256 fees) internal pure returns (uint256) {
-        uint256 scaled = ceilDiv(b * m * fees, BPS * fbar);
-        return b > scaled ? b : scaled;
-    }
-
     /// @notice Whether a claim made at `claimEpoch` has vested by `nowEpoch`: `v` epochs have passed (proof `vested`).
     function isVested(uint256 claimEpoch, uint256 v, uint256 nowEpoch) internal pure returns (bool) {
         return claimEpoch + v <= nowEpoch;
@@ -124,5 +102,30 @@ library Bond {
     /// @notice What a fraud proof forfeits and burns: the bond plus every claim still vesting (proof `forfeit`).
     function forfeit(uint256 bond, uint256 unvested) internal pure returns (uint256) {
         return bond + unvested;
+    }
+
+    /// @notice The serving entry's part of a contributor share `c`: 7000 bps, rounded down (`UnbPool.entryPart`).
+    function entryPart(uint256 c) internal pure returns (uint256) {
+        return c * ENTRY_SHARE_BPS / BPS;
+    }
+
+    /// @notice The route pool's part of `c`: the rest, so rounding never loses a unit (`UnbPool.poolPart`,
+    ///         `pool_split_conserves`).
+    function poolPart(uint256 c) internal pure returns (uint256) {
+        return c - entryPart(c);
+    }
+
+    /// @notice What pooling `p` adds to a route's running sum over counted stake `total`: `⌊p·K / total⌋` (R6.26); zero
+    ///         when nothing counts, and then the entry is paid the pool's part too.
+    function accStep(uint256 p, uint256 total) internal pure returns (uint256) {
+        if (total == 0) return 0;
+        return p * ACC_SCALE / total;
+    }
+
+    /// @notice A staker's pool earnings for counted stake `s` while the running sum moved by `delta`:
+    ///         `⌊s·delta / K⌋` (`UnbPool.accPay`). Summed over the stakers of a route, never more than was pooled
+    ///         (`acc_payouts_within_pool`).
+    function accPay(uint256 s, uint256 delta) internal pure returns (uint256) {
+        return s * delta / ACC_SCALE;
     }
 }

@@ -57,25 +57,54 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
+pub use unbrowse_files::Format;
 
-/// The same, for a file whose contents decide who may do what: a file that is missing is empty, but one that is
-/// there and doesn't read is an error, never read as empty.
-pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} doesn't read ({e}); fix or restore it first", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(format!("{} doesn't read ({e})", path.display())),
+/// The file at `path` in `format`, or the default when it is missing or doesn't read. One a newer node wrote reads as
+/// the default too, and the owner is told once (it is never written over: [`write_json`]).
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path, format: &Format) -> T {
+    match format.read_at(path) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(r) => {
+            if r.is_newer() {
+                refused(path, &r);
+            }
+            T::default()
+        }
     }
 }
 
-/// Writes `value` as JSON, readable by the owner alone: the node's files hold its sessions (jars), its routes and what
-/// it did, so each is 0600, and every folder of the node's own under its home is 0700, a folder kept from before
-/// included.
-pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+/// The same, for a file whose contents decide who may do what: a file that is missing is empty, but one that is
+/// there and doesn't read, or that a newer node wrote, is an error, never read as empty.
+pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path, format: &Format) -> Result<T, String> {
+    match format.read_at(path) {
+        Ok(v) => Ok(v.unwrap_or_default()),
+        Err(r @ unbrowse_files::Refusal::Newer { .. }) => Err(r.message(path)),
+        Err(r) => Err(format!("{}; fix or restore it first", r.message(path))),
+    }
+}
+
+/// The file at `path` in `format`, if there is one that reads: none when it is missing, doesn't read or a newer node
+/// wrote it (the owner is told once).
+pub fn read_json_opt<T: DeserializeOwned>(path: &Path, format: &Format) -> Option<T> {
+    format.read_at(path).map_err(|r| if r.is_newer() { refused(path, &r) }).ok().flatten()
+}
+
+/// Tells the owner, once a run, that a file a newer node wrote was left unread.
+fn refused(path: &Path, r: &unbrowse_files::Refusal) {
+    static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if !told.iter().any(|p| p == path) {
+        told.push(path.to_path_buf());
+        eprintln!("{}", r.message(path));
+    }
+}
+
+/// Writes `value` as JSON in `format`, carrying its version, readable by the owner alone: the node's files hold its
+/// sessions (jars), its routes and what it did, so each is 0600, and every folder of the node's own under its home is
+/// 0700, a folder kept from before included. A file a newer node wrote is never written over: that is an error.
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T) -> Result<(), String> {
+    format.writable(path).map_err(|r| r.message(path))?;
+    let bytes = format.to_vec_pretty(value)?;
     unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
     narrow_to(path);
     Ok(())
@@ -118,6 +147,17 @@ pub struct RouteInput {
     pub name: String,
     pub secret: bool,
     pub default: Option<String>,
+    /// A file the route uploads: the caller passes its path, inside the node's file root (`AGENT_BROWSER_FILE_ROOT`,
+    /// or `~/.agent-browser/files`), and the call reads the file from there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+}
+
+impl RouteInput {
+    /// What kind of value the input takes, as route listings say it: `file` (a path) or `text`.
+    pub fn kind(&self) -> &'static str {
+        if self.file { "file" } else { "text" }
+    }
 }
 
 /// How the route has done when called through this node.
@@ -182,10 +222,14 @@ pub struct Route {
     pub stats: RouteStats,
     #[serde(default)]
     pub listing: Option<Listing>,
-    /// Learned from the owner's own browsing through the node: it runs with their session and acts as them, so it
-    /// is theirs alone and never listed.
+    /// Learned from the owner's own browsing through the node: it runs here with their session. Listed after sign-in
+    /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
+    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
+    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
     /// what to send. Its `graph` is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +242,11 @@ pub struct Route {
     /// off the network (delisting it sets this), `Some(true)` shares it even after an earlier delist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<bool>,
+    /// The fields a call hands back by default (`unbrowse_learn::fields::defaults`): the goal's own fields and each
+    /// record's name, read from the first answer big enough to trim. A caller adds any other by its path, or asks
+    /// for `*`, the whole answer. Empty until then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
     pub graph: Graph,
 }
 
@@ -238,6 +287,12 @@ pub enum Piece {
 }
 
 impl Route {
+    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
+    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    pub fn local_since(&self, since: Option<u64>) -> bool {
+        self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+    }
+
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
         let target = graph.steps.last()?;
         let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
@@ -248,11 +303,25 @@ impl Route {
             for f in &step.fields {
                 if let Class::Input { name, secret, default } = &f.class {
                     if !inputs.iter().any(|i| &i.name == name) {
-                        // A secret's value is never kept, unless it is a login's name in the vault: then it is how
-                        // every later call signs in again.
-                        let kept = default.clone().filter(|d| !*secret || crate::vault::Ref::parse(d).is_some());
-                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept });
+                        // A secret's value is never kept, unless it is a login's or a card's name in the vault: then
+                        // it is how every later call signs in again, or pays (asking the owner each time).
+                        let kept = default.clone().filter(|d| !*secret || crate::vault::is_ref(d));
+                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept, file: false });
                     }
+                }
+            }
+            // A file the route uploads is an input too, taken by path; the walk's own file is never its default.
+            let files = step.fields.iter().filter_map(|f| match &f.class {
+                Class::File { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+            let upload = match &step.body {
+                Some(unbrowse_learn::Body::Upload { input, .. }) => Some(input.clone()),
+                _ => None,
+            };
+            for name in upload.into_iter().chain(files) {
+                if !inputs.iter().any(|i| i.name == name) {
+                    inputs.push(RouteInput { name, secret: false, default: None, file: true });
                 }
             }
         }
@@ -272,9 +341,11 @@ impl Route {
             stats: RouteStats::default(),
             listing: None,
             yours: false,
+            local: None,
             socket: None,
             fetched: None,
             share: None,
+            fields: Vec::new(),
             graph,
         })
     }
@@ -289,7 +360,7 @@ pub fn load_routes() -> Vec<Route> {
     let mut out: Vec<Route> = dir
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
+        .filter_map(|e| read_json_opt(&e.path(), &unbrowse_files::ROUTE))
         .map(relabel)
         .collect();
     out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
@@ -300,7 +371,7 @@ pub fn load_route(id: &str) -> Option<Route> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok().map(relabel)
+    read_json_opt(&routes_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
 }
 
 /// Whether a step changes state on the site: the ledger's own rule, so a route is labelled a write exactly when a
@@ -326,7 +397,7 @@ fn routes_held() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn write_route(route: &Route) -> Result<(), String> {
-    write_json(&routes_dir().join(format!("{}.json", route.id)), route)
+    write_json(&routes_dir().join(format!("{}.json", route.id)), &unbrowse_files::ROUTE, route)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -352,10 +423,14 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
+    // Learned before the owner signed in, it stays on the node for good (R2.8); learned again after, it still does.
+    let since = crate::link::signed_in_now().map(|l| l.linked);
+    route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {
             return Ok((old, false));
         }
+        route.local = Some(route.local == Some(true) || old.local_since(since));
         route.stats = old.stats;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
@@ -380,6 +455,52 @@ pub fn delete_route(id: &str) -> Result<(), String> {
         return Err(format!("no route {id}"));
     }
     fs::remove_file(routes_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
+}
+
+/// The bytes route `id`'s record takes on disk, or 0 when it has none.
+pub fn route_bytes(id: &str) -> u64 {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return 0;
+    }
+    fs::metadata(routes_dir().join(format!("{id}.json"))).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The most bytes the node's store of route bodies holds, from the `storage_gb` setting in decimal gigabytes, the
+/// unit the window shows it in. A setting of 0 or below holds nothing but what is pinned.
+pub fn body_bound(storage_gb: f64) -> u64 {
+    if storage_gb.is_finite() && storage_gb > 0.0 {
+        (storage_gb * 1e9) as u64
+    } else {
+        0
+    }
+}
+
+/// One body in the node's store, as it is accounted for: its bytes on disk (the body's file and the route records
+/// made from it), when it was last used (seconds), and whether it is pinned, which keeps it whatever the bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub content_id: String,
+    pub bytes: u64,
+    pub used_at: u64,
+    pub pinned: bool,
+}
+
+/// The bodies to let go so the store fits within `bound`: unpinned ones only, least recently used first (two used at
+/// the same moment in content id order, so the choice is the same every time), until what is left fits. Pinned bodies
+/// are never chosen, even when they alone are over the bound: what is pinned is what the node can't do without.
+pub fn over_bound(stored: &[Stored], bound: u64) -> Vec<String> {
+    let mut total: u64 = stored.iter().map(|s| s.bytes).sum();
+    let mut unpinned: Vec<&Stored> = stored.iter().filter(|s| !s.pinned).collect();
+    unpinned.sort_by(|a, b| a.used_at.cmp(&b.used_at).then_with(|| a.content_id.cmp(&b.content_id)));
+    let mut out = Vec::new();
+    for s in unpinned {
+        if total <= bound {
+            break;
+        }
+        total = total.saturating_sub(s.bytes);
+        out.push(s.content_id.clone());
+    }
+    out
 }
 
 /// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
@@ -416,8 +537,8 @@ pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let _ = unbrowse_learn::client::narrow(dir);
     // Who called what on which site, for the owner alone.
     if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
-        if let Ok(line) = serde_json::to_string(a) {
-            let _ = writeln!(f, "{line}");
+        if let Ok(line) = unbrowse_files::ACTIVITY.to_vec(a) {
+            let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
         }
     }
 }
@@ -425,7 +546,9 @@ pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
 /// The newest `limit` lines, newest first.
 pub fn read_activity(limit: usize) -> Vec<Activity> {
     let Ok(s) = fs::read_to_string(home().join("activity.jsonl")) else { return Vec::new() };
-    let mut out: Vec<Activity> = s.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(limit).collect();
+    // A line a newer node appended is left out: this node can't say what it means.
+    let line = |l: &str| serde_json::from_value(unbrowse_files::ACTIVITY.decode(l.as_bytes()).ok()?).ok();
+    let mut out: Vec<Activity> = s.lines().rev().filter_map(line).take(limit).collect();
     out.truncate(limit);
     out
 }
@@ -437,6 +560,8 @@ pub struct Settings {
     pub signed_in_calls: bool,
     pub paused: bool,
     pub api_port: u16,
+    /// The disk the node gives the network, in gigabytes: the bound of its store of route bodies (`body_bound`,
+    /// `share::trim`), and of how many other contributors' routes it holds (`peers::max_held`).
     pub storage_gb: f64,
     pub excluded: Vec<String>,
     /// Which routes the node lists on the network by itself (`autolist.rs`). A settings file from before this
@@ -447,6 +572,14 @@ pub struct Settings {
     /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
     #[serde(default)]
     pub share_notice_seen: bool,
+    /// Whether the owner has been shown which routes the node will share (`share_status`), which the first listing
+    /// after sign-in waits for (R2.8).
+    #[serde(default)]
+    pub share_previewed: bool,
+    /// When the node first told the owner which routes it will share, in its activity log and its output, without the
+    /// owner having looked (`autolist::PREVIEW_GRACE_SECS` later, listing goes ahead).
+    #[serde(default)]
+    pub share_preview_told: Option<u64>,
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
@@ -470,6 +603,16 @@ pub struct Settings {
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
+    /// Whether the node fetches its browser itself the first time something needs one (`browsers::ensure`): the
+    /// browser program from its release and, when there is no Chromium here, Chrome for Testing. On unless the owner
+    /// turns it off (`unbrowse browser fetch off`); off, a goal that needs the browser answers `browser_missing` until
+    /// the owner runs `unbrowse browser install`.
+    #[serde(default = "on")]
+    pub fetch_browser: bool,
+    /// The release channel the node updates on (`stable` or `canary`), or none to be placed by a hash of its identity
+    /// (`update::choose`). `unbrowse-node update channel` sets it.
+    #[serde(default)]
+    pub update_channel: Option<String>,
     /// Whether the vault keeps website passkeys and signs in with them (`passkey.rs`): a site the node signs in to
     /// may get one. On unless the owner turns it off; `UNBROWSE_PASSKEYS` overrides it either way.
     #[serde(default = "on")]
@@ -487,25 +630,62 @@ pub struct Settings {
     /// settings file from before this setting reads the default.
     #[serde(default = "max_fetch")]
     pub max_fetch_usdc: f64,
-    /// On a live chain, the deposit the node keeps its agents' fetches paid from: while the deposit is below this,
-    /// Settlement's USDC the wallet holds is moved in, up to it (`chain::top_up`). The start grant arrives this way.
-    /// 0: the node never deposits by itself.
+    /// On a live chain, what the node keeps its agents' fetches paid from: while the deposit is below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
+    /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
+    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
+    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
+    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
+    /// (`autostake::RISK`).
+    #[serde(default)]
+    pub auto_stake_unb: f64,
+    /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
+    /// verify but doesn't use (spec §74.1 item 5).
+    #[serde(default = "check_budget")]
+    pub check_budget_usdc: f64,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
     pub gas_reserve_usdc: f64,
+    /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
+    /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
+    /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
+    /// owner's claim sends them whatever they pay.
+    #[serde(default = "claim_gas_share")]
+    pub claim_gas_share: f64,
 }
 
-/// The gas a top-up leaves in the wallet until the owner says otherwise.
+fn claim_gas_share() -> f64 {
+    crate::chain::CLAIM_GAS_SHARE
+}
+
+/// A claim gas share the owner may set: a share of what a claim pays, zero or more. Zero claims only once lines fill
+/// a batch or their epoch is over.
+pub fn check_claim_gas_share(share: f64) -> Result<f64, String> {
+    if share.is_finite() && share >= 0.0 {
+        Ok(share)
+    } else {
+        Err("the share of a claim its gas may cost is a number, zero or more".into())
+    }
+}
+
+impl Settings {
+    /// The claim gas share the node holds to. One it can't read (a file edited by hand) is the default.
+    pub fn claim_gas_share(&self) -> f64 {
+        check_claim_gas_share(self.claim_gas_share).unwrap_or(crate::chain::CLAIM_GAS_SHARE)
+    }
+}
+
+/// The gas a top-up leaves in the wallet until the owner says otherwise. A top-up never leaves less than a full claim
+/// batch takes at the gas price then (`chain::claim_reserve`, about 0.15 USDC at 25 gwei), whatever this says.
 pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
 }
 
-/// The deposit a node keeps topped up from its wallet until its owner says otherwise: the start grant's deposit.
+/// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
 pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
@@ -532,7 +712,33 @@ pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
     }
 }
 
+/// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
+pub const CHECK_BUDGET_USDC: f64 = 0.10;
+
+fn check_budget() -> f64 {
+    CHECK_BUDGET_USDC
+}
+
+/// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
+pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
+    if unb.is_finite() && unb >= 0.0 {
+        Ok(unb)
+    } else {
+        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
+    }
+}
+
 impl Settings {
+    /// The verifying-by-use budget the node holds to; one it can't read is off.
+    pub fn auto_stake(&self) -> f64 {
+        check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
+    }
+
+    /// The check budget the node holds to; one it can't read spends nothing.
+    pub fn check_budget(&self) -> f64 {
+        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
+    }
+
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
     /// a maximum the node can't read is never one it pays past.
     pub fn max_fetch(&self) -> f64 {
@@ -544,8 +750,8 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShareMode {
-    /// The routes this node's agents keep using (`autolist::earned`): listing costs gas, so it is spent on routes that
-    /// have shown they are worth listing.
+    /// The routes this node's agents keep using (`autolist::earned`): listing costs no gas, but what is shared is
+    /// paced, so it goes to routes that have shown they are worth listing.
     Used,
     /// Every route the node learns, once it has run successfully once.
     All,
@@ -607,18 +813,25 @@ impl Default for Settings {
             excluded: Vec::new(),
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
+            share_previewed: false,
+            share_preview_told: None,
             list_per_day: None,
             private_network: false,
             terms_accepted: None,
             peer_network: true,
             light: false,
             auto_update: true,
+            fetch_browser: true,
+            update_channel: None,
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
+            auto_stake_unb: 0.0,
+            check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
+            claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
         }
     }
 }
@@ -680,12 +893,25 @@ impl Pricing {
     }
 }
 
+/// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
+pub fn load_stakes() -> Vec<String> {
+    read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
+}
+
+pub fn remember_stake(route_id: &str) {
+    let mut all = load_stakes();
+    if !all.iter().any(|r| r == route_id) {
+        all.push(route_id.to_string());
+        let _ = write_json(&home().join("stakes.json"), &unbrowse_files::STAKES, &all);
+    }
+}
+
 pub fn load_pricing() -> Pricing {
-    read_json(&home().join("pricing.json"))
+    read_json(&home().join("pricing.json"), &unbrowse_files::PRICING)
 }
 
 pub fn save_pricing(p: &Pricing) -> Result<(), String> {
-    write_json(&home().join("pricing.json"), p)
+    write_json(&home().join("pricing.json"), &unbrowse_files::PRICING, p)
 }
 
 /// A route this node holds for another contributor (§6 serving role, R4.3): the node stores its listing and serves
@@ -709,19 +935,38 @@ pub fn walked_hosts() -> Vec<String> {
 }
 
 pub fn load_held() -> Vec<HeldRoute> {
-    read_json(&home().join("held.json"))
+    read_json(&home().join("held.json"), &unbrowse_files::HELD)
 }
 
 pub fn save_held(held: &[HeldRoute]) -> Result<(), String> {
-    write_json(&home().join("held.json"), &held.to_vec())
+    write_json(&home().join("held.json"), &unbrowse_files::HELD, held)
+}
+
+pub fn settings_path() -> PathBuf {
+    home().join("settings.json")
 }
 
 pub fn load_settings() -> Settings {
-    read_json(&home().join("settings.json"))
+    read_json(&settings_path(), &unbrowse_files::SETTINGS)
+}
+
+/// Whether the settings file reads: a node never runs on the defaults in place of a file a newer node wrote, since
+/// those could turn back on what the owner turned off there.
+pub fn settings_readable() -> Result<(), String> {
+    match unbrowse_files::SETTINGS.read_at::<serde_json::Value>(&settings_path()) {
+        Err(r) if r.is_newer() => Err(r.message(&settings_path())),
+        _ => Ok(()),
+    }
+}
+
+/// The port the node's API listens on: `UNBROWSE_PORT` when it names one (a second node on one machine, a node an SDK
+/// starts beside the owner's), else the owner's `api_port`.
+pub fn api_port() -> u16 {
+    std::env::var("UNBROWSE_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0).unwrap_or_else(|| load_settings().api_port)
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
-    write_json(&home().join("settings.json"), s)
+    write_json(&settings_path(), &unbrowse_files::SETTINGS, s)
 }
 
 #[cfg(test)]
@@ -738,6 +983,20 @@ mod max_fetch_tests {
         let s = load_settings();
         assert!(s.paused, "the rest of the file is read");
         assert_eq!((s.max_fetch_usdc, s.max_fetch()), (MAX_FETCH_USDC, 0.05));
+    }
+
+    /// A settings file from when a node could decline fetches paid from trial credit still reads, its
+    /// `serve_credit_fetches` left unread and everything else kept.
+    #[test]
+    fn a_settings_file_that_names_serving_credit_fetches_still_reads() {
+        let home = scratch_home("settings-credit");
+        let mut old = serde_json::to_value(Settings { paused: true, max_fetch_usdc: 0.02, ..Settings::default() }).unwrap();
+        old.as_object_mut().unwrap().insert("serve_credit_fetches".into(), serde_json::json!(false));
+        fs::write(home.join("settings.json"), old.to_string()).unwrap();
+        let s = load_settings();
+        assert!(s.paused, "the rest of the file is read");
+        assert_eq!(s.max_fetch_usdc, 0.02);
+        assert!(serde_json::to_value(&s).unwrap().get("serve_credit_fetches").is_none(), "and the setting is gone when it is saved");
     }
 
     /// The maximum is a sum of USDC, zero or more; one that isn't (edited by hand) pays for nothing.
@@ -849,13 +1108,13 @@ mod private_tests {
         let dir = std::env::temp_dir().join(format!("unbrowse-store-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("jars").join("127.0.0.1.json");
-        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
+        write_json(&path, &unbrowse_files::JAR, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir.join("jars")), 0o700);
         // Written again over a file kept before with a wider mode, it is narrowed.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
+        write_json(&path, &unbrowse_files::JAR, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
         assert_eq!(mode(&path), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1067,13 +1326,13 @@ mod route_record_tests {
                     for i in 0..200 {
                         let mut r = route("t1");
                         r.stats.last_error = Some("x".repeat(if w == 0 { 10 } else { 4000 } + i));
-                        write_json(&routes_dir().join("t1.json"), &r).unwrap();
+                        write_json(&routes_dir().join("t1.json"), &unbrowse_files::ROUTE, &r).unwrap();
                     }
                 })
             })
             .collect();
         for _ in 0..200 {
-            assert!(fs::read_to_string(routes_dir().join("t1.json")).ok().and_then(|s| serde_json::from_str::<Route>(&s).ok()).is_some());
+            assert!(read_json_opt::<Route>(&routes_dir().join("t1.json"), &unbrowse_files::ROUTE).is_some());
         }
         for w in writers {
             w.join().unwrap();
@@ -1085,8 +1344,42 @@ mod route_record_tests {
     fn a_file_that_doesnt_read_is_never_read_as_empty() {
         let home = scratch_home("strict");
         let path = home.join("agents.json");
-        assert_eq!(read_json_strict::<Vec<u32>>(&path).unwrap(), Vec::<u32>::new(), "missing is empty");
+        assert_eq!(read_json_strict::<Vec<u32>>(&path, &unbrowse_files::AGENTS).unwrap(), Vec::<u32>::new(), "missing is empty");
         fs::write(&path, "{").unwrap();
-        assert!(read_json_strict::<Vec<u32>>(&path).is_err());
+        assert!(read_json_strict::<Vec<u32>>(&path, &unbrowse_files::AGENTS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_input_tests {
+    use super::Route;
+    use unbrowse_learn::Graph;
+
+    /// A route that uploads lists its file as an input of kind `file`, with no default: the walk's own file is never
+    /// sent again on its own.
+    #[test]
+    fn an_upload_lists_its_file_as_a_file_input() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 0, "method": "POST", "status": 200, "url": "https://upload.video.example/upload/studio", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-goog-upload-header-content-length" }, "class": "file", "name": "file", "of": "size" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://upload.video.example/", "needs_browser": false, "fields": [],
+                  "body": { "kind": "upload", "input": "file", "protocol": { "kind": "google_resumable", "chunk": 104857600 } } },
+                { "exchange": 2, "method": "POST", "status": 200, "url": "https://studio.video.example/api/create", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "json", "key": "/title" }, "class": "input", "name": "title", "secret": false, "default": "x" }],
+                  "body": { "kind": "json", "template": { "title": null }, "types": { "/title": "string" } } }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "post a video".into(), "https://studio.video.example/".into(), graph).unwrap();
+        let file = route.inputs.iter().find(|i| i.name == "file").expect("the file is an input");
+        assert!(file.file && file.default.is_none() && !file.secret);
+        assert_eq!(file.kind(), "file");
+        assert_eq!(route.inputs.iter().filter(|i| i.name == "file").count(), 1, "listed once though two steps use it");
+        assert_eq!(route.inputs.iter().find(|i| i.name == "title").unwrap().kind(), "text");
+        let saved = |name: &str| serde_json::to_value(route.inputs.iter().find(|i| i.name == name).unwrap()).unwrap();
+        assert_eq!(saved("file")["file"], true);
+        assert!(saved("title").get("file").is_none(), "a text input is saved as before");
     }
 }

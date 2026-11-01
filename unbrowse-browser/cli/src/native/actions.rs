@@ -685,6 +685,82 @@ pub struct DaemonState {
     pub pin_tab: bool,
     /// Last binding written to disk, so persistence is write-on-change.
     last_persisted_binding: Option<tab_binding::TabBinding>,
+    /// Unbrowse fork: what each labelled tab's last snapshot named (its `@e` refs) and the frame it
+    /// worked in, kept while another tab's command runs, so a session's refs survive another
+    /// session's commands in the same browser ([`enter_tab`]).
+    parked_tabs: HashMap<String, Parked>,
+    /// Unbrowse fork: the page the refs in `ref_map` were numbered on, when a session's command
+    /// last entered one ([`enter_tab`]); none means the active page's.
+    refs_target: Option<String>,
+    /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
+    /// a popup is its session's ([`session_page`]).
+    opened_from: HashMap<String, String>,
+    /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
+    /// page found by event no longer becomes the active one by itself.
+    tabs_by_session: bool,
+    /// Unbrowse fork: what the daemon answers while another command holds its state ([`WhileBusy`]).
+    pub while_busy: Arc<WhileBusy>,
+}
+
+/// Unbrowse fork: what a labelled tab's session had numbered, parked while another session's command
+/// runs: its `@e` refs, the frame it was in, and the page they were made on.
+struct Parked {
+    refs: RefMap,
+    frame: Option<String>,
+    target: String,
+}
+
+/// Unbrowse fork: what the daemon can answer while a command holds its state lock (a script given
+/// minutes, a slow page): the node's own housekeeping must not wait behind an agent's command. A
+/// value the node asks the capture to forget is queued, and named before anything else is written
+/// ([`super::capture::apply_queued`]); the tab list and DevTools address are answered as they were
+/// after the last command.
+#[derive(Default)]
+pub struct WhileBusy {
+    seen: std::sync::Mutex<Option<(Vec<Value>, String)>>,
+    forgets: std::sync::Mutex<Vec<String>>,
+}
+
+impl WhileBusy {
+    /// Notes what the browser has open now, for answering while busy.
+    pub fn publish(&self, state: &DaemonState) {
+        self.seen(state.browser.as_ref().map(|mgr| (mgr.tab_list(), mgr.get_cdp_url().to_string())));
+    }
+
+    /// Notes the tabs and DevTools address the browser has (none when it isn't running).
+    pub(crate) fn seen(&self, seen: Option<(Vec<Value>, String)>) {
+        if let Ok(mut s) = self.seen.lock() {
+            *s = seen;
+        }
+    }
+
+    /// The answer to `cmd` while another command holds the state, when it has one without it.
+    pub fn answer(&self, cmd: &Value) -> Option<Value> {
+        let id = cmd.get("id").and_then(Value::as_str).unwrap_or_default();
+        match cmd.get("action").and_then(Value::as_str)? {
+            "capture_forget" => {
+                let Some(value) = cmd.get("value").and_then(Value::as_str) else {
+                    return Some(error_response(id, "capture_forget needs a value"));
+                };
+                self.forgets.lock().ok()?.push(value.to_string());
+                Some(success_response(id, json!({ "named": null, "queued": true })))
+            }
+            "tab_list" => {
+                let (tabs, _) = self.seen.lock().ok()?.clone()?;
+                Some(success_response(id, json!({ "tabs": tabs, "busy": true })))
+            }
+            "cdp_url" => {
+                let (_, url) = self.seen.lock().ok()?.clone()?;
+                Some(success_response(id, json!({ "cdpUrl": url })))
+            }
+            _ => None,
+        }
+    }
+
+    /// The values queued to forget, taken.
+    pub fn take_forgets(&self) -> Vec<String> {
+        self.forgets.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
+    }
 }
 
 fn default_idle_shutdown_is_blocked(
@@ -800,6 +876,11 @@ impl DaemonState {
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
+            parked_tabs: HashMap::new(),
+            refs_target: None,
+            opened_from: HashMap::new(),
+            tabs_by_session: false,
+            while_busy: Arc::new(WhileBusy::default()),
         }
     }
 
@@ -1418,6 +1499,11 @@ impl DaemonState {
         // Register top-level pages that browser-level auto-attach paused before
         // their first request. Controls must be installed before resuming.
         for (target_info, page_sid) in &drained.attached_page_sessions {
+            let active_before = self.browser.as_ref().and_then(|m| m.active_tab_id());
+            let tabs_by_session = self.tabs_by_session;
+            if let Some(opener) = target_info.opener_id.clone().filter(|o| !o.is_empty()) {
+                self.opened_from.insert(target_info.target_id.clone(), opener);
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
@@ -1510,13 +1596,18 @@ impl DaemonState {
                     // never activates a discovered target (that would steal
                     // the active tab and overwrite its binding); a legacy
                     // session follows it.
-                    mgr.register_discovered_page(
+                    let added = mgr.register_discovered_page(
                         &target_info.target_id,
                         page_sid,
                         page_url,
                         target_info.title.clone(),
                         target_info.target_type.clone(),
                     );
+                    // Unbrowse fork: in a browser sessions share, a page found by event is entered by
+                    // its own session's next command (`enter_tab`), never made active under another's.
+                    if let (true, true, Some(before)) = (added, tabs_by_session, active_before) {
+                        mgr.keep_active(before);
+                    }
 
                     mgr.resume_if_waiting_pub(page_sid).await
                 }
@@ -1625,6 +1716,11 @@ impl DaemonState {
 
         // Attach and register new targets
         for te in &drained.new_targets {
+            let active_before = self.browser.as_ref().and_then(|m| m.active_tab_id());
+            let tabs_by_session = self.tabs_by_session;
+            if let Some(opener) = te.target_info.opener_id.clone().filter(|o| !o.is_empty()) {
+                self.opened_from.insert(te.target_info.target_id.clone(), opener);
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
@@ -1675,13 +1771,17 @@ impl DaemonState {
                     // discovered tab (that steal would also overwrite its
                     // binding). Explicit commands (`tab new`, `window new`,
                     // `click --new-tab`) activate via their own paths.
-                    mgr.register_discovered_page(
+                    let added = mgr.register_discovered_page(
                         &te.target_info.target_id,
                         &attach.session_id,
                         page_url,
                         te.target_info.title.clone(),
                         te.target_info.target_type.clone(),
                     );
+                    // Unbrowse fork: as above, a page found by event waits for its own session.
+                    if let (true, true, Some(before)) = (added, tabs_by_session, active_before) {
+                        mgr.keep_active(before);
+                    }
                     mgr.resume_if_waiting_pub(&attach.session_id).await
                 }
                 .await
@@ -1983,8 +2083,17 @@ impl DaemonState {
                         _ => {}
                     }
 
+                    // Unbrowse fork: while capture is on, a request any of this browser's own tabs
+                    // makes is recorded, not only the active tab's: tabs that sessions share a
+                    // browser through keep loading while another session's command runs.
                     let session_matches = if let Some(ref browser) = self.browser {
                         event.session_id.as_deref() == browser.active_session_id().ok()
+                            || (self.capture.is_some()
+                                && event.method.starts_with("Network.")
+                                && event
+                                    .session_id
+                                    .as_deref()
+                                    .is_some_and(|sid| browser.has_page_session(sid)))
                     } else {
                         false
                     };
@@ -3002,6 +3111,15 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     let cmd_start = std::time::Instant::now();
 
+    // Unbrowse fork: what the node asked to forget while another command ran is named first.
+    super::capture::apply_queued(state);
+
+    // Unbrowse fork: the node's own questions over the socket (`noLaunch`) never launch a browser:
+    // one launched here would have none of the site's launch settings, its profile among them.
+    if cmd.get("noLaunch").and_then(Value::as_bool) == Some(true) && state.browser.is_none() && action != "capture_forget" {
+        return error_response(&id, "Browser not launched");
+    }
+
     // Unbrowse fork: the node names a value its learner found the site only checks (a code typed into a plain
     // field), so the walk record says the name, in what it already holds and from now on. Never launches anything.
     if action == "capture_forget" {
@@ -3254,6 +3372,15 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
                     let _ = mgr.ensure_page().await;
                 }
             }
+        }
+    }
+
+    // Unbrowse fork: a command that names its tab (`tab`, from AGENT_BROWSER_TAB) runs in that tab, made
+    // the first time it is named. Switching happens here, under the daemon's state lock, so two sessions
+    // sharing one browser never act on each other's page between a switch and the command.
+    if let Some(label) = command_tab(cmd, action, skip_launch) {
+        if let Err(e) = enter_tab(state, label).await {
+            return error_response(&id, &super::browser::to_ai_friendly_error(&e));
         }
     }
 
@@ -6035,9 +6162,32 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result = mgr.evaluate(script, None).await?;
+    // Unbrowse fork: a script may take as long as its command's `timeout` says (eval --timeout), up to
+    // EVAL_TIMEOUT_MOST; one that runs past it is answered as such, while the CLI is still listening.
+    let within = cmd
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(1, EVAL_TIMEOUT_MOST_MS)))
+        .unwrap_or(super::cdp::client::COMMAND_TIMEOUT);
+    let result = mgr.evaluate_within(script, within).await.map_err(|e| eval_timed_out(&e, within))?;
     let url = mgr.get_url().await.unwrap_or_default();
     Ok(json!({ "result": result, "origin": url }))
+}
+
+/// Unbrowse fork: the longest an `eval --timeout` may wait for its script, in milliseconds.
+pub const EVAL_TIMEOUT_MOST_MS: u64 = 300_000;
+
+/// Unbrowse fork: a script that ran past its time, said plainly, with what to do about it.
+fn eval_timed_out(error: &str, within: std::time::Duration) -> String {
+    if !error.starts_with("CDP command timed out") {
+        return error.to_string();
+    }
+    format!(
+        "the script didn't finish within {} s, so its answer was given up on (it may still be running in the page): \
+         return sooner, or give eval --timeout <ms> (up to {})",
+        within.as_secs_f64(),
+        EVAL_TIMEOUT_MOST_MS
+    )
 }
 
 async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
@@ -7905,6 +8055,7 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     state.ref_map.begin_snapshot();
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
+    state.refs_target = None;
     state.webmcp.clear_invocations();
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
@@ -7964,6 +8115,7 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     state.ref_map.begin_snapshot();
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
+    state.refs_target = None;
     state.webmcp.clear_invocations();
 
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
@@ -7997,6 +8149,116 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     Ok(result)
 }
 
+/// Unbrowse fork: the tab a command names for itself, when it acts on a page. Tab management, browser
+/// lifecycle and commands that touch no page run where they always did.
+fn command_tab<'a>(cmd: &'a Value, action: &str, skip_launch: bool) -> Option<&'a str> {
+    let label = cmd.get("tab").and_then(Value::as_str).filter(|l| !l.is_empty())?;
+    let own_tab = matches!(action, "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new" | "capture_forget");
+    (!skip_launch && !own_tab).then_some(label)
+}
+
+/// Unbrowse fork: makes the page of the session whose tab is labelled `label` the active one: the
+/// newest page its tab opened that is still open (a popup, a `target=_blank` page, a 3-D Secure
+/// window, and what those opened), else the tab itself, else the browser's lone blank page, else a
+/// new tab. What the session being left had snapshotted (its `@e` refs) and the frame it was in are
+/// parked under its label and come back with it, on the page they were made on.
+async fn enter_tab(state: &mut DaemonState, label: &str) -> Result<(), String> {
+    if !super::browser::is_valid_label(label) {
+        return Err(format!("Invalid tab label `{}`", label));
+    }
+    state.tabs_by_session = true;
+    let (active_tab, active_target) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (mgr.active_tab_id(), mgr.active_target_id().ok().map(String::from))
+    };
+    let want = session_page(state, label);
+    let refs_on = state.refs_target.clone().or_else(|| active_target.clone());
+    if want.is_some() && want == active_tab && refs_on == active_target {
+        return Ok(());
+    }
+    // The refs being left are the session's whose page they were made on, while that page is open.
+    let leaving = refs_on.as_deref().and_then(|t| session_of_page(state, t)).zip(refs_on.clone()).map(|(owner, target)| {
+        (owner, Parked { refs: state.ref_map.clone(), frame: state.active_frame_id.clone(), target })
+    });
+    match want {
+        Some(tab_id) if Some(tab_id) == active_tab => {}
+        Some(tab_id) => {
+            handle_tab_switch(&json!({ "tabId": super::browser::format_tab_id(tab_id) }), state).await?;
+        }
+        None => {
+            // Only the blank page a browser starts with is taken, never a page a session opened.
+            let adopted = state.browser.as_mut().is_some_and(|mgr| mgr.page_count() == 1 && mgr.adopt_blank_active(label));
+            if !adopted {
+                handle_tab_new(&json!({ "label": label }), state).await?;
+            }
+        }
+    }
+    if let Some((owner, parked)) = leaving {
+        state.parked_tabs.insert(owner, parked);
+    }
+    let now = state.browser.as_ref().and_then(|mgr| mgr.active_target_id().ok().map(String::from));
+    restore_parked(state, label, now);
+    Ok(())
+}
+
+/// Unbrowse fork: gives the active page `now`, a page of the session labelled `label`, the refs and
+/// frame that session parked on it, else none; and drops what was parked for tabs that have closed.
+fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
+    let back = state.parked_tabs.remove(label).filter(|p| Some(&p.target) == now.as_ref());
+    let (refs, frame) = back.map_or_else(|| (RefMap::new(), None), |p| (p.refs, p.frame));
+    state.ref_map = refs;
+    state.active_frame_id = frame;
+    state.refs_target = now;
+    super::element::set_active_frame(state.active_frame_id.as_deref());
+    if let Some(mgr) = state.browser.as_ref() {
+        state.parked_tabs.retain(|l, p| mgr.has_label(l) && mgr.has_target(&p.target));
+        state.opened_from.retain(|t, _| mgr.has_target(t));
+    }
+}
+
+/// Unbrowse fork: the tab a session labelled `label` acts in: the newest still-open page its own tab
+/// opened, or one of those opened, else its tab. None when it has no tab yet.
+fn session_page(state: &DaemonState, label: &str) -> Option<u32> {
+    let mgr = state.browser.as_ref()?;
+    let pages = mgr.pages_list();
+    let own = pages.iter().find(|p| p.label.as_deref() == Some(label))?;
+    let opened = pages
+        .iter()
+        .filter(|p| p.label.is_none() && opened_by(&state.opened_from, &p.target_id, &own.target_id))
+        .map(|p| p.tab_id)
+        .max();
+    Some(opened.unwrap_or(own.tab_id))
+}
+
+/// Unbrowse fork: whether the page `target` was opened by the page `by`, or by a page `by` opened.
+fn opened_by(opened_from: &HashMap<String, String>, target: &str, by: &str) -> bool {
+    let mut at = target;
+    for _ in 0..32 {
+        match opened_from.get(at) {
+            Some(opener) if opener == by => return true,
+            Some(opener) => at = opener,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Unbrowse fork: the label of the session whose page `target` is: its own tab's, or the tab's that
+/// opened it. None for a page no session's tab opened, or one that has closed.
+fn session_of_page(state: &DaemonState, target: &str) -> Option<String> {
+    let mgr = state.browser.as_ref()?;
+    let pages = mgr.pages_list();
+    let mut at = target;
+    for _ in 0..32 {
+        let page = pages.iter().find(|p| p.target_id == at)?;
+        if let Some(label) = &page.label {
+            return Some(label.clone());
+        }
+        at = state.opened_from.get(at)?;
+    }
+    None
+}
+
 async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let tab_id = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -8012,6 +8274,10 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
+    let refs_on = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        state.refs_target.clone().or_else(|| mgr.active_target_id().ok().map(String::from))
+    };
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
@@ -8019,11 +8285,33 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     };
     // Clear only after the close commits; a rejected close (last tab, bad
     // index) must not wipe the caller's refs and frame scope.
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.webmcp.clear_invocations();
-    state.active_frame_id = None;
-    state.refresh_active_iframe_sessions().await;
+    //
+    // Unbrowse fork: and only when the page the refs were numbered on is the one that closed. Closing
+    // another tab (another session's, in a browser sessions share) leaves them as they are; the tab
+    // that is active once the refs' own page closed gets back what its session parked on it.
+    let closed = result.get("targetId").and_then(Value::as_str).map(String::from);
+    let (refs_gone, now) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let gone = refs_on.is_none() || closed == refs_on || refs_on.as_deref().is_some_and(|t| !mgr.has_target(t));
+        (gone, mgr.active_target_id().ok().map(String::from))
+    };
+    if refs_gone {
+        let owner = now.as_deref().and_then(|t| session_of_page(state, t));
+        state.active_iframe_sessions.clear();
+        state.webmcp.clear_invocations();
+        match owner {
+            Some(owner) => restore_parked(state, &owner, now),
+            None => {
+                state.ref_map.begin_snapshot();
+                state.active_frame_id = None;
+                state.refs_target = None;
+                super::element::set_active_frame(None);
+            }
+        }
+        state.refresh_active_iframe_sessions().await;
+    } else if let Some(label) = result.get("label").and_then(Value::as_str) {
+        state.parked_tabs.remove(label);
+    }
     Ok(result)
 }
 
@@ -14154,6 +14442,32 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    /// Unbrowse fork: a command that acts on a page runs in the tab it names; managing tabs, the
+    /// browser's own lifecycle and commands that touch no page run where they always did.
+    #[test]
+    fn a_page_command_runs_in_the_tab_it_names() {
+        let named = |action: &str| {
+            super::command_tab(&json!({ "action": action, "tab": "ua" }), action, super::skip_launch_action(action)).map(String::from)
+        };
+        for action in ["navigate", "snapshot", "click", "evaluate", "url", "title", "gettext", "cookies_get"] {
+            assert_eq!(named(action).as_deref(), Some("ua"), "{action}");
+        }
+        for action in ["tab_list", "tab_new", "tab_switch", "tab_close", "close", "launch", "capture_forget"] {
+            assert_eq!(named(action), None, "{action}");
+        }
+        assert_eq!(super::command_tab(&json!({ "action": "click" }), "click", false), None);
+        assert_eq!(super::command_tab(&json!({ "action": "click", "tab": "" }), "click", false), None);
+    }
+
+    /// Unbrowse fork: a script that runs past its time says so and what to do, while any other failure
+    /// is told as it was.
+    #[test]
+    fn a_script_past_its_time_says_so() {
+        let said = super::eval_timed_out("CDP command timed out: Runtime.evaluate", std::time::Duration::from_secs(30));
+        assert!(said.contains("didn't finish within 30 s") && said.contains("--timeout"), "{said}");
+        assert_eq!(super::eval_timed_out("Evaluation error: x", std::time::Duration::from_secs(30)), "Evaluation error: x");
+    }
+
     #[tokio::test]
     async fn test_auth_login_releases_remote_objects_after_failures() {
         use futures_util::{SinkExt, StreamExt};

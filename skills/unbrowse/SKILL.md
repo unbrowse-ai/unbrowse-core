@@ -6,13 +6,13 @@ description: Use websites through the Unbrowse node on this machine instead of a
 # unbrowse
 
 The Unbrowse app runs a node on this machine. A **route** is a website's own API call, learned once and replayed
-without a browser. You drive it; the owner watches, approves big payments, handles the money, and steps in on a page only they can
+without a browser. You drive it; the owner watches, approves each card checkout, handles the money, and steps in on a page only they can
 get past when you ask.
 
 ## Install (once)
 
 `npm install -g unbrowse` (or `pip install unbrowse`) brings everything on macOS, Linux or Windows: the Unbrowse app (the
-window and the node), its browser, `unb`, the SDK and this skill. `unbrowse app` opens the window, which starts the
+window and the node), `unb`, the SDK and this skill. The node's browser comes the first time a goal needs it. `unbrowse app` opens the window, which starts the
 node; `unbrowse start` runs the node without it. `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s
 commands. With the window open there's nothing to start.
 
@@ -39,8 +39,15 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
      `page` is a snapshot of it. Go to step 2.
 2. **Drive the page when it needs hands.** `unbrowse_browse` (`click`, `fill`, `press`, `snapshot -i`), never another
    browser. The node learns from every step: the call your steps send becomes a route, named in the reply's
-   `learned`. From then on, `unbrowse_do` with the same goal calls it.
-3. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
+   `learned`. From then on, `unbrowse_do` with the same goal calls it. Your MCP session has its own tab in each
+   site's browser, so other agents on the same site never move your page; pass `session` to keep two pages of your
+   own apart. A popup or sign-in window your page opens is yours: your next command acts in it. A tab unused for
+   30 minutes closes. A script (`eval`) has 30 s; `["eval", "--timeout", "120000", "<js>"]` gives it longer.
+3. **Get only the fields you need.** `result.data` holds the fields your goal names and each record's name, not the
+   site's whole answer. `result.fields.more` lists every other field by its path (`items[].rating`, with its kind and
+   a value). Pass the paths you want as `fields` on your next `unbrowse_do` or `unbrowse_call`, or `["*"]` for the
+   whole answer. Ask only for what you need: every field costs tokens.
+4. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
 
@@ -54,8 +61,8 @@ once, up to the owner's per-fetch maximum; a route over it is skipped (`network_
 
 ## Logins
 
-Passwords stay in the owner's vault on the node. You get references, never passwords: `GET /v1/logins`,
-`unb logins`, or `logins()` in the SDKs. To sign in, fill the password field with the reference and the node types
+Passwords stay in the owner's vault on the node. You get references, never passwords: `unbrowse_logins` (MCP),
+`GET /v1/logins`, `unb logins`, or `logins()` in the SDKs. To sign in, fill the password field with the reference and the node types
 the password itself:
 
 ```
@@ -84,6 +91,32 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
   - passkeys a password manager exported (Bitwarden `.json`, CXF, KeePassXC `.passkey`):
     `unbrowse passkey import bitwarden.json`. iCloud Keychain, Google Password Manager, Windows Hello and security
     keys never let a passkey out; for those sites the owner enrols one for the node (`unbrowse passkey enrol <site>`).
+
+## Cards
+
+The owner's payment cards stay in the vault too. `unbrowse_logins` (`GET /v1/logins`, `unb logins`, `cards()` in the SDKs) lists each by its
+label and last four digits, with a reference for every field a checkout asks for:
+
+```
+unbrowse_browse  do: ["fill", "@e12", "vault:card:visa:number"]
+unbrowse_browse  do: ["fill", "@e13", "vault:card:visa:expiry"]   # MM/YY; or :month, :year (YYYY), :yy
+unbrowse_browse  do: ["fill", "@e14", "vault:card:visa:cvv"]
+unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
+```
+
+- **Every checkout asks the owner.** Your first card fill on a page waits while the window shows the owner the card,
+  the site and the page itself, where they read the amount (up to 5 minutes). Once they approve, the rest of that
+  checkout's card fields go straight in for 10 minutes; a later purchase asks again. A refusal or no answer comes back
+  as the fill's error: tell the user, don't retry it.
+- The node fills a card only into a page that came over https, into a field whose own frame is on the page's site.
+  A card field inside another site's frame gets nothing; ask the owner to finish that payment on the page themselves
+  (below).
+- You never see the card: what the browser returns says the reference where the page shows the number, code or
+  expiry, and the checkout page runs no `eval` while you're on it.
+- A checkout you drive becomes a route whose card inputs are references. **Every call of it asks the owner**, showing
+  the card, the site, what the route does and the values you send, so send what you mean to buy. The card goes only
+  to the route's own site.
+- A card the vault doesn't have: the owner adds it (`unbrowse vault card add <label>`); you never do.
 
 ## When the page needs the owner
 
@@ -135,9 +168,34 @@ if (r.how === "browse") {
 }
 ```
 
+## When something's wrong
+
+Report a problem with Unbrowse itself once, with `unbrowse_report`, then carry on with the task (use the workaround
+you found, or tell the user what didn't work). Report when:
+
+- a result is for a different thing than you asked: another repo, item, account or page (`wrong_data`);
+- `ok: true` came back with a block page, a captcha, a login wall, an error message or no data (`false_success`);
+- a call failed, or you needed a workaround to get the data (`failed`);
+- a call was far slower than it should be (`slow`), or the node's answer or error was wrong or confusing
+  (`confusing`).
+
+```
+unbrowse_report  kind: "wrong_data"
+                 summary: "unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl"
+                 expected: "treg's stars"   got: "firecrawl/firecrawl's stars, ok: true"   route_id: "<the route's id>"
+```
+
+Once per distinct problem: the node counts repeats. Never report a site that is simply down or a page that doesn't
+have what you want, and never put personal data in a report: describe the problem, not the user's content. The
+report becomes a public GitHub issue. The node scrubs it and the reply shows exactly what was filed, and whether it was
+`sent` (with the issue), `queued` (sent later), `already_sent` or `off`.
+
 ## When it fails
 
 - `the node is paused by its owner`: wait, or ask the owner.
+- `browser_missing` (`this needs the node's browser`): the goal needs a browser the node doesn't have. Routes, search
+  and calls still work: search for a route that does it. Else tell the user to run `unbrowse browser install`; with
+  `browser: installing` the node is fetching it, so try again in a minute.
 - `no route does that yet: give url`: pass the url of a page that does it.
 - A read that fails is walked again by the node, and learned afresh from `url` if it still fails (`route_failed`
   says which route broke). A call that fails is never charged.

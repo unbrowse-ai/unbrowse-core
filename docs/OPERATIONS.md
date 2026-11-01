@@ -1,0 +1,550 @@
+# Operations
+
+The operator's runbook: how a release is built and cut, how a network's contracts are deployed and recorded, how the
+landing site is set up, what CI runs, how to keep a node running as a service, which wallets to
+fund, and what to check before going live. Written for whoever runs the Unbrowse network, not for a node's owner
+(the owner's path is [MONEY.md](MONEY.md) §5 and the node's [README](../unbrowse-node/README.md)).
+
+Every command here names what it reads and writes. Facts about GitHub's and Cloudflare's live state were read on
+30 October 2026 with read-only calls (`gh api`, `gh run list`, `npm view`), and are marked as such.
+
+- [1. Build-time flags](#1-build-time-flags)
+- [2. Cutting a release](#2-cutting-a-release)
+- [3. Deploying a network's contracts](#3-deploying-a-networks-contracts)
+- [4. No sponsor](#4-no-sponsor)
+- [5. The landing site](#5-the-landing-site)
+- [6. CI](#6-ci)
+- [7. Running a node as a service](#7-running-a-node-as-a-service)
+- [8. The wallets to fund](#8-the-wallets-to-fund)
+- [9. Go-live checklists](#9-go-live-checklists)
+- [10. Known gaps](#10-known-gaps)
+
+---
+
+## 1. Build-time flags
+
+A fresh install's defaults are fixed when the node is built ([`build_config.rs`](../unbrowse-node/app/src/build_config.rs)).
+A plain `cargo build` sets none of them. Each is a default only: a `settings.json` the owner already has keeps what it
+says, and the run-time variables still win. A value the node couldn't take fails the build (`const` asserts), so a
+release never ships a default it would refuse. An empty value is unset, so a repository variable nobody set changes
+nothing.
+
+| Flag | Fresh install's | Unset | Accepted values | Run-time override |
+|---|---|---|---|---|
+| `UNBROWSE_DEFAULT_CHAIN` | chain | `devnet` | `devnet`, `arc-testnet`, `arc-mainnet` | `UNBROWSE_CHAIN`, or `unbrowse-node chain <name>` |
+| `UNBROWSE_SITE` | site for sign-in, relay and node log | none: `https://unbrowse.ai`, then `https://unbrowse.si` | `https://host[:port]`, no path; `http://` only for 127.0.0.1 or localhost | `UNBROWSE_SITE`, tried first (`link::sites`) |
+| `UNBROWSE_SHARE_DEFAULT` | `share_routes` | `used` | `used`, `all`, `off` | Settings, or `unbrowse-node share used\|all\|off` |
+| `UNBROWSE_RELEASE` | self-update and the network minimum version | off | set (`release.yml` sets `1`) | none; the `auto_update` setting turns updating off |
+
+`UNBROWSE_RELEASE` is read in [`update.rs`](../unbrowse-node/app/src/update.rs) (`option_env!`): only a build with it
+updates itself and holds itself off the network when it is older than the kept `min_version`. The network files
+(`unbrowse-node/app/networks/*.json`) are embedded at build time too (`include_str!` in
+[`arc.rs`](../unbrowse-node/app/src/arc.rs)).
+
+Cargo features, all off by default (`unbrowse-node/app/Cargo.toml`):
+
+| Feature | What it adds |
+|---|---|
+| `antithesis` | the Antithesis SDK's assertions ([TESTING.md](TESTING.md)); without it every `sut_*!` macro expands to nothing |
+| `antithesis-coverage` | `antithesis` plus coverage instrumentation, for the harness's image only |
+
+### The release repository variables
+
+`release.yml` passes three repository variables to the build (`programs` job, `env`):
+
+```yaml
+UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN || 'arc-testnet' }}
+UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
+UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
+```
+
+and reads one more, `MACOS_NOTARIZED` (`true` changes the release notes' Mac text).
+
+| Variable | Set now (read 30 Oct 2026) | What it should be |
+|---|---|---|
+| `UNBROWSE_SITE` | `https://unbrowse-landing.lewis-6d8.workers.dev` | the landing site, until it serves at unbrowse.ai (§5) |
+| `UNBROWSE_DEFAULT_CHAIN` | unset: releases now start on `arc-testnet`, the workflow's fallback | unset or `arc-testnet` for the testnet launch, `arc-mainnet` for mainnet |
+| `UNBROWSE_SHARE_DEFAULT` | unset, so `used` | `used` unless decided otherwise |
+
+```sh
+gh variable set UNBROWSE_DEFAULT_CHAIN --repo unbrowse-ai/unbrowse-core --body arc-testnet
+gh variable set UNBROWSE_SITE --repo unbrowse-ai/unbrowse-core --body https://unbrowse-landing.lewis-6d8.workers.dev
+gh variable list --repo unbrowse-ai/unbrowse-core
+```
+
+`UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
+`https://unbrowse.ai/link/` first, which isn't this site's page.
+
+Secrets the release reads: `UNBROWSE_RELEASE_KEY` (the Ed25519 key that signs the update manifest older nodes read,
+and every role of the built-in update root; its public half is `RELEASE_KEY` in `update.rs`), `UNBROWSE_TARGETS_KEY`
+and `UNBROWSE_TIMESTAMP_KEY` (the update metadata's targets and timestamp keys once root 2 names them; until then
+unset, and the release key signs both, §2), and for a notarised Mac app `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`,
+`APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. Only `UNBROWSE_RELEASE_KEY` (and `qa.yml`'s
+`CLAUDE_CODE_OAUTH_TOKEN`) exist now, so the Mac app is signed ad hoc and not notarised.
+
+---
+
+## 2. Cutting a release
+
+There is no tag to push. [`release.yml`](../.github/workflows/release.yml) runs by itself after CI passes on a push to
+`main`, works out the version, builds every platform, and makes the `vX.Y.Z` tag and the GitHub release itself.
+
+**The version** ([`.github/scripts/next-version.sh`](../.github/scripts/next-version.sh)). The base is the highest
+`vX.Y.Z` tag `main` already contains. Each commit since then asks for a bump with a `Release:` trailer (`major`,
+`minor`, `patch` or `none`), and a commit without one asks for a patch. The biggest wins. When every commit says
+`none`, nothing is released. No release is below 13.0.0, because npm already has `unbrowse@12.5.0`.
+
+So to cut a release:
+
+1. Set the repository variables (§1) for the network the release is for.
+2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in the same change if older nodes
+   must leave the network: it goes into the signed manifest and the update targets as `min_version`.
+3. Merge to `main` with the right `Release:` trailer on the commits. When CI on that push passes, Release runs.
+4. Or force one of `main`'s head:
+
+   ```sh
+   gh workflow run release.yml --repo unbrowse-ai/unbrowse-core --ref main -f bump=minor
+   ```
+
+5. Watch it (`gh run watch`), then check the release page and `npm view unbrowse version`.
+
+A pull request that changes the release workflow or its scripts gets a dry run: everything is built and packed, and
+nothing is published.
+
+| Job | Runner | Does |
+|---|---|---|
+| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit |
+| `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
+| `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
+| `release` | `blacksmith-2vcpu-ubuntu-2404` | `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has is skipped, so a rerun finishes the job |
+
+**How a release reaches nodes.** Through the update metadata in `@unbrowse/updates` on npm, shaped after TUF
+([`update.rs`](../unbrowse-node/app/src/update.rs), [`updates.mjs`](../.github/scripts/updates.mjs)):
+
+| File | Says | Signed by | Lasts |
+|---|---|---|---|
+| `root/<N>.root.json` | the keys of each role and how many must sign | enough keys of root N-1 and of its own; offline | a year, or what the owner sets |
+| `targets.json` | each release a channel names (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
+| `timestamp.json` | the targets current now, by version and sha256 | the timestamp key | a week, signed again daily |
+
+A released node reads `{UNBROWSE_REGISTRY or https://registry.npmjs.org}/@unbrowse%2fupdates/latest` at start, every 6
+hours and on `unbrowse update`. It follows the roots one version at a time from the one it trusts (built in: the
+release key for every role, so root 2 is the owner's first), refuses a timestamp or targets that expired, that the
+role's keys didn't sign, or that are older than ones it checked (`versions/trust.json`), then fetches the release its
+channel runs, checks its sha512 against the targets, unpacks it under `~/.unbrowse/versions/<version>`, and restarts
+into it once nothing is in flight. It never moves to an older release. A node older than `min_version` stays off the
+peer network.
+
+**Channels and the rollout.** Each release goes to canary; stable keeps the release it ran. A node runs the channel its
+owner picks (`unbrowse update channel stable|canary|auto`), else canary when a hash of its identity and the release
+falls within the canary share (10% to start), so the same nodes stay on one release's canary at every check and no
+server decides. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and canary promoted to
+stable once it has run two days unhalted. By hand:
+
+```sh
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=halt -f value="13.6.0 loses calls"
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=resume
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=promote -f value=13.6.0
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=share -f value=50
+```
+
+A halt stops every node fetching a release, on both channels, until it is lifted; a release made meanwhile stays
+halted. `npm install -g unbrowse` always installs the newest release: the rollout governs nodes updating themselves.
+The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
+the metadata update into one that reads it.
+
+**Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
+<name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
+xxd -p -c 64` prints):
+
+```sh
+node .github/scripts/updates.mjs root-new unbrowse-node/updates/root/2.root.json \
+  --root <hex1>,<hex2>,<hex3>:2 --targets <targets hex>:1 --timestamp <timestamp hex>:1 --days 365
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json release.pem   # root 1's key
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root1.pem     # and enough new ones
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root2.pem
+```
+
+Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
+next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
+root keys and their own, the same way. Before a root expires, sign the next.
+
+---
+
+## 3. Deploying a network's contracts
+
+A live network's contracts are deployed once, by hand, by one node's key: `unbrowse-node chain deploy`
+(`chain_deploy` in [`main.rs`](../unbrowse-node/app/src/main.rs), `chain::deploy_shared` and `chain::deploy_as` in
+[`chain.rs`](../unbrowse-node/app/src/chain.rs)). The contracts themselves are in the
+[contracts reference](../unbrowse-settlement/README.md).
+
+### Network files
+
+Each network has a file, shipped in the build ([`unbrowse-node/app/networks/`](../unbrowse-node/app/networks)) and
+read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::network_file`).
+
+| Field | arc-testnet | arc-mainnet |
+|---|---|---|
+| `chain_id` | 5042002 | 5042 |
+| `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
+| `deployment` | `null` | `null` |
+| `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
+| `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
+| `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
+
+Until `deployment` is filled, a node on that network runs its identity and the peer network, and Settlement calls
+say it isn't deployed. A node also refuses a deployment made from other contract code than its own ("update the
+node", `chain::usable`), so the file and the release that carries it must match.
+
+### The command
+
+```
+unbrowse-node chain deploy [--pool <usdc> <unb>]
+```
+
+It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
+`UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `platform` (the 5% share's recipient, with no other
+power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy). It
+needs no running node. It refuses:
+
+- on the devnet;
+- when the RPC's chain id isn't the network's (`check_rpc`);
+- when the network file already names a Settlement with code on chain ("a second deployment would split the network");
+- when the key holds less gas than 16,000,000 at twice the gas price (0.80 USDC at 25 gwei);
+- when a contract the file names has no code, a named pool's tokens differ from the named ones, or a named UNB isn't
+  18 decimals;
+- when a stand-in pool would sit beside a token the network names and no `--pool` seed is given;
+- when the key doesn't hold a seed of a token the network names. Nothing is sent before these checks.
+
+**`--pool <usdc> <unb>`** seeds the stand-in pool with that much of each, in whole tokens, both above zero. The ratio
+is the pool's opening price: `usdc ÷ unb` USDC a UNB. A test token's seed is minted; a seed of the network's own
+token comes from the deployer's balance. Arc testnet names Arc's USDC, so it needs `--pool`, and the USDC comes from the
+deployer's wallet. On mainnet no pool is seeded: the deploy builds on UNB's existing pool (below).
+
+It deploys, in order: the test USDC and test UNB if the file names none, the stand-in `UnbPool` (minting, approving
+and seeding it), the route stakes, and `LeanSettlement`. Then it prints:
+
+```
+deploying Settlement, and the tokens and pool the network's file doesn't name, on <net> (<rpc>) as <address>: its gas is paid from that address
+deployed on <net>: Settlement 0x…, USDC 0x… (6 decimals), UNB 0x…, pool 0x…, in block N
+wrote ~/.unbrowse/networks/<net>.json: this node uses it from its next start
+for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
+{ …the whole network file… }
+```
+
+### Arc testnet
+
+```sh
+unbrowse-node wallet address          # the deployer: fund it with testnet USDC from https://faucet.circle.com
+unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN=arc-testnet
+unbrowse-node chain deploy --pool 1000 1000
+```
+
+The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
+the deployer owns its faucet.
+
+### Arc mainnet
+
+The repository names no UNB or pool for mainnet, on purpose. A mainnet deploy builds on UNB's live token and its
+existing public pool, and refuses to deploy its own, to seed a pool, or to stand up a test USDC
+(`chain::mainnet_guard`, spec §75.4). Name the pool on the deploying machine, never in the repository:
+`UNBROWSE_ARC_MAINNET_POOL` (and `UNBROWSE_ARC_MAINNET_UNB`, else UNB is read from the pool), or `existing` in
+`~/.unbrowse/networks/arc-mainnet.json`. Generally `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>` overrides
+`existing.<usdc|unb|pool>` (`chain::network_file`). The deploy refuses while the shipped `arc-mainnet.json` names
+either.
+
+UNB trades in a Uniswap v4 pool, which has no address of its own: it is a key inside one PoolManager. For that pool,
+name UNB and the pool's key instead of `_POOL`. The deploy reads the key from the manager before sending anything,
+deploys the adapter `V4UnbPool` over it (`unbrowse-settlement/src/lean/V4UnbPool.sol`), and builds Settlement on the
+adapter. All six `_V4_*` variables are needed, or none:
+
+```sh
+export UNBROWSE_ARC_MAINNET_UNB=<UNB on Arc mainnet>
+export UNBROWSE_ARC_MAINNET_V4_MANAGER=<the v4 PoolManager>
+export UNBROWSE_ARC_MAINNET_V4_HOOK=<the pool key's hook>
+export UNBROWSE_ARC_MAINNET_V4_FEE=0x800000          # the key's fee: 0x800000 when the hook sets it
+export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
+export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
+export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
+unbrowse-node chain arc-mainnet
+unbrowse-node chain deploy
+```
+
+The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
+buys on a fork of Arc mainnet (`V4UnbPool.t.sol`, and `a_mainnet_deploy_builds_settlement_on_unbs_v4_pool`, both
+reading these variables and `UNBROWSE_ARC_MAINNET_RPC`). The hook's buy fee and the LP fee are fixed in the adapter
+at deploy. If the hook later charges more, a buy pays under its quote and Settlement's minimum out refuses it: the
+claim goes on without the swap and no USDC is lost, but no swap goes through until a new deployment. Check both
+against a buy on a fork right before deploying. For a pool that already speaks `IUnbPool`, name it with
+`UNBROWSE_ARC_MAINNET_POOL` instead.
+
+The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
+
+There is no account contract to deploy (spec §76). Settlement and its route stakes name each other in their
+constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory.
+
+### What to copy where afterwards
+
+1. **The network file, in unbrowse-core.** Put the printed JSON in `unbrowse-node/app/networks/<net>.json` (the same as
+   the deployer's `~/.unbrowse/networks/<net>.json`), commit it, and release (§2). Every node takes the deployment from
+   the release; until then only the deployer's node has it. The landing site needs nothing from the deploy.
+
+### Rehearsing it locally
+
+Both deploys were rehearsed on 30 October 2026 on local Anvil only, the way the Antithesis harness's chain does it
+([`antithesis/chain/entrypoint.sh`](../antithesis/chain/entrypoint.sh)): Anvil with the network's chain id and Arc's
+20 gwei base fee, the 6-decimal test USDC's code and storage copied to `0x3600…0000` (and, for mainnet, the test UNB's
+to a UNB address named in the deployer's network file), the deployer funded from those faucets, and the deployer's key in a scratch
+`UNBROWSE_HOME`:
+
+```sh
+anvil --port 8611 --chain-id 5042002 --base-fee 20000000000
+# … stand-in USDC at 0x3600…0000, minted to the deployer …
+UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --pool 1000 1000
+```
+
+What it showed: with no `--pool` the deploy is refused before anything is sent; a seed above the deployer's balance is
+refused naming both amounts ("… holds 5000 USDC and the pool's seed is 9000", and on mainnet "… holds 2000 UNB and
+the pool's seed is 5000"); a second deploy is refused ("a second deployment would split the network"); on testnet a
+test UNB is deployed; on mainnet none is, and the pool's UNB seed left the deployer's balance. A debug build keeps the
+root key at `<home>/devnet/root.key`, a release build in the system keystore (or `<home>/root.key` on headless
+Linux).
+
+---
+
+## 4. No sponsor
+
+There is no sponsor and no faucet to set up (spec §76): every write is paid by its writer in USDC on Arc. A node that
+only earns needs a few cents of USDC once, for its identity; when its key can't pay its gas, the sign-in page offers
+the owner one transfer from their own wallet (`fund=<chain id>`, [MONEY.md](MONEY.md) §5). Nothing the operator runs
+holds or pays out USDC.
+
+---
+
+## 5. The landing site
+
+The site (unbrowse-landing) is a Cloudflare Worker with static assets, served at
+`https://unbrowse-landing.lewis-6d8.workers.dev` (`workers_dev: true`, and no `routes`). unbrowse.ai is still the
+centralised app, another worker, so this site takes no route there, and a test checks it (`test/worker.test.mjs`).
+Deploy with `npm run deploy` (build, then `wrangler deploy`). The worker answers `/link/`'s relay, `/t` and `/e`; its
+README has each. It pays no one.
+
+**When it becomes unbrowse.ai.**
+
+1. Add routes on the unbrowse.ai zone to `wrangler.jsonc` for `/link` and `/link/*`, `/relay/*`, `/t` and
+   `/e` (`/e` is missing from the comment in `wrangler.jsonc`, but the pages post to it), or the
+   whole zone if every page moves.
+2. Change the test that asserts no routes.
+3. Update the canonical, `og:url` and `og:image` URLs in `index.html`, and `public/robots.txt` and
+   `public/sitemap.xml`.
+4. Set `UNBROWSE_SITE` to `https://unbrowse.ai`, or unset it (the node then tries unbrowse.ai first), and release.
+
+**Wrangler doesn't detach dropped routes.** A route removed from `wrangler.jsonc` stays attached to the worker after
+`wrangler deploy`. Delete it through the Cloudflare API (or the dashboard). The landing's earlier unbrowse.ai routes
+were removed this way on 30 October 2026, and a deploy from a branch that still listed them put them back, so check
+after every deploy from an older branch:
+
+```sh
+T=<a Cloudflare API token with Workers Routes edit on the zone>
+Z=$(curl -s -H "Authorization: Bearer $T" "https://api.cloudflare.com/client/v4/zones?name=unbrowse.ai" | jq -r '.result[0].id')
+curl -s -H "Authorization: Bearer $T" "https://api.cloudflare.com/client/v4/zones/$Z/workers/routes" \
+  | jq '.result[] | select(.script == "unbrowse-landing")'
+curl -s -X DELETE -H "Authorization: Bearer $T" "https://api.cloudflare.com/client/v4/zones/$Z/workers/routes/<route id>"
+```
+
+Leave the centralised app's own routes on the zone alone.
+
+---
+
+## 6. CI
+
+Every workflow is in [`.github/workflows/`](../.github/workflows), and runs on Blacksmith's runners except the two
+jobs that can't.
+
+| Workflow | Trigger | Jobs and runners |
+|---|---|---|
+| `ci.yml` (CI) | push to `main`, pull requests, by hand | `sdk-typescript`, `sdk-python` (3.9, 3.13), `ui`, `telemetry`, `settlement` on `blacksmith-2vcpu-ubuntu-2404`; `engine` on `blacksmith-4vcpu-ubuntu-2404`; `node` and `window` on `blacksmith-6vcpu-macos-latest`; `elsewhere` on `blacksmith-4vcpu-ubuntu-2204` and `blacksmith-4vcpu-windows-2025` |
+| `release.yml` (Release) | CI passing on a push to `main`, by hand, PR dry runs | §2 |
+| `qa.yml` | non-draft pull requests, by hand | an agent runs `.github/qa/checklist.md` against a built node on `blacksmith-6vcpu-macos-latest`; skips without a Claude secret |
+| `claude.yml`, `claude-review.yml` | `@claude` mentions, pull requests | `blacksmith-2vcpu-ubuntu-2404` |
+
+What each CI job tests is in [TESTING.md](TESTING.md).
+
+**Blacksmith.** CI moved to Blacksmith on 28 October 2026 (`c30bea4a`). On 30 October the Windows builds and Claude
+Code moved too, after GitHub's October bill went $63 over the included minutes (`1feff34c`, #62). Two jobs stay on
+GitHub's runners on purpose: the darwin-x64 build (`macos-15-intel`; Blacksmith has no Intel Macs) and the npm publish
+(`ubuntu-24.04`; trusted publishing needs GitHub's own).
+
+**The startup failures.** On 30 October 2026, between 05:30 and 12:13 UTC, 88 runs ended `startup_failure`: every push
+and pull request, on every branch, each with no jobs. The workflow files weren't the cause: a CI run dispatched by
+hand on the same commit passed at 12:29, and so did a full CI run on `main` at 12:43. They began before the Windows
+runner move was pushed (08:43), so that wasn't the cause either. Billing was ruled out (a $100 budget, no hard stop,
+about $63 used). An organisation Actions setting was suspected, and the failures stopped after the owner changed
+settings on the organisation; the exact cause was never established. Actions permissions now read `enabled: true`,
+`allowed_actions: all` (read 30 Oct 2026). If it happens again: check the organisation's Actions policy and spending
+limit first, then dispatch CI by hand on the same commit to separate the workflow from the platform.
+
+---
+
+## 7. Running a node as a service
+
+On a machine that should keep a node up (a Linux box, a Steam Deck), run it as a systemd **user** service. The repo
+ships no unit. This one is built from what the Steam Deck runs (its description, its binary and its restart policy;
+the Deck's own file isn't in the repo): a release unpacked under `~/.local/opt/unbrowse-core/<version>`, with a
+`current` symlink to the one in use.
+
+```ini
+# ~/.config/systemd/user/unbrowse-node.service
+[Unit]
+Description=Unbrowse node (unbrowse-core release, 127.0.0.1:7788)
+
+[Service]
+ExecStart=%h/.local/opt/unbrowse-core/current/unbrowse-node
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now unbrowse-node
+loginctl enable-linger "$USER"        # keep it running when nobody is logged in
+systemctl --user status unbrowse-node
+```
+
+- **One node only.** A second node (the window starting one, a supervisor restarting while one serves) leaves
+  `owner.token` naming the wrong process and the window locked out ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). With
+  the service running, use the window and CLI against it; don't start another.
+- **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
+  system keystore (`main.rs`, `root_store`). Back up the recovery phrase, or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
+- **Logs.** The node writes only to standard error, so under systemd it is the journal:
+  `journalctl --user -u unbrowse-node -f`. There is no log file.
+- **Data and disk.** Everything is in `~/.unbrowse` (`UNBROWSE_HOME` moves it): settings, routes, the vault, the
+  activity log, receipts, the devnet's chain, browser profiles, jars, kept bodies, and `versions/`
+  (updates). On the Deck it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the releases under
+  `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
+  `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
+  fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
+  other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
+- **File versions.** Every file the node writes under `~/.unbrowse` (and its ad in `~/.unbrowse-network`) carries
+  its format's version, `"v": n`: as a field beside the others in a file of named fields (`settings.json`), or as
+  `{"v": n, "items": ...}` around a list or a jar. A file read forward from an older version keeps its old bytes
+  beside it as `<name>.v<old>` (below). The formats, one entry a file, are `ALL` in
+  `unbrowse-node/crates/files/src/lib.rs`; each is version 1 today. A node reads a file an older node wrote and moves it
+  forward the next time it saves it. Left out, because their contents fix their form: route bodies (their bytes are
+  their name), copies of answers (`answers/`), and one-value text files (`owner.token`, key files,
+  `versions/current`, `passkeys.notice`).
+- **A file a newer node wrote.** Run an older release after a newer one and the older node refuses each file whose
+  format is newer than it knows. It says so on standard error, once a file: `… was written by a newer Unbrowse node
+  (its format is version 2; this node reads up to version 1). It is left as it is and never written over`. Then:
+  - `settings.json`: the node doesn't start. Running on the defaults could turn back on what you turned off.
+  - Agent keys, receipts, what the node is owed and the lines it watches: whatever needs them fails with that message
+    (no agent gets in, no fetch is paid), so nothing is numbered, signed or claimed over them.
+  - Anything else (routes, held routes, the vault's index, jars, the peer table, pricing, telemetry and reports): the
+    node goes on as if the file weren't there, and every write to it fails. Telemetry and bug reports read as off.
+
+  Nothing is lost: update to the newer release again and it reads them all. To go on with the older release, move the
+  one file aside (`mv ~/.unbrowse/held.json ~/held.json.newer`) and the node starts that file afresh. Don't move
+  `agents.json`, `receipts/` or `owed.json` aside: your agents' keys and the lines you are owed are in them.
+  A release from before file versions knows none of this. A file of named fields it still reads (it skips `v`), but a
+  wrapped one it can't: `agents.json`, `receipts/` and `owed.json` stop it with an error, and the other lists
+  (`vault.json`, `cards.json`, `held.json`, jars and the rest) read as empty and are written over the next time it
+  saves them. Don't go back past the release that brought file versions.
+
+  If you did, it is recoverable. Before a node reads a file forward from an older version, it keeps the file's bytes
+  as they were beside it, as `<name>.v<old>`: `vault.json.v0`, `jars/<host>.json.v0`, `receipts/1-3.json.v0`. The copy
+  is written once, whole, with the file's own permissions (0600 for the vault, cards, passkeys and jars), and never
+  written over or read by the node. To restore a file an older build emptied:
+  1. Stop the node (quit the app, or `systemctl --user stop unbrowse-node`).
+  2. Copy the kept bytes back: `cp -p ~/.unbrowse/vault.json.v0 ~/.unbrowse/vault.json`, and the same for each file
+     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, jars).
+  3. Start the node of this release or later. It reads the file forward again; its copy stays as it was.
+
+  The copy is what the file held the first time a node read it forward; anything added under the newer release since
+  isn't in it. The activity log is only ever appended to, so it has no copy and needs none.
+- **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
+  works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
+  check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.
+- **The port.** The node listens on 127.0.0.1:7788. If it is taken, the unit restarts in a loop; see
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+---
+
+## 8. The wallets to fund
+
+| Role | Key | Fund it with | Why |
+|---|---|---|---|
+| Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
+| Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
+| Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals and vested earnings |
+| Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest older nodes read, and is root 1 of the update metadata |
+| Update root keys | offline, never in CI | not a wallet | sign each new update root (§2) |
+| Targets and timestamp keys | `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY` | not a wallet | sign the update targets and timestamp, once root 2 names them |
+
+On Arc testnet, USDC is free from https://faucet.circle.com. What every write costs is in [MONEY.md](MONEY.md) §2.
+
+---
+
+## 9. Go-live checklists
+
+### Arc testnet
+
+1. Fund the deployer's key with testnet USDC (gas and the pool's USDC seed).
+2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
+3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
+4. Landing: `npm run deploy`; nothing on it names the deployment.
+5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.
+6. Release (§2). Check npm took it (§10).
+7. On a fresh machine: install, learn and call a route with no account, then `unbrowse-node sign-in`, send the node
+   the few cents `unbrowse-node wallet` asks for, and see the identity register and a route list.
+
+### Arc mainnet
+
+1. Fix npm publishing first (§10), so a mainnet node can be updated.
+2. Fund the deployer with real USDC for the gas.
+3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
+   machine (§3), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   pool or USDC, or to seed a pool (`chain::mainnet_guard`, §3).
+4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
+5. Landing: nothing to change for the deploy.
+6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.
+7. Release, and check as for testnet.
+
+---
+
+## 10. Known gaps
+
+Read from the live services on 30 October 2026.
+
+- **npm doesn't take the releases yet.** Every publish of 13.x (v13.3.1 to v13.4.5) failed with `404 Not Found - PUT
+  …/@unbrowse%2fdarwin-arm64`, so npm still serves `unbrowse@12.5.0`. Why, from the runs' logs and the registry:
+  - npm has no `@unbrowse/darwin-arm64`, or any platform package. A trusted publisher is set in a package's settings on
+    npmjs.com, so a package npm doesn't have can't have one, and its OIDC exchange fails. npm then publishes with the
+    `.npmrc` token `setup-node`'s `registry-url` wrote, a placeholder, and the registry answers 404. The `@unbrowse` org
+    itself exists.
+  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`; the releases now
+    run in `unbrowse-ai/unbrowse-core`.
+  - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
+
+  The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
+  couldn't authenticate, and says before publishing which package npm doesn't have (`npm-publish.sh`). What the owner
+  does, once, as a member of the npm org `unbrowse`:
+  1. Publish each of `@unbrowse/darwin-arm64`, `@unbrowse/darwin-x64`, `@unbrowse/linux-x64`, `@unbrowse/linux-arm64`,
+     `@unbrowse/win32-x64` and `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder
+     `0.0.0` with only a `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is
+     `1.0.1`).
+  2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
+     repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
+     one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
+  3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
+- **The `release` environment protects nothing.** The workflow's comments say only runs GitHub lets into `release` can
+  publish or reach the signing key, but the environment has no protection rules and no secrets, and
+  `UNBROWSE_RELEASE_KEY` is a repository secret. Today the only guard is that the publishing jobs skip pull requests.
+- **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
+- **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
+  release is v13.4.1.
+- **No update root of the owner's yet.** Until root 2 (§2) is signed offline and committed, the release key, an online
+  repository secret, signs every role of the update metadata, as it alone signed the manifest before.

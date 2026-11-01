@@ -1,0 +1,372 @@
+# Sharing routes
+
+What a node shares when it lists a route, what it never shares, how it decides by itself what to list, and how another
+node finds, checks, pays for, keeps and runs what it shares. Written for engineers changing the listing and fetch
+paths, and for owners who want to know what leaves their machine. How the bytes move between nodes is in
+[NETWORK.md](NETWORK.md); what listing and fetching cost, and where a fee goes, is in [MONEY.md](MONEY.md).
+
+The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (signed listings and roots),
+`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api.rs` (`network_goal`,
+`call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
+`delist_route`). The protocol is §2, §3, §5 and §7 in the papers (R2.1 to R2.28, R3.1 to R3.12, R5.1 to R5.22, R7.1 to
+R7.20).
+
+- [1. Routes as recipes](#1-routes-as-recipes)
+- [2. Signed listings under posted roots](#2-signed-listings-under-posted-roots)
+- [3. How a caller finds, pays for, keeps and runs a body](#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)
+- [4. Automatic sharing](#4-automatic-sharing)
+- [5. A delist reaches kept copies](#5-a-delist-reaches-kept-copies)
+- [6. Fees and pricing](#6-fees-and-pricing)
+- [7. Which entry is picked: reputation from paid, passed uses](#7-which-entry-is-picked-reputation-from-paid-passed-uses)
+
+---
+
+## 1. Routes as recipes
+
+A node never runs a route for another node. What it shares is the route's **body**: a recipe for making the call,
+compiled from the route record by `recipe::of_route`. The same record always compiles to the same recipe (R2.11), so
+anyone holding the recording can check a published body.
+
+A recipe (`recipe::Recipe`, format `unbrowse.recipe/1`) holds:
+
+| Field | What it is |
+|---|---|
+| `site`, `method`, `endpoint` | the host and the target step's method and URL template |
+| `root` | the page the flow starts from, walked again when the site drifts, without its query or fragment |
+| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type |
+| `session` | the kind of session the call needs: `none`, `cookie` or `bearer`. The caller's own session supplies it |
+| `response` | the target's response shape: field names and types, no values |
+| `write`, `browser_assisted` | whether a step changes state on the site; whether a value only page code computes |
+| `steps` | the setup graph, in order, the target last. Every field names where its value comes from at call time |
+
+A field's source (`recipe::Source`) is one of: `param` (the caller's value), `constant` (the same for everyone, with
+where the site serves it when the walk showed that), `response` (read from an earlier step's answer), `session` (a
+cookie or header of the caller's own session for the site), or `browser` (made by page code in the caller's browser).
+
+**The content id.** A body is named `sha256:` plus the hex SHA-256 of its canonical bytes (`recipe::content_id`): the
+recipe as JSON with every object's keys sorted by their UTF-8 bytes, no whitespace, `serde_json`'s escaping, numbers
+in their shortest form (`canonical_json`). Reformatting never changes the id; any change to what the body says does. A
+served body must be those bytes exactly (`verify_body`), so one id names one byte string. A body is at most 64 KiB on
+the wire ([NETWORK.md §6](NETWORK.md#6-the-body-protocol-and-vouchers)).
+
+**What a body may never carry** (R2.10). `of_route` takes out every cookie value, token, authorisation value, session
+value, value seen only once, vault reference and value the contributor typed, and refuses, with the reason, rather
+than scrub when a credential would have to be removed to share the route (a quiet scrub changes the call). It refuses
+a route that:
+
+- was learned from the owner's own browsing (`yours`): it acts as them;
+- is a socket's: its opening frames can't be told apart from the session that sent them;
+- carries a value in `authorization` or `proxy-authorization` the site never served publicly;
+- carries a token-shaped header value (16 or more characters, letters and digits, no spaces) with no public source;
+- would still show a removed personal value anywhere else in the body, plain or percent-decoded.
+
+`recipe::check` runs on every body, on the contributor's side before it is listed and on the caller's before it runs:
+the right format, no cookie with a value, no credential or token-shaped header without a public source, and no string
+anywhere that names a vault login. A route whose body would carry anything of the session is never listed.
+
+Bodies a node lists or keeps live in `~/.unbrowse/bodies/sha256-<hex>.json`, and are read back only if they still hash
+to their id (`load_body`). The folder is bounded by `storage_gb` ([§3](#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body),
+the body store).
+
+---
+
+## 2. Signed listings under posted roots
+
+A **listing** is the contributor's signed word that a body is theirs, and on what terms (`listing::SignedListing`,
+R2.14 to R2.19):
+
+| Field | |
+|---|---|
+| `route_id` | the route; its on-chain entry id is `keccak256(route_id)` (`chain::entry_id`) |
+| `site` | the host the route calls, the entry's domain |
+| `content_id` | the body's id |
+| `agent_id` | the contributor's ERC-8004 `agentId`, or its wallet address on a devnet with no registry |
+| `version`, `supersedes` | 1 for a route's first body; a changed body is the next version and names the one it replaces (R2.6) |
+| `terms` | the description (the contributor's words, read as data), the response shape cut to 4 KiB (`bounded_shape`), and the price: `detail_fee` in `USDC` |
+| `sig` | the owner key's signature |
+
+The owner key signs it as EIP-712 typed data under Settlement's domain (`chain::domain`), so a signature holds on one
+chain and one deployment only, and is never a voucher's.
+
+**Posting a root.** Before a listing spreads, its node posts a Merkle root holding its leaf (`postRoot`), so the root's
+block proves the listing existed by then (R2.19). The leaf is `keccak256(keccak256(digest))`, OpenZeppelin's
+double-hashed leaf in sorted-pair trees. `listing::publish` signs the listing, keeps the body, posts one root over every
+listing not yet under one (`post_pending`, which also retries a post that failed before), and records each root with
+its leaf list in the node's **book**, `~/.unbrowse/listings-<chain id>-<settlement>.json`: one book per deployment, so
+a new devnet or another network starts with none. Listing the same body again changes nothing.
+
+**Listing a route** (`main.rs` `list_route`, the owner's command and automatic sharing alike):
+
+1. Refuse the owner's own routes and another contributor's bodies; compile the body (`of_route`), refusing what can't
+   be shared, before anything is written.
+2. `listing::publish`: sign (under the owner's wallet's identity when the node holds a key the wallet granted, spec
+   §76.2 item 1), price it in its terms (the on-chain fee if the wallet set one, else `STARTING_FEE`), keep it, and put
+   it under a root: the reserve's poster's (R2.20) or the node's own `postRoot`. Nothing is written to the chain for the
+   listing itself; the body's first claim shows it (`showAndClaim`). A delisted body credited to this wallet is
+   relisted (`relistEntry`).
+3. Spread it only once its root is on chain (R2.19).
+4. Provide the site's key and the body's key ([NETWORK.md §4](NETWORK.md#4-site-keys-and-provider-records)).
+
+**Reading one** (`listing::verify`, R2.15). A node keeps a listing another node sent only when:
+
+- the signature recovers to the key of the contributor identity it names (the ERC-8004 identity's owner);
+- its root was posted on chain;
+- the chain holds the entry, live, as that contributor's, for the site the listing names.
+
+Unsigned listings, from nodes that predate signing, are dropped. A delisted entry's listing no longer spreads: a node
+answers seekers only with listings whose entries the chain shows live ([NETWORK.md §5](NETWORK.md#5-the-listings-protocol)).
+
+---
+
+## 3. How a caller finds, pays for, keeps and runs a body
+
+**Finding.** `unbrowse_search` asks the network for a query that names a site, and ranks other nodes' listings with the
+node's own routes. `unbrowse_do` with a url tries other contributors' listings for the page's site before the browser
+(R3.1, `api.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
+A listing is a candidate when its description says the same words as the goal (any order, any case, `goal_words`), it
+wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried in the order §7 gives: the
+route's default first.
+
+**The per-fetch maximum.** The node pays another contributor's fee by itself, with nothing to approve, up to the
+owner's `max_fetch_usdc` (0.05 USDC by default, `store::MAX_FETCH_USDC`; `unbrowse-node max-fetch [usdc]` or
+Settings). A listing over it is passed over as if it weren't offered: search marks it `over_max`, `unbrowse_do` says so
+in `network_skipped`, and `call_entry` checks the fee the chain holds now once more before paying (`over_max`, R3.3).
+At 0 the node uses only free routes and its own. A maximum the node can't read (a hand-edited file) pays for nothing.
+
+**Paying and fetching** (`api.rs` `call_entry`, `share::fetch`):
+
+1. Read the entry from the chain: live, its contributor, its fee.
+2. Take the fee's place under the agent key's cap per epoch and the payer's deposit (`chain::reserve`),
+   before the body is fetched or the site hears anything. A call the cap or the funds can't cover is refused here, and
+   two calls running at once can't both take the last room.
+3. Ask the contributor's own nodes first (from its identity's metadata), then the providers the table lists, without
+   any set aside for this body. Each ask pays with a fresh body voucher
+   ([NETWORK.md §6](NETWORK.md#6-the-body-protocol-and-vouchers)).
+4. Check the bytes (`recipe::verify_body`). A body that isn't the listed one is never used or paid for; its provider
+   is set aside and the next asked.
+5. Make it a route of this node's (`recipe::into_route`): no listing of this node's, no jar of its own, a `fetched`
+   record naming the entry, the contributor, the content id and the listing's words, and the same site as the listing
+   or it is refused.
+
+**Running.** `run_route` runs it under the node's own session and every check a call gets: the owner's exclusions, the
+egress rule, the vault's binding of each login to its own site, and `share::bound`, which sends a session value or a
+secret only to hosts on the site the body lists, by registrable domain, and never to a host built at call time. Nothing
+the call sends or gets back passes through the node that served the body.
+
+**Someone else's route never reaches the owner's network** (R2.28, `share::egress`). A route this node didn't learn
+itself is someone else's code, so every request it makes is held to two rules, whatever the owner's Reach private
+networks setting says (that setting is for the owner's own routes and their intranet):
+
+- **HTTPS only.** No `http://`, no other scheme.
+- **Public addresses only.** Every hop, setup steps and redirects included, must resolve to a public internet address:
+  not loopback, private (RFC 1918), CGNAT, link-local (169.254.169.254 among them), unique-local, multicast,
+  unspecified, or an IPv4-mapped form of those, and not a name no public suffix lists.
+
+The rule is passed down with the call (`unbrowse_learn::egress::Egress::Foreign`, `RouteClient::with_egress`), so the
+transport checks it on every request and redirect hop, and its resolver checks the address it connects to, so a name
+rebound inside after the check can't get round it. A step that breaks either rule fails the call before anything is
+sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a heal's
+re-walk: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
+when it is fetched (`recipe::goes_where_it_may`): one that names plain HTTP or a private address is refused before it is
+kept, and set aside by its content identifier (`Share::set_aside`), not marked dark, since it was served. A call the
+rule refuses was never made, so it makes no line, and the entry is skipped.
+
+**Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
+serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
+passed line keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
+is reused with no new payment while it works (R3.12) and the node seeds it. A kept route that fails is let go, and the
+next call fetches the entry afresh. This fetch is the only call a node pays for: a route it learned itself is free
+to its own agents, listed or not ([MONEY.md §3](MONEY.md#3-where-money-flows)). A passed line is also sent to the contributor's node to keep and claim
+(`network::send_receipt`); if it doesn't arrive, the payer's own claim pays it. When no provider serves the body, the
+line is written as failed and pays nothing.
+
+**The body store** is bounded by the `storage_gb` setting, in decimal gigabytes (`store::body_bound`), and kept within
+it after every body kept, as the node joins and on each minute's background pass (`share::trim`). Pinned bodies are
+never let go:
+
+- every body the node lists itself, any version;
+- a body a route made from it was called or fetched within the last 7 days (`PINNED_FOR`), so a task an agent comes
+  back to weekly never pays twice for the same body;
+- a body file kept within the last 10 minutes that no listing or route names yet (`JUST_KEPT`): whatever kept it is
+  about to.
+
+Past the bound the rest go least recently used first, and only as many as it takes. A body's last use is the latest of
+its file's modified time (set when it is kept, and again each time a paying caller is served it, `recipe::used_body`)
+and the last call and fetch of each route made from it. A body's footprint is its file and those route records. A body
+let go takes its routes with it, and the node stops providing it (`stop_providing_body`); the next call for the entry
+fetches it again and pays. Everything is read from disk each time (`share::body_store`, `recipe::kept_bodies`), so a
+restart, a crash or a file removed by hand never leaves the count wrong. A store whose pinned bodies alone are over the
+bound keeps them all. Held routes (`hold_routes`) are listings in `held.json`, not bodies, and are bounded separately
+(`peers::max_held`).
+
+**Paid writes only for goals that ask for a change.** A listing doesn't say whether its route writes; the body does.
+Another contributor's route that writes runs, paid for without the owner, only for a goal whose own words ask for a
+change (`writes_goal`: buy, post, send, cancel and the like). For a goal that only reads, a fetched body that turns out
+to write is billed as a passed fetch (the server did its work) and kept for a goal that asks for a change, and nothing
+runs (`call_entry`, `reads_only`). A kept body that writes never answers a read. A route that pays with a vault card
+runs with no confirmation from the node (R1.31): what to ask its user is the agent's call.
+
+---
+
+## 4. Automatic sharing
+
+The node lists the routes it learns by itself, so others can fetch them and pay their fee (`autolist.rs`). A listing
+writes nothing to the chain: the node signs it, a root holding it comes from the reserve's poster or the node's own
+`postRoot`, and the first claim shows it ([MONEY.md §4](MONEY.md#4-sharing-routes-and-what-a-day-of-it-costs),
+[LISTINGS.md](LISTINGS.md)). `share_routes` decides which routes, and `list_per_day` how many a day, so what the owner
+shares grows at a pace they can review:
+
+| Mode | Lists | A day, unless the owner sets `list_per_day` |
+|---|---|---|
+| `used` (the default) | a route once the node's agents keep using it: passed on 3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used first | 5 |
+| `all` | every route, once it has run successfully once | 20 |
+| `off` | nothing by itself | 0 |
+
+A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT` at build time
+(`build_config.rs`); a settings file the owner already has keeps what it says.
+
+A route is listed only when all of these hold (`autolist::plan`, `blocked`):
+
+- the owner has signed in, and the route was learned after (a route learned before stays on the node, `Route::local`),
+  and the owner has been shown which routes the node will share (`share_status`, `share_previewed`);
+- it has run successfully through this node: a recording that never worked is never published;
+- in `used` mode it has earned it, unless the owner shared it by hand;
+- the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner
+  delisted before (a delisted route comes back only when they share it again);
+- it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
+  browsing is shared as its recipe, with placeholders);
+- the node can list: its key is unlocked, it is on the peer network, Settlement is deployed, and its key can pay the
+  gas ([ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). When it can't, it says so once on the log and tries
+  again each pass; a sign-in wakes it at once (`retry_now`).
+
+Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
+`~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that
+failed for any reason but gas is tried again an hour later (`RETRY_AFTER`); out of gas, the rest wait for funds. The
+first run with sharing on says so once, on the log and in the window (`autolist::notice`).
+
+**Opting out:**
+
+| | From a shell | Effect |
+|---|---|---|
+| Globally | `unbrowse-node share off` | lists nothing more. What is listed stays listed |
+| A site | Settings, excluded sites | a route reaching an excluded host is never listed |
+| A route | `unbrowse-node share route <id> off` | kept off the network, and delisted if it was listed. `on` shares it, even before it has earned it |
+| Everything | `unbrowse-node share delist` | delists every route this node lists, each kept off until shared again (`autolist::delist_all`) |
+
+`unbrowse-node share` shows the mode, today's count against the cap, what stops listing now, and each route's
+standing. The window shows the same in Settings ("Share routes I learn") and on Routes. The commands are listed in
+[CLI.md](CLI.md#share).
+
+---
+
+## 5. A delist reaches kept copies
+
+Delisting (`delistEntry`, `main.rs` `delist_route`) is the contributor's way to withdraw a route, so it has to reach
+every node that kept the body, not only those that fetch it afresh (`share::still_listed`):
+
+- A kept route that **reads** asks the chain at most once every 10 minutes (`LIVE_FOR`) and keeps running while the
+  chain can't be read: what it does is only read.
+- A kept route that **writes** asks the chain every time, and never runs on an answer it couldn't get.
+- A delisted entry's route is dropped, and its bytes too unless they are a body this node lists itself. The call says
+  so, and `unbrowse_do` goes on to other routes or the browser.
+- The background pass checks every kept body the chain hasn't shown live within `LIVE_FOR` (`share::check_kept`), so a
+  delisted route stops being offered within that bound even when no agent calls it.
+- Mostly it is far sooner. The contributor's node says it delisted the entry on the site's gossip topic
+  (`share::announce`), and every node that keeps a copy watches that topic and reads the chain again at once when a
+  notice names one of its entries (`share::on_change`): the copy is dropped within seconds. A reprice is told the same
+  way, and a node holding the route takes the new fee. The notice only makes the node read the chain; the chain decides
+  ([NETWORK.md §15](NETWORK.md#15-change-notices)).
+
+A delisted entry's listing stops spreading at once: seekers are answered from the chain as it is
+(`peers::listings_changed`).
+
+---
+
+## 6. Fees and pricing
+
+A node has one detail fee for every route it lists, set on Settlement (`setFee`). It starts at 0.01 USDC and, with auto
+pricing on (the default), moves at most once an epoch with its paid fetches and the median fee other contributors list
+for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
+55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.
+The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-where-money-flows).
+
+---
+
+## 7. Which entry is picked: reputation from paid, passed uses
+
+Several contributors can list the same route: the same site, and descriptions with the same words. Every node ranks
+them itself, from the chain's own record (`chain::reputation_history`, `rank/reputation.rs` `standings`), so no node is
+trusted for a score and two nodes on one chain pick the same default (R5.20; the function is version 1, sent as
+`reputation.version`). The node reads the chain up to its finalized block and counts closed epochs only.
+
+**What counts.**
+
+- **A use** is a claimed line, paid from a deposit. Settlement claims only passed lines, so every claim is a passed
+  use.
+- **A linked payer counts for nothing** (R5.18). A payer is linked to a contributor when it is the contributor, or the
+  payment graph has a path of at most 2 edges from the contributor to it. The edges are what the chain shows:
+  - a claimed line runs from its payer to the entry's contributor;
+  - USDC sent from one wallet Settlement knows to another runs from the sender to the receiver;
+  - an agent key runs both ways with each wallet that authorised it or paid through it.
+
+  The use being judged runs from the payer to the contributor, so paying a stranger never links a payer to it. The
+  contributor's money or keys reaching the payer do. So does a ring whose members pay each other.
+- **A payer's standing** `w(j)` (R5.2) comes from its independent lines before that epoch, on entries of contributors
+  it isn't linked to:
+  - it is zero without a record: 20 lines, 3 sites, and 2 epochs since the first (the refund right's counts);
+  - otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h 7), its spend in
+    USDC (h 0.5) and the distinct sites it paid for (h 5).
+
+  A ring that pays only itself has no standing to lend.
+- **A failure** counts only from a verified person (R1.33, R5.4), once per person per route per epoch. No proof of
+  personhood is chosen yet (R1.34), so the hook (`Personhood`, `NoProofYet`) verifies nobody. A use that ran and failed
+  here demotes the entry in this node only, for 2 hours (`demote`).
+- **Canaries** (R5.8 to R5.10): a revealed set counts once its epoch has closed, from the disclosed operator (the
+  platform, Settlement's `platform()`), when it matches the first commitment the operator made for that epoch. A canary
+  line is never a use. A payer that misreported one has no standing for 30 epochs. Settlement has no place for
+  commitments or reveals yet, so none are read; the client side is built and tested.
+
+**The formula.** Each counted use adds `w(j)` to its entry's `P`, and each counted failure adds it to `F`. Both decay by
+`δ = 0.5^(1/7)` an epoch (a half-life of 7 epochs). The pass rate is `θ̂ = (2 + P) / (4 + P + F)` (R5.16).
+
+**The default** (R5.17):
+
+- The first entry to reach 30 counted uses is the route's default. An entry under that is tagged unverified (R3.36).
+- The default keeps its place until a challenger at the floor shows `P(θ_c − θ_i > 0.02) ≥ 95%` under the two Beta
+  posteriors, tested at every epoch. Ties keep the earlier listing.
+- A default that stops being live hands over to the best entry left at the floor.
+
+**Picking** (`rank::reputation::order`, used by `network_goal`):
+
+- The default is tried first, then the rest by pass rate, counted uses, fee and listing.
+- 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
+  contributor's pooled pass rate, and the reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
+- An entry demoted here goes last.
+- An entry the chain doesn't show yet is unverified, with no evidence.
+- If the chain can't say within 5 seconds (`STANDINGS_WAIT`; 1 second for a search), the pick goes without the
+  standings: every entry is unverified, and they're tried by fee. The read goes on for the next pick.
+
+**Showing.**
+
+- `unbrowse_search` gives every network route a `reputation` object: `default`, `unverified`, `counted_uses`,
+  `pass_rate`, `unavailable` (off the ranking, R7.12) and `version`.
+- Within one route the default fills the first place its entries won.
+- The owner command `entries` (both windows show it on the Leaderboard, under "Routes on the network") lists every
+  route on the chain with its live entries, the default first.
+
+**What this means today.** No failure reaches the chain, so `F` is 0 everywhere, and the pass rate measures decayed,
+independent passed use. An entry that works keeps the default. A broken default loses it once its callers' nodes move
+to the next entry (each demotes it locally for 2 hours) and its evidence decays. In the scripted test
+(`the_default_follows_passed_independent_use`) that takes 22 epochs. The evidence cap (`ranking.evidence_cap`) is left
+unset: with `F` at 0, any cap would freeze the default.
+
+Tests (`rank/reputation.rs`, `api.rs`, `chain.rs`):
+- `the_default_follows_passed_independent_use`
+- `a_sybil_ring_paying_itself_does_not_move_the_default`
+- `unverified_entries_still_get_explored`
+- `a_failure_counts_only_from_a_verified_person_once_a_route_a_day`
+- `a_payer_that_misreports_a_canary_has_no_standing_for_the_penalty`
+- `the_switch_test_is_monotone_and_ties_keep_the_incumbent`
+- `a_routes_entries_reach_an_agent_default_first_and_tagged`
+- `the_chain_shows_each_use_key_and_send_reputation_reads` (Anvil, ignored)

@@ -1,5 +1,11 @@
 # Economy migration to §41 + §47 (USDC rail, per-wallet bond, holder serving)
 
+> A record of how the lean contracts reached today's economics, kept as written at each step. All three increments
+> are done. What the contracts do now is in [README.md](README.md); where the money goes is in
+> [docs/MONEY.md](../docs/MONEY.md). Since this was written: the per-route pledges below are gone (increment 2), the
+> buy-and-burn swap runs inside `LeanSettlement` through the pool, the devnet's test USDC counts in 18 decimals (6 on
+> Arc and with `UNBROWSE_DEVNET_USDC_DECIMALS=6`), and the `UnbrowseAccount` delegate was added (a fee credit was added too, and removed again on 31 October 2026).
+
 Target: `unbrowse-papers` **staging**, authoritative where it and prose differ being `formal/UnbEconomy.lean` (machine-checked). Built as separate, forge-tested, node-wired increments — not one commit. Bounties (§42) are out of scope by the owner's instruction.
 
 ## The authority, and one resolved conflict
@@ -8,13 +14,13 @@ Target: `unbrowse-papers` **staging**, authoritative where it and prose differ b
 - **Currency (§41.1):** prices in dollars, **paid in USDC**; deposits, agent caps, vouchers, receipt lines and claims in USDC; the Settlement holds USDC. **UNB is only** the entry bond, forfeits (burned), the buy-and-burn, and ownership. Holding UNB pays nothing; `payout_ignores_stake`.
 - **Bond (§33.2, §38.3, proofs §4):** one per wallet (one ERC-8004 identity), in UNB, network-priced by `bondNext`; capacity `k0 + clean·γ`, stake-independent; vesting 14 epochs; unbonding 30 epochs; forfeit = bond + unvested, burned; **zero-stake start** — while under price, half of each claim is withheld into the bond.
 
-## Increment 1 — the USDC rail (§41.1)  ← in progress
+## Increment 1 — the USDC rail (§41.1) ← done
 
 The split stays 55/30/5/5/5; only the **currency** of the fee side moves to USDC. The bond side stays UNB.
 
 **Contract (`LeanSettlement`):**
 - Two tokens: `usdc` (fees) and `unb` (bond). Deposits, `requestWithdraw`/`withdraw`, `spendable`, the claim split (site escrow, platform, serving holders, contributor) and `claimEscrow` all in **USDC**. `pledge`/`unpledge`/`release` stay **UNB**.
-- Burn share (5% USDC): bought and burned in-contract now. Settlement names a UNB/USDC pool behind `IUnbPool` (`setPool`, platform only); each claim call buys UNB with its burn share and burns it, and withheld USDC buys the bond's UNB the same way (R6.8, R6.9). With no pool, no liquidity, too much price impact or a misbehaving pool, the burn share goes to the dead address as USDC and the claim is paid in full, each with an event. `src/lean/Pool.sol` (`UnbPool`) is the stand-in pool. The contract keeps `split_conserves`.
+- Burn share (5% USDC): bought and burned in-contract now. Settlement names a UNB/USDC pool behind `IUnbPool`, fixed at construction; each claim call adds its burn share to a burn buffer, and `burnBatch`, once an epoch and callable by anyone, buys UNB with at most 0.5% of the pool's USDC reserve from it and burns it (R4.6); withheld USDC buys the bond's UNB at the claim (R6.8, R6.9). With no pool, no liquidity, too much price impact or a misbehaving pool, the claim is paid in full (with an event) and the burn buffer waits (the batch reverts with the reason). `src/lean/Pool.sol` (`UnbPool`) is the stand-in pool. The contract keeps `split_conserves`.
 - Constructor gains `usdc_`.
 
 **Node (`chain.rs`, economy):** deploy a devnet `USDC` mock (6 decimals, faucet); `deposit`/`claim`/escrow read and move USDC; `faucet` funds USDC for fees and UNB for the bond; `wallet` shows the USDC deposit and earnings and the UNB bond apart. Regenerate `LeanSettlement.json` + add `USDC.json`.
@@ -59,5 +65,66 @@ The contract already pays serving holders 5% (the receipt `holders` field). Buil
 by position (a node near a site's key serving it) is a follow-up (§26, §53). Byte accounting is a per-route estimate,
 not a true `storage_gb` count (§7 leaves the accounting to the owner, R7.3).
 
+## Increment 4 — stake earns a share of each route's fees (spec §71, R6.24 to R6.28) ← done
+
+Adopted by the owner on 31 October 2026. It reverses spec §57 (stake earns nothing) and retires R6.22.
+- **R6.22 retired.** The φ̄ fee-share target is gone: `Bond.target`, `refFees`, `fillWeight` and `ceilDiv`, the
+  per-wallet φ ring, the running Σφ/Σ fill-weight aggregates and `phiBar`. Withholding fills the bond to its base price
+  `B_a` only (R6.8, R6.9). `bondOf`'s third field is now `assigned`, the bond staked on routes.
+- **The split (R6.25).** For each claimed passed line, the contributor share `c` pays `⌊0.7·c⌋` (`Bond.entryPart`) to
+  the serving entry's wallet and adds the rest (`Bond.poolPart`) to the pool of the entry's route; with no counted stake
+  on the route the entry is paid all of `c`. The site, platform, server and burn shares are unchanged.
+- **The pool (R6.26).** `RoutePool`, a library of O(1) books: one running sum per route, `acc += ⌊p·10³⁶/Σ⌋`, and
+  per staker `⌊σ·(acc − d)/10³⁶⌋`, checkpointed at every change to its counted stake. Dust stays in the pool. Earnings
+  are collected with `LeanSettlement.collectPool(route)` and paid like any claim: withheld while the bond is short, then
+  vesting over 14 epochs.
+- **The gate and the warm-up (R6.27).** Each entry counts its passed lines (`entryRoute`); at the twentieth its
+  contributor's stake on the route counts, checkpointed. A credit moved to another contributor takes the gate back.
+  Stake added in an epoch counts from that epoch's close; stake taken off stops at once.
+- **RouteStakes.** The books are a contract of their own, deployed just before Settlement and naming it: Settlement's
+  runtime and creation code had no room under EIP-170 and EIP-3860. Settlement's constructor takes it as its last
+  argument and refuses books that name another address or epoch length. Wallets stake there (`stakeOn`,
+  `unstakeFrom`); only Settlement feeds the pools.
+- **Leaving and unbonding.** `leave` needs nothing assigned (`StakeAssigned`); `requestUnbond` takes only bond above
+  both the base price and what is assigned.
+- **The forfeit.** `RoutePool.forfeit` voids every route stake of a wallet at once, without looping over its routes,
+  and `clear` takes a void record out of its route's pool, burning what it had earned. Nothing calls them yet: the
+  fraud proof isn't built (README §12).
+
+**Tests:** `test/lean/RoutePool.t.sol` (checkpointing against a loop model, the warm-up, the gate, the forfeit), the
+pool's arithmetic in `Bond.t.sol`, the split and the hooks in `Settlement.t.sol`, two stakers and a moved credit in
+`Listings.t.sol`, and two new invariants. Settlement is redeployed.
+
+## Increment 5 — verifiers, delegation and fraud proofs (spec §73 and §73.5, R6.24 to R6.34) ← done
+
+Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
+- **Anyone stakes on any route (R6.24).** The 20-line gate (`POOL_GATE`, the entry's `passed` count, `qualify`,
+  `disqualify`, `gatesOf`) is gone. `entryRoute` answers the route alone.
+- **Checks and lapses (R6.27, R6.29).** Stake counts while the wallet checks the route: within 4 epochs, its entry served
+  a claimed passed line another identity paid, or it paid another identity's entry there at least the price in that
+  entry's signed listing, and the claim carried the listing and its terms (`FraudCourt.check`, `Listings.showAndClaim`).
+  Lapses are exact and O(1): stake bucketed by lapse epoch, the running sum recorded per bucket, at most four buckets
+  folded per touch however long a route sat idle. Settlement passes the route, contributor and payer through the
+  existing per-line call (`RouteStakes.line`). `showAndClaim` gains a `terms` argument beside the listings shown.
+- **Cooling (§73.5 item 7).** Stake taken off a route cools, assigned and earning nothing, for `claims.unbond` before
+  `release` frees it; `leave` waits for it.
+- **Delegation (R6.30).** Vaults in RouteStakes: shares, a running sum per share for the delegators' `(1 − κ)·D/B`, a
+  commission that changes after `claims.unbond`, undelegation that waits `claims.unbond` and trims the wallet's stake.
+  Delegated UNB counts in the bond for withholding, staking and `requestUnbond`.
+- **FraudCourt (R6.15 (a), R6.16, R6.34).** New, made by RouteStakes's constructor. Committed proofs revealed after an
+  epoch; conviction forfeits the whole bond, delegated UNB, vesting claims and pool earnings; 25% of the own bond to the
+  earliest commitment revealed, or burned. Backers with a check through the fraudulent entry in the window before the
+  fraud (kept per wallet, route and entry) are frozen for the 7-epoch vote with their earnings on the route held, then
+  burned up to 10× the fraudster's own bond pro rata, earnings too, and marked for 90 epochs, or spared, earnings paid, by
+  `markBroken` before the commitment or a quorum of 20 jurors finding it accidental. Checks from a fresh payer wallet
+  (`check`). Jurors are at base for 90 epochs, tracked exactly, with no live entry on the route (`jurorOf`). Settlement
+  gains `forfeit`, callable by the route stakes alone, and `track`; its DNSSEC record parsing moves into `FixedDNSSEC`.
+- **Retired.** Partner bonds and the "lent UNB can't be staked" clause (R9.24 to R9.26) were never built here and
+  aren't now.
+
+**Tests:** `RoutePool.t.sol` (checks, lapses and idle routes against a loop model, cooling, the backing freeze and cap),
+`Settlement.t.sol` (verifiers with no entry, lapsing, priced checks, delegation), `Listings.t.sol` (`ListingsFraudTest`,
+`ListingsVoteTest`), and the invariant handler's verifier and delegators. Settlement is redeployed.
+
 ## Out of scope
-Bounties (§42). Buy-and-burn swap mechanics (treasury, above the contract). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
+Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).

@@ -34,6 +34,11 @@ pub const Settings = struct {
     /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
     /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
     max_fetch_usdc: f64 = 0.05,
+    /// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for.
+    /// 0, the default: off.
+    auto_stake_unb: f64 = 0,
+    /// The most USDC the node spends a day on checks of routes its agent picked to verify but doesn't use.
+    check_budget_usdc: f64 = 0.10,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -135,6 +140,8 @@ pub const Wallet = struct {
     /// stake on its way out. join_price is what a new wallet would pay to join the network now.
     bond_filled: f64 = 0,
     bond_target: f64 = 0,
+    /// Of the bond, how much is staked on routes.
+    bond_assigned: f64 = 0,
     bond_base: f64 = 0,
     bond_unbonding: f64 = 0,
     bond_unbond_epoch: f64 = 0,
@@ -147,10 +154,31 @@ pub const Wallet = struct {
     /// The node's detail fee, for every route it lists.
     fee: f64 = 0,
     pricing: Pricing = .{},
+    /// How each fee is split, as the node states it (`chain::SPLIT`).
+    split: Split = .{},
 };
+/// How the contract splits each fee, in percent. The node sends it with the wallet; these defaults are the contract's
+/// (`CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`, `HOLDERS_PCT` in LeanSettlement.sol, the burn the rest), shown only
+/// until the node's answer arrives.
+pub const Split = struct { contributor: f64 = 55, site: f64 = 30, platform: f64 = 5, serving: f64 = 5, burn: f64 = 5 };
 /// How the node's fee moves: by hand, or with demand once an epoch between a floor and a ceiling.
 pub const Pricing = struct { auto: bool = false, floor: f64 = 0.01, ceiling: f64 = 1, epoch: f64 = 0, block: f64 = 0, lines: f64 = 0 };
 pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };
+/// One live entry of a route, as the node ranks it from the chain (R3.36): `unverified` under the evidence floor,
+/// `unavailable` when no node served it lately.
+pub const EntryStanding = struct {
+    id: []const u8 = "",
+    contributor: []const u8 = "",
+    fee: f64 = 0,
+    yours: bool = false,
+    default: bool = false,
+    unverified: bool = true,
+    unavailable: bool = false,
+    counted_uses: f64 = 0,
+    pass_rate: f64 = 0,
+};
+/// A route listed on the chain with its live entries, the default first.
+pub const RouteEntries = struct { site: []const u8 = "", what: []const u8 = "", default: ?[]const u8 = null, entries: []const EntryStanding = &.{} };
 
 /// One event of the agent's eye: every kind's fields, those it lacks left at their defaults.
 pub const Scored = struct { index: f64 = 0, method: []const u8 = "", host: []const u8 = "", path: []const u8 = "", score: f64 = 0, noise: bool = false };
@@ -221,8 +249,12 @@ pub const VaultImport = struct {
 
 /// A site's browser the owner can take over (hands.rs): the page it shows, and whether the owner has it.
 pub const HandsBrowser = struct { site: []const u8 = "", url: []const u8 = "", held: bool = false, walk: []const u8 = "" };
-/// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits.
-pub const HandsAsk = struct { id: []const u8 = "", site: []const u8 = "", why: []const u8 = "", agent: []const u8 = "", asked_at: f64 = 0, expires_at: f64 = 0 };
+/// A payment with a card from the vault the owner is asked to approve (hands.rs `Pay`): the card and the site it goes
+/// to, and for a route call, which has no page, what the route does and the values it sends.
+pub const HandsPay = struct { card: []const u8 = "", merchant: []const u8 = "", route: ?[]const u8 = null, inputs: []const []const u8 = &.{} };
+/// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
+/// it asks them to approve a payment.
+pub const HandsAsk = struct { id: []const u8 = "", site: []const u8 = "", why: []const u8 = "", agent: []const u8 = "", asked_at: f64 = 0, expires_at: f64 = 0, pay: ?HandsPay = null };
 pub const Hands = struct { browsers: []const HandsBrowser = &.{}, asks: []const HandsAsk = &.{}, watching: ?[]const u8 = null };
 /// What the node says happened on a site's page: an ask, the owner taking it or giving it back, the page moving on.
 pub const HandsEvent = struct { kind: []const u8 = "", site: []const u8 = "", url: []const u8 = "", ask: ?HandsAsk = null };
@@ -246,10 +278,22 @@ pub const ShareRoute = struct {
 pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
-/// Whether the node needs the funds to start: `short` is null on the devnet and whenever its key can pay.
-pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null };
-/// The owner's wallet linked to this node, a sign-in waited on, and the start funds it asked for.
-pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null, funds: ?[]const u8 = null };
+/// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
+/// whenever it can pay; `identity_usdc` is what its identity needs once; `fund_usdc` what to send for its deposit.
+pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, identity_usdc: ?f64 = null, deposit_floor_usdc: f64 = 0, fund_usdc: ?f64 = null };
+/// One source's earnings, in USDC (`earnings`): credited, of it still vesting, ready to withdraw, withdrawn, withheld
+/// into the bond, still to collect from a pool or a vault, and held with stake a fraud proof froze.
+pub const EarningsLine = struct { earned: f64 = 0, vesting: f64 = 0, withdrawable: f64 = 0, withdrawn: f64 = 0, to_bond: f64 = 0, uncollected: f64 = 0, held: f64 = 0 };
+/// What the wallet earned, by where it came from, and its own vesting and withdrawable totals.
+pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine = .{}, verifying: EarningsLine = .{}, delegating: EarningsLine = .{}, vesting: f64 = 0, withdrawable: f64 = 0 };
+/// One key the owner's wallet granted, on this node or another.
+pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
+/// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that
+/// is within a week (`owner_nodes`).
+pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null };
+
+/// The owner's wallet linked to this node, and a sign-in waited on.
+pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null };
 
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
@@ -268,12 +312,15 @@ pub const Res = enum {
     sessions,
     vault_list,
     board,
+    entries,
     browsers,
     update_status,
     hands,
     share_status,
     funding,
     link_status,
+    earnings,
+    owner_nodes,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -291,12 +338,15 @@ pub const Res = enum {
             .sessions => []const Session,
             .vault_list => []const Login,
             .board => []const BoardRow,
+            .entries => []const RouteEntries,
             .browsers => Browsers,
             .update_status => UpdateStatus,
             .hands => Hands,
             .share_status => ShareStatus,
             .funding => Funding,
             .link_status => OwnerLink,
+            .earnings => Earnings,
+            .owner_nodes => OwnerNodes,
         };
     }
 

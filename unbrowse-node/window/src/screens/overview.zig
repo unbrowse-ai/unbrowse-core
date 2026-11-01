@@ -7,6 +7,7 @@ const ui = nanoui.ui;
 const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
+const wallet = @import("wallet.zig");
 const eye = @import("eye.zig");
 const city = @import("city.zig");
 const art = @import("../art.zig");
@@ -33,6 +34,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
     notice(a, c);
+    signInStep(a, c);
     startFunds(a, c);
     // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
     // what the node does, and what it learned across two; then what needs a look.
@@ -74,9 +76,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", fmt.unbd(fa, e.entries + e.holding, 3), "UNB", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "As contributor", fmt.unbd(fa, e.entries, 3), "", "", false);
-        look.stat(c, "As holder", fmt.unbd(fa, e.holding, 3), "", "", false);
+        look.stat(c, "", fmt.usdcd(fa, e.entries + e.holding, 3), "USDC", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
+        look.stat(c, "As contributor", fmt.usdcd(fa, e.entries, 3), "USDC", "", false);
+        look.stat(c, "As the serving node", fmt.usdcd(fa, e.holding, 3), "USDC", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
@@ -89,7 +91,7 @@ fn earned(a: *App, c: *ui.Context) void {
             labels[i] = fmt.day(fa, d[0] * 86400);
         }
         look.bars(c, vals, labels, 110);
-    } else look.body(c, "Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you 60% of the fee.");
+    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you {d}% of the fee.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
 }
 
 fn learned(a: *App, c: *ui.Context) void {
@@ -156,7 +158,7 @@ fn needs(a: *App, c: *ui.Context) void {
     };
     for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
         sep(c, &first);
-        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} UNB this epoch", .{ fmt.unb(fa, x.spent), fmt.unb(fa, x.cap) }));
+        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} USDC this epoch", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
         defer it.end();
         it.right();
         if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.wallet);
@@ -193,29 +195,45 @@ fn notice(a: *App, c: *ui.Context) void {
     if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
 }
 
-/// On a live chain where the node's key can't pay its gas: the sign-in that brings the minimum to start.
+/// Step 2 of three (R1.35): signing in, while the owner hasn't. The same button as the wallet's (`wallet.signIn`).
+fn signInStep(a: *App, c: *ui.Context) void {
+    const l = a.store.get(.link_status) orelse return;
+    if (l.owner != null) return;
+    const p = look.panel(c, "Sign in to the network", if (l.waiting) "Waiting" else "Local");
+    defer p.end();
+    look.panelBody(c);
+    wallet.signIn(a, c);
+}
+
+/// On a live chain, what the node's own key needs in USDC, which is also the gas there (no sponsor, spec §76): a node
+/// that only earns needs a few cents once, for its identity; one whose agents pay others keeps a deposit too.
 fn startFunds(a: *App, c: *ui.Context) void {
     const f = a.store.get(.funding) orelse return;
     const net = f.live orelse return;
-    const link = a.store.get(.link_status);
-    const funds = if (link) |l| l.funds else null;
-    const arrived = funds != null and std.mem.eql(u8, funds.?, "arrived");
-    if (f.short == null and !arrived) return;
-    const p = look.panel(c, "Funds to start", if (arrived) "Arrived" else "Needed");
+    const send = f.fund_usdc orelse 0;
+    if (f.short == null and send <= 0) return;
+    const p = look.panel(c, "USDC for your node", "Needed");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    if (arrived or f.short == null) {
-        look.status(c, .ok, "The gas and a small deposit arrived: the node registers its identity, joins the network and lists its first routes by itself.");
-        return;
+    ui.text(c, c.print("Your node pays for what it writes on {s} in USDC, which is also the gas there. If it only earns, it needs about {d:.2} USDC once, to register its identity; listing routes costs nothing.", .{ net, f.identity_usdc orelse 0.05 }), .{ .size = 13.5, .wrap = true });
+    if (send > 0) {
+        ui.text(c, c.print("Your agents pay others from a deposit: send about {d:.2} USDC and the node deposits {d:.2} of it, keeping the rest for gas.", .{ send, f.deposit_floor_usdc }), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
     }
-    ui.text(c, c.print("Your node runs on {s} and needs a little gas to register its identity and list its routes. Sign up with Privy in your browser and the network sends the minimum to start: the gas, and a small deposit for your agents' first fetches.", .{net}), .{ .size = 13.5, .wrap = true });
-    if (funds) |w| {
-        if (std.mem.eql(u8, w, "waiting")) look.status(c, .running, "Linked; waiting for the funds") //
-        else if (std.mem.eql(u8, w, "timed_out")) look.status(c, .fail, "Nothing arrived in 10 minutes. The sign-in page said why.");
-    } else if (link != null and link.?.waiting) look.status(c, .running, "Finish signing up in your browser");
-    if (look.primary(c, "Get started: sign up to receive the funds to start", .{ .loading = a.store.isBusy("funds") })) a.store.act(.generic, "funds", "link_start", "{}");
+    nodeAddress(a, c);
+}
+
+/// The node's own address, the one that signs and pays gas, with its Copy button: what to send gas to.
+fn nodeAddress(a: *App, c: *ui.Context) void {
+    const me = if (a.store.get(.identity)) |i| i.address else "";
+    if (me.len == 0) return;
+    ui.key(c, "funds-address");
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    ui.text(c, "This node's address", .{ .size = 12.5, .weight = .medium });
+    look.mono(c, me, null);
+    wallet.copyButton(a, c, "Copy", me, "Copied the node's address");
 }
 
 fn does(a: *App, c: *ui.Context) void {
