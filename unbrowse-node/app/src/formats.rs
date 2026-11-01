@@ -68,6 +68,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::DEPLOYMENT, at: "devnet/deployment.json", round: round::<crate::chain::Deployment>, found: |v| v["chain_id"] == 31337 && v["usdc_decimals"] == 18 },
         Check { format: &f::NETWORK, at: "networks/arc-testnet.json", round: round::<crate::chain::NetworkFile>, found: |v| v["registry_from"] == 7 && v["deployment"].is_null() },
         Check { format: &f::RECEIPTS, at: "devnet/receipts/1-3.json", round: round::<Vec<crate::chain::Receipt>>, found: |v| v[0]["amount"] == 0.4 && v[0]["entry"].is_null() },
+        Check { format: &f::REFUSED_PAYERS, at: "devnet/refused-payers.json", round: round::<BTreeMap<String, crate::network::Refused>>, found: |v| v["0x00000000000000000000000000000000000000aa"]["until"] == 40 },
         Check { format: &f::OWED, at: "devnet/owed.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["epoch"] == 3 && v[0]["holders"].as_array().is_some_and(|h| h.len() == 1) },
         Check { format: &f::WATCHING, at: "devnet/watching.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["passed"] == true },
         Check { format: &f::HANDED, at: "devnet/handed.json", round: round::<Vec<crate::watchtower::Mark>>, found: |v| v[0][0] == 1 && v[0][1] == 3 },
