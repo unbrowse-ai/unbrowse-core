@@ -69,7 +69,7 @@ never to broken.
 
 - **Listing writes to the chain.** The spec makes listing free and off chain: nothing written, nothing locked (R2.15).
   The code writes an entry on Settlement (`listEntry`, with its domain and description) as well as a root, about 0.004
-  USDC of gas a route; the sponsor pays it for a new owner ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
+  USDC of gas a route, paid by the node ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
   It still locks nothing and posts no bond.
 - **An entry is one contributor's route, not a route identity.** The spec names a route by `H(d ∥ m ∥ u ∥ σ)`, so
   every contributor's entry for the same endpoint competes under one id (R2.3). The code's entry id is
@@ -79,9 +79,9 @@ never to broken.
   an entry id as its contributor (`listEntry`, `EntryTaken`). It never reads a listing or its root at claim time, and
   there is no `correctCredit` (R2.18, R3.22). Copying is stopped on the client instead: a node refuses to list a body
   it fetched from another contributor (`main.rs` `list_route`).
-- **Signed-in routes.** The spec lists a route learned behind a sign-in like any other (R2.13). The code refuses a
-  route learned from the owner's own browsing, and any whose body would need a credential removed to be shared
-  (`recipe::of_route`). A body that needs a cookie session is shared, and the caller's own session supplies it.
+- **Signed-in routes.** The spec lists a route learned behind a sign-in like any other (R2.13). The code lists a route
+  learned from the owner's own browsing as its recipe, with placeholders, once the owner has signed in, and refuses any
+  whose body would need a credential removed to be shared (`recipe::of_route`). A body that needs a cookie session is shared, and the caller's own session supplies it.
 - **Host binding** is the registrable-domain rule only: a session value or secret goes only to hosts on the site's
   registrable domain (`share::bound`, R2.27 kind (a)). The site-declared and browser-seen kinds (b) and (c) are not
   built.

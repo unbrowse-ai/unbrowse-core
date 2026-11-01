@@ -113,7 +113,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "link_status",
-        description: "The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for.",
+        description: "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
         input: none,
         returns: || r("OwnerLink"),
         web: Web::Sent,
@@ -163,7 +163,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "funding",
-        description: "Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor.",
+        description: "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
         input: none,
         returns: || r("Funding"),
         web: Web::Sent,
@@ -180,9 +180,13 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "shareStatus",
         sdk_py: "share_status",
         // Reading it is how the owner sees which routes the node will share; the first listing waits for that (R2.8).
+        // It counts only once the owner has signed in and a route is waiting to be shared: before sign-in every route
+        // reads as local, which shows nothing about what will be shared.
         run: |_, _| Box::pin(async move {
             let v = autolist::view();
-            autolist::previewed();
+            if crate::link::signed_in_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
+                autolist::previewed();
+            }
             out(v)
         }),
     },

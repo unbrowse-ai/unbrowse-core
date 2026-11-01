@@ -72,12 +72,9 @@ also serves other nodes and joins a peer network should not hold every account y
   (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22).
 - **The keystore, not a passkey, unlocks the root.** The spec derives agent keys from a root the user's passkey unlocks
   (R1.23).
-- **No owner confirmation for fees.** The spec asks the owner before a payment over the key's threshold ($25 by
-  default) and before one whose amount the node can't read, and declines after 5 minutes (R1.31, R1.32). The code never
-  waits for the owner on a fee: the key's cap and `max_fetch_usdc` bound it (`agents.rs`). Paying with a vault card in
-  a checkout asks the owner every time (`api.rs`).
 - **Key expiry is in unix seconds**, not blocks (R1.20; `Agent::expires`, `AgentKey.expiry` in `LeanSettlement.sol`).
-- **The website signs in with Privy**, not with Sign-In with Ethereum (R1.19).
+- **The website signs in with Privy**, or the owner signs the same plain message with a wallet of their own
+  (`link_wallet`), not with Sign-In with Ethereum (R1.19).
 
 **Not built yet.**
 

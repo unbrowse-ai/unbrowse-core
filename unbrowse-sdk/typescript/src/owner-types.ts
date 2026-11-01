@@ -10,19 +10,14 @@ import type * as W from "./generated.js";
 export type Identity = W.Identity;
 /** The owner's wallet, linked to this node by signing in with Privy on the website, and a sign-in being waited on. */
 export type OwnerLink = W.OwnerLink;
-/** A sign-in started: the page the node opened in the owner's browser, whether it could open it, and the sponsor asked. */
+/** A sign-in started: the page the node opened in the owner's browser, and whether it could open it. */
 export type LinkStart = W.LinkStart;
 /** What the node's key lacks for gas on a live chain, and what the owner is told. */
 export type GasShort = W.GasShort;
 /**
- * Where the node stands with the site's sponsor on a live chain: whether its key is set up for sponsored writes, the
- * writes the sponsor pays the gas of and which are left, its deposit against the floor it keeps and what to send to
- * reach it.
- */
-export type SponsorStatus = W.SponsorStatus;
-/**
- * Whether the node needs the sponsored start: `short` is null on the devnet and whenever its own key can pay, and
- * `sponsor` (null on the devnet) says where it stands with the sponsor.
+ * What the node's own key needs in USDC on Arc, which is also its gas (no sponsor, spec §76): `short` is null on the
+ * devnet and whenever it can pay; `identity_usdc` is what its identity registration needs once, a few cents; its
+ * deposit against the floor it keeps and what to send to reach it; and how USDC on another chain reaches it.
  */
 export type Funding = W.Funding;
 /** Which routes the node lists by itself: those agents keep using, every one, or none. */
