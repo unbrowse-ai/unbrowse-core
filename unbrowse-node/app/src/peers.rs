@@ -224,7 +224,7 @@ pub fn registry(node: &Node) -> Result<Registries, String> {
 
 /// The node's key in the peer network, kept with the identity and slot it was placed for.
 #[derive(Default, Serialize, Deserialize)]
-struct PeerKey {
+pub(crate) struct PeerKey {
     identity: String,
     #[serde(default)]
     anchor: String,
@@ -236,7 +236,7 @@ struct PeerKey {
 /// The key for this identity's slot: the saved one if it still sits there, else a new one, ground once.
 fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, String> {
     let path = store::home().join("peer-key.json");
-    let saved: PeerKey = store::read_json(&path);
+    let saved: PeerKey = store::read_json(&path, &unbrowse_files::PEER_KEY);
     if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == INDEX && saved.bits == bits {
         if let Some(k) = hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()) {
             if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, INDEX, bits) {
@@ -247,7 +247,7 @@ fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, Strin
     let k = unbrowse_net::grind(identity, &anchor, INDEX, bits);
     let bytes = k.to_protobuf_encoding().map_err(|e| e.to_string())?;
     let saved = PeerKey { identity: identity.into(), anchor: hex::encode(anchor), index: INDEX, bits, key: hex::encode(bytes) };
-    store::write_json(&path, &saved)?;
+    store::write_json(&path, &unbrowse_files::PEER_KEY, &saved)?;
     Ok(k)
 }
 
@@ -265,13 +265,13 @@ fn choose_port(named: Option<&str>, saved: Option<u16>, free: impl Fn(u16) -> bo
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct PeerPort {
+pub(crate) struct PeerPort {
     port: u16,
 }
 
 fn peer_port() -> Result<u16, String> {
     let path = store::home().join("peer-port.json");
-    let saved: PeerPort = store::read_json(&path);
+    let saved: PeerPort = store::read_json(&path, &unbrowse_files::PEER_PORT);
     // Free for both transports on every interface: TCP and QUIC share the port.
     let free = |p: u16| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok();
     let fresh = || {
@@ -282,7 +282,7 @@ fn peer_port() -> Result<u16, String> {
     let named = std::env::var("UNBROWSE_PEER_PORT").ok();
     let (port, new) = choose_port(named.as_deref(), Some(saved.port), free, fresh)?;
     if new {
-        store::write_json(&path, &PeerPort { port })?;
+        store::write_json(&path, &unbrowse_files::PEER_PORT, &PeerPort { port })?;
     }
     Ok(port)
 }
@@ -300,7 +300,7 @@ fn announced(named: &str) -> Vec<Multiaddr> {
 
 /// What the node published last, and for which identity and peer.
 #[derive(Default, Serialize, Deserialize)]
-struct Published {
+pub(crate) struct Published {
     identity: String,
     peer_id: String,
     addrs: Vec<String>,
@@ -327,7 +327,7 @@ async fn publish(node: &Node, me: &str, registration: Option<&erc8004::Registrat
         erc8004::publish(node.keys.as_ref(), r, &node.info.name, peer, addrs).await?;
     }
     let identity = registration.map(|r| r.agent_id.clone()).unwrap_or_else(|| me.to_string());
-    store::write_json(&store::home().join("peer-published.json"), &Published { identity, peer_id: peer.to_string(), addrs: addrs.to_vec() })
+    store::write_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED, &Published { identity, peer_id: peer.to_string(), addrs: addrs.to_vec() })
 }
 
 /// What the node finds it can be reached at, once its interfaces have been reported: they come one at a time.
@@ -396,7 +396,7 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     crate::share::hear_changes(node.clone(), &net);
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
-    let saved: Published = store::read_json(&store::home().join("peer-published.json"));
+    let saved: Published = store::read_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED);
     let peer = net.peer_id();
     let mut last = if saved.identity == identity_name && saved.peer_id == peer.to_string() { saved.addrs } else { vec![] };
     let started = std::time::Instant::now();
@@ -976,7 +976,7 @@ mod tests {
         // can't answer for, so finding the route means the registry admitted the peer.
         assert!(erc8004::registry_of(&a.chain).is_some(), "the devnet forks Arc testnet (this test needs the network)");
         let owner = chain::owner_address(a.keys.as_ref()).unwrap();
-        let r: erc8004::Registration = store::read_json(&store::home().join(format!("erc8004-{owner:#x}.json")));
+        let r: erc8004::Registration = store::read_json(&store::home().join(format!("erc8004-{owner:#x}.json")), &unbrowse_files::ERC8004);
         assert!(r.agent_id.parse::<u64>().is_ok(), "a registered as an ERC-8004 identity: {r:?}");
         let a_addr = format!("{:#x}", chain::owner_address(a.keys.as_ref()).unwrap());
         assert_eq!(routes.len(), 1);

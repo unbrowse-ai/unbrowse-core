@@ -50,17 +50,17 @@ fn path() -> std::path::PathBuf {
 
 /// The agents, for checking a token: a file that doesn't read lets no one in.
 pub fn list() -> Vec<Agent> {
-    store::read_json(&path())
+    store::read_json(&path(), &unbrowse_files::AGENTS)
 }
 
 /// The agents, for changing them: a file that is there and doesn't read is an error, never an empty list a new key
 /// would be numbered from and saved over.
 fn list_strict() -> Result<Vec<Agent>, String> {
-    store::read_json_strict(&path())
+    store::read_json_strict(&path(), &unbrowse_files::AGENTS)
 }
 
 fn save(all: &[Agent]) -> Result<(), String> {
-    store::write_json(&path(), &all)
+    store::write_json(&path(), &unbrowse_files::AGENTS, all)
 }
 
 /// Held while `agents.json` is read and written back, across processes (the window's node and `agent new` in a
@@ -357,7 +357,7 @@ mod tests {
         let keys = keys();
         let (a, _) = create(&keys, "first", 1.0, 30, 7788).unwrap();
         let twin = Agent { name: "twin".into(), salt: Some("00".into()), ..a.clone() };
-        store::write_json(&home.join("agents.json"), &vec![a.clone(), twin.clone()]).unwrap();
+        store::write_json(&home.join("agents.json"), &unbrowse_files::AGENTS, &vec![a.clone(), twin.clone()]).unwrap();
         revoke(a.index).unwrap();
         assert!(by_token(&keys, &token(&keys, &a)).is_none() && by_token(&keys, &token(&keys, &twin)).is_none());
     }

@@ -252,7 +252,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     if !jar.cookies.is_empty() {
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
-        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &held);
+        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_of(&host);
@@ -604,9 +604,9 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // No session is kept for a host the owner excluded; the route itself is refused when it is kept.
     if let Some(name) = jar.filter(|_| !held.is_empty() && store::excluded_host(&route, &store::load_settings().excluded).is_none()) {
         let path = store::home().join("jars").join(format!("{name}.json"));
-        let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path);
+        let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
         jar.extend(held);
-        store::write_json(&path, &jar)?;
+        store::write_json(&path, &unbrowse_files::JAR, &jar)?;
     }
     Ok(route)
 }
@@ -1283,9 +1283,9 @@ fn refresh_jar(host: &str, site: &str) {
             _ => None,
         })
         .collect();
-    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path), &crate::browse::cookies(site), host, &tokens);
+    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &crate::browse::cookies(site), host, &tokens);
     if !jar.is_empty() {
-        let _ = store::write_json(&jar_path, &jar);
+        let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
     }
 }
 
