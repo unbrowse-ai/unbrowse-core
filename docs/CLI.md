@@ -189,6 +189,8 @@ password is the window's alone.
 | `wallet export <file>` | An encrypted backup of this node's key (spec §76.1 item 1.4), under the passphrase read from the first line of stdin (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. Never writes over a file; only its owner can read it |
 | `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
 | `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
+| `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
+| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving, verifying and delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
 | `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
 ---
@@ -327,7 +329,10 @@ JPEG. An unknown command is refused.
 | `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
 | `agent_set_cap` | `index`, `cap_usdc` | An agent key's cap an epoch, kept at renewal |
 | `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
-| `owner_nodes` | | The owner's wallet, its deposit and every key it granted |
+| `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
+| `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
+| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, `delegating`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
+| `collect_earnings` | | Collects every route pool and delegation with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
 | `wallet` | | Balances, deposit, bond, vesting |
