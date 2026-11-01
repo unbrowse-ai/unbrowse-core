@@ -41,6 +41,7 @@ pub const sent = [_][]const u8{
     "hands_watch",
     "hold_route",
     "identity",
+    "leave",
     "link_message",
     "link_start",
     "link_status",

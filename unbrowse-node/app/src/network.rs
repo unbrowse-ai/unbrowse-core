@@ -45,6 +45,9 @@ pub struct NodeAd {
     /// Where the node listens in the peer network.
     #[serde(default)]
     pub addrs: Vec<String>,
+    /// Whether the node posts the reserve's listing roots (R2.20): a node with no gas sends its leaves to it.
+    #[serde(default)]
+    pub reserve: bool,
 }
 
 fn ad_path(address: &str) -> PathBuf {
@@ -76,6 +79,7 @@ pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
         endpoint: format!("http://127.0.0.1:{port}"),
         name: name.into(),
         at: store::now(),
+        reserve: crate::reserve::poster_on(),
         ..Default::default()
     };
     store::write_json(&ad_path(&addr), &ad)
@@ -378,17 +382,20 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
     }
-    if !l.passed {
-        return Err("only a passed line pays".into());
-    }
+    // A failed line is kept too: past its payer's free-failure cap it pays as a passed one (R4.22), and the claim
+    // loop tries it only then (`chain::claim_owed`).
     let me = chain::owner_address(keys)?;
+    // The line must pay a listing of this node's: credited to it and live, or one no claim has credited yet, which this
+    // node holds in its book and serves at its listed price (R2.18, spec §76 item 2).
+    let own = crate::listing::load_book(chain).of_entry(l.entryId).ok_or("the line pays no listing of this node")?;
     match chain::entry_by_hash(chain, l.entryId).await? {
-        Some((contributor, e)) if contributor == me && e.live => {
-            if l.amount < e.fee_units {
-                return Err(format!("the line pays {} USDC, under the fee of {}", d.usdc_f(l.amount), e.fee));
-            }
-        }
+        Some((contributor, e)) if contributor == me && e.live => {}
+        None => {}
         _ => return Err("the line pays no live entry of this node".into()),
+    }
+    let (fee, units) = crate::listing::price(chain, me, &own.listing).await?;
+    if l.amount < units {
+        return Err(format!("the line pays {} USDC, under the fee of {fee}", d.usdc_f(l.amount)));
     }
     chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId))
 }
