@@ -249,7 +249,7 @@ pub fn types() -> Map<String, Value> {
             "Agent",
             obj(
                 json!({ "index": int(), "name": s(), "address": s(), "cap_unb": num(), "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
-                    "salt": s() }),
+                    "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })) }),
                 &["index", "name", "address", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
@@ -266,6 +266,19 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "using": s_null(), "chosen": s_null(), "found": list(r("BrowserFound")), "downloading": yes(), "download_error": s_null() })),
         ),
         ("Restored", all(json!({ "address": s(), "previous": s_null() }))),
+        ("KeyBackup", all(json!({ "address": s(), "backup": s() }))),
+        (
+            "WalletGrant",
+            all(json!({ "wallet": s(), "settlement": s(), "deposit_usdc": num(), "calls": list(all(json!({ "to": s(), "data": s(), "what": s() }))) })),
+        ),
+        (
+            "OwnerNodes",
+            all(json!({
+                "wallet": s(), "deposit_usdc": num(),
+                "keys": list(obj(json!({ "agent": s(), "cap_usdc": num(), "expiry": int(), "revoked": yes(), "spent_usdc": num(), "this_node": yes(), "name": s_null() }), &["agent", "cap_usdc", "expiry", "revoked", "spent_usdc", "this_node", "name"])),
+            })),
+        ),
+        ("Earning", all(json!({ "budget_unb": num(), "risk": s() }))),
         (
             "Passkey",
             all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual"]) })),

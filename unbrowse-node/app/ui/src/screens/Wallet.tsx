@@ -11,7 +11,7 @@ import { Progress } from "@/components/quartz/ui/progress";
 import { Switch } from "@/components/quartz/ui/switch";
 import { Stat, StatDescription, StatGroup, StatLabel, StatUnit, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Agent, AgentSpend, Restored, Wallet as WalletData } from "../core";
+import type { Agent, AgentSpend, OwnerNodes, Restored, WalletGrant, Wallet as WalletData } from "../core";
 import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
@@ -86,6 +86,7 @@ export function Wallet() {
         <Advanced description="Your node's key, identity and recovery phrase">
           <IdentityPanel settlement={null} meta={null} />
           <RecoveryPhrase onRestored={() => w.reload()} />
+          <KeyBackup onRestored={() => w.reload()} />
         </Advanced>
       </>
     );
@@ -283,7 +284,9 @@ export function Wallet() {
           </TableBody>
         </Table>
 
+        <WalletNodes />
         <RecoveryPhrase onRestored={() => w.reload()} />
+        <KeyBackup onRestored={() => w.reload()} />
       </Advanced>
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
@@ -428,7 +431,7 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
 /** US-004: a key per agent, its cap and expiry set on the chain. The setup string is shown once. */
 function NewKeyDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
-  const [cap, setCap] = useState("100");
+  const [cap, setCap] = useState("5");
   const [days, setDays] = useState("30");
   const [setup, setSetup] = useState<string | null>(null);
   const act = useAction();
@@ -511,6 +514,173 @@ function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
       </PanelBody>
       {restoring && <RestoreDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
     </Panel>
+  );
+}
+
+/**
+ * One wallet owning several nodes (spec §76.1): the owner's wallet, its deposit, and every agent key it granted, on this
+ * node and its others, each spending from that one deposit up to its own cap. While the wallet hasn't granted this
+ * node's keys, the calls it sends to do so: the node can't send them, since a grant is the wallet's own.
+ */
+function WalletNodes() {
+  const link = useLive<OwnerLink>("link_status");
+  const signedIn = !!link.data?.owner;
+  const nodes = useLive<OwnerNodes>("owner_nodes", undefined, 60000);
+  const grant = useLive<WalletGrant>("wallet_grant", undefined, 60000);
+  if (!signedIn) return null;
+  const n = nodes.data;
+  const g = grant.data;
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Your wallet's nodes</PanelTitle>
+        {n && <PanelMeta>{amount(n.deposit_usdc)} USDC in your wallet's deposit</PanelMeta>}
+      </PanelHeader>
+      <PanelBody className="gap-3 p-4">
+        <p className="type-body text-text-2">
+          Every node you sign in with this wallet can pay from your wallet's one deposit, each with its own key and cap, once your wallet grants that key. Each node still lists and earns under its own identity.
+        </p>
+        {n && n.keys.length > 0 && (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Key</TableHead>
+                <TableHead>Node</TableHead>
+                <TableHead className="text-end">This epoch</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {n.keys.map((k) => (
+                <TableRow key={k.agent}>
+                  <TableCell className="data">{short(k.agent)}</TableCell>
+                  <TableCell>{k.this_node ? `This node (${k.name ?? "agent"})` : "Another node"}</TableCell>
+                  <TableCell className="text-end data">{k.revoked ? "Revoked" : `${amount(k.spent_usdc)} of ${amount(k.cap_usdc)} USDC`}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {g && g.calls.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <p className="type-body text-text-1">To pay from your wallet's deposit, send these from your wallet {short(g.wallet)}:</p>
+            {g.calls.map((c) => (
+              <div key={c.data} className="flex flex-col gap-1 rounded-md bg-well p-3">
+                <span className="type-body-sm text-text-2">{c.what}</span>
+                <span className="type-code-sm text-text-1 break-all">to {c.to}</span>
+                <span className="type-code-sm text-text-1 break-all select-all">{c.data}</span>
+                <CopyButton value={c.data} label="calldata" showLabel />
+              </div>
+            ))}
+          </div>
+        )}
+        {(nodes.error || grant.error) && <p className="type-body text-fail-text">{nodes.error ?? grant.error}</p>}
+      </PanelBody>
+    </Panel>
+  );
+}
+
+/**
+ * An encrypted backup of the node's key (spec §76.1): the node's wallet with what is on it, under a passphrase the owner
+ * types twice, saved as a keystore file that any wallet importing one also opens. Restoring takes such a file, here or
+ * on a new machine. The passphrase stays in this component's state only while typed.
+ */
+function KeyBackup({ onRestored }: { onRestored: () => void }) {
+  const [pass, setPass] = useState("");
+  const [again, setAgain] = useState("");
+  const [saved, setSaved] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const ok = pass.length >= 10 && pass === again;
+  async function exportIt() {
+    setBusy(true);
+    setError(null);
+    try {
+      const b = await call<{ address: string; backup: string }>("wallet_export", { passphrase: pass });
+      const url = URL.createObjectURL(new Blob([b.backup], { type: "application/json" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `unbrowse-node-${b.address.slice(2, 10).toLowerCase()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setSaved(b.address);
+      setPass("");
+      setAgain("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Back up this node's key</PanelTitle>
+      </PanelHeader>
+      <PanelBody className="gap-3 p-4">
+        <p className="type-body text-text-2">
+          An encrypted file of this node's key: its wallet, with the identity, deposit, bond and earnings on it. Choose a passphrase of 10 characters or more; the file is no use without it, and nobody can recover a forgotten one. Keep the file off this machine. It opens in any wallet that imports a keystore file, and restores this node on a new machine.
+        </p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Passphrase" type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} hint={pass && pass.length < 10 ? "At least 10 characters" : undefined} />
+          <Field label="The passphrase again" type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} hint={again && again !== pass ? "Not the same passphrase" : undefined} />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="secondary" pending={busy} disabled={!ok} onClick={exportIt}>Export backup</Button>
+          <Button size="sm" variant="ghost" onClick={() => setRestoring(true)}>Restore from a backup</Button>
+        </div>
+        {saved && <p className="type-body text-text-1">Saved a backup of {saved} to your downloads.</p>}
+        {error && <p className="type-body text-fail-text">{error}</p>}
+      </PanelBody>
+      {restoring && <ImportDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
+    </Panel>
+  );
+}
+
+function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
+  const [backup, setBackup] = useState<string | null>(null);
+  const [pass, setPass] = useState("");
+  const [done, setDone] = useState<Restored | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function restore() {
+    setBusy(true);
+    setError(null);
+    try {
+      setDone(await call<Restored>("wallet_import", { backup, passphrase: pass }));
+      setPass("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose(done != null)}
+      title="Restore from a backup"
+      description="Restoring replaces this node's key with the one in the file. The current key is kept, not deleted. Sign in again after: a sign-in names the key it was made for."
+      footer={
+        done ? (
+          <Button onClick={() => onClose(true)}>Done</Button>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
+            <Button pending={busy} onClick={restore} disabled={!backup || !pass}>Restore this key</Button>
+          </>
+        )
+      }
+    >
+      {!done && (
+        <>
+          <input type="file" accept="application/json,.json" className="type-body" onChange={async (e) => setBackup((await e.target.files?.[0]?.text()) ?? null)} />
+          <Field label="The backup's passphrase" type="password" autoComplete="off" value={pass} onChange={(e) => setPass(e.target.value)} />
+        </>
+      )}
+      {done && <p className="type-body text-text-1">{done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept beside it.` : `Restored ${done.address}.`}</p>}
+      {error && <p className="type-body text-fail-text">{error}</p>}
+    </Dialog>
   );
 }
 
