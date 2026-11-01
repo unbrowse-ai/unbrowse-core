@@ -29,6 +29,8 @@ pub const sent = [_][]const u8{
     "delist_all",
     "delist_route",
     "deposit",
+    "domain_prove_http",
+    "domain_status",
     "download_browser",
     "earn_from_use",
     "earnings",
