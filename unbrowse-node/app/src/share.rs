@@ -233,7 +233,7 @@ pub struct Dark {
 
 /// One dark entry, as the file keeps it.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct KeptDark {
+pub(crate) struct KeptDark {
     entry: FixedBytes<32>,
     count: u32,
     last: u64,
@@ -243,7 +243,7 @@ impl Dark {
     /// The schedule kept at `path` (`unbrowse_net::load_kept`: small, versioned, bounded, and empty when it doesn't
     /// read), saved there on every change.
     pub fn open(path: std::path::PathBuf) -> Dark {
-        let entries = unbrowse_net::load_kept::<KeptDark>(&path).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
+        let entries = unbrowse_net::load_kept::<KeptDark>(&path, &unbrowse_files::DARK_ENTRIES).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
         Dark { entries, kept: Some(path) }
     }
 
@@ -272,7 +272,7 @@ impl Dark {
     fn save(&self) {
         let Some(path) = &self.kept else { return };
         let items: Vec<KeptDark> = self.entries.iter().map(|(e, (count, last))| KeptDark { entry: *e, count: *count, last: *last }).collect();
-        unbrowse_net::save_kept(path, &items);
+        unbrowse_net::save_kept(path, &unbrowse_files::DARK_ENTRIES, &items);
     }
 
     /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
@@ -1629,7 +1629,7 @@ mod tests {
         }
 
         fn receipts(&self, epoch: u64) -> Vec<chain::Receipt> {
-            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")))
+            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")), &unbrowse_files::RECEIPTS)
         }
     }
 
@@ -2035,7 +2035,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
         assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::test_entry("route-items")), Some(vec![a_addr])));
-        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"));
+        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"), &unbrowse_files::OWED);
         assert_eq!(owed.len(), 1, "a received the line");
         assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::test_entry("route-items"), vec![a_addr], true, b_addr));
 
