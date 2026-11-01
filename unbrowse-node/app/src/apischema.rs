@@ -245,6 +245,21 @@ pub fn types() -> Map<String, Value> {
         ("VoteCommitted", all(json!({ "tx": s(), "salt": s() }))),
         ("LeftNetwork", all(json!({ "tx": s(), "back_at": int() }))),
         (
+            "DomainProof",
+            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_unb": num(),
+                "request": int_null(), "tx": s_null(), "next": s() })),
+        ),
+        (
+            "DomainRound",
+            all(json!({ "id": int(), "recheck": yes(), "state": one_of(&["waiting", "drawn", "done", "none"]), "witnesses": list(s()), "committed": int(),
+                "revealed": int(), "named": int(), "commit_end": int(), "reveal_end": int() })),
+        ),
+        (
+            "DomainStatus",
+            all(json!({ "domain": s(), "wallet": s_null(), "proven_by": one_of(&["dnssec", "http", "none"]), "release_at": int_null(), "escrow_usdc": num(),
+                "backlog_usdc": num(), "checking": yes(), "seasoned": yes(), "round": or_null(r("DomainRound")) })),
+        ),
+        (
             "OwnerCallResult",
             all(json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "possible_commit": yes(), "retry": or_null(r("Retry")) })),
         ),
@@ -315,7 +330,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "Deployment",
-            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "escrow_wait": int(), "delegate": s(), "chain_id": int(),
+            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "domains": s(), "escrow_wait": int(), "delegate": s(), "chain_id": int(),
                 "block": int(), "code": s() })),
         ),
         ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")) }))),
@@ -395,7 +410,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num
+        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
