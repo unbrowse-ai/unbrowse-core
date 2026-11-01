@@ -1,6 +1,6 @@
-// Figures as the screens show them. An amount is shown in its own currency, named beside it: fees, deposits, caps and
-// earnings are USDC, the bond is UNB. No dollar estimate of UNB is shown rather than one made up (PRD FR-5b asks for
-// the pool's time-weighted price).
+// Figures as the screens show them. On the main path money is dollars ($): USDC is one dollar each, and works underneath.
+// The security hold is UNB points, never given a dollar value made up (PRD FR-5b asks for the pool's time-weighted
+// price). Under Advanced, amounts may be shown in their own currency, named beside them.
 
 const fixed = (n: number, d: number) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
@@ -11,7 +11,13 @@ export function amount(n: number, { sign = false, decimals = 2 } = {}) {
 }
 
 export function usd(n: number) {
-  return `$${fixed(n, 2)}`;
+  return `${n < 0 ? "-" : ""}$${fixed(Math.abs(n), 2)}`;
+}
+
+/** A per-call price, which is often under a cent: dollars to three places, more where it has them (USDC has six). */
+export function usd3(n: number) {
+  const d = Math.abs(n) > 0 && Math.abs(n) < 0.001 ? 6 : 3;
+  return `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`;
 }
 
 export function pct(n: number, d = 1) {

@@ -6,10 +6,11 @@ import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
-import { amount } from "../lib/money";
+import { amount, short, usd } from "../lib/money";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
-import { Address } from "../parts/Address";
+import { Advanced } from "../parts/Advanced";
+import { KeyBackup, RecoveryPhrase } from "./Money";
 
 /** Two columns per section: what it is on the left, its controls on the right. Every control saves itself. */
 export function Settings() {
@@ -46,43 +47,31 @@ export function Settings() {
           <ToggleRow label="Map while browsing" hint="Walks the node's browser makes can be kept as routes" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
           <ToggleRow label="Join the peer network" hint="Advertise this node and find other nodes' routes. Off: the node keeps to itself from its next start." checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
           <ToggleRow label="Reach private networks" hint="Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused." checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
-          <ToggleRow label="Keep copies of others' routes" hint={`Keep up to ${s.storage_gb} GB of other nodes' routes on this Mac and hand them to callers, so the network has them when their contributor is offline. A caller that fetches through you pays you the serving share; it puts nothing at risk and is not the earning switch.`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
+          <ToggleRow label="Keep copies of others' routes" hint={`Keep up to ${s.storage_gb} GB of other nodes' routes on this computer and hand them to callers, so the network has them when their contributor is offline. A caller that fetches through you pays you the serving share; it puts nothing at risk and is not the earning switch.`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
           <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
         <ShareSection settings={s} save={save} />
 
-        <EarnSection settings={s} save={save} />
-
-        <Section title="Paying for routes" description="Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.">
+        <Section title="Paying for routes" description="Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee from your balance, once; a route that costs more than this is passed over as if it weren't offered.">
           <Field
             label="Most the node pays to fetch one route"
-            suffix="USDC"
+            suffix="$"
             inputMode="decimal"
             defaultValue={String(s.max_fetch_usdc ?? 0.05)}
             onBlur={(e) => {
               const v = e.target.value.trim();
               const n = Number(v);
-              if (v === "" || !Number.isFinite(n) || n < 0) return setError("The most the node pays to fetch one route is a sum of USDC, zero or more.");
+              if (v === "" || !Number.isFinite(n) || n < 0) return setError("The most the node pays to fetch one route is a sum of dollars, zero or more.");
               if (n !== (s.max_fetch_usdc ?? 0.05)) save({ max_fetch_usdc: n });
             }}
             hint="The most your node pays to fetch one route; 0 uses only free and your own routes"
           />
-          <Field
-            label="Keep this much in the deposit"
-            suffix="USDC"
-            inputMode="decimal"
-            defaultValue={String(s.deposit_floor_usdc ?? 0.5)}
-            onBlur={(e) => {
-              const n = Number(e.target.value.trim());
-              if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
-              if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
-            }}
-            hint="On a live chain, USDC you send your node's wallet moves into the deposit agents pay from, up to this; 0 never moves it"
-          />
         </Section>
-        <WalletSection />
+        <AccountSection />
+
+        <SecuritySection />
 
         <BrowserSection />
 
@@ -101,6 +90,24 @@ export function Settings() {
           <AddSite onAdd={(h) => save({ excluded: [...s.excluded, h] })} />
         </Section>
       </div>
+
+      <Advanced description="Verifying routes, and how much of the balance sits in the deposit">
+        <EarnSection settings={s} save={save} />
+        <Section title="The deposit" description="Part of your balance sits in the Settlement deposit your agents pay from; the rest stays at your node's address, which keeps a little for network fees. The node moves it in by itself." last>
+          <Field
+            label="Keep this much in the deposit"
+            suffix="USDC"
+            inputMode="decimal"
+            defaultValue={String(s.deposit_floor_usdc ?? 0.5)}
+            onBlur={(e) => {
+              const n = Number(e.target.value.trim());
+              if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
+              if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
+            }}
+            hint="On a live network, USDC that lands at your node's address moves into the deposit agents pay from, up to this; 0 never moves it"
+          />
+        </Section>
+      </Advanced>
     </>
   );
 }
@@ -139,7 +146,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   return (
     <Section
       title="Share routes I learn"
-      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day."
+      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it makes it public. It shares a bounded number a day."
     >
       <div className="flex flex-col gap-2">
         <SegmentedControl aria-label="Share routes I learn" value={mode} onValueChange={(v) => save({ share_routes: v as ShareMode, share_notice_seen: true })}>
@@ -159,7 +166,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
             const n = Number(e.target.value.trim());
             if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
           }}
-          hint="The most new routes the node shares by itself in a day. Listing sends no transaction."
+          hint="The most new routes the node shares by itself in a day. Listing costs nothing."
         />
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -195,20 +202,20 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   return (
     <Section
       title="Earn from routes I use"
-      description="Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your bond on the line."
+      description="Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line."
     >
       <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
-        <li>Your node stakes part of your bond on the routes your agents pay for, more on the ones they use most. Stake is bond put on a route.</li>
+        <li>Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.</li>
         <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.</li>
         <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
-        <li>Your agent may also check routes it doesn't use, spending at most {amount(s.check_budget_usdc ?? 0.1, { decimals: 2 })} USDC a day on checks.</li>
+        <li>Your agent may also check routes it doesn't use, spending at most {usd(s.check_budget_usdc ?? 0.1)} a day on checks.</li>
       </ul>
       <Status status="warn">
-        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. The wallet is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
+        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
       </Status>
       <ToggleRow
         label="Earn from routes I use"
-        hint={on ? `On: stakes up to ${amount(budget, { decimals: 0 })} UNB of your bond` : "Off. Turning it on asks for a budget: the most of your bond to stake. It starts at 0, and the node never picks one."}
+        hint={on ? `On: stakes up to ${amount(budget, { decimals: 0 })} UNB points of your security hold` : "Off. Turning it on asks for a budget: the most of your security hold to stake. It starts at 0, and the node never picks one."}
         checked={on || asking}
         onChange={(v) => {
           if (v) setAsking(true);
@@ -222,22 +229,22 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
         <div className="flex items-end gap-2">
           <Field
             className="flex-1"
-            label="Your budget: most of your bond to stake"
-            suffix="UNB"
+            label="Your budget: most of your security hold to stake"
+            suffix="UNB points"
             inputMode="numeric"
             autoFocus
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void turnOn()}
-            hint={bond > 0 ? `Your bond is ${amount(bond, { decimals: 0 })} UNB. The node stakes up to your budget, from bond that is free.` : "Your bond fills from your first payouts; the node stakes up to your budget from it as it fills."}
+            hint={bond > 0 ? `Your security hold is ${amount(bond, { decimals: 0 })} UNB points. The node stakes up to your budget, from the part that is free.` : "Your security hold fills from your first payouts; the node stakes up to your budget from it as it fills."}
           />
           <Button disabled={!ok} onClick={() => void turnOn()}>Turn on</Button>
         </div>
       )}
       {on && (
         <Field
-          label="Most of your bond to stake"
-          suffix="UNB"
+          label="Most of your security hold to stake"
+          suffix="UNB points"
           inputMode="numeric"
           defaultValue={String(budget)}
           key={budget}
@@ -245,7 +252,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
             const v = Number(e.target.value.trim());
             if (Number.isFinite(v) && v >= 0 && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r && save({ auto_stake_unb: v }));
           }}
-          hint="Your budget for verifying: the node stakes up to this much, from bond that is free. 0 turns it off."
+          hint="Your budget for verifying: the node stakes up to this much, from the part of the hold that is free. 0 turns it off."
         />
       )}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
@@ -253,8 +260,8 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   );
 }
 
-/** The owner's wallet: signed in with Privy in the browser, linked to this node by one signature. */
-function WalletSection() {
+/** Your account: signed in with email or Google in the browser, linked to this node by one signature. */
+function AccountSection() {
   const link = useLive<OwnerLink>("link_status");
   const act = useAction();
   const l = link.data;
@@ -263,22 +270,32 @@ function WalletSection() {
     link.reload();
   };
   return (
-    <Section title="Your wallet" description="Sign in with Privy in your browser and the wallet it keeps for you owns this node. It holds its own key; this node keeps only the signature that links them.">
+    <Section title="Your account" description="Sign in with email or Google in your browser and your account owns this node: earnings cash out to it, and your other nodes can share it. This node keeps only the signature that links them.">
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
-          {l?.owner ? (
-            <Address address={l.owner} label="owner wallet" full />
-          ) : (
-            <span className="type-label font-medium text-text-1">{l?.waiting ? "Waiting for you in the browser" : "Not signed in"}</span>
-          )}
+          <span className="type-label font-medium text-text-1">{l?.owner ? "Signed in" : l?.waiting ? "Waiting for you in the browser" : "Not signed in"}</span>
+          {l?.owner && <span className="type-code-sm text-text-3">Account {short(l.owner)}</span>}
           {(act.error ?? l?.error) && <span className="type-body-sm text-fail-text">{act.error ?? l?.error}</span>}
         </div>
         {l?.owner ? (
           <Button size="sm" variant="secondary" pending={act.busy === "unlink"} onClick={() => run("unlink", "unlink")}>Sign out</Button>
         ) : (
-          <Button size="sm" variant="secondary" pending={act.busy === "start"} onClick={() => run("start", "link_start")}>{l?.waiting ? "Open the sign-in again" : "Sign in with Privy"}</Button>
+          <Button size="sm" variant="secondary" pending={act.busy === "start"} onClick={() => run("start", "link_start")}>{l?.waiting ? "Open the sign-in again" : "Sign in"}</Button>
         )}
       </div>
+    </Section>
+  );
+}
+
+/** Security: the node's backup key, as 24 words or an encrypted file, folded away until the owner opens it. */
+function SecuritySection() {
+  const node = useNode();
+  return (
+    <Section title="Security" description="Your node's backup key brings it back on a new computer with everything on it: its balance, earnings and agents. Keep it off this computer.">
+      <Advanced description="Backup key">
+        <RecoveryPhrase onRestored={() => node.identity.reload()} />
+        <KeyBackup onRestored={() => node.identity.reload()} />
+      </Advanced>
     </Section>
   );
 }
