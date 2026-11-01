@@ -963,6 +963,11 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Page.enable", Some(session_id))
             .await?;
+        // Console and exception events are what the caller reads from this
+        // connection, and this is the domain that produces them. The page can
+        // read that the domain is on, which is why the engine's walk never
+        // sends this command (guarded in the engine's tests); these sessions
+        // pay that cost because their console output is surfaced.
         self.client
             .send_command_no_params("Runtime.enable", Some(session_id))
             .await?;
