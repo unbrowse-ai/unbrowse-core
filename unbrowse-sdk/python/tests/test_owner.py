@@ -47,6 +47,7 @@ COMMANDS = {
     "hands_give_back": lambda a: {"site": a["site"], "answered": 1},
     "passkey_never": lambda a: a["site"],
     "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
+    "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "0.00", "on_hold": "1.10", "security_hold": "0.00"}},
     "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
 }
 
@@ -209,6 +210,13 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(o.set_auto_stake(5000)["auto_stake_unb"], 5000)
         self.assertIn({"on": True, "budget_unb": 5000}, [r["body"] for r in SEEN])
         self.assertEqual(o.set_auto_stake(0)["auto_stake_unb"], 0)
+
+    def test_money_reads_one_balance_in_dollars_with_each_agents_daily_limit(self):
+        m = self.owner().money()
+        self.assertEqual(last()["url"], "/owner/money")
+        self.assertEqual((m["balance"], m["needed_to_start"]), ("12.50", "0.00"))
+        self.assertEqual(m["agents"][0]["daily_limit"], "5.00")
+        self.assertIn("/fund/#node=0xabc&chain=5042002&min=0.00&nonce=", m["add_funds_url"])
 
     def test_the_nodes_address_reads_from_its_identity(self):
         self.assertEqual(self.owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678")

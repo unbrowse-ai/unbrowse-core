@@ -164,6 +164,16 @@ pub fn types() -> Map<String, Value> {
                 "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(),
                 "other_chains": or_null(all(json!({ "cctp_domain": int(), "cctp_messenger": s(), "gateway_minter": s() }))) })),
         ),
+        // The Money screen's one reply (`money.rs`): decimal strings of USDC, but the security hold, in UNB points.
+        (
+            "Money",
+            all(json!({ "balance": s(), "available_to_spend": s(), "needed_to_start": s(), "add_funds_url": s_null(),
+                "payments": one_of(&["test", "open", "not_open", "offline", "starting"]),
+                "parts": all(json!({ "at_address": s(), "kept_for_fees": s(), "deposit": s(), "account_deposit": s_null(), "signed": s() })),
+                "agents": list(all(json!({ "index": int(), "name": s(), "daily_limit": s(), "spent_today": s(), "pays_from": one_of(&["node", "account"]) }))),
+                "earnings": all(json!({ "available": s(), "on_hold": s(), "security_hold": s() })) })),
+        ),
+        ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
         ("ShareMode", one_of(&["used", "all", "off"])),
         (
             "ShareBlocked",

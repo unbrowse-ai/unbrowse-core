@@ -18,6 +18,7 @@ export type Activity = {
   tx: string | null;
   note: string | null;
 };
+export type AddFunds = { url: string; opened: boolean };
 export type Agent = {
   index: number;
   name: string;
@@ -293,6 +294,28 @@ export type LeftNetwork = { tx: string; back_at: number };
 export type LinkMessage = { message: string; nonce: string; owner: string };
 export type LinkStart = { url: string; opened: boolean };
 export type Login = { ref: string; site: string; code?: string };
+export type Money = {
+  balance: string;
+  available_to_spend: string;
+  needed_to_start: string;
+  add_funds_url: string | null;
+  payments: "test" | "open" | "not_open" | "offline" | "starting";
+  parts: {
+    at_address: string;
+    kept_for_fees: string;
+    deposit: string;
+    account_deposit: string | null;
+    signed: string;
+  };
+  agents: {
+    index: number;
+    name: string;
+    daily_limit: string;
+    spent_today: string;
+    pays_from: "node" | "account";
+  }[];
+  earnings: { available: string; on_hold: string; security_hold: string };
+};
 export type NetworkEntry = {
   id: string;
   contributor: string;
@@ -716,6 +739,10 @@ export interface OwnerCommandTypes {
     args: { limit?: number | null };
     result: Activity[];
   };
+  add_funds: {
+    args: Record<string, never>;
+    result: AddFunds;
+  };
   advance_day: {
     args: Record<string, never>;
     result: null;
@@ -913,6 +940,10 @@ export interface OwnerCommandTypes {
   mark_broken: {
     args: { id: string; version: number };
     result: string;
+  };
+  money: {
+    args: Record<string, never>;
+    result: Money;
   };
   node_info: {
     args: Record<string, never>;
@@ -1146,7 +1177,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1160,6 +1191,11 @@ export abstract class OwnerCommands {
   /** What happened on the node, the latest first: the last 200 lines unless limit says how many. */
   activity(limit?: number | null): Promise<Activity[]> {
     return this.command<OwnerResult<"activity">>("activity", { limit });
+  }
+
+  /** Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened. */
+  addFunds(): Promise<AddFunds> {
+    return this.command<OwnerResult<"add_funds">>("add_funds");
   }
 
   /** Moves the devnet's clock one epoch forward. */
@@ -1400,6 +1436,11 @@ export abstract class OwnerCommands {
   /** Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers. */
   markBroken(id: string, version: number): Promise<string> {
     return this.command<OwnerResult<"mark_broken">>("mark_broken", { id, version });
+  }
+
+  /** Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings. */
+  money(): Promise<Money> {
+    return this.command<OwnerResult<"money">>("money");
   }
 
   /** The node's name, its version, the port it answers on and whether it is a dev build. */
