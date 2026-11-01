@@ -119,6 +119,9 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     // Every call runs on this node: a network route's body is fetched and run here (`network.ran_on` says so), so
     // the node sends no `remote` on a call.
     remote: false,
+    fields: r.fields
+      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
+      : null,
   };
 }
 
@@ -292,7 +295,7 @@ export class UnbrowseNode {
     }
     const r = await this.primitive(
       "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }) },
+      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
       opts.signal,
     );
     const routeFailed = toFailure(r.route_failed);
@@ -312,7 +315,7 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs) }, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }) }, opts.signal));
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
