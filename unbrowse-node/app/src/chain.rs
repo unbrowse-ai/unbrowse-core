@@ -1656,7 +1656,10 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
     let salt = FixedBytes::from(salt);
-    let valid_before = U256::from(store::now() + DEPOSIT_AUTH_SECS);
+    // Valid by the chain's clock, which USDC judges it by: a devnet moved on by `advance_day` runs ahead of this
+    // machine's, where an authorisation timed by the machine's clock has already expired.
+    let chain_now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
+    let valid_before = U256::from(store::now().max(chain_now) + DEPOSIT_AUTH_SECS);
     let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
@@ -3488,12 +3491,12 @@ impl ClaimGas {
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
 /// it). One contributor whose bond is full and one server, each line counted by the free-failure cap
-/// (`FailureCap.count`): about 271,500 gas for 1 line, 777,800 for 10 and 2,516,200 for 40 (58,200 a line past the
-/// twentieth). Ten contributors and one server: about 1,507,800 for 10 lines, some 79,500 for each wallet past the
-/// first two (1 November 2026). An earner's very first claim writes its storage fresh and costs about 270,000 more,
+/// (`FailureCap.count`): 274,292 gas for 1 line, 785,316 for 10 and 2,539,498 for 40 (58,700 a line past the
+/// twentieth). Ten contributors and one server: 1,535,830 for 10 lines, some 83,400 for each wallet past the first
+/// two (1 November 2026, on Settlement v2; the model sits 1% to 3% above each). An earner's very first claim writes its storage fresh and costs about 270,000 more,
 /// once ever; the model leaves that out, and the write's own estimate, checked as it is sent, shrinks a batch that
 /// can't pay for it (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 55_000, line: 58_300, earner: 79_500 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 52_000, line: 58_800, earner: 84_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
@@ -5093,6 +5096,10 @@ mod tests {
         deposit(&chain, &keys, 1_000.0).await.unwrap();
         post_bond(&chain, &keys, BOND_OPEN as f64).await.unwrap();
         set_fee(&chain, &keys, 0.5, None).await.unwrap();
+        // A listing is signed under the owner's ERC-8004 identity (spec §76.1), registered the first time: the stand-in
+        // registry goes where Arc testnet's is, as on Arc, and the owner pays its gas.
+        let registry: Bytes = include_str!("../tests/fixtures/erc8004/Erc8004StandIn.runtime.hex").trim().parse().unwrap();
+        let _: serde_json::Value = probe.raw_request("anvil_setCode".into(), (net.identity, registry)).await.unwrap();
         list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
         assert_eq!((w.chain_id, w.deposit, w.bond_filled, w.held), (net.chain_id, 1_000.0, BOND_OPEN as f64, 8_000.0));
@@ -5166,7 +5173,7 @@ mod tests {
         assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-        // the route stakes and Settlement are deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade is refused before anything is sent.
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
@@ -5181,7 +5188,7 @@ mod tests {
         let d2 = on_pool.deployment.unwrap();
         assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
         assert_ne!(d2.settlement, d.settlement);
-        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only the route stakes and Settlement were deployed");
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 3, "only the leak verifier, the route stakes and Settlement were deployed");
         assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
         // An RPC that answers as another chain is never taken for the network.
@@ -5864,6 +5871,24 @@ mod tests {
         (home, env, chain, keys)
     }
 
+    /// A deposit's EIP-3009 authorisation is timed by the chain's clock, which USDC judges it by: once `advance_day`
+    /// has moved a devnet's clock past this machine's, a deposit still goes in. `cargo test -p unbrowse-node-app
+    /// a_deposit_goes_in -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_deposit_goes_in_after_the_devnet_clock_moves_on() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let (home, _env, chain, keys) = payer_on_a_devnet("deposit-clock", 0.01, 1).await;
+        let before = wallet(&chain, &keys).await.unwrap().deposit;
+        advance_day(&chain).await.unwrap();
+        advance_day(&chain).await.unwrap();
+        assert!(chain_time(&chain).await.unwrap() > store::now() + DEPOSIT_AUTH_SECS, "the devnet's clock is past this machine's");
+        deposit(&chain, &keys, 5.0).await.expect("valid by the chain's clock");
+        assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The node claims a failed line only past its payer's free-failure cap, read from the chain's `FailureCap`
     /// (R4.20 to R4.22): a fresh payer fails free 5 times, and the 6th is charged as a passed line. The free ones are
     /// never sent and stay unclaimed. `cargo test -p unbrowse-node-app only_failures_past_the_cap -- --ignored`
@@ -6174,9 +6199,13 @@ mod tests {
         }
         claimed(entries[1..].to_vec()).await; // each of the other contributors' first claim
         shapes.push((10, 11, claimed(entries.clone()).await));
-        for (n, earners, used) in shapes {
+        // Every shape is printed before any is judged, so a model that drifts shows all it is off by at once.
+        for &(n, earners, used) in &shapes {
             let model = CLAIM_GAS.of(n, earners);
             println!("{n:>2} line(s) paying {earners:>2} wallets: {used:>9} gas; the model says {model:>9} ({:.2}x)", model as f64 / used as f64);
+        }
+        for (n, earners, used) in shapes {
+            let model = CLAIM_GAS.of(n, earners);
             assert!(used <= model, "{n} lines took {used} gas, past the model's {model}");
             assert!((model as f64) < used as f64 * 1.15, "the model is far above what {n} lines took: {model} for {used}");
         }
