@@ -1,5 +1,6 @@
 //! Sharing the routes the node learns, by itself, with the owner able to say no (`share_routes`, a route's own
-//! `share`). Listing costs gas, so it is spent where it pays: in the default mode (`used`) a route is listed once the
+//! `share`). Listing writes nothing to the chain (R2.15): a listing is signed and spread, under a root this node posts
+//! or the reserve's poster posts for it (R2.20). In the default mode (`used`) a route is listed once the
 //! node's agents have shown they keep using it, the most used first, and in every mode the node lists a few routes a
 //! pass and a bounded number a day.
 //!
@@ -14,7 +15,8 @@
 //! - it can be shared at all: not another contributor's body, and its body carries nothing of the session (a route
 //!   learned from the owner's own browsing is shared as its recipe, with placeholders, spec §72.1) (`recipe::of_route` refuses one that would, and that refusal stands);
 //! - the node can list: its key is unlocked, it is on the peer network, Settlement is deployed on its chain, and its
-//!   key can pay the gas. When it can't pay, it says so once and waits; the funds arriving resume it.
+//!   key can pay a root's gas, unless it sends its leaves to the reserve's poster, when it needs none (spec §76 item
+//!   2). When it can't pay, it says so once and waits; the funds arriving resume it.
 //!
 //! Turning sharing off delists nothing: what is listed stays until the owner delists it (`delist_route`, one route;
 //! `delist_all`, every one).
@@ -168,7 +170,7 @@ fn today_path() -> std::path::PathBuf {
 }
 
 fn today() -> Today {
-    store::read_json::<Today>(&today_path()).on(store::now() / 86_400)
+    store::read_json::<Today>(&today_path(), &unbrowse_files::AUTOLIST).on(store::now() / 86_400)
 }
 
 /// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
@@ -201,6 +203,10 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     }
     if let Err(error) = node.chain.deployed() {
         return Some(Blocked::NoSettlement { error });
+    }
+    // A node that sends its leaves to the reserve's poster lists with no gas at all.
+    if crate::reserve::endpoint().is_some() {
+        return None;
     }
     match chain::gas_short(node.key().ok()?).await {
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
@@ -245,7 +251,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     for id in this_pass(&ready, s.list_per_day(), day.listed) {
         // Counted before the write: a listing that lands but answers an error still counts against the day.
         day.listed += 1;
-        let _ = store::write_json(&today_path(), &day);
+        let _ = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
         match crate::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);

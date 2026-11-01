@@ -54,8 +54,31 @@ also serves other nodes and joins a peer network should not hold every account y
   (`app/src/erc8004.rs` `ensure`, `publish`); peers are admitted against it
   ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
 - Agent keys: `app/src/agents.rs`, `authorizeAgent` / `revokeAgent` on Settlement, each with a token derived from its
-  key. The window starts a key at 100 USDC an epoch for 30 days; `unbrowse-node agent new <name> [cap] [days]` at 10
-  and 30 ([CLI.md](../CLI.md#agent), [MONEY.md §3](../MONEY.md#3-where-money-flows)).
+  key. The key the node makes for itself is capped at 5 USDC an epoch (`agent.key_cap`, spec §76.1 item 2: 100 fetches
+  at the 0.05 maximum, so a stolen node spends at most that) for 30 days, and renewed before it runs out. The owner
+  raises it under Advanced (`unbrowse-node agent cap <index> <usdc>`, the SDK's `setAgentCap` / `agent_set_cap`), and
+  the node keeps the owner's cap at every renewal. A node made when the default was 100 keeps working at 100 until its
+  key's next renewal, which takes 5 unless the owner set a cap. The window's New agent key and
+  `unbrowse-node agent new <name> [cap] [days]` start at 5 and 30 ([CLI.md](../CLI.md#agent),
+  [MONEY.md §3](../MONEY.md#3-where-money-flows)).
+- An encrypted backup of the node's key (spec §76.1 item 1.4): `unbrowse-node wallet export <file>` and
+  `wallet import <file>` (passphrase on stdin), `wallet_export` / `wallet_import` in the SDK, and Wallet, Advanced,
+  "Back up this node's key" in the web window. The file is an Ethereum keystore (Web3 Secret Storage v3: scrypt 2^18,
+  AES-128-CTR) under a passphrase of 10 characters or more, so it also opens in any wallet that imports a keystore
+  file, and restores the node on a new machine; the key it replaces is kept beside the root key
+  (`crates/core/src/backup.rs`).
+- One wallet, several nodes (spec §76.1 item 1.7): each node signed in with the same wallet asks it to grant its agent
+  keys against the wallet's own deposit (`unbrowse-node nodes grant`, `wallet_grant`: one `authorizeAgent` call each,
+  which the wallet sends, since a grant is the payer's own). Once the chain has a grant, that key's vouchers name the
+  wallet as payer from the next voucher epoch it hasn't begun, so the nodes share one deposit, each key with its own
+  cap. `unbrowse-node nodes` (`owner_nodes`) lists the wallet's deposit and every key it granted, this node's marked
+  (`app/src/owner_nodes.rs`).
+- The sign-in page sends those grants in the same flow as the sign-in signature (spec §76.2 item 4): the node names its
+  live keys in the page's fragment (`link::page_with`, `grants=`), and the page (`unbrowse-landing` `src/link/grants.ts`)
+  sends `authorizeAgent` for each from the owner's wallet, as one batch where the wallet takes one. A week before a
+  wallet's grant runs out, the node asks once in the activity log and both windows show Renew, which opens the page in
+  its renewal mode (`wallet_renew`, `nodes renew`): one step for all of them (§76.2 item 3). Grants keep their 30-day
+  expiry, and the node never asks for one without an expiry (`chain::authorize_call`).
 - The vault, sessions and session import: `app/src/vault.rs`, `jars/<host>.json`, `app/src/import.rs` (`session`,
   `session_from`), passkeys in `app/src/passkey.rs`. The root [README](../../README.md#website-passkeys-on-by-default)
   states the passkey risk and how to turn it off.
@@ -69,7 +92,15 @@ also serves other nodes and joins a peer network should not hold every account y
   bond and earnings, and signs every write. The owner's Privy wallet only signs a link to the node, kept off chain in
   `~/.unbrowse/owner.json`; it holds nothing and pays for nothing ([MONEY.md §1](../MONEY.md#1-three-balances)).
 - **One identity per node.** A second node of the same owner registers its own identity; each runs as index 0
-  (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22).
+  (`peers::INDEX`). The spec allows 16 nodes under one identity (R7.22). Several nodes of one wallet now share its
+  deposit and keep their own keys and caps (above), but not its identity: a listing is signed by the wallet that holds
+  the identity (`Listings`), and the node doesn't hold the owner's key, so sharing the identity for listing and earning
+  needs a contract change. Lines the wallet pays don't count as checks of the node's own stake either, because the
+  court takes a check only from the line's payer.
+- **The wallet sends its own grants.** R1.20 has the app grant the key automatically. Settlement takes `authorizeAgent`
+  only from the payer, so a node paying from the owner's wallet needs the wallet to send that call: from the CLI's
+  `cast send` lines, or, once the website does it, from the sign-in page. A key the wallet hasn't granted pays from the
+  node's own deposit, as before.
 - **The keystore, not a passkey, unlocks the root.** The spec derives agent keys from a root the user's passkey unlocks
   (R1.23).
 - **Key expiry is in unix seconds**, not blocks (R1.20; `Agent::expires`, `AgentKey.expiry` in `LeanSettlement.sol`).
