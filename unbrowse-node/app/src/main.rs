@@ -1382,7 +1382,7 @@ fn agent_new(args: &[String]) -> i32 {
     // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: signing in grants the key
     // (`agents::keep_granted`).
     if link::signed_in_now().is_none() {
-        eprintln!("the key works for this node's own and free routes now; signing in grants it on the chain to pay for others'");
+        eprintln!("this agent uses this node's own and free routes now; once you sign in and add funds it pays for other people's routes too, up to its daily limit");
         println!("{setup}");
         return 0;
     }
@@ -1558,7 +1558,7 @@ fn earnings_cli() -> i32 {
             row("from serving", &v["serving"]);
             row("from verifying", &v["verifying"]);
             row("from delegating", &v["delegating"]);
-            println!("in all: {} USDC vesting, {} withdrawable (unbrowse-node wallet: withdraw it to your wallet)", v["vesting"], v["withdrawable"]);
+            println!("in all: ${} on hold, ${} available to cash out to your account (the Money screen's Cash out)", money::usdc(v["vesting"].as_f64().unwrap_or(0.0)), money::usdc(v["withdrawable"].as_f64().unwrap_or(0.0)));
             0
         }
         Err(e) => {
@@ -1638,12 +1638,12 @@ fn agent_cap_cli(args: &[String]) -> i32 {
         _ => None,
     };
     let Some((index, cap)) = parsed else {
-        eprintln!("usage: unbrowse-node agent cap <index> <usdc an epoch>   (agent indexes: the window's Access, or the SDK's agents())");
+        eprintln!("usage: unbrowse-node agent cap <index> <dollars a day>   (agent indexes: the window's Access, or the SDK's agents())");
         return 2;
     };
     match owner_call("agent_set_cap", serde_json::json!({ "index": index, "cap_usdc": cap })) {
         Ok(a) => {
-            println!("{}: {} USDC an epoch, kept at every renewal and granted on the chain", a["name"].as_str().unwrap_or_default(), a["cap_usdc"]);
+            println!("{}: a daily limit of ${}, kept at every renewal", a["name"].as_str().unwrap_or_default(), money::usdc(a["cap_usdc"].as_f64().unwrap_or(0.0)));
             0
         }
         Err(e) => {
@@ -1960,9 +1960,9 @@ fn max_fetch_cli(args: &[String]) -> i32 {
         [] => {
             let max = s.max_fetch();
             if max == 0.0 {
-                println!("0 USDC: the node pays for no fetch, and uses only free routes and its own");
+                println!("$0: the node pays for no fetch, and uses only free routes and its own");
             } else {
-                println!("{max} USDC: the most the node pays to fetch one route; a route that costs more is passed over");
+                println!("${}: the most the node pays to fetch one route; a route that costs more is passed over", money::usdc(max));
             }
             return 0;
         }
@@ -1970,18 +1970,18 @@ fn max_fetch_cli(args: &[String]) -> i32 {
             Ok(max) => {
                 s.max_fetch_usdc = max;
                 if max == 0.0 {
-                    "0 USDC: from now the node pays for no fetch, and uses only free routes and its own".to_string()
+                    "$0: from now the node pays for no fetch, and uses only free routes and its own".to_string()
                 } else {
-                    format!("{max} USDC: from now the node pays at most this to fetch one route")
+                    format!("${}: from now the node pays at most this to fetch one route", money::usdc(max))
                 }
             }
             Err(_) => {
-                eprintln!("the most the node pays to fetch one route is a sum of USDC, zero or more (e.g. 0.05)");
+                eprintln!("the most the node pays to fetch one route is a sum of dollars, zero or more (e.g. 0.05)");
                 return 2;
             }
         },
         _ => {
-            eprintln!("usage: unbrowse-node max-fetch [usdc]");
+            eprintln!("usage: unbrowse-node max-fetch [dollars]");
             return 2;
         }
     };
@@ -2953,7 +2953,7 @@ fn main() {
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {
                     match agents::ensure_first(keys, n.info.api_port) {
-                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unb connect` registers it with Claude Code)", a.name),
+                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unbrowse connect` registers it with Claude Code)", a.name),
                         Ok(None) => {}
                         Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
                     }

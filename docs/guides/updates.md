@@ -80,10 +80,11 @@ Moving from the single manifest older releases kept to the metadata never lowers
 
 ## Readiness
 
-`GET /v1/health` says whether the node is alive and whether it is ready, each part apart: its chain, Settlement, its
-root key, the identity that key makes, and the peer network. The node joins the peer network, where it announces sites
-and serves bodies, only once its chain, Settlement and key are ready, so a node with no Settlement answers its owner
-and its agents but serves nothing to other nodes.
+`GET /v1/health` says whether the node is alive and whether it is ready, each part apart: the payment network
+(`chain`) and its contract (`settlement`), its root key (`keys`), the identity that key makes (`identity`), and the
+peer network (`network`). The node joins the peer network, where it announces sites and serves bodies, only once
+payments and its key are ready, so a node on a network where payments aren't open yet answers its owner and its
+agents but serves nothing to other nodes.
 
 ## What the window shows
 
