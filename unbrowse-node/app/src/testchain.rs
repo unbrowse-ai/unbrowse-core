@@ -178,6 +178,24 @@ impl Drop for Env {
 }
 
 /// A node with a fresh owner key and no network, its chain not started.
+/// Signs `node`'s owner in with a wallet of the test's own, as an owner bringing a wallet does (`link_message`,
+/// `link_wallet`): from here the node is on the network (R1.35). The wallet's key, to sign as the owner again.
+pub fn sign_in(node: &Arc<Node>) -> alloy::signers::local::PrivateKeySigner {
+    let owner = alloy::signers::local::PrivateKeySigner::random();
+    sign_in_as(node, &owner);
+    owner
+}
+
+/// Signs `node` in with `owner`'s own wallet, as `sign_in` does: several nodes signed in with one wallet.
+pub fn sign_in_as(node: &Arc<Node>, owner: &alloy::signers::local::PrivateKeySigner) {
+    use alloy::signers::SignerSync;
+    let owner = owner.clone();
+    crate::link::set_node(&crate::identity(node).unwrap().address);
+    let m = crate::link::link_message(node, &owner.address().to_string()).unwrap();
+    let sig = owner.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
+    crate::link::link_wallet(node, &owner.address().to_string(), m["nonce"].as_str().unwrap(), &format!("0x{}", hex::encode(sig.as_bytes()))).unwrap();
+}
+
 pub fn node(name: &str) -> Arc<Node> {
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
@@ -201,211 +219,3 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     *node.chain.deployment.lock().unwrap() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
 
-/// A stand-in for the site's sponsor (`worker/sponsor.js`), on this machine: the routes and answers the node reads
-/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up sends nothing;
-/// `delegate` sends the type-4 transaction carrying the node's authorization; `relay` checks the calls against its
-/// list, takes them as one of the three writes (`sponsor::kind_of`), each paid once, simulates them, submits `execute`
-/// to the node's address and counts the write. Its terms write sums as strings, as the worker's do. It also serves the sign-in page and the link relay, and signs the owner
-/// up a moment after the link is collected, as the page does.
-pub struct Sponsor {
-    pub site: String,
-    pub key: alloy::signers::local::PrivateKeySigner,
-    pub state: Arc<std::sync::Mutex<SponsorState>>,
-}
-
-/// What the stand-in holds of one signed-up node: the writes it paid, by kind.
-#[derive(Clone, Default)]
-pub struct SignedUp {
-    pub used: Vec<crate::sponsor::Write>,
-}
-
-#[derive(Default)]
-pub struct SponsorState {
-    /// The terms it answers with.
-    pub terms: serde_json::Value,
-    /// Signed-up nodes.
-    pub signed: std::collections::HashMap<Address, SignedUp>,
-    /// What each relayed or delegated transaction cost in gas, by what it was (`delegate`, or the calls' names).
-    pub spent: Vec<(String, u64)>,
-    /// Every relay request it was asked, allowed or not.
-    pub asked: usize,
-    /// The node whose link the relay answers for, and the owner who signs it.
-    pub node: Option<String>,
-    pub owner: Option<alloy::signers::local::PrivateKeySigner>,
-}
-
-impl Sponsor {
-    /// Starts the stand-in for the chain at `rpc`, paying for `allowlist` (to, selector, name) on the network's
-    /// `delegate`, `settlement` and `usdc`.
-    pub async fn start(rpc: String, delegate: Address, settlement: Address, usdc: Address, allowlist: Vec<(Address, [u8; 4], &str)>) -> Sponsor {
-        use axum::extract::{Path, State};
-        use axum::routing::{get, post};
-        use axum::Json;
-        let key = alloy::signers::local::PrivateKeySigner::random();
-        let net = &arc::ARC_TESTNET;
-        let terms = serde_json::json!({
-            "chain_id": net.chain_id, "delegate": format!("{delegate:#x}"), "settlement": format!("{settlement:#x}"),
-            "registry": format!("{:#x}", net.identity), "usdc": format!("{usdc:#x}"), "writes": 3, "kinds": ["identity", "metadata", "deposit"],
-            "write_cap_usdc": "0.1", "enabled": true,
-            "allowlist": allowlist.iter().map(|(to, sel, name)| serde_json::json!({ "to": format!("{to:#x}"), "selector": format!("0x{}", hex::encode(sel)), "name": name })).collect::<Vec<_>>(),
-        });
-        let state = Arc::new(std::sync::Mutex::new(SponsorState { terms, ..Default::default() }));
-        #[derive(Clone)]
-        struct Ctx {
-            rpc: String,
-            key: alloy::signers::local::PrivateKeySigner,
-            state: Arc<std::sync::Mutex<SponsorState>>,
-        }
-        let ctx = Ctx { rpc, key: key.clone(), state: state.clone() };
-        type Answer = (axum::http::StatusCode, Json<serde_json::Value>);
-        fn no(code: u16, why: impl Into<String>) -> Answer {
-            (axum::http::StatusCode::from_u16(code).unwrap(), Json(serde_json::json!({ "error": why.into() })))
-        }
-        fn yes(v: serde_json::Value) -> Answer {
-            (axum::http::StatusCode::OK, Json(v))
-        }
-        fn standing(c: &Ctx, node: Address) -> serde_json::Value {
-            let st = c.state.lock().unwrap();
-            match st.signed.get(&node) {
-                None => serde_json::json!({ "signed_up": false, "left": [], "writes_left": 0 }),
-                Some(s) => {
-                    let left: Vec<_> = crate::sponsor::Write::ALL.into_iter().filter(|w| !s.used.contains(w)).collect();
-                    serde_json::json!({ "signed_up": true, "writes_left": left.len(), "left": left })
-                }
-            }
-        }
-        async fn signup(c: &Ctx, node: Address) -> Answer {
-            let mut st = c.state.lock().unwrap();
-            if st.signed.contains_key(&node) {
-                return no(409, "already signed up");
-            }
-            st.signed.insert(node, SignedUp::default());
-            yes(serde_json::json!({ "writes": 3 }))
-        }
-        let app = axum::Router::new()
-            .route("/link/", get(|| async { "the sign-in page" }))
-            .route(
-                "/relay/{nonce}",
-                get(|State(c): State<Ctx>, Path(nonce): Path<String>| async move {
-                    use alloy::signers::SignerSync;
-                    let (node, owner) = {
-                        let st = c.state.lock().unwrap();
-                        (st.node.clone().unwrap(), st.owner.clone().unwrap())
-                    };
-                    let sig = owner.sign_message_sync(crate::link::message(&node, &owner.address().to_string(), &nonce).as_bytes()).unwrap();
-                    // The page signs the owner up once the link is relayed: a moment later, so the node asks first.
-                    let (c2, n) = (c.clone(), node.parse::<Address>().unwrap());
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-                        let _ = signup(&c2, n).await;
-                    });
-                    Json(serde_json::json!({ "owner": owner.address().to_string(), "signature": format!("0x{}", hex::encode(sig.as_bytes())) }))
-                }),
-            )
-            .route(
-                "/sponsor/v1/terms",
-                get(|State(c): State<Ctx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-                    let mut t = c.state.lock().unwrap().terms.clone();
-                    // With `?node=`, that node's standing beside the terms, as the worker answers.
-                    if let Some(node) = q.get("node").and_then(|n| n.parse::<Address>().ok()) {
-                        for (k, v) in standing(&c, node).as_object().unwrap() {
-                            t[k] = v.clone();
-                        }
-                    }
-                    Json(t)
-                }),
-            )
-            .route(
-                "/sponsor/v1/signup",
-                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move { signup(&c, b["node"].as_str().unwrap().parse().unwrap()).await }),
-            )
-            .route(
-                "/sponsor/v1/delegate",
-                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move {
-                    use alloy::network::{TransactionBuilder, TransactionBuilder7702};
-                    use alloy::primitives::U256;
-                    let node: Address = b["node"].as_str().unwrap().parse().unwrap();
-                    if !c.state.lock().unwrap().signed.contains_key(&node) {
-                        return no(403, "not signed up");
-                    }
-                    let a = &b["authorization"];
-                    let delegate: Address = a["address"].as_str().unwrap().parse().unwrap();
-                    let want: Address = c.state.lock().unwrap().terms["delegate"].as_str().unwrap().parse().unwrap();
-                    if delegate != want {
-                        return no(403, "not the network's delegate");
-                    }
-                    let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
-                    if crate::sponsor::delegated(&p, node, delegate).await.unwrap() {
-                        return yes(serde_json::json!({ "already": true }));
-                    }
-                    let auth = alloy::eips::eip7702::SignedAuthorization::new_unchecked(
-                        alloy::eips::eip7702::Authorization { chain_id: U256::from(a["chain_id"].as_u64().unwrap()), address: delegate, nonce: a["nonce"].as_u64().unwrap() },
-                        a["y_parity"].as_u64().unwrap() as u8,
-                        a["r"].as_str().unwrap().parse().unwrap(),
-                        a["s"].as_str().unwrap().parse().unwrap(),
-                    );
-                    let tx = alloy::rpc::types::TransactionRequest::default().with_to(node).with_authorization_list(vec![auth]);
-                    let r = p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-                    c.state.lock().unwrap().spent.push(("delegate (type-4)".into(), r.gas_used));
-                    yes(serde_json::json!({ "tx": format!("{:#x}", r.transaction_hash) }))
-                }),
-            )
-            .route(
-                "/sponsor/v1/relay",
-                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move {
-                    use alloy::primitives::U256;
-                    let node: Address = b["node"].as_str().unwrap().parse().unwrap();
-                    let (terms, signed) = {
-                        let mut st = c.state.lock().unwrap();
-                        st.asked += 1;
-                        (st.terms.clone(), st.signed.get(&node).cloned())
-                    };
-                    let Some(signed) = signed else { return no(403, "not signed up") };
-                    let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
-                    let delegate: Address = terms["delegate"].as_str().unwrap().parse().unwrap();
-                    if !crate::sponsor::delegated(&p, node, delegate).await.unwrap() {
-                        return no(403, "not delegated");
-                    }
-                    let mut calls = Vec::new();
-                    let mut names = Vec::new();
-                    for call in b["calls"].as_array().unwrap() {
-                        let to: Address = call["to"].as_str().unwrap().parse().unwrap();
-                        let value: U256 = call["value"].as_str().unwrap().parse().unwrap();
-                        let data: Bytes = call["data"].as_str().unwrap().parse().unwrap();
-                        let sel = format!("0x{}", hex::encode(&data[..4.min(data.len())]));
-                        let Some(name) = terms["allowlist"].as_array().unwrap().iter().find(|a| a["to"].as_str().unwrap().parse::<Address>().unwrap() == to && a["selector"] == sel).map(|a| a["name"].as_str().unwrap().split('(').next().unwrap().to_string()) else {
-                            return no(403, format!("{sel} on {to:#x} isn't part of a sponsored write"));
-                        };
-                        if !value.is_zero() {
-                            return no(403, "a sponsored call sends no value");
-                        }
-                        names.push(name);
-                        calls.push(crate::chain::UnbrowseAccount::Call { to, value, data });
-                    }
-                    let Some(kind) = crate::sponsor::kind_of(&names.iter().map(String::as_str).collect::<Vec<_>>()) else { return no(403, "not one write") };
-                    if signed.used.contains(&kind) {
-                        let (code, mut body) = no(402, "that write is used");
-                        body["write"] = serde_json::to_value(kind).unwrap();
-                        return (code, body);
-                    }
-                    let deadline = U256::from(b["deadline"].as_u64().unwrap());
-                    let sig: Bytes = b["signature"].as_str().unwrap().parse().unwrap();
-                    let account = crate::chain::UnbrowseAccount::new(node, &p);
-                    let run = account.execute_0(calls, deadline, sig);
-                    if let Err(e) = run.estimate_gas().await {
-                        return no(422, format!("the calls would revert: {e}"));
-                    }
-                    let r = run.send().await.unwrap().get_receipt().await.unwrap();
-                    let mut st = c.state.lock().unwrap();
-                    st.signed.get_mut(&node).unwrap().used.push(kind);
-                    st.spent.push((names.join("+"), r.gas_used));
-                    yes(serde_json::json!({ "tx": format!("{:#x}", r.transaction_hash), "status": "success", "write": kind }))
-                }),
-            )
-            .with_state(ctx);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let site = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Sponsor { site, key, state }
-    }
-}

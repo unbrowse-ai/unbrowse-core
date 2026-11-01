@@ -5,13 +5,21 @@
 //! commitment to its terms (description, response shape, price). The owner key signs it as EIP-712 typed data under
 //! Settlement's domain (`chain::domain`), so a signature holds on one chain and for one deployment only.
 //!
-//! Before a listing spreads, its node posts a root holding its leaf (`postRoot`, R2.19): the root's block proves the
+//! Listing writes nothing to the chain (R2.15). Before a listing spreads, a root holding its leaf is posted (`postRoot`):
+//! by its node, when it pays its own gas (R2.19), or by the rewards reserve's poster, which posts one root an interval
+//! over every leaf sent to it (R2.20), so a wallet with no gas lists too (spec §76 item 2). The root's block proves the
 //! listing existed by then. The node keeps each root's leaf list with its listings and serves each listing with its
-//! leaf, its proof and its root. A reader keeps a listing only when the signature is the contributor identity's key, the
-//! leaf is under a posted root, and the on-chain entry is live and the same contributor's (R2.15).
+//! leaf, its place in the root and its proof. The chain learns of a listing only at its first claim, which carries it
+//! (`Listings.showAndClaim`, R2.18) and credits the body's entry, `chain::content_entry_id`, to its contributor.
 //!
-//! The leaf of a listing is `keccak256(keccak256(digest))`, the digest being the listing's EIP-712 signing hash:
-//! OpenZeppelin's double-hashed leaf over `abi.encode(digest)`, in the sorted-pair trees `chain::proves` checks.
+//! A reader keeps a listing when the signature is the contributor identity's key and the leaf is under a posted root
+//! (R2.15). The chain need hold no entry for it: no claim may have shown it yet. When it holds one, the entry must be
+//! credited to this listing's contributor, live, and for its site; one credited to another contributor means an earlier
+//! listing of the body exists, and this one is a later copy.
+//!
+//! The leaf of a listing is `keccak256(keccak256(digest))`, the digest being the listing's EIP-712 signing hash
+//! (`Listings.leafOf`). Listing roots are positional trees (`Listings.rootOf`): a leaf's index is the path its proof
+//! climbs, so a proof shows where in its root a leaf sits, which orders copies in one root (R2.18).
 
 use alloy::primitives::{keccak256, Address, FixedBytes, Signature};
 use alloy::signers::local::PrivateKeySigner;
@@ -32,16 +40,33 @@ mod typed {
 }
 
 /// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
-/// call time. The listing commits to the schedule, not to a number the contributor moves each epoch.
+/// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
+/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`FraudCourt.priceOf`),
+/// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
+/// can be held to, and its terms hash as they always did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Price {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
     pub kind: String,
     pub currency: String,
 }
 
 impl Default for Price {
     fn default() -> Self {
-        Self { kind: "detail_fee".into(), currency: "USDC".into() }
+        Self { amount: None, kind: "detail_fee".into(), currency: "USDC".into() }
+    }
+}
+
+impl Price {
+    /// The detail fee, listed at `amount` units of USDC.
+    pub fn listed(amount: alloy::primitives::U256) -> Self {
+        Self { amount: Some(amount.to_string()), ..Self::default() }
+    }
+
+    /// The listed price in USDC's smallest unit, if the listing names one.
+    pub fn units(&self) -> Option<alloy::primitives::U256> {
+        self.amount.as_deref().and_then(|a| a.parse().ok())
     }
 }
 
@@ -94,9 +119,14 @@ pub fn bounded_shape(shape: Option<Value>) -> Option<Value> {
 }
 
 impl SignedListing {
+    /// The terms in full, as their canonical bytes: what a check carries for the contract to read the price from.
+    pub fn terms_bytes(&self) -> Vec<u8> {
+        recipe::canonical_json(&serde_json::to_value(&self.terms).unwrap_or_default())
+    }
+
     /// The commitment to the terms the signature covers: the hash of their canonical bytes.
     pub fn terms_hash(&self) -> FixedBytes<32> {
-        keccak256(recipe::canonical_json(&serde_json::to_value(&self.terms).unwrap_or_default()))
+        keccak256(self.terms_bytes())
     }
 
     /// The EIP-712 digest the owner key signs.
@@ -118,6 +148,16 @@ impl SignedListing {
         keccak256(keccak256(self.digest(domain)))
     }
 
+    /// The entry its body is paid under on the chain (`Listings.entryIdOf`).
+    pub fn entry(&self) -> FixedBytes<32> {
+        chain::content_entry_id(&self.content_id)
+    }
+
+    /// Whether it lists a skill: a skill names no site (R2.14, R4.9).
+    pub fn is_skill(&self) -> bool {
+        self.site.is_empty()
+    }
+
     /// The key that signed it.
     pub fn signer(&self, domain: &Eip712Domain) -> Result<Address, String> {
         let bytes = hex::decode(self.sig.strip_prefix("0x").unwrap_or(&self.sig)).map_err(|_| "the listing's signature isn't hex")?;
@@ -133,18 +173,24 @@ impl SignedListing {
     }
 }
 
-/// A listing as it spreads: with its leaf, the root holding it and the proof that it does.
+/// A listing as it spreads: with its leaf, the root holding it, its leaf's index there and the proof that it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Proven {
     pub listing: SignedListing,
     pub leaf: FixedBytes<32>,
     pub root: FixedBytes<32>,
+    /// The leaf's place in the root: the path its proof climbs (`Listings.rootOf`).
+    #[serde(default)]
+    pub index: u64,
     pub proof: Vec<FixedBytes<32>>,
 }
 
+/// The most levels a listing root's proof may climb (`Listings.MAX_DEPTH`).
+pub const MAX_DEPTH: usize = 24;
+
 impl Proven {
-    /// Checks what needs no chain: the signature is `identity`'s key, and the leaf is this listing's and is under the
-    /// root. Returns the signer.
+    /// Checks what needs no chain: the signature is `identity`'s key, and the leaf is this listing's and is at its
+    /// index under the root. Returns the signer.
     pub fn check(&self, domain: &Eip712Domain, identity: Address) -> Result<Address, String> {
         let signer = self.listing.signer(domain)?;
         if signer != identity {
@@ -153,24 +199,92 @@ impl Proven {
         if self.leaf != self.listing.leaf(domain) {
             return Err("the leaf isn't this listing's".into());
         }
-        if !chain::proves(self.root, self.leaf, &self.proof) {
+        if !climbs(self.root, self.leaf, self.index, &self.proof) {
             return Err("the listing isn't under the root it names".into());
         }
         Ok(signer)
     }
+
+    /// The listing as `Listings.showAndClaim` takes it.
+    pub fn shown(&self) -> Result<chain::ListingsDigest::Shown, String> {
+        let l = &self.listing;
+        Ok(chain::ListingsDigest::Shown {
+            listing: chain::ListingsDigest::Listing {
+                routeId: l.route_id.clone(),
+                site: l.site.clone(),
+                contentId: l.content_id.clone(),
+                agentId: l.agent_id.clone(),
+                version: l.version,
+                supersedes: l.supersedes.clone().unwrap_or_default(),
+                terms: l.terms_hash(),
+            },
+            sig: alloy::primitives::Bytes::from(hex::decode(l.sig.strip_prefix("0x").unwrap_or(&l.sig)).map_err(|_| "the listing's signature isn't hex")?),
+            root: self.root,
+            index: alloy::primitives::U256::from(self.index),
+            proof: self.proof.clone(),
+        })
+    }
+}
+
+/// A positional Merkle tree over listing leaves, as `Listings.rootOf` climbs it: each pair hashed left then right, a
+/// level's odd last node paired with zero. Returns the root and each leaf's proof, siblings from the leaf up.
+pub fn positional(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
+    let mut proofs: Vec<Vec<FixedBytes<32>>> = vec![Vec::new(); leaves.len()];
+    if leaves.is_empty() {
+        return (FixedBytes::ZERO, proofs);
+    }
+    let mut level: Vec<FixedBytes<32>> = leaves.to_vec();
+    let mut at: Vec<usize> = (0..leaves.len()).collect();
+    while level.len() > 1 {
+        for (i, a) in at.iter_mut().enumerate() {
+            let sib = *a ^ 1;
+            proofs[i].push(level.get(sib).copied().unwrap_or(FixedBytes::ZERO));
+            *a /= 2;
+        }
+        level = level.chunks(2).map(|c| keccak256([c[0].as_slice(), c.get(1).unwrap_or(&FixedBytes::ZERO).as_slice()].concat())).collect();
+    }
+    (level[0], proofs)
+}
+
+/// Whether `proof` climbs from `leaf` at `index` to `root` in a positional tree, as `Listings` checks it: at most
+/// `MAX_DEPTH` levels, and an index no deeper than the proof, so one leaf can't be shown at two places.
+pub fn climbs(root: FixedBytes<32>, leaf: FixedBytes<32>, index: u64, proof: &[FixedBytes<32>]) -> bool {
+    if proof.len() > MAX_DEPTH || (proof.len() < 64 && index >> proof.len() != 0) {
+        return false;
+    }
+    let mut i = index;
+    let up = proof.iter().fold(leaf, |h, s| {
+        let next = if i & 1 == 0 { keccak256([h.as_slice(), s.as_slice()].concat()) } else { keccak256([s.as_slice(), h.as_slice()].concat()) };
+        i >>= 1;
+        next
+    });
+    up == root
 }
 
 /// A listing this node read and checked against the chain.
 #[derive(Clone, Debug)]
 pub struct Verified {
     pub proven: Proven,
-    /// The contributor's wallet: the key that signed, the identity's owner and the entry's contributor.
+    /// The contributor's wallet: the key that signed, the identity's owner and, once a claim has shown a listing of
+    /// the body, the entry's contributor.
     pub contributor: Address,
-    /// The contributor's detail fee now, in USDC.
+    /// What a use pays, in USDC: the contributor's fee on the chain, never under the price the listing lists.
     pub fee: f64,
-    /// The block its root was first posted in: what orders copies of one body (R2.18, not built yet).
+    /// The same, in units of Settlement's USDC: what a voucher or line paying it is checked against.
+    pub fee_units: alloy::primitives::U256,
+    /// The block its root was first posted in: what orders copies of one body (R2.18).
     #[allow(dead_code)]
     pub root_block: u64,
+    /// Whether a claim has shown a listing of the body yet: until one has, the chain holds no entry for it, and the
+    /// first claim of a line on it carries this listing (`Listings.showAndClaim`).
+    pub credited: bool,
+}
+
+impl Verified {
+    /// The entry its body is paid under.
+    pub fn entry(&self) -> FixedBytes<32> {
+        self.proven.listing.entry()
+    }
 }
 
 /// The wallet whose key speaks for an identity: on a chain with an ERC-8004 registry the identity's owner there; on a
@@ -191,27 +305,51 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
     }
 }
 
-/// Checks a listing read from another node (R2.15): its signature is its contributor identity's key, its leaf is under
-/// a posted root, and the entry it lists is live on the chain, the same contributor's and for the site it names.
+/// Checks a listing read from another node, or this node's own (R2.15): its signature is its contributor identity's
+/// key and its leaf is at its place under a posted root. The chain need hold no entry for it: a listing is learned on
+/// chain only at its first claim (R2.18), so a listing no claim has shown yet is good, and unclaimed. When the chain
+/// holds the body's entry, it must be credited to this listing's contributor, live and for the site it names: an entry
+/// credited to another contributor means an earlier listing of the body exists, and this one is a later copy.
 pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String> {
-    let domain = chain::domain(&chain.deployed()?);
+    let d = chain.deployed()?;
+    let domain = chain::domain(&d);
     let key = identity_key(chain, &p.listing.agent_id).await?;
     let contributor = p.check(&domain, key)?;
     let root_block = chain::root_block(chain, p.root).await?;
     if root_block == 0 {
         return Err("the listing is in no posted root".into());
     }
-    let (by, entry) = chain::entry_by_hash(chain, chain::entry_id(&p.listing.route_id)).await?.ok_or("the chain holds no entry for the listing")?;
-    if by != contributor {
-        return Err("the entry is another contributor's".into());
+    let credited = match chain::entry_by_hash(chain, p.listing.entry()).await? {
+        None => false,
+        Some((by, entry)) => {
+            if by != contributor {
+                return Err("the body's entry is credited to another contributor's earlier listing".into());
+            }
+            if !entry.live {
+                return Err("the entry is delisted".into());
+            }
+            let site = if p.listing.is_skill() { FixedBytes::ZERO } else { chain::domain_hash(&p.listing.site) };
+            if entry.domain_hash != site {
+                return Err("the entry is for another site".into());
+            }
+            true
+        }
+    };
+    if !credited {
+        sut_reachable!("a listing no claim has shown yet was read and kept", &serde_json::json!({ "content": p.listing.content_id }));
     }
-    if !entry.live {
-        return Err("the entry is delisted".into());
-    }
-    if entry.domain_hash != chain::domain_hash(&p.listing.site) {
-        return Err("the entry is for another site".into());
-    }
-    Ok(Verified { proven: p.clone(), contributor, fee: entry.fee, root_block })
+    let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
+    Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
+}
+
+/// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
+/// the listing lists (R6.29). A wallet that lists with no gas never set a fee, so its listed price is the price; one
+/// that lowers its fee below the listed price still lists that price, and a use at it is a check.
+pub async fn price(chain: &chain::Chain, contributor: Address, listing: &SignedListing) -> Result<(f64, alloy::primitives::U256), String> {
+    let d = chain.deployed()?;
+    let fee = chain::fee_of_wallet(chain, contributor).await?;
+    let units = fee.max(listing.terms.price.units().unwrap_or_default());
+    Ok((d.usdc_f(units), units))
 }
 
 // ---- this node's own listings ----
@@ -285,28 +423,85 @@ impl Book {
         routes.into_iter().filter_map(|r| self.proven(self.latest(r)?)).collect()
     }
 
-    /// A kept listing with its proof, from its root's leaf list.
+    /// A kept listing with its place and proof, from its root's leaf list.
     pub fn proven(&self, k: &Kept) -> Option<Proven> {
         let root = k.root?;
         let posted = self.roots.iter().find(|p| p.root == root)?;
         let at = posted.leaves.iter().position(|l| *l == k.leaf)?;
-        let (r, proofs) = chain::merkle(&posted.leaves);
-        (r == root).then(|| Proven { listing: k.listing.clone(), leaf: k.leaf, root, proof: proofs[at].clone() })
+        let (r, proofs) = positional(&posted.leaves);
+        (r == root).then(|| Proven { listing: k.listing.clone(), leaf: k.leaf, root, index: at as u64, proof: proofs[at].clone() })
+    }
+
+    /// The newest listing of this node's own of the body `entry` is paid under, once its root is posted.
+    pub fn of_entry(&self, entry: FixedBytes<32>) -> Option<Proven> {
+        self.listings.iter().filter(|k| k.listing.entry() == entry).filter_map(|k| self.proven(k)).max_by_key(|p| p.listing.version)
     }
 }
 
-/// Signs a listing of `recipe` for `route_id` (a new version when the route's body changed, R2.6), keeps its body to
-/// serve, and posts a root holding it before anything spreads it (R2.19). Listing the same body again changes nothing.
-/// Returns the listing as it now spreads.
-pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe) -> Result<Proven, String> {
+// ---- listings this node read from others, kept for the claims that first show them ----
+
+/// The listings this node fetched bodies under, by entry, for one deployment: a payer's first claim of a line on an
+/// entry no claim has credited yet carries the listing (`Listings.showAndClaim`, R2.18), and a payer holds the proof
+/// of the listing it paid under (spec §76 item 2).
+fn known_path(d: &chain::Deployment) -> std::path::PathBuf {
+    store::home().join(format!("known-listings-{}-{:#x}.json", d.chain_id, d.settlement))
+}
+
+static KNOWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keeps a listing this node read and checked, the newest version for its entry.
+pub fn remember(chain: &chain::Chain, p: &Proven) {
+    let Ok(d) = chain.deployed() else { return };
+    let _one = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let path = known_path(&d);
+    let mut all: std::collections::BTreeMap<String, Proven> = store::read_json(&path, &unbrowse_files::KNOWN_LISTINGS);
+    let key = format!("{:#x}", p.listing.entry());
+    if all.get(&key).is_none_or(|k| k.listing.version <= p.listing.version) {
+        all.insert(key, p.clone());
+        let _ = store::write_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
+    }
+}
+
+/// The signed listing this node holds for `entry`: its own newest listing of the body, else one it read and kept.
+pub fn held_listing(chain: &chain::Chain, entry: FixedBytes<32>) -> Option<Proven> {
+    held_listing_at(&chain.deployed().ok()?, entry)
+}
+
+/// `held_listing`, for the deployment `d`.
+pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<Proven> {
+    let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
+    book.of_entry(entry).or_else(|| {
+        let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
+        all.get(&format!("{entry:#x}")).cloned()
+    })
+}
+
+/// Signs a listing of `recipe` for `route_id` (a new version when the route's body changed, R2.6) and keeps its body to
+/// serve, writing nothing to the chain for it (R2.15). A root holding it is posted before anything spreads it: by this
+/// node (R2.19), or, when it sends its leaves to the reserve's poster (`reserve::endpoint`), by the poster at its next
+/// root (R2.20), and until then the listing waits, unspread. Listing the same body again changes nothing. Returns the
+/// listing as it now spreads, or `None` while it waits for the reserve's root. `fee` prices it when the wallet has set
+/// no fee on the chain, as a wallet that lists with no gas hasn't.
+pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let bytes = recipe::canonical(recipe);
     let content_id = recipe::save_body(&bytes)?;
     let agent_id = own_identity(chain, keys, name).await?;
+    // The listed price: the least a use pays and what a check is held to (R6.29). The fee on the chain when the wallet
+    // set one, else `fee`: a wallet that sends no transaction prices its routes in its listings alone.
+    let on_chain = chain::fee_of(chain, keys).await?;
+    let fee = if on_chain > 0.0 { on_chain } else { fee };
+    let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
+    let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
-    if let Some((version, supersedes)) = book.next_version(route_id, &content_id) {
+    // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
+    let next = book.next_version(route_id, &content_id).or_else(|| {
+        let k = book.latest(route_id)?;
+        (k.listing.terms != terms).then(|| (k.listing.version + 1, Some(k.listing.content_id.clone())))
+    });
+    if let Some((version, supersedes)) = next {
         let listing = SignedListing {
             route_id: route_id.into(),
             site: recipe.site.clone(),
@@ -314,7 +509,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
             agent_id,
             version,
             supersedes,
-            terms: Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price: Price::default() },
+            terms,
             sig: String::new(),
         }
         .signed(&chain::owner_signer(keys)?, &domain)?;
@@ -325,23 +520,70 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     post_pending(chain, keys, &mut book).await?;
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
-    book.proven(latest).ok_or_else(|| "the listing's root isn't posted".into())
+    Ok(book.proven(latest))
 }
 
-/// Posts one root over every listing not yet under a posted root, and records it with its leaf list. A post that
-/// failed before is made again here, with whatever was signed since.
+/// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node
+/// uses it, and takes any root it has posted holding them; else posts one root over them itself and records it with its
+/// leaf list. A post that failed before is made again here, with whatever was signed since.
 async fn post_pending(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), book: &mut Book) -> Result<(), String> {
     let leaves: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
     if leaves.is_empty() {
         return Ok(());
     }
-    let (root, _) = chain::merkle(&leaves);
+    if let Some(at) = crate::reserve::endpoint() {
+        crate::reserve::send(chain, keys, &at, &leaves).await?;
+        adopt(chain, book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+        return Ok(());
+    }
+    let (root, _) = positional(&leaves);
     let (tx, block) = chain::post_root(chain, keys, root).await?;
     for k in book.listings.iter_mut().filter(|k| k.root.is_none()) {
         k.root = Some(root);
     }
     book.roots.push(Posted { root, leaves, block, tx });
     Ok(())
+}
+
+/// Takes, from `roots` someone else posted, each one holding a listing of the book's that has no root yet: its leaf
+/// list makes the root it names, and the chain has it posted. Returns the listings it put under a root.
+async fn adopt(chain: &chain::Chain, book: &mut Book, roots: &[Posted]) -> Vec<FixedBytes<32>> {
+    let mut placed = Vec::new();
+    for r in roots {
+        if !book.listings.iter().any(|k| k.root.is_none() && r.leaves.contains(&k.leaf)) || positional(&r.leaves).0 != r.root {
+            continue;
+        }
+        let Ok(block) = chain::root_block(chain, r.root).await else { continue };
+        if block == 0 {
+            continue;
+        }
+        for k in book.listings.iter_mut().filter(|k| k.root.is_none() && r.leaves.contains(&k.leaf)) {
+            k.root = Some(r.root);
+            placed.push(k.leaf);
+        }
+        if !book.roots.iter().any(|p| p.root == r.root) {
+            book.roots.push(Posted { root: r.root, leaves: r.leaves.clone(), block, tx: r.tx.clone() });
+        }
+    }
+    placed
+}
+
+/// The reserve's roots that now hold this node's listings waiting for one: each such listing is recorded under its root
+/// and returned, ready to spread (`reserve::tick`). Nothing waits when the node posts its own.
+pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<Proven>, String> {
+    let Some(at) = crate::reserve::endpoint() else { return Ok(vec![]) };
+    let d = chain.deployed()?;
+    let _held = BOOK.lock().await;
+    let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
+    let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
+    if waiting.is_empty() {
+        return Ok(vec![]);
+    }
+    // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
+    crate::reserve::send(chain, keys, &at, &waiting).await?;
+    let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+    Ok(book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect())
 }
 
 #[cfg(test)]
@@ -367,7 +609,7 @@ mod tests {
 
     fn proven_alone(l: SignedListing, d: &Eip712Domain) -> Proven {
         let leaf = l.leaf(d);
-        Proven { listing: l, leaf, root: leaf, proof: vec![] }
+        Proven { listing: l, leaf, root: leaf, index: 0, proof: vec![] }
     }
 
     /// A signed listing checks against its contributor's key; changing any field it carries, or checking it on another
@@ -419,7 +661,7 @@ mod tests {
             book.listings.push(Kept { listing: l, leaf, root: None });
         }
         let leaves: Vec<_> = book.listings.iter().map(|k| k.leaf).collect();
-        let (root, _) = chain::merkle(&leaves);
+        let (root, _) = positional(&leaves);
         book.listings.iter_mut().for_each(|k| k.root = Some(root));
         book.roots.push(Posted { root, leaves, block: 9, tx: "0x".into() });
         let current = book.current();
@@ -442,6 +684,26 @@ mod tests {
         let leaf = l.leaf(&d);
         book.listings.push(Kept { listing: l, leaf, root: None });
         assert_eq!(book.current().len(), 3);
+    }
+
+    /// Positional roots climb as `Listings.rootOf` does: each pair left then right, a level's odd node with zero, a
+    /// leaf's index its path; a proof at another index, past its depth, or for another leaf fails.
+    #[test]
+    fn a_positional_proof_climbs_to_its_root_from_its_place() {
+        let leaves: Vec<FixedBytes<32>> = (0..5u8).map(FixedBytes::repeat_byte).collect();
+        let (root, proofs) = positional(&leaves);
+        let pair = |a: FixedBytes<32>, b: FixedBytes<32>| keccak256([a.as_slice(), b.as_slice()].concat());
+        let l1 = [pair(leaves[0], leaves[1]), pair(leaves[2], leaves[3]), pair(leaves[4], FixedBytes::ZERO)];
+        let l2 = [pair(l1[0], l1[1]), pair(l1[2], FixedBytes::ZERO)];
+        assert_eq!(root, pair(l2[0], l2[1]), "built by hand");
+        for (i, p) in proofs.iter().enumerate() {
+            assert!(climbs(root, leaves[i], i as u64, p), "leaf {i}");
+            assert!(!climbs(root, leaves[i], (i as u64 + 1) % 5, p), "leaf {i} at another place");
+        }
+        assert!(!climbs(root, leaves[0], 8, &proofs[0]), "an index past the proof's depth");
+        assert!(!climbs(root, FixedBytes::repeat_byte(9), 0, &proofs[0]), "another leaf");
+        let (one, none) = positional(&leaves[..1]);
+        assert_eq!((one, none[0].len()), (leaves[0], 0), "one leaf is its own root");
     }
 
     /// A new body for a route of the node's own is a new version that records the one it supersedes; the same body

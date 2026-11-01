@@ -57,7 +57,6 @@ flowchart TB
     peers["Other nodes<br/>Kademlia DHT, route bodies"]
     chain["Settlement contracts<br/>Arc / local devnet"]
     tele["Telemetry worker<br/>anonymous usage, bug reports"]
-    sponsor["Site's sponsor<br/>pays the gas of the node's own writes"]
 
     agent --> sdk --> api
     win --> owner
@@ -66,8 +65,6 @@ flowchart TB
     learn -->|replay, plain HTTP| site
     api <-->|find + fetch route bodies| peers
     wallet <--> chain
-    wallet -->|"signed writes it can't pay for"| sponsor
-    sponsor -->|"execute at the node's address"| chain
     node -.anonymous counts.-> tele
 ```
 
@@ -83,7 +80,7 @@ flowchart TB
 | [`skills/`](../skills) | Agent skills that teach an agent to use the node | Markdown |
 | [`antithesis/`](../antithesis) | The Antithesis harness: nodes, a chain and a site in containers, with a workload and the properties it checks | Docker, Python, shell |
 
-The site's worker, which serves the owner's sign-in at `/link`, its relay and the sponsor, is a separate repository
+The site's worker, which serves the owner's sign-in at `/link` and its relay, is a separate repository
 (`unbrowse-landing`); the node reaches it at `UNBROWSE_SITE`.
 
 ---
@@ -330,14 +327,14 @@ holds, how a listing is signed and checked, and how a caller pays for, keeps and
 
 Fees settle on **Arc** (an EVM network) or on a **local devnet** — Anvil, state in `~/.unbrowse/devnet`, that forks Arc
 testnet so the ERC-8004 registries sit at their real addresses. On the devnet the node deploys a test USDC, a test UNB,
-a stand-in UNB/USDC pool, the **LeanSettlement** contract and the account delegate **UnbrowseAccount**; on a live
+a stand-in UNB/USDC pool, the route stakes and the **LeanSettlement** contract; on a live
 network every node shares the contracts named in its network file (`unbrowse-node/app/networks/<name>.json`), which an
 operator deploys once with `unbrowse-node chain deploy` ([OPERATIONS.md](OPERATIONS.md)). On Arc, Settlement is built on
-Arc's own USDC. On Arc mainnet it is built on Unbrowse's own UNB, which the repository's `arc-mainnet.json` doesn't name:
-the operator names it on their own machine with `UNBROWSE_ARC_MAINNET_UNB`, which overrides the file's `existing.unb`
-(the general form is `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>`). Fees settle in **USDC**, the one entry bond per wallet
-in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC, or the sponsor pays for its
-own Unbrowse writes (below); a devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner
+Arc's own USDC. On Arc mainnet it is built on UNB's existing pool and token, which the repository's `arc-mainnet.json` doesn't
+name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_POOL`, `UNBROWSE_ARC_MAINNET_UNB`), and a
+mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**, the one entry bond per wallet
+in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
+A devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner
 starts: [MONEY.md](MONEY.md). Neither Arc network file names a deployment yet.
 
 ### Writing to the chain
@@ -355,23 +352,18 @@ name:
   this costs a read or two; the devnet's Anvil runs with `--slots-in-an-epoch 0` so its blocks are too.
 - **The write lock.** The node's key sends one write at a time (`WRITING`), each with the nonce the chain gives it as it
   is sent, so the claim loop, an owner command and an address republish never take the same nonce.
-- **The relay.** Before each write on a live network the node checks it can pay that write's own gas estimate at twice
-  the gas price (`chain::short_of`). If it can't, and the write is one the sponsor pays for, the key signs it as an
-  `UnbrowseAccount` batch and the sponsor sends it (`sponsor::relay`); if not, the write isn't sent and the node says
-  where to get gas. This is decided inside `mined!`, so no code that makes a write knows whether it was sponsored.
+- **Paying.** Before each write on a live network the node checks it can pay that write's own gas estimate at twice
+  the gas price (`chain::short_of`). If it can't, the write isn't sent and the node says where to get gas.
+- **Batches.** The calls of one write go as one transaction through Arc's Multicall3From, which keeps the key as each
+  call's sender, where the batch runs as a call there (`rpc::batch`); elsewhere each call is its own transaction.
 
-### The sponsor and `UnbrowseAccount`
+### Paying your own way
 
-A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
-(`{site}/sponsor`) pays the gas of a new identity's **first three writes** (its registration, its metadata, its first
-deposit; R9.20). Every later write is the node's own gas. The owner signs up by signing in with Privy at `{site}/link`.
-The node's key then delegates to
-`UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
-(`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
-or paymaster. The sponsor pays only calls with no value on an allowlist (the identity's `register`, `setMetadata` and
-`setAgentURI`, and the deposit with its approval of Settlement), each of the three kinds of write once
-(`app/src/sponsor.rs`, `link.rs`). The owner's side: [ONBOARDING.md](ONBOARDING.md); the
-numbers: [MONEY.md §5](MONEY.md#5-sponsored-start).
+There is no sponsor and no account contract (spec §76). Every write is paid by the node's own key, a plain EOA, in
+USDC on Arc. A node that only earns needs a few cents once for its identity; when its key can't pay its gas, the
+sign-in page offers the owner one USDC transfer from their own wallet (`fund=<chain id>`, `link::page`). A deposit is
+one call under USDC's EIP-3009 authorisation, with no approval (`chain::deposit`). The owner's side:
+[ONBOARDING.md](ONBOARDING.md); the numbers: [MONEY.md §5](MONEY.md#5-paying-your-own-way).
 
 ### Decimals and claim timing
 
@@ -436,7 +428,7 @@ pie showData
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
 epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
 parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action
-that costs gas or tokens, what it costs measured, and the sponsored start are in [MONEY.md](MONEY.md). Contract detail in
+that costs gas or tokens, what it costs measured, and how a node pays its own way are in [MONEY.md](MONEY.md). Contract detail in
 [`unbrowse-settlement/`](../unbrowse-settlement).
 
 ---

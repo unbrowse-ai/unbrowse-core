@@ -154,6 +154,20 @@ export class UnbrowseNode {
   }
 
   /**
+   * Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
+   * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
+   * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
+   */
+  async candidates() {
+    return this.primitive("unbrowse_verify_candidates", {});
+  }
+
+  /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
+  async verify(route: string, entry: string, amount: number) {
+    return this.primitive("unbrowse_verify", { route, entry, amount });
+  }
+
+  /**
    * Routes for what you want, by plain words or the site's name: this node's and other contributors' (`remote: true`,
    * with their fetch fee; `overMax` on one the owner's maximum rules out), ranked together. An empty query lists
    * every local route.

@@ -90,7 +90,7 @@ real keystore. CI runs none of them.
 
 ```sh
 cd unbrowse-node
-for t in claim_gas_is_a_call_plus_its_lines a_node_with_no_gas_starts_through_the_sponsor; do
+for t in claim_gas_is_a_call_plus_its_lines signing_in_takes_a_local_node_onto_the_network; do
   cargo test -p unbrowse-node-app --locked "$t" -- --ignored --nocapture
 done
 ```
@@ -118,7 +118,8 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_node_starts_on_arc_testnet` | `app/src/chain.rs` | Arc testnet's RPC, read only | |
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
-| `a_node_with_no_gas_starts_through_the_sponsor` | `app/src/sponsor.rs` | Anvil, a stand-in registry and sponsor | free |
+| `signing_in_takes_a_local_node_onto_the_network` | `app/src/link.rs` | Anvil | free |
+| `a_batch_is_one_transaction_where_multicall3from_runs` | `app/src/rpc.rs` | Anvil | free |
 | `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` | `app/src/health.rs` | Anvil | free |
 | `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
 | `node_on_network_after_first_publish_fails` | `app/src/peers.rs` | the same | free |
@@ -151,10 +152,9 @@ Two of them print what they measure:
   (`chain::CLAIM_GAS`). It fails if a claim takes more than the model, or the model is 15% or more above it. On
   30 October 2026: 301,302 gas for one line (model 312,000), 2,436,882 for 40 (model 2,496,000), and 1,494,169 for
   10 lines paying 11 wallets (model 1,518,000).
-- `a_node_with_no_gas_starts_through_the_sponsor` runs a node with no gas and no USDC through a stand-in sponsor: it
-  signs up, delegates, registers its identity and makes its first deposit, the three sponsored writes; then it pays
-  its own gas. It prints the gas the sponsor paid: on 31 October 2026, the delegation 46,067, `register` 360,151, the
-  metadata batch 355,360, and `approve` with `deposit` 129,317. [MONEY.md](MONEY.md) §5 has the full table.
+- `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
+  the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent
+  key is granted on the chain.
 
 ---
 
@@ -176,7 +176,7 @@ forge test --match-path test/lean/Invariants.t.sol
 | `test/lean/Settlement.t.sol:LeanSettlementTest` | 98 |
 | `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 98 |
 | `test/lean/Bond.t.sol:BondTest` | 29 |
-| `test/lean/UnbrowseAccount.t.sol:UnbrowseAccountTest` | 18 |
+| `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
 | `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
 | `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
 | `test/lean/Invariants.t.sol:SettlementInvariants` | 7 invariants |
@@ -198,12 +198,9 @@ The contracts reference §9 says what each measures, and [MONEY.md](MONEY.md) §
 bash unbrowse-settlement/script/gas/settlement-gas.sh                  # local Anvil only, port 8599
 USDC_DECIMALS=6 bash unbrowse-settlement/script/gas/settlement-gas.sh  # on a 6-decimal test USDC
 bash unbrowse-settlement/script/gas/identity-gas.sh                    # forks Arc testnet, port 8598
-bash unbrowse-settlement/script/gas/sponsored-gas.sh                   # forks Arc testnet at Prague, port 8597
-PORT=8621 bash unbrowse-settlement/script/gas/sponsored-gas.sh         # on another port
 ```
 
-All three exited 0 on 30 October 2026, in about 21, 12 and 22 seconds. Two runs of `sponsored-gas.sh` differed by up
-to 36 gas on a few rows, because its fresh keys and signatures change the calldata's bytes.
+Both exited 0 on 30 October 2026, in about 21 and 12 seconds.
 
 ---
 
@@ -257,10 +254,8 @@ checks (`unbrowse-node/app/tests/fixtures/updates`); `UNBROWSE_WRITE_FIXTURES=1`
 on a pull request runs it.
 
 **The landing site's worker** (the unbrowse-landing repository; its `README.md` has the detail): `npm test`, which is
-`node --import ./test/workers-stub.mjs --test test/*.test.mjs`. 34 tests in `worker.test.mjs`, `sponsor.test.mjs` and
-`anvil.test.mjs`, all passed on 31 October 2026. The six in `anvil.test.mjs` run the sponsor against a local Anvil at
-the Prague hardfork with the real compiled contracts (core's LeanSettlement, with no trial credit), and skip with "anvil isn't installed" unless they find `$ANVIL`,
-`~/.foundry/bin/anvil` or `anvil` on the path.
+`node --import ./test/workers-stub.mjs --test test/*.test.mjs`: `worker.test.mjs` checks that nothing on the worker
+pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unbrowse.ai yet.
 
 **Elsewhere in this repository:**
 

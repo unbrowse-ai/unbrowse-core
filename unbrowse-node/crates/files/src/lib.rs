@@ -281,6 +281,11 @@ pub const REPORTS_STATE: Format = fields("reports-state", "reports-state.json");
 pub const REPORTS_QUEUE: Format = items("reports-queue", "reports-queue.json");
 pub const AUTOLIST: Format = fields("autolist", "autolist.json");
 pub const LISTINGS: Format = fields("listings", "listings-<chain>-<settlement>.json");
+pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chain>-<settlement>.json");
+pub const RESERVE_ROOTS: Format = fields("reserve-roots", "reserve-roots-<chain>-<settlement>.json");
+pub const AUTO_STAKE: Format = fields("auto-stake", "auto-stake.json");
+pub const STAKES: Format = items("stakes", "stakes.json");
+pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
 pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
@@ -292,7 +297,6 @@ pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>
 pub const OWED: Format = items("owed", "<chain>/owed.json");
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
-pub const SPONSOR: Format = fields("sponsor", "<network>/sponsor.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
 pub const PEER_KEY: Format = fields("peer-key", "peer-key.json");
@@ -327,6 +331,11 @@ pub const ALL: &[&Format] = &[
     &REPORTS_QUEUE,
     &AUTOLIST,
     &LISTINGS,
+    &KNOWN_LISTINGS,
+    &RESERVE_ROOTS,
+    &AUTO_STAKE,
+    &STAKES,
+    &RENEW_TOLD,
     &TRUST,
     &KEPT_MANIFEST,
     &DEVNET_NETWORK,
@@ -336,7 +345,6 @@ pub const ALL: &[&Format] = &[
     &OWED,
     &WATCHING,
     &HANDED,
-    &SPONSOR,
     &ERC8004,
     &PEER_KEY,
     &PEER_PORT,
