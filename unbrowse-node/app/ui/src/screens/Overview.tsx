@@ -40,7 +40,7 @@ import { useLive, useNode } from "../node";
 import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
-import { ago, count, amount } from "../lib/money";
+import { ago, count, usd } from "../lib/money";
 import { isDevnet, payments } from "../lib/payments";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
@@ -115,19 +115,18 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
               <PanelTitle>Earned</PanelTitle>
               <PanelMeta>
                 {node.chain.data?.up
-                  ? "From the chain's claims"
-                  : "Waiting for the chain"}
+                  ? "From your routes other agents use"
+                  : "Waiting for payments"}
               </PanelMeta>
             </PanelHeader>
             <PanelBody className="gap-4 p-4">
               <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-end">
                 <Stat size="lg" kind="run">
                   <StatValue>
-                    {amount(earned, { decimals: 3 })}
-                    <StatUnit>USDC</StatUnit>
+                    {usd(earned)}
                   </StatValue>
                   <StatDescription>
-                    {count(w?.earned.lines ?? 0)} paid fetches claimed, all time
+                    {count(w?.earned.lines ?? 0)} paid uses, all time
                   </StatDescription>
                 </Stat>
                 <dl className="grid grid-cols-2 gap-4">
@@ -140,7 +139,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                     <div key={k} className="flex flex-col gap-1">
                       <dt className="type-label text-text-2">{k}</dt>
                       <dd className="type-heading-sm text-text-1 data">
-                        {amount(v, { decimals: 3 })}
+                        {usd(v)}
                       </dd>
                     </div>
                   ))}
@@ -150,10 +149,10 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                 <Chart
                   type="bar"
                   frame="none"
-                  label="USDC earned per day"
+                  label="Dollars earned per day"
                   data={days}
                   xKey="day"
-                  config={{ earned: { label: "Earned (USDC)", kind: "run" } }}
+                  config={{ earned: { label: "Earned ($)", kind: "run" } }}
                   height={140}
                 />
               ) : (
@@ -190,9 +189,9 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
               />
               <Item>
                 <ItemContent>
-                  <ItemTitle>Claim earnings</ItemTitle>
+                  <ItemTitle>Collect usage</ItemTitle>
                   <ItemDescription>
-                    Every minute, from agents' signed receipts
+                    Automatically, every minute
                   </ItemDescription>
                 </ItemContent>
                 <ItemMeta>{node.chain.data?.up ? "On" : "Waiting"}</ItemMeta>
@@ -294,16 +293,16 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
               {nearCap.map((x) => (
                 <Item key={x.index}>
                   <ItemContent>
-                    <ItemTitle>An agent key is near its cap</ItemTitle>
+                    <ItemTitle>An agent is near its daily limit</ItemTitle>
                     <ItemDescription>
-                      {amount(x.spent)} of {amount(x.cap)} USDC this epoch
+                      {usd(x.spent)} of {usd(x.cap)} today
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => go("wallet")}
+                      onClick={() => go("money")}
                     >
                       Open
                     </Button>

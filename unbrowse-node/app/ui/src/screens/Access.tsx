@@ -4,7 +4,7 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import type { Agent } from "../core";
 import { useLive, useNode } from "../node";
-import { date, amount } from "../lib/money";
+import { date, usd } from "../lib/money";
 
 export function Access() {
   const node = useNode();
@@ -27,7 +27,7 @@ unb search hn stories`;
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Agent access</PageHeaderTitle>
             <PageHeaderDescription>
-              Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee itself, up to {maxFetch > 0 ? `${maxFetch} USDC a fetch` : "nothing (free routes only)"} (Settings), and each key stays within its cap.
+              Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee from your balance itself, up to {maxFetch > 0 ? `${usd(maxFetch)} a fetch` : "nothing (free routes only)"} (Settings), and each agent stays within its daily limit.
             </PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
@@ -47,14 +47,14 @@ unb search hn stories`;
                     <ItemContent>
                       <ItemTitle>{a.name}</ItemTitle>
                       <ItemDescription>
-                        Cap {amount(a.cap_usdc, { decimals: 0 })} USDC an epoch, key expires {date(a.expires)}
+                        Daily limit {usd(a.cap_usdc)}, key expires {date(a.expires)}
                       </ItemDescription>
                     </ItemContent>
                   </Item>
                 ))}
               </ItemGroup>
             ) : (
-              <p className="p-4 type-body text-text-2">No agent keys yet. Create one on Wallet; it comes with the setup an agent needs.</p>
+              <p className="p-4 type-body text-text-2">No agents yet. Add one on Money; it comes with the setup an agent needs.</p>
             )}
           </PanelBody>
         </Panel>
@@ -65,7 +65,7 @@ unb search hn stories`;
             <PanelMeta>127.0.0.1:{port}</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
-            <p className="type-body text-text-2">The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.</p>
+            <p className="type-body text-text-2">The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee is paid from your balance only if the call passes.</p>
             <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{example}</pre>
             <div><CopyButton value={example} label="example requests" showLabel /></div>
           </PanelBody>
