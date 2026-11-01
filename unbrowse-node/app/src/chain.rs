@@ -2380,6 +2380,16 @@ pub async fn leak_case(chain: &Chain, digest: FixedBytes<32>) -> Result<Option<(
     Ok((c.fraudster != Address::ZERO).then_some((c.opened, c.closed)))
 }
 
+/// Shows a signed listing under its posted root to `Listings` (anyone may), which credits its body's entry to its
+/// contributor if no earlier listing of it is credited (R2.18). A leak proof needs the entry: a leaked body is never
+/// paid for, so no claim credits it.
+pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
+    Ok(send!(ListingsDigest::new(ls, &p).show(vec![proven.shown()?]), "showing the listing"))
+}
+
 /// One proven leak, as the court's `Leaked` event names it.
 #[derive(Clone, Debug)]
 pub struct LeakEvent {

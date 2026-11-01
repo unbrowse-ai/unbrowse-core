@@ -670,7 +670,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         if recipe::content_id(&body) == content_id {
             if let Some(hit) = unbrowse_detector::scan(&body).first().copied() {
                 node.share.providers().served(content_id, peer);
-                crate::leak::found(node, l, &body, hit);
+                crate::leak::found(node, &v.proven, &body, hit);
                 let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
                 return Err(NoBody { why: format!("the body leaks a credential ({name}): it is set aside, and this node reports it"), dark: false, refused: true });
             }

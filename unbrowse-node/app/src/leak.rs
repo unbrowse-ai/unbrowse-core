@@ -28,6 +28,10 @@ pub struct Finding {
     pub pattern: u32,
     /// The listing that names the body, with its contributor's signature: what ties the proof to the leaker.
     pub listing: Option<SignedListing>,
+    /// The same listing with its place in a posted root: what credits its entry on the chain when no claim has (a
+    /// leaked body nobody paid for still has a contributor to prove against, R2.18).
+    #[serde(default)]
+    pub proven: Option<crate::listing::Proven>,
     pub found_at: u64,
     /// The commitment's transaction and the epoch it was mined in.
     pub committed: Option<(String, u64)>,
@@ -100,7 +104,8 @@ fn digest_of(content_id: &str) -> Option<FixedBytes<32>> {
 /// A fetched body the detector flagged (R6.36, detect): it is set aside and never run or kept, the owner is told, and
 /// the finding is recorded with the listing that names it so it can be proven. The body is kept, privately, only to
 /// prove it; it never leaves this machine (no remote prover is ever used: that would hand the credential over).
-pub fn found(node: &Node, listing: &SignedListing, body: &[u8], hit: unbrowse_detector::Hit) {
+pub fn found(node: &Node, proven: &crate::listing::Proven, body: &[u8], hit: unbrowse_detector::Hit) {
+    let listing = &proven.listing;
     let content_id = listing.content_id.clone();
     let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
     node.share.set_aside(&content_id, &format!("the credential detector found {name} in it: never run, kept or paid for"));
@@ -115,7 +120,7 @@ pub fn found(node: &Node, listing: &SignedListing, body: &[u8], hit: unbrowse_de
         }
     }
     let waiting = prover().is_none().then(|| PROVE_AND_REPORT.to_string());
-    l.findings.push(Finding { content_id: content_id.clone(), pattern: hit.pattern, listing: Some(listing.clone()), found_at: store::now(), waiting: waiting.clone(), ..Default::default() });
+    l.findings.push(Finding { content_id: content_id.clone(), pattern: hit.pattern, listing: Some(listing.clone()), proven: Some(proven.clone()), found_at: store::now(), waiting: waiting.clone(), ..Default::default() });
     save(&l);
     note(
         format!("Found a leaked credential ({name}) in a route body"),
@@ -265,6 +270,17 @@ async fn reveal(node: &Node, keys: &(dyn unbrowse_core::KeyStore + Send + Sync),
         supersedes: listing.supersedes.clone().unwrap_or_default(),
         terms: format!("{:#x}", listing.terms_hash()),
     };
+    // A body no claim credited has no entry on the chain yet: showing its signed, rooted listing credits it to its
+    // contributor first (anyone may, `Listings.show`), so the court has an entry to forfeit and take down.
+    if let Some(p) = &f.proven {
+        let entry = chain::content_entry_id(&f.content_id);
+        if matches!(chain::entry_by_hash(&node.chain, entry).await, Ok(None)) {
+            if let Err(e) = chain::show_listing(&node.chain, keys, p).await {
+                update(&|x| x.waiting = Some(format!("crediting the listing first: {e}")));
+                return;
+            }
+        }
+    }
     match chain::leak_reveal(&node.chain, keys, &l, &listing.sig, &proof.public_values, &proof.proof).await {
         Ok(tx) => {
             update(&|x| {
@@ -606,8 +622,9 @@ mod tests {
         let hit = unbrowse_detector::scan(body.as_bytes())[0];
         let saved = std::env::var_os("UNBROWSE_LEAK_PROVER");
         std::env::set_var("UNBROWSE_LEAK_PROVER", "/nonexistent/unbrowse-leak-prover");
-        found(&node, &listing_of(&content_id), body.as_bytes(), hit);
-        found(&node, &listing_of(&content_id), body.as_bytes(), hit);
+        let proven = crate::listing::Proven { listing: listing_of(&content_id), leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] };
+        found(&node, &proven, body.as_bytes(), hit);
+        found(&node, &proven, body.as_bytes(), hit);
         match saved {
             Some(v) => std::env::set_var("UNBROWSE_LEAK_PROVER", v),
             None => std::env::remove_var("UNBROWSE_LEAK_PROVER"),
@@ -616,6 +633,7 @@ mod tests {
         let l = load();
         assert_eq!(l.findings.len(), 1, "one finding a body");
         assert_eq!(l.findings[0].pattern, 5);
+        assert!(l.findings[0].proven.is_some(), "kept with its place in a root, to credit its entry if no claim did");
         assert_eq!(l.findings[0].waiting.as_deref(), Some(PROVE_AND_REPORT));
         let kept = body_path(&content_id).unwrap();
         assert_eq!(std::fs::read(&kept).unwrap(), body.as_bytes());
