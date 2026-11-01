@@ -5807,7 +5807,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn pays_and_claims_on_a_local_chain() {
-        pays_and_claims(18, "8599").await;
+        pays_and_claims(18).await;
     }
 
     /// The same on a devnet whose test USDC counts in 6 decimals, as Arc's own does, beside UNB's 18: every fee,
@@ -5816,15 +5816,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc() {
-        pays_and_claims(6, "8598").await;
+        pays_and_claims(6).await;
     }
 
-    async fn pays_and_claims(decimals: u8, port: &str) {
+    /// On a free port: a fixed one collides with another worktree's chain running the same test.
+    async fn pays_and_claims(decimals: u8) {
+        let port = crate::testchain::free_port().to_string();
         let _one = crate::testchain::one_at_a_time().await;
         let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}-{decimals}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::env::set_var("UNBROWSE_HOME", &scratch);
-        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.into()), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let chain = Chain::default();
