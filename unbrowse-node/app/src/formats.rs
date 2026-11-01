@@ -79,6 +79,7 @@ fn checks() -> Vec<Check> {
         // (`crates/net`); here they read as the JSON they hold.
         Check { format: &f::PEER_TABLE, at: "peer-table.json", round: round::<Vec<Value>>, found: |v| v[0]["addrs"][0] == "/ip4/127.0.0.1/tcp/47123" },
         Check { format: &f::SET_ASIDE, at: "set-aside.json", round: round::<Vec<Value>>, found: |v| v[0]["until"] == 9 },
+        Check { format: &f::LEAKS, at: "leaks/leaks.json", round: round::<crate::leak::Leaks>, found: |v| v["findings"][0]["pattern"] == 5 && v["read_to"] == 42 && v["taken_down"][0].as_str().is_some_and(|c| c.starts_with("sha256:cd")) },
         Check { format: &f::DARK_ENTRIES, at: "dark-entries.json", round: round::<Vec<crate::share::KeptDark>>, found: |v| v[0]["count"] == 2 },
         Check { format: &f::NODE_AD, at: "network/0x1111111111111111111111111111111111111111.json", round: round::<crate::network::NodeAd>, found: |v| v["name"] == "a-node" && v["peer_id"] == "" },
         // A cookie named `v` is a cookie, never the version.

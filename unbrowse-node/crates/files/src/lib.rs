@@ -307,6 +307,8 @@ pub const SET_ASIDE: Format = items("set-aside", "set-aside.json");
 pub const DARK_ENTRIES: Format = items("dark-entries", "dark-entries.json");
 /// A node's advertisement to the other nodes on this machine, in `~/.unbrowse-network` (`app/src/network.rs`).
 pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.json");
+// Leaked credentials (`app/src/leak.rs`): this node's findings, what it took down, and the last block it read.
+pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 // The learner's session store (`crates/learn`), beside the node's records.
 pub const JAR: Format = items("jar", "jars/<host>.json");
 pub const GRAPH: Format = fields("graph", "jars/<host>.graph.json");
@@ -351,6 +353,7 @@ pub const ALL: &[&Format] = &[
     &PEER_PUBLISHED,
     &PEER_TABLE,
     &SET_ASIDE,
+    &LEAKS,
     &DARK_ENTRIES,
     &NODE_AD,
     &JAR,

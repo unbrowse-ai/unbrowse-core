@@ -5,7 +5,8 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor} from "../utils/Stakes.sol";
+import {stakesFor, LEAK_PROGRAM} from "../utils/Stakes.sol";
+import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
@@ -3026,7 +3027,7 @@ contract LeanSettlementTest is Test {
     }
 
     function test_pool_settlementRefusesBooksThatNameAnother() public {
-        RouteStakes wrong = new RouteStakes(LeanSettlement(makeAddr("someone else")), EPOCH);
+        RouteStakes wrong = new RouteStakes(LeanSettlement(makeAddr("someone else")), EPOCH, new SP1MockVerifier(), LEAK_PROGRAM);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), wrong);
         RouteStakes otherClock = stakesFor(address(this), EPOCH + 1);
