@@ -399,7 +399,7 @@ systemctl --user status unbrowse-node
   `owner.token` naming the wrong process and the window locked out ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). With
   the service running, use the window and CLI against it; don't start another.
 - **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
-  system keystore (`main.rs`, `root_store`). Back up the recovery phrase.
+  system keystore (`main.rs`, `root_store`). Back up the recovery phrase, or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
 - **Logs.** The node writes only to standard error, so under systemd it is the journal:
   `journalctl --user -u unbrowse-node -f`. There is no log file.
 - **Data and disk.** Everything is in `~/.unbrowse` (`UNBROWSE_HOME` moves it): settings, routes, the vault, the

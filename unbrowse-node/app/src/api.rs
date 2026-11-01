@@ -1143,7 +1143,8 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     if cap <= 0.0 {
         return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
     }
-    let me = chain::owner_address(node.keys.as_ref()).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    // The deposit the key draws on: the owner's wallet's once it granted the key (spec §76.1), else the node's own.
+    let me = chain::payer_of(node.keys.as_ref(), a.index, epoch).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
@@ -2924,7 +2925,7 @@ mod tests {
             h.insert("mcp-session-id", sid.parse().unwrap());
             h
         };
-        let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None };
+        let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
         let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
         let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
         assert_ne!(s1, s2, "two clients on one key are two sessions");

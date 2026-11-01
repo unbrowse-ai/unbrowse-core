@@ -620,8 +620,9 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
     let domain = chain::domain(&d);
-    let me = chain::owner_address(node.keys.as_ref()).map_err(fail)?;
     let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
+    // The voucher's payer: the owner's wallet once it granted this agent's key, else the node's own (spec §76.1).
+    let me = chain::payer_of(node.keys.as_ref(), agent, epoch).map_err(fail)?;
 
     let contributors: Vec<PeerId> = match peers::registry(node) {
         Ok(r) => r.identity(&l.agent_id).await.ok().flatten().map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
