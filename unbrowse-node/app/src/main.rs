@@ -43,6 +43,7 @@ mod update;
 mod vault;
 mod watchtower;
 mod witness;
+mod sitepolicy;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -2723,6 +2724,8 @@ async fn claim_loop(n: &Arc<Node>) {
         leak::pass(n).await;
         // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
         witness::pass(n).await;
+        // The policies of the sites the node's routes call, at most once an epoch (R4.17).
+        sitepolicy::refresh_all(&n.chain, store::load_routes().into_iter().map(|r| r.site)).await;
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;

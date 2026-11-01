@@ -283,7 +283,16 @@ A delisted entry's listing stops spreading at once: seekers are answered from th
 A site delists its own routes two ways: a robots group naming `Unbrowse` (R4.32), which needs no proof, or its site
 policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC or bound by HTTP witnesses
 (R4.15). The chain stores the policy, its fee floor and the hosts it declares (an HTTP-bound owner declares hosts and
-sets an execute price only once its binding has stood 90 epochs); the node doesn't read the policy yet.
+sets an execute price only once its binding has stood 90 epochs). The node honours it (`app/src/sitepolicy.rs`),
+reading each site's policy from `Domains.policyOf` at most once an epoch, for the sites its routes call (the
+background pass) and those whose entries it is about to pick (`network_goal`, a fetch by entry id):
+
+- **The floor.** An entry priced under it is refused before anything is paid: a pick tells the agent why, with the
+  floor, among the entries it tried; a fetch by entry id answers 403 with it; a search marks the entry `site_policy`.
+- **The delisting.** A delisted site's entries leave the live set (R3.36): they are not called, a search marks them
+  `site_policy`, and the owner's list of routes on the network leaves the site out.
+- **The hosts.** A host the policy lists, exactly, under the path prefix it gives, is the site's own (R2.27 (b)): a
+  body another contributor listed may send this node's session values there (`share::bound`).
 
 ---
 
