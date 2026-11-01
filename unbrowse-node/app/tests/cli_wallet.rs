@@ -108,3 +108,17 @@ fn other_wallet_words_show_the_usage() {
     assert!(err(&o).contains("unbrowse-node wallet restore") && err(&o).contains("unbrowse-node wallet address"), "{}", err(&o));
     let _ = std::fs::remove_dir_all(&h);
 }
+
+/// `agent new` on a node whose owner hasn't signed in makes the key and prints its setup, and touches no chain: a local
+/// node writes nothing there (R1.35), and signing in grants the key.
+#[test]
+fn a_local_nodes_agent_key_is_made_without_the_chain() {
+    let h = home("agent-local");
+    let o = node(&h, &["agent", "new", "drive"], None);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("export UNBROWSE_AGENT_TOKEN="), "{}", out(&o));
+    assert!(err(&o).contains("signing in grants it on the chain"), "{}", err(&o));
+    assert!(!err(&o).contains("authorising it to pay failed"), "it never tried: {}", err(&o));
+    assert!(!h.join("devnet/deployment.json").exists() && !h.join("devnet/state.json").exists(), "no devnet was started or deployed");
+    let _ = std::fs::remove_dir_all(&h);
+}
