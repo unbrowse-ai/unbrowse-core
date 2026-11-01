@@ -2726,6 +2726,9 @@ async fn claim_loop(n: &Arc<Node>) {
                 Err(e) => eprintln!("bond: {e}"),
             }
         }
+        // Which deposit each key pays from, read again each pass: a wallet's deposit that ran dry moves its keys to the
+        // node's own within a minute, not at the next hourly upkeep.
+        owner_nodes::follow(n).await;
         top_up(n).await;
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
@@ -2739,14 +2742,11 @@ async fn claim_loop(n: &Arc<Node>) {
 }
 
 /// Moves Settlement's USDC the wallet holds into the deposit while the deposit is below the owner's floor, at most once
-/// a pass, for an owner who holds USDC of their own. Whether it deposited.
+/// a pass, for an owner who holds USDC of their own. Whether it deposited. It does this even while the owner's wallet
+/// grants every key (spec §76.1): a key falls back to the node's own deposit whenever the wallet's can't cover a call
+/// (`owner_nodes::pays_from_wallet`), so that deposit is kept filled. The gas the node needs stays in its wallet.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
-    // Keys that pay from the owner's wallet's deposit (spec §76.1) need nothing of the node's: its USDC stays its gas.
-    let live: Vec<_> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()).collect();
-    if !live.is_empty() && live.iter().all(|a| a.pays_from().is_some()) {
-        return false;
-    }
     let s = store::load_settings();
     match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
         Ok(Some(_)) => {

@@ -595,14 +595,21 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Ok(answered);
     }
+    let unpaid = payment_refused(&failures);
     if failed.is_none() {
-        failed = failures.into_iter().next();
+        failed = failures.into_iter().next().map(|mut f| {
+            f.as_object_mut().map(|o| o.remove("payment"));
+            f
+        });
     }
     let skipped = skipped.said();
     if !store::load_settings().map_while_browsing {
         let mut why = "no route does that, and the owner has turned learning off".to_string();
         if let Some(s) = &skipped {
             why = format!("{why}. {}", s["why"].as_str().unwrap_or_default());
+        }
+        if let Some(u) = &unpaid {
+            why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
@@ -662,7 +669,19 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if let Some(s) = skipped {
         reply["network_skipped"] = s;
     }
+    if let Some(u) = unpaid {
+        reply["payment_refused"] = u;
+    }
     Ok(reply)
+}
+
+/// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
+/// (the agent's daily limit, or the balance it pays from): the node went on without it, and the owner can fix that.
+fn payment_refused(failures: &[Value]) -> Option<Value> {
+    let f = failures.iter().find(|f| f["payment"] == true)?;
+    let said = f["error"].as_str().unwrap_or_default();
+    let why = format!("A route other contributors list does this, but its fee couldn't be paid ({said}), so the node went on without it. The owner can add funds or raise this agent's daily limit in the Unbrowse app, under Money.");
+    Some(json!({ "entry_id": f["entry_id"], "error": said, "why": why }))
 }
 
 /// Why an entry at `fee` (USDC a fetch) is never paid for: it costs more than the owner's per-fetch maximum, and the
@@ -762,6 +781,9 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
                 rank::reputation::demote(id);
                 failures.push(json!({ "entry_id": entry, "error": r["error"] }))
             }
+            // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
+            // so in plain words (`payment_refused`), not only among the entries tried.
+            Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
             Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
         }
     }
@@ -1547,7 +1569,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -2110,6 +2132,20 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry whose fee couldn't be paid is said to the agent in plain words, apart from the entries that ran and
+    /// failed: the reply carries why, and what the owner can do.
+    #[test]
+    fn a_fee_that_couldnt_be_paid_is_said_to_the_agent() {
+        let failures = vec![
+            json!({ "entry_id": "0x01", "error": "the site answered 500" }),
+            json!({ "entry_id": "0x02", "error": "the deposit of 0 USDC doesn't cover this call", "payment": true }),
+        ];
+        let u = payment_refused(&failures).expect("said");
+        assert_eq!(u["entry_id"], "0x02");
+        assert!(u["why"].as_str().unwrap().contains("add funds"), "{u}");
+        assert!(payment_refused(&failures[..1]).is_none(), "a failure that isn't about money says nothing of money");
+    }
 
     /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
     /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.

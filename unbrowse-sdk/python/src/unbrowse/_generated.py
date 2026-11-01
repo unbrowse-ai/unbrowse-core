@@ -271,6 +271,7 @@ class _DoResultBrowseRequired(TypedDict):
 class DoResultBrowse(_DoResultBrowseRequired, total=False):
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    payment_refused: PaymentRefused
 
 
 class _DoResultCalledRequired(TypedDict):
@@ -283,6 +284,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    payment_refused: PaymentRefused
 
 
 class _DoResultNetworkRequired(TypedDict):
@@ -642,6 +644,12 @@ class Passkeys(TypedDict):
     on: bool
     never: List[str]
     passkeys: List[Passkey]
+
+
+class PaymentRefused(TypedDict):
+    entry_id: str
+    error: str
+    why: str
 
 
 class Pricing(TypedDict):

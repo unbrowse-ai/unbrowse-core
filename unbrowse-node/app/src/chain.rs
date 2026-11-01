@@ -4852,6 +4852,45 @@ mod tests {
         forget_live();
     }
 
+    /// The node keeps its own deposit filled even while the owner's wallet grants every one of its keys: a key falls
+    /// back to the node's own deposit whenever the wallet's can't cover a call (`owner_nodes::pays_from_wallet`).
+    /// `cargo test -p unbrowse-node-app keeps_its_own_deposit -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("own-deposit");
+        let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+        let net = &arc::ARC_TESTNET;
+        store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+        let operator = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&operator).unwrap();
+        anvil.fund(owner_address(&operator).unwrap()).await;
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+        let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+        let d = file.deployment.unwrap();
+
+        let n = crate::testchain::node("own-deposit");
+        n.chain.start().await.expect("the node on its live chain");
+        let me = owner_address(n.keys.as_ref()).unwrap();
+        // Every key pays from the owner's wallet, as once its grant is taken.
+        let a = crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
+        crate::agents::set_payer(a.index, 0, Some(Address::repeat_byte(0xa1))).unwrap();
+        anvil.fund(me).await;
+        async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+            let p = as_signer(owner_signer(operator)?).await?;
+            let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+            Ok(())
+        }
+        send_usdc(&operator, &d, me, 1.0).await.unwrap();
+        let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        assert!(crate::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
+        let s = LeanSettlement::new(d.settlement, &p);
+        assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(store::DEPOSIT_FLOOR_USDC));
+        forget_live();
+    }
+
     /// USDC an owner sends on the network's own USDC, 6 decimals at its fixed address: one native amount, here 0.75,
     /// is the node's gas and its deposit at once. The node moves 0.5 into the deposit and keeps 0.25 for gas. Anvil
     /// keeps the native balance apart from the stand-in token, so 0.75 of each is given, standing in for the one
