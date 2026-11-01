@@ -2012,10 +2012,10 @@ mod tests {
         b.settings(|s| s.map_while_browsing = false);
         let (status, why) = b.does(&agent_b, shop.port).expect_err("over b's maximum");
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
-        assert!(why.contains("0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+        assert!(why.contains("$0.50") && why.contains("maximum of $0.05"), "{why}");
         let (status, why) = b.calls(&agent_b, &entry).expect_err("over b's maximum");
         assert_eq!(status, axum::http::StatusCode::PAYMENT_REQUIRED);
-        assert!(why.contains("0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+        assert!(why.contains("$0.50") && why.contains("maximum of $0.05"), "{why}");
         // At 0 the node pays for no fetch at all.
         b.settings(|s| s.max_fetch_usdc = 0.0);
         assert_eq!(b.calls(&agent_b, &entry).expect_err("b pays nothing").0, axum::http::StatusCode::PAYMENT_REQUIRED);
