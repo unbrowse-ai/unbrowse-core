@@ -155,22 +155,24 @@ impl RouteClient {
         let Some(dir) = &self.store else { return };
         let Some(host) = self.host() else { return };
         let path = dir.join(format!("{host}.graph.json"));
-        if let Ok(json) = serde_json::to_string(&self.graph) {
-            let _ = write_private(&path, json.as_bytes());
+        // A graph a newer node saved is left for it.
+        if unbrowse_files::GRAPH.writable(&path).is_ok() {
+            if let Ok(json) = unbrowse_files::GRAPH.to_vec(&self.graph) {
+                let _ = write_private(&path, &json);
+            }
         }
     }
 
     /// Loads a previously saved graph for a host, if one exists.
     pub fn load_graph(dir: &std::path::Path, host: &str) -> Option<Graph> {
         let path = dir.join(format!("{host}.graph.json"));
-        let json = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&json).ok()
+        unbrowse_files::GRAPH.read_at(&path).ok().flatten()
     }
 
     fn load_jar(&mut self) {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
             let path = dir.join(format!("{host}.json"));
-            if let Some(jar) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+            if let Ok(Some(jar)) = unbrowse_files::JAR.read_at(&path) {
                 self.jar = jar;
             }
         }
@@ -178,8 +180,13 @@ impl RouteClient {
 
     fn save_jar(&self) {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
-            if let Ok(json) = serde_json::to_string_pretty(&self.jar) {
-                let _ = write_private(&dir.join(format!("{host}.json")), json.as_bytes());
+            // A jar a newer node saved is never written over.
+            let path = dir.join(format!("{host}.json"));
+            if unbrowse_files::JAR.writable(&path).is_err() {
+                return;
+            }
+            if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&self.jar) {
+                let _ = write_private(&path, &json);
                 let _ = narrow(dir);
             }
         }
