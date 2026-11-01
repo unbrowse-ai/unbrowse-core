@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   # claude-code-action runs only on events it knows (workflow_dispatch, not push), so a push that changes the spec
-  # hands over to a dispatch of this workflow. A dispatch made with the workflow's own token still starts a run.
+  # hands over to a dispatch of this workflow. A dispatch made with the workflow's own token still starts a run, as the
+  # github-actions bot, which the polish step has to allow.
   hand-over:
     if: github.event_name == 'push'
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -72,6 +73,8 @@ jobs:
         uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The hand-over's dispatch runs as the github-actions bot; the action refuses a bot's run otherwise.
+          allowed_bots: github-actions
           prompt: |
             The node's machine-readable API, unbrowse-node/agent-api.json, changed on main (commit ${{ github.sha }}).
             The generator (unbrowse-sdk/codegen/generate.py) has already rewritten the files it owns:

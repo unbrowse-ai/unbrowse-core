@@ -12,6 +12,8 @@ mod build_config;
 mod chain;
 mod commands;
 mod erc8004;
+#[cfg(test)]
+mod formats;
 mod frames;
 mod hands;
 mod health;
@@ -219,8 +221,7 @@ fn sessions() -> Vec<SessionView> {
             if !is_host(&host) {
                 return None;
             }
-            let jar: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let jar: serde_json::Map<String, serde_json::Value> = store::read_json_opt(&e.path(), &unbrowse_files::JAR)?;
             Some(SessionView { host, cookies: jar.len(), updated: modified_secs(&e.path()) })
         })
         .collect();
@@ -783,7 +784,7 @@ async fn verify_pass(node: &Arc<Node>) {
             if st.lapse != 0 && st.lapse <= epoch + 1 && st.lapse > epoch && book.skipped.get(&id) != Some(&epoch) {
                 autostake_skip(&id, expected, price);
                 book.skipped.insert(id.clone(), epoch);
-                let _ = store::write_json(&store::home().join("auto-stake.json"), &book);
+                let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
             }
             continue;
         }
@@ -794,7 +795,7 @@ async fn verify_pass(node: &Arc<Node>) {
                 continue;
             }
             *book.check_spent.entry(epoch).or_default() += price;
-            let _ = store::write_json(&store::home().join("auto-stake.json"), &book);
+            let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
         }
         match run_check(node, &id).await {
             Ok(c) => store::log_activity(&store::Activity {
@@ -2376,6 +2377,12 @@ fn main() {
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
+    // what the owner turned off there.
+    if let Err(e) = store::settings_readable() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     passkey::announce();
     autolist::announce();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);

@@ -118,7 +118,7 @@ fn path() -> std::path::PathBuf {
 /// The link this node keeps, if the owner has signed one for the key it runs under now: a restored or replaced root
 /// key is another node, and the link names the old one.
 pub fn load(node: &str) -> Option<Link> {
-    let l: Link = store::read_json(&path());
+    let l: Link = store::read_json(&path(), &unbrowse_files::LINK);
     (!l.owner.is_empty() && verify(node, &l.owner, &l.nonce, &l.signature).is_ok()).then_some(l)
 }
 
@@ -232,7 +232,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let n = node.clone();
     tokio::spawn(async move {
         let outcome = match collect(&site, &me, &nonce).await {
-            Ok(link) => store::write_json(&path(), &link).map(|_| link),
+            Ok(link) => store::write_json(&path(), &unbrowse_files::LINK, &link).map(|_| link),
             Err(e) => Err(e),
         };
         {
@@ -318,7 +318,7 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
     }
     verify(&me, &owner.to_checksum(None), nonce, signature)?;
     let link = Link { owner: owner.to_checksum(None), nonce: nonce.into(), signature: signature.into(), linked: store::now() };
-    store::write_json(&path(), &link)?;
+    store::write_json(&path(), &unbrowse_files::LINK, &link)?;
     waiting().wallet = None;
     linked(node, &link);
     status(node)

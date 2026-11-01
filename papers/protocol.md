@@ -18,6 +18,8 @@
 
 **R0.7** Time: one epoch is 24 hours, counted in blocks.
 
+*Informative.* Versions. Every file a node keeps carries the version of its format (`"v": n`). A node reads a file an older node wrote by stepping it forward one version at a time, never back, and a file a newer node wrote it refuses, says so, and never writes over. Every wire protocol of a node's own is named with its version (`/unbrowse/<name>/<n>`). When one changes, the release that changes it speaks the new version and the old side by side, newest first, and the release after drops the old one, so two nodes one release apart always talk. Change notices carry their version in their gossipsub topic. A protocol's version changes how a rule is carried, never the rule: a change to a rule is made in this document.
+
 
 ## 1. Roles, accounts and keys
 

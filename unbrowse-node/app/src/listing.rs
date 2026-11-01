@@ -389,14 +389,14 @@ fn book_path(d: &chain::Deployment) -> std::path::PathBuf {
 static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn load_book(chain: &chain::Chain) -> Book {
-    chain.deployed().map(|d| store::read_json(&book_path(&d))).unwrap_or_default()
+    chain.deployed().map(|d| store::read_json(&book_path(&d), &unbrowse_files::LISTINGS)).unwrap_or_default()
 }
 
 /// Writes `book` as this node's for the chain's deployment, as `publish` leaves it: a test that needs listings of the
 /// node's own without posting them.
 #[cfg(test)]
 pub(crate) fn keep_book(chain: &chain::Chain, book: &Book) {
-    store::write_json(&book_path(&chain.deployed().unwrap()), book).unwrap();
+    store::write_json(&book_path(&chain.deployed().unwrap()), &unbrowse_files::LISTINGS, book).unwrap();
 }
 
 impl Book {
@@ -454,11 +454,11 @@ pub fn remember(chain: &chain::Chain, p: &Proven) {
     let Ok(d) = chain.deployed() else { return };
     let _one = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let path = known_path(&d);
-    let mut all: std::collections::BTreeMap<String, Proven> = store::read_json(&path);
+    let mut all: std::collections::BTreeMap<String, Proven> = store::read_json(&path, &unbrowse_files::KNOWN_LISTINGS);
     let key = format!("{:#x}", p.listing.entry());
     if all.get(&key).is_none_or(|k| k.listing.version <= p.listing.version) {
         all.insert(key, p.clone());
-        let _ = store::write_json(&path, &all);
+        let _ = store::write_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
     }
 }
 
@@ -469,9 +469,9 @@ pub fn held_listing(chain: &chain::Chain, entry: FixedBytes<32>) -> Option<Prove
 
 /// `held_listing`, for the deployment `d`.
 pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<Proven> {
-    let book: Book = store::read_json(&book_path(d));
+    let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
     book.of_entry(entry).or_else(|| {
-        let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d));
+        let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
         all.get(&format!("{entry:#x}")).cloned()
     })
 }
@@ -495,7 +495,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let _held = BOOK.lock().await;
-    let mut book: Book = store::read_json_strict(&book_path(&d))?;
+    let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
     let next = book.next_version(route_id, &content_id).or_else(|| {
         let k = book.latest(route_id)?;
@@ -515,10 +515,10 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
         .signed(&chain::owner_signer(keys)?, &domain)?;
         let leaf = listing.leaf(&domain);
         book.listings.push(Kept { listing, leaf, root: None });
-        store::write_json(&book_path(&d), &book)?;
+        store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
     post_pending(chain, keys, &mut book).await?;
-    store::write_json(&book_path(&d), &book)?;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     Ok(book.proven(latest))
 }
@@ -574,7 +574,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     let Some(at) = crate::reserve::endpoint() else { return Ok(vec![]) };
     let d = chain.deployed()?;
     let _held = BOOK.lock().await;
-    let mut book: Book = store::read_json_strict(&book_path(&d))?;
+    let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     let waiting: Vec<FixedBytes<32>> = book.listings.iter().filter(|k| k.root.is_none()).map(|k| k.leaf).collect();
     if waiting.is_empty() {
         return Ok(vec![]);
@@ -582,7 +582,7 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
     // A leaf the poster lost (a restart before it posted) is sent again: the poster takes each once.
     crate::reserve::send(chain, keys, &at, &waiting).await?;
     let placed = adopt(chain, &mut book, &crate::reserve::fetch_roots(&at, 0).await?).await;
-    store::write_json(&book_path(&d), &book)?;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     Ok(book.listings.iter().filter(|k| placed.contains(&k.leaf)).filter_map(|k| book.proven(k)).collect())
 }
 

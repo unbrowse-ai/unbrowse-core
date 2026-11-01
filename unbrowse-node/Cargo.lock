@@ -7725,6 +7725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbrowse-files"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "unbrowse-learn"
 version = "0.1.0"
 dependencies = [
@@ -7746,6 +7754,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "unbrowse-files",
  "url",
  "webpki-root-certs",
  "webpki-roots 1.0.11",
@@ -7766,6 +7775,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "unbrowse-files",
  "url",
 ]
 
@@ -7798,6 +7808,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "unbrowse-core",
+ "unbrowse-files",
  "unbrowse-learn",
  "unbrowse-net",
  "url",

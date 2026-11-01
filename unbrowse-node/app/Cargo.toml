@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false }
 unbrowse-core = { path = "../crates/core" }
+unbrowse-files = { path = "../crates/files" }
 unbrowse-learn = { path = "../crates/learn" }
 unbrowse-net = { path = "../crates/net" }
 # The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
