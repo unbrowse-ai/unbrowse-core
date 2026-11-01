@@ -420,11 +420,11 @@ Both `arc-testnet.json` and `arc-mainnet.json` name Arc's USDC, `0x3600…0000`,
 mainnet the bond is Unbrowse's own UNB, 18 decimals, and the operator names it on the deploying machine with
 `UNBROWSE_ARC_MAINNET_UNB`, which overrides the network file's `existing.unb` (the general form is
 `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>`, `chain::network_file`). So
-`unbrowse-node chain deploy` on mainnet, with that set, builds Settlement and a stand-in pool on Arc's USDC and
-Unbrowse's UNB ([OPERATIONS.md](OPERATIONS.md) §3). Where no UNB is named, as on arc-testnet, it deploys the test
+`unbrowse-node chain deploy` on mainnet, with that and UNB's v4 pool named (`UNBROWSE_ARC_MAINNET_V4_*`), puts the
+adapter `V4UnbPool` over UNB's own pool and builds Settlement on it, seeding nothing ([OPERATIONS.md](OPERATIONS.md) §3). Where no UNB is named, as on arc-testnet, it deploys the test
 UNB. How much goes into the pool is set at deploy: `--pool <usdc> <unb>` seeds it with that much of each. A token
-the network names comes from the deployer's own balance (on mainnet, both the USDC and the UNB); only a test token is
-minted. A deploy beside a named token with no seed, or a seed the deployer doesn't hold, is refused before anything
+the network names comes from the deployer's own balance; only a test token is minted, and on mainnet nothing is
+seeded. A deploy beside a named token with no seed, or a seed the deployer doesn't hold, is refused before anything
 is sent. A UNB that isn't 18 decimals is refused. Mainnet is not deployed yet.
 
 What that means:
