@@ -91,10 +91,27 @@ export type CallResult<T = Json> = {
   retry: Retry | null;
   /** The call ran on another node. */
   remote: boolean;
+  /**
+   * Which of the answer's fields `data` holds (`returned`), and every other one by its path (`more`): pass the paths
+   * you want in `fields` on your next call, or `["*"]` for the whole answer. Null from a node from before fields.
+   */
+  fields: AnswerFields | null;
 };
+
+/** A field of an answer, by its path (`items[].price`), with the kind of value it holds and one of its values. */
+export type AnswerField = { path: string; kind: string; example?: string };
+
+/** What a call handed back of an answer, and what it left out. */
+export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal: number; whole: boolean };
 
 export type CallOptions = {
   signal?: AbortSignal;
+  /**
+   * Fields of the answer to get besides the ones a call hands back by default, by the paths in `result.fields.more`
+   * (`["items[].rating"]`), or `["*"]` for the whole answer. By default a call hands back the fields its goal names
+   * and each record's name.
+   */
+  fields?: string[];
   /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
    * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
   paysUsd?: number;

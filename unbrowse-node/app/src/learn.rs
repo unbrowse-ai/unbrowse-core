@@ -834,10 +834,75 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             held.push((h, score, i, reasons));
         }
     }
-    held.sort_by(|a, b| (b.0.echoes, b.0.shaped, b.0.covered.len()).cmp(&(a.0.echoes, a.0.shaped, a.0.covered.len())).then(b.1.total_cmp(&a.1)));
+    // A goal for one thing on a page that names it (`/price/btc`, `/crates/serde`) is answered by the call that asks
+    // for that thing by itself; a list that only mentions it, or a part of it, answers something else.
+    // The thing the page names: what it was asked for, and the last piece of its own address (`/price/bitcoin`).
+    let mut subject: Vec<String> = query_values.to_vec();
+    if let Some(last) = url::Url::parse(&view.url).ok().and_then(|u| u.path_segments().and_then(|s| s.filter(|p| !p.is_empty()).last().map(String::from))) {
+        subject.push(last);
+    }
+    let one = wants_one(goal) && !subject.is_empty();
+    // Of the calls that ask for it by itself, the site's data call over the page that renders it.
+    // A call for a part of it (`/repos/react/react/pulls`) comes after one that doesn't name it at all.
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, usize, usize) {
+        let e = &trace.exchanges[i];
+        let names = asks_for_itself(e, &subject);
+        let itself = one && (names == Some(true) || says_its_name(e, &subject));
+        if one {
+            (itself, itself && !e.is_main_document(), names != Some(false), h.shaped > 0, h.covered.len(), h.echoes as usize)
+        } else {
+            (h.echoes, false, false, h.shaped > 0, h.shaped, h.covered.len())
+        }
+    };
+    held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
     let (h, _, i, mut reasons) = held.into_iter().next().ok_or("loading the page sends no call that answers the goal: it needs clicks or typing")?;
     reasons.insert(0, h.said());
     Ok((i, reasons))
+}
+
+/// Whether a goal asks for one thing (`get the price of a coin`, `get a crate's details`) rather than a list (`search
+/// stories`, `list open markets`): it never asks for a list or for all of something.
+fn wants_one(goal: &str) -> bool {
+    let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every"];
+    !words.iter().any(|w| lists.contains(&w.as_str()))
+}
+
+/// Whether a call asks for the thing a page names by itself: a value the page was asked for is the last piece of the
+/// call's path, or one of its query's values (`Some(true)`); or a piece of its path with more after it, asking for a
+/// part of that thing (`Some(false)`, `/crates/serde/downloads`). None when the call doesn't name it.
+fn asks_for_itself(e: &Exchange, values: &[String]) -> Option<bool> {
+    let segs: Vec<String> = e.url.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| p.to_lowercase()).collect()).unwrap_or_default();
+    let query: Vec<String> = e.url.query_pairs().map(|(_, v)| v.to_lowercase()).collect();
+    let mut found = None;
+    for v in values.iter().map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 2) {
+        if segs.last() == Some(&v) || query.contains(&v) {
+            return Some(true);
+        }
+        if segs.contains(&v) {
+            found = Some(false);
+        }
+    }
+    found
+}
+
+/// Whether a call answers with one thing that names the page's subject as one of its own values (`"toDisplayName":
+/// "Bitcoin"` for `/prices/bitcoin`): the thing itself, asked for by another name (`/details/BTCUSD`). A list that
+/// mentions it among others, or a text that does, is not.
+fn says_its_name(e: &Exchange, subject: &[String]) -> bool {
+    fn named(v: &serde_json::Value, subject: &[String], depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match v {
+            serde_json::Value::String(s) => subject.iter().any(|w| s.trim().eq_ignore_ascii_case(w)),
+            serde_json::Value::Object(m) => m.values().any(|x| named(x, subject, depth + 1)),
+            serde_json::Value::Array(a) if a.iter().filter(|i| i.is_object()).count() < 3 => a.iter().any(|x| named(x, subject, depth + 1)),
+            _ => false,
+        }
+    }
+    let subject: Vec<String> = subject.iter().filter(|w| w.chars().count() >= 3).cloned().collect();
+    !e.is_main_document() && e.json_body().is_some_and(|v| v.is_object() && named(&v, &subject, 0))
 }
 
 /// The page's own document when it serves the answer in its content: the last main GET that returned substantial
@@ -1500,6 +1565,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         socket: Some(SocketRoute { url, headers, opening, server_first, frame: pieces }),
         fetched: None,
         share: None,
+        fields: Vec::new(),
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
     })
 }
@@ -1841,6 +1907,67 @@ mod tests {
         let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    /// A settings file names every word somewhere deep inside it, and on/off switches named for them: it holds none of
+    /// the goal's fields. The list of priced records does.
+    #[test]
+    fn a_config_that_names_every_word_deep_inside_never_wins() {
+        let goal = "get the live price of a coin on this exchange's price page";
+        let config = serde_json::json!({"integrations": {"Tracker": {"livePriceEnabled": true, "coinPage": false, "exchangeView": true,
+            "settings": {"priceExperiment": "variant-b", "pageType": "coin"}}}, "plan": {"track": {"__default": {"enabled": true}}}});
+        let assets: Vec<serde_json::Value> = ["Bitcoin", "Ether", "Solana", "Dogecoin"].iter().enumerate()
+            .map(|(i, n)| serde_json::json!({"name": n, "symbol": format!("C{i}"), "price": format!("{}.50", 100 * (i + 1))})).collect();
+        let got = picked("https://ex.example/prices/bitcoin", goal, vec![
+            walked("GET", "https://ex.example/prices/bitcoin", "<html><body>Bitcoin</body></html>", true),
+            walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!(config).to_string().repeat(1), false),
+            walked("GET", "https://api.ex.example/markets/all/assets", &serde_json::json!({"result": {"data": assets}}).to_string(), false),
+        ]);
+        assert_eq!(got.as_deref(), Ok("GET /markets/all/assets"));
+    }
+
+    /// A page's words for prices ("{price} for orders over {threshold}", `"price_label": "Price"`) are labels: a
+    /// phrasebook answers no goal that asks for prices.
+    #[test]
+    fn a_label_for_a_price_is_not_a_price() {
+        let phrases = serde_json::json!({"from_price": "Starting at {price}", "price_label": "Price", "free_over": "Free for orders over $35 with a card",
+            "price_per_item": "/piece", "delivery_price": "From {price}"});
+        let got = picked("https://shop.example/search/?q=desk", "search shop products with price", vec![
+            walked("GET", "https://shop.example/search/?q=desk", "<html><body>Search</body></html>", true),
+            walked("GET", "https://shop.example/data/phrase/en-US.json", &phrases.to_string(), false),
+        ]);
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    /// A goal for one thing, on a page that names it, is answered by the call for that thing, not by a call for a
+    /// part of it, however much the part says the name back.
+    #[test]
+    fn the_item_itself_beats_a_part_of_it() {
+        let downloads: Vec<serde_json::Value> = (0..5).map(|i| serde_json::json!({"crate": "serde", "version": i, "downloads": 10 * i})).collect();
+        let got = picked("https://crates.example/crates/serde", "get a crate's details", vec![
+            walked("GET", "https://crates.example/api/v1/crates/serde/downloads", &serde_json::json!({"version_downloads": downloads}).to_string(), false),
+            walked("GET", "https://crates.example/api/v1/crates/serde", &serde_json::json!({"crate": {"name": "serde", "description": "A serialization framework", "downloads": 9}, "versions": [{"num": "1"}, {"num": "2"}, {"num": "3"}]}).to_string(), false),
+        ]);
+        assert_eq!(got.as_deref(), Ok("GET /api/v1/crates/serde"));
+    }
+
+    /// A list of other things that each mention the coin (bots trading it) loses to the call that asks for the coin's
+    /// price by itself, and to an answer that names the coin as its own (asked for by another name).
+    #[test]
+    fn a_list_that_mentions_the_item_loses_to_the_call_for_it() {
+        let goal = "get the live price of a coin on this exchange's price page";
+        let bots: Vec<serde_json::Value> = (0..15).map(|i| serde_json::json!({"symbol": "btcusdt", "minPrice": format!("{}", 60000 + i), "maxPrice": "90000"})).collect();
+        let bots = walked("GET", "https://ex.example/v1/robots/recommended?symbol=btcusdt", &serde_json::json!({"data": bots}).to_string(), false);
+        let got = picked("https://ex.example/price/btc/", goal, vec![
+            bots.clone(),
+            walked("GET", "https://ex.example/v1/market/queryPriceInfo?currency=btc", &serde_json::json!({"code": 200, "data": {"price": "78025.9", "change": "0.4", "high": "79100.2", "low": "77002.5"}}).to_string(), false),
+        ]);
+        assert_eq!(got.as_deref(), Ok("GET /v1/market/queryPriceInfo"));
+        let got = picked("https://ex.example/prices/bitcoin", goal, vec![
+            bots,
+            walked("GET", "https://ex.example/api/details/BTCUSD/1m", &serde_json::json!({"symbol": "BTCUSD", "toDisplayName": "Bitcoin", "lastPrice": "78025.9"}).to_string(), false),
+        ]);
+        assert_eq!(got.as_deref(), Ok("GET /api/details/BTCUSD/1m"));
     }
 
     /// Like `picked`, but with the document fallback `pick_and_keep` applies when no call answers.

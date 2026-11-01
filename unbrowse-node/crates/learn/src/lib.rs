@@ -6,6 +6,7 @@ pub mod answer;
 pub mod client;
 pub mod decision;
 pub mod egress;
+pub mod fields;
 pub mod files;
 pub mod fresh;
 pub mod goal;
