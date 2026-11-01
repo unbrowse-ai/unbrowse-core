@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 import uuid
 import warnings
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from . import _generated as wire
 from ._generated import primitive_request
@@ -302,6 +302,7 @@ class UnbrowseNode:
         inputs: Optional[Mapping[str, Value]] = None,
         *,
         browser: Optional[str] = None,
+        fields: Optional[Sequence[str]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -325,6 +326,9 @@ class UnbrowseNode:
         or that the node lacks, raises ``BrowserMissingError``. A node from before this option can't honour
         ``"never"``, so the client refuses to send it there rather than let that node open its browser.
 
+        ``fields`` are the answer's fields to get besides the ones a call hands back by default (the goal's fields and
+        each record's name), by the paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
@@ -339,6 +343,8 @@ class UnbrowseNode:
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
         if browser in ("if_present", "never"):
             args["browser"] = browser  # type: ignore[typeddict-item]
+        if fields:
+            args["fields"] = list(fields)  # type: ignore[typeddict-item]
         return DoResult.of(self._primitive("unbrowse_do", dict(args)))
 
     def call(
@@ -346,6 +352,7 @@ class UnbrowseNode:
         route_id: str,
         inputs: Optional[Mapping[str, Value]] = None,
         *,
+        fields: Optional[Sequence[str]] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> CallResult:
@@ -356,10 +363,13 @@ class UnbrowseNode:
         is refused (``payment_required``). ``pays_usd`` and ``pays`` are accepted from older code and ignored.
 
         A call that doesn't pass returns ``ok=False`` rather than raising: read ``retry`` before running a write
-        again.
+        again. ``data`` holds the fields the route's goal names and each record's name; ``fields`` adds others by the
+        paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
         """
         _ignored(pays_usd, pays)
         args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        if fields:
+            args["fields"] = list(fields)
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def logins(self) -> List[Login]:
