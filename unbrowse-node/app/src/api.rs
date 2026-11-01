@@ -103,6 +103,11 @@ impl Events {
         let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
     }
 
+    /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.
+    pub fn watchers(&self) -> usize {
+        self.0.receiver_count()
+    }
+
     /// The same, also written to the log in a dev build, so a run can be checked headless.
     pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
         if crate::DEV {
@@ -495,6 +500,12 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, ses
     if crate::hands::asks().iter().any(|x| x.site == on) {
         return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
+    // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
+    // the agent hears so now, not after a wait nobody can answer.
+    let watching = node.events.clone();
+    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity {
         at: store::now(),
         who: a.name.clone(),
