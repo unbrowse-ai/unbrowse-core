@@ -42,6 +42,7 @@ mod testchain;
 mod update;
 mod vault;
 mod watchtower;
+mod witness;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -2709,6 +2710,8 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         peers::hold_tick(n).await;
         leak::pass(n).await;
+        // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
+        witness::pass(n).await;
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;
@@ -2807,6 +2810,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("chain") {
         std::process::exit(chain_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("domain") {
+        std::process::exit(witness::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
