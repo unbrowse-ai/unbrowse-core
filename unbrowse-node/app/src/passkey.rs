@@ -941,8 +941,10 @@ impl Watcher<'_> {
         let s = self.cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
         let session = s["sessionId"].as_str().ok_or("no session")?.to_string();
         let authenticator = self.arm(&session).await?;
-        // The page script reports through a binding, which needs the page's Runtime on.
-        let _ = self.cdp.send_command("Runtime.enable", None, Some(&session)).await;
+        // The page script reports through a binding. A binding is delivered
+        // without the runtime domain being enabled — a live test in the browser
+        // engine covers exactly that — and that domain is readable from the
+        // page, so enabling it would cost more than the binding gains.
         let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&session)).await;
         let mut page = Page { session, authenticator, held: None, script: None };
         let held = list_in(self.dir).iter().filter(|p| fits(&p.site, self.site())).count();
