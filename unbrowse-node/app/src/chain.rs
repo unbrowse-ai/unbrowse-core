@@ -53,6 +53,14 @@ sol!(
     RouteStakes,
     "contracts/RouteStakes.json"
 );
+sol!(
+    /// Where domains are proven, by DNSSEC or by HTTP witnesses (R4.14, R4.15), their escrow released and their site
+    /// policy kept (R4.17): deployed just before Settlement, which names it (`LeanSettlement.domains()`).
+    #[sol(rpc)]
+    #[allow(clippy::too_many_arguments)]
+    Domains,
+    "contracts/Domains.json"
+);
 sol! {
     /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
     /// of RouteStakes's): committed proofs, the vote, `markBroken`, and checks that carry the entry's signed listing.
@@ -233,21 +241,27 @@ pub const BOND_FLOOR: u64 = 50_000;
 pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
-/// names another (`escrow_wait`). The spec leaves it OPEN for the owner; two weeks, as long as a claim vests, gives a
+/// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
 pub const ESCROW_WAIT: u64 = 14;
 
-/// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`, OPEN in the spec): what the network's file names
+/// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`): what the network's file names
 /// (`escrow_wait`), else `UNBROWSE_ESCROW_WAIT`, else `ESCROW_WAIT`. It is a constructor argument, fixed for the
-/// deployment's life, so choosing another means a new deployment.
+/// deployment's life, so choosing another means a new deployment. It is also an HTTP binding's challenge window
+/// (R4.15), which must close, with a re-check after it, inside the unbonding delay: a witness's stake is still in its
+/// bond when a re-check takes it, so Settlement refuses a wait past `UNBOND - 5`.
 pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
-    if let Some(w) = file {
-        return Ok(w);
+    let w = match file {
+        Some(w) => w,
+        None => match std::env::var("UNBROWSE_ESCROW_WAIT").ok().filter(|v| !v.trim().is_empty()) {
+            None => ESCROW_WAIT,
+            Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_ESCROW_WAIT={v} isn't a number of epochs"))?,
+        },
+    };
+    if w + 5 > UNBOND {
+        return Err(format!("an escrow wait of {w} epochs is too long: it is an HTTP binding's challenge window too, and must end {} epochs or more before the unbonding delay of {UNBOND}", 5));
     }
-    match std::env::var("UNBROWSE_ESCROW_WAIT").ok().filter(|v| !v.trim().is_empty()) {
-        None => Ok(ESCROW_WAIT),
-        Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_ESCROW_WAIT={v} isn't a number of epochs")),
-    }
+    Ok(w)
 }
 /// The DNSSEC trust anchors every Settlement this node deploys proves domains from (R4.14): the IANA root's DS records
 /// for KSK-2017 (key tag 20326) and KSK-2024 (38696), algorithm 8, SHA-256, in the wire form ENS's verifier reads
@@ -365,7 +379,7 @@ pub struct NetworkFile {
     /// Contracts already on the network that `chain deploy` uses instead of deploying a stand-in.
     #[serde(default)]
     pub existing: Existing,
-    /// The escrow wait `chain deploy` gives Settlement, in epochs (`escrow.wait`, OPEN in the spec); unset, the node's
+    /// The escrow wait `chain deploy` gives Settlement, in epochs (`escrow.wait`, R4.14); unset, the node's
     /// default (`escrow_wait`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escrow_wait: Option<u64>,
@@ -471,8 +485,9 @@ async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result
     if anchors.as_ref() != ROOT_ANCHORS {
         return Err(Missing::Absent(format!("Settlement on {} proves domains from other trust anchors than the DNS root's; update the network file", net.name)));
     }
-    let escrow_wait = s.escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's escrow wait on {}: {e}", net.name)))?;
-    Ok(Deployment { usdc_decimals, dnssec, escrow_wait, ..d.clone() })
+    let domains = s.domains().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's domain proofs on {}: {e}", net.name)))?;
+    let escrow_wait = Domains::new(domains, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?;
+    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, ..d.clone() })
 }
 
 // ---- amounts ----
@@ -575,11 +590,16 @@ pub struct Deployment {
     #[serde(default)]
     pub pool: Address,
     pub settlement: Address,
-    /// Settlement's DNSSEC verifier (`LeanSettlement.dnssec()`), made by its constructor on `ROOT_ANCHORS`; zero in a
+    /// Settlement's DNSSEC verifier (`LeanSettlement.dnssec()`), made by the domain proofs' constructor on `ROOT_ANCHORS`; zero in a
     /// deployment made before it existed.
     #[serde(default)]
     pub dnssec: Address,
-    /// The epochs a proven domain waits before its escrow is released (`LeanSettlement.escrowWait()`).
+    /// Where domains are proven and their escrow released (`LeanSettlement.domains()`, R4.14, R4.15); zero in a
+    /// deployment made before it existed.
+    #[serde(default)]
+    pub domains: Address,
+    /// The epochs a proven domain waits before its escrow is released, and an HTTP binding's challenge window
+    /// (`Domains.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
     pub chain_id: u64,
@@ -598,6 +618,7 @@ impl Default for Deployment {
             pool: Address::ZERO,
             settlement: Address::ZERO,
             dnssec: Address::ZERO,
+            domains: Address::ZERO,
             escrow_wait: 0,
             chain_id: 0,
             block: 0,
@@ -627,6 +648,7 @@ impl Deployment {
 fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
     all.extend_from_slice(&RouteStakes::BYTECODE);
+    all.extend_from_slice(&Domains::BYTECODE);
     all.extend_from_slice(&SP1MockVerifier::BYTECODE);
     all.extend_from_slice(&SP1VerifierGroth16::BYTECODE);
     all.extend_from_slice(LEAK_PROGRAM.trim().as_bytes());
@@ -1070,9 +1092,16 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
+    // The route stakes and the domain proofs (R4.14, R4.15) both name the Settlement this key deploys after them,
+    // and Settlement's constructor refuses either if it names another.
+    let next = me.create(nonce + 2);
     let stakes = made(
         "the route stakes",
-        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, me.create(nonce + 1), EPOCH, verifier, program), "deploy the route stakes"),
+        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program), "deploy the route stakes"),
+    )?;
+    let domains = made(
+        "the domain proofs",
+        &crate::rpc::mined!(Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH), "deploy the domain proofs"),
     )?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
@@ -1085,19 +1114,18 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
             UNBOND,
             platform,
             pool,
-            Bytes::from_static(&ROOT_ANCHORS),
-            escrow_wait,
             identity,
-            stakes
+            stakes,
+            domains
         ),
         "deploy Settlement"
     );
     let settlement = made("Settlement", &receipt)?;
-    // Its constructor made the verifier.
+    // The domain proofs' constructor made the verifier.
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -1361,7 +1389,7 @@ pub(crate) async fn logs(
     Ok(out)
 }
 
-fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
+pub(crate) fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
     store::log_activity(&Activity {
         at: store::now(),
         who: "You".into(),
@@ -1615,7 +1643,7 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 
 /// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
 /// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
-async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
     if allowed < amount {
@@ -4762,7 +4790,7 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
