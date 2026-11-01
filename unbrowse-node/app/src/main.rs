@@ -29,7 +29,6 @@ mod rpc;
 mod run;
 mod share;
 mod socket;
-mod sponsor;
 mod store;
 mod telemetry;
 #[cfg(test)]
@@ -525,7 +524,7 @@ fn wallet_lines(me: &str) -> Vec<String> {
     let mut out = vec![format!("this node's address: {me}"), "  it signs the node's writes and pays their gas: send gas here".into()];
     out.push(match link::load(me) {
         Some(l) => format!("owner wallet (linked): {}", l.owner),
-        None => "owner wallet: not linked (`unbrowse-node start-funds`, or Sign in with Privy in the window)".into(),
+        None => "owner wallet: not signed in (`unbrowse-node sign-in`, or Sign in in the window)".into(),
     });
     let mode = match chain::chosen() {
         Ok(m) => m,
@@ -560,7 +559,7 @@ fn wallet_lines(me: &str) -> Vec<String> {
             out.push(format!("gas: {} USDC", chain::gas_f(have)));
             let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
             match mode {
-                chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; or `unbrowse-node start-funds` for sponsored actions", chain::needs_gas(l.net, who, have, need))),
+                chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; a node that only earns needs about {} USDC once, for its identity", chain::needs_gas(l.net, who, have, need), link::IDENTITY_USDC)),
                 chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
                 _ => {}
             }
@@ -903,9 +902,6 @@ const STARTING_FEE: f64 = 0.01;
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    if route.yours {
-        return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
-    }
     // Listing needs the owner's sign-in, and a route learned before it stays on this node for good (R1.35, R2.8).
     let Some(link) = link::signed_in(node) else {
         return Err("sign in first: until you do, routes stay on this node (`unbrowse-node sign-in`)".into());
@@ -1577,10 +1573,6 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that starts its
-/// sponsored actions. It says where the node stands (the sponsored writes it has left, whether its key is set up, its
-/// deposit), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
-/// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
 /// `sign-in`: signs the owner in to the network (R1.35), on the website with Privy, or with a wallet of their own:
 /// - `sign-in` opens the website's sign-in and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
@@ -1630,83 +1622,6 @@ fn sign_in_cli(args: &[String]) -> i32 {
         println!("{}", link::signed_in_note(store::load_settings().share_routes));
         println!();
         share_show()
-    })();
-    match done {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{e}");
-            1
-        }
-    }
-}
-
-fn start_funds_cli(args: &[String]) -> i32 {
-    if !args.is_empty() {
-        eprintln!("usage: unbrowse-node start-funds");
-        return 2;
-    }
-    let done = (|| -> Result<(), String> {
-        let f = owner_call("funding", serde_json::json!({}))?;
-        let Some(net) = f["live"].as_str() else {
-            println!("the node runs on its devnet, which pays its own gas: there's no sponsor to sign up with");
-            return Ok(());
-        };
-        let s = &f["sponsor"];
-        let usdc = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x} USDC")).unwrap_or_else(|| "unknown".into());
-        if s["delegated"] == true {
-            println!(
-                "sponsored actions are on for this node on {net}: {} of its {} sponsored writes left (its identity, its metadata, its first deposit); after those it pays its own gas",
-                s["writes_left"].as_u64().unwrap_or(0),
-                s["writes"].as_u64().unwrap_or(3)
-            );
-            match s["fund_usdc"].as_f64() {
-                Some(x) if x > 0.0 => println!(
-                    "deposit: send about {x} USDC of your own to {} and the node deposits up to {} of it (it stays yours, as your agents' call deposit), keeping the rest for gas",
-                    f["address"].as_str().unwrap_or("this node's address"),
-                    usdc(&s["deposit_floor_usdc"])
-                ),
-                _ => println!("deposit: {} of your own, what your agents' fetches are paid from", usdc(&s["deposited_usdc"])),
-            }
-            return Ok(());
-        }
-        if f["short"].is_null() {
-            println!("this node's key can already pay its gas on {net}: nothing to get");
-            return Ok(());
-        }
-        println!("{}", f["short"]["why"].as_str().unwrap_or_default());
-        if let Some(e) = s["error"].as_str() {
-            println!("the sponsor: {e}");
-        }
-        let started = owner_call("link_start", serde_json::json!({}))?;
-        println!("sign up to start sponsored actions (the network pays the gas of your node's first three writes): open {}", started["url"].as_str().unwrap_or_default());
-        if started["opened"] == true {
-            println!("(opened in your browser)");
-        }
-        println!("waiting for you to sign in and link this node…");
-        let mut said_linked = false;
-        for _ in 0..(30 * 60 / 2) {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let st = owner_call("link_status", serde_json::json!({}))?;
-            if let Some(e) = st["error"].as_str() {
-                return Err(e.to_string());
-            }
-            if !said_linked && st["owner"].is_string() && st["funds"].is_string() {
-                println!("linked to {}; setting the node up for sponsored writes…", st["owner"].as_str().unwrap_or_default());
-                said_linked = true;
-            }
-            match st["funds"].as_str() {
-                Some("arrived") => {
-                    println!("sponsored actions are on: the node registers its identity and says where it is on the sponsor's gas; send it USDC of your own for its deposit, and that deposit is the third");
-                    return Ok(());
-                }
-                Some("timed_out") => return Err("the node wasn't set up for sponsored writes in 10 minutes: the sign-in page said why (each owner and node signs up once)".into()),
-                _ => {}
-            }
-            if st["waiting"] == false && st["funds"].is_null() {
-                return Err("the sign-in ended without signing up with the sponsor; run `unbrowse-node start-funds` again".into());
-            }
-        }
-        Err("nothing happened in 30 minutes; run `unbrowse-node start-funds` again".into())
     })();
     match done {
         Ok(()) => 0,
@@ -1773,8 +1688,8 @@ fn chain_show() -> Result<(), String> {
             let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
             match chain::network_file(l.net)?.deployment {
                 Some(d) => println!(
-                    "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, account delegate {:#x}, from block {} ({from})",
-                    d.settlement, d.usdc, d.unb, d.pool, d.delegate, d.block
+                    "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})",
+                    d.settlement, d.usdc, d.unb, d.pool, d.block
                 ),
                 None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
             }
@@ -1796,13 +1711,8 @@ fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
-        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, account delegate {:#x}, in block {}",
-        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.delegate, d.block
-    );
-    // The sponsor (the site's worker) pays for writes to these contracts only, so it is told them as they are.
-    println!(
-        "for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID={} SPONSOR_SETTLEMENT={:#x} SPONSOR_DELEGATE={:#x} SPONSOR_REGISTRY={:#x} SPONSOR_USDC={:#x}",
-        l.net.chain_id, d.settlement, d.delegate, l.net.identity, d.usdc
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, in block {}",
+        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.block
     );
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
@@ -2246,10 +2156,9 @@ async fn join_peers(n: Arc<Node>, port: u16) {
             }
             Err(e) => {
                 eprintln!("peers: couldn't join the peer network yet, trying again in {}s: {e}", wait.as_secs());
-                // A node that couldn't pay to register its identity tries again as soon as the start funds arrive.
+                // A node that couldn't pay to register its identity tries again at its next retry, or at once on a sign-in.
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
-                    _ = link::FUNDED.notified() => wait = BOOT_RETRY,
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
                 }
             }
@@ -2391,9 +2300,6 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("sign-in") {
         std::process::exit(sign_in_cli(&args[2..]));
-    }
-    if args.get(1).map(String::as_str) == Some("start-funds") {
-        std::process::exit(start_funds_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));

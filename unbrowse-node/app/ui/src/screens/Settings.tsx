@@ -173,7 +173,8 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
 
 /** The one earning switch (spec §74, §75.3): "Earn from routes I use" turns on verifying by use. Sharing your own
  *  routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said before it is
- *  turned on. On, the node stakes up to the whole bond (`auto_stake_unb`), and only from bond that is free. */
+ *  turned on. On, it starts at the whole bond as the budget (`auto_stake_unb`), which the owner sets below it; the
+ *  node stakes only from bond that is free. */
 function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const w = useLive<WalletData>("wallet", undefined, 30000);
   const budget = s.auto_stake_unb ?? 0;
@@ -194,6 +195,20 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
         checked={on}
         onChange={(v) => save({ auto_stake_unb: v ? Math.max(whole, 1) : 0 })}
       />
+      {on && (
+        <Field
+          label="Most of your bond to stake"
+          suffix="UNB"
+          inputMode="numeric"
+          defaultValue={String(budget)}
+          key={budget}
+          onBlur={(e) => {
+            const n = Number(e.target.value.trim());
+            if (Number.isFinite(n) && n >= 0 && n !== budget) save({ auto_stake_unb: n });
+          }}
+          hint="Your budget for verifying: the node stakes up to this much, from bond that is free. 0 turns it off."
+        />
+      )}
     </Section>
   );
 }

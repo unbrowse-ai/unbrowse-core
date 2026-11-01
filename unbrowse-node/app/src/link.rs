@@ -15,16 +15,10 @@
 //! and signs the same message with it (`link_message`, `link_wallet`): the message is EIP-191, so any wallet on any
 //! chain signs it, and nothing here needs Privy.
 //!
-//! The sponsored start is behind one switch, off by default (`sponsor::on`, `UNBROWSE_SPONSOR=1`): the site runs no
-//! sponsor today, and whether to keep it is the owner's decision. Off, the page is opened with nothing but the node and
-//! the nonce, the link is all the node waits for, and a node on a live chain is sent its gas by its owner (`funding`
-//! says how much). No grant is asked for: a new owner is never sent USDC to spend. On, and on a live chain where the
-//! node's key can't pay its gas, the page is opened with `&sponsor=<chain id>`: once the link is signed, the page signs the owner up with the site's
-//! sponsor, with the owner's Privy tokens, which the node never sees. The sponsor pays the gas of the node's first three
-//! writes (its identity, its metadata, its first deposit). No USDC the owner could spend reaches the node. The node then
-//! reads the sponsor's terms, has its key delegated to the network's account contract (`sponsor::delegate`), waits a
-//! bounded time for the chain to show it, and carries on with what was waiting on gas: registering its identity and
-//! saying where it is, each paid by the sponsor (`sponsor::relay`). Everything after its three writes it pays itself.
+//! There is no sponsor and no faucet (spec §76): every write is paid by the node's own key, in USDC on Arc, which is
+//! also Arc's gas. A node that only earns needs a few cents of USDC once, for its identity registration (`funding`
+//! says how much and where to send it; the sign-in page offers it from the owner's wallet in one transfer). Its
+//! listings need no gas: they are signed and travel between nodes, and a payer's claim shows them on chain.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -37,19 +31,11 @@ use crate::{store, St};
 
 /// How long a sign-in in the browser is waited for.
 const WAIT: Duration = Duration::from_secs(15 * 60);
-/// How long the sponsored start is waited for once the link is signed: the page signs the owner up after the link,
-/// and the sponsor's delegation is mined in seconds.
-const FUNDS_WAIT: Duration = Duration::from_secs(10 * 60);
-
-/// Woken when the node's writes can be paid (its key is set up for sponsored writes), so whatever waits on gas tries
-/// again at once rather than at its next retry.
-pub static FUNDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
 /// Woken when the owner signs in, so what waits for a sign-in (joining the peer network) goes on at once.
 pub static SIGNED_IN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// The websites, in the order tried: each serves the sign-in page and the short-lived relay it hands the signature back
-/// through, takes the node's events, and runs the sponsor (`{site}/sponsor`). UNBROWSE_SITE at run time puts one first, then the one the build names
+/// through, and takes the node's events. UNBROWSE_SITE at run time puts one first, then the one the build names
 /// (`build_config::site`), then the public sites.
 pub fn sites() -> Vec<String> {
     sites_from(std::env::var("UNBROWSE_SITE").ok().as_deref(), crate::build_config::site())
@@ -64,11 +50,12 @@ fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
     all
 }
 
-/// The sign-in page for this node and nonce, signing the owner up with the sponsor on chain `sponsor`. All in the
-/// fragment: the page reads it, and it never reaches a server's log.
-pub fn page(site: &str, node: &str, nonce: &str, sponsor: Option<u64>) -> String {
-    let sponsor = sponsor.map(|id| format!("&sponsor={id}")).unwrap_or_default();
-    format!("{site}/link/#node={}&nonce={nonce}{sponsor}", node.to_lowercase())
+/// The sign-in page for this node and nonce, and with `fund`, the chain on which the node's key can't pay its gas yet:
+/// the page then offers the owner one USDC transfer from their own wallet for it (spec §76). All in the fragment: the
+/// page reads it, and it never reaches a server's log.
+pub fn page(site: &str, node: &str, nonce: &str, fund: Option<u64>) -> String {
+    let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
+    format!("{site}/link/#node={}&nonce={nonce}{fund}", node.to_lowercase())
 }
 
 /// The first site whose sign-in page answers; the first site when none does, so the owner sees why in the browser.
@@ -161,54 +148,63 @@ pub fn forget() -> Result<(), String> {
     }
 }
 
-/// Where the sponsored start stands, for a sign-in that asked for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Funds {
-    /// Signed up: the node has its key set up for sponsored writes.
-    Waiting,
-    /// The key is set up; what waited on gas carries on, paid by the sponsor.
-    Arrived,
-    /// It wasn't set up in time: `error` says why (signed up before, the sponsor off or out of budget).
-    TimedOut,
-}
-
-/// The sign-in under way: its nonce, when it started, why the last one failed, and the sponsored start it asked for.
+/// The sign-in under way: its nonce, when it started, and why the last one failed.
 #[derive(Default)]
 struct Waiting {
     nonce: Option<String>,
     since: Option<Instant>,
     error: Option<String>,
-    sponsor: Option<u64>,
-    funds: Option<Funds>,
     /// A bring-your-own-wallet sign-in under way (`link_message`): the wallet named, and the nonce the node drew.
     wallet: Option<(Address, String)>,
 }
 
-static WAITING: Mutex<Waiting> = Mutex::new(Waiting { nonce: None, since: None, error: None, sponsor: None, funds: None, wallet: None });
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting { nonce: None, since: None, error: None, wallet: None });
 
 fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
     WAITING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `link_status`: the linked owner, whether a sign-in is waited on, and the sponsored start it asked for.
+/// `link_status`: the linked owner, and whether a sign-in is waited on.
 pub fn status(node: St) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
     let w = waiting();
     let on = w.nonce.is_some() && w.since.is_some_and(|t| t.elapsed() < WAIT);
-    Ok(json!({ "owner": load(&me).map(|l| l.owner), "waiting": on, "error": w.error, "sponsor": w.sponsor, "funds": w.funds }))
+    Ok(json!({ "owner": load(&me).map(|l| l.owner), "waiting": on, "error": w.error }))
 }
 
-/// `funding`: whether this node needs the sponsored start: on a live chain, the gas its own key has and about what a
-/// write needs, when it has less (`short`, null on the devnet and whenever the key can pay), its address, what the
-/// owner sends USDC to, and where it stands with the sponsor (`sponsor`): whether its key is set up for sponsored
-/// writes, the writes it has left, and its deposit against the floor it keeps.
+/// About what a node registering its identity needs for gas, in USDC: its registration and the metadata saying where
+/// it is, two writes, at Arc's 20 Gwei floor with room. A few cents, once (spec §76).
+pub const IDENTITY_USDC: f64 = 0.05;
+
+/// `funding`: what this node's own key needs, in USDC on Arc, which is also its gas (spec §76: every write is its
+/// writer's). On a live chain: the gas it has and about what a write needs, when it has less (`short`); what its
+/// identity registration needs once (`identity_usdc`, a few cents: all a node that only earns ever needs); its deposit
+/// against the floor it keeps, and about how much to send for the rest (`fund_usdc`). Null off a live chain, where the
+/// devnet pays its own gas. `address` is where to send it.
 pub async fn funding(node: St<'_>) -> Result<Value, String> {
     let short = needs_funds(node).await?;
     let live = node.chain.network().map(|n| n.name);
-    let sponsor = crate::sponsor::status(&node.chain, node.key()?).await;
     let address = crate::identity(node)?.address;
-    Ok(json!({ "live": live, "short": short, "funds": waiting().funds, "site": sites()[0], "address": address, "sponsor": sponsor }))
+    let floor = store::load_settings().deposit_floor_usdc;
+    let (mut deposited, mut fund) = (None, None);
+    if let (Some(_), Ok(keys)) = (live, node.key()) {
+        if let Ok(me) = crate::chain::owner_address(keys) {
+            deposited = crate::chain::spendable_usdc(&node.chain, me).await.ok();
+            fund = match deposited {
+                Some(have) if have + 1e-9 < floor => crate::chain::to_fund(&node.chain, me, floor - have).await,
+                Some(_) => Some(0.0),
+                None => None,
+            };
+        }
+    }
+    // USDC held on another chain reaches this address through Arc's own CCTP v2 or Gateway, minted here: no bridge of
+    // the node's own (spec §75.4).
+    let other_chains = node.chain.network().map(|n| json!({ "cctp_domain": crate::arc::CCTP_DOMAIN, "cctp_messenger": format!("{:#x}", n.cctp_messenger), "gateway_minter": format!("{:#x}", n.gateway_minter) }));
+    Ok(json!({
+        "live": live, "short": short, "site": sites()[0], "address": address,
+        "identity_usdc": live.map(|_| IDENTITY_USDC), "deposit_floor_usdc": floor, "deposited_usdc": deposited, "fund_usdc": fund,
+        "other_chains": other_chains,
+    }))
 }
 
 /// On a live chain, what the node's key lacks for gas; `None` on the devnet or when it can pay.
@@ -220,23 +216,18 @@ async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, Str
 }
 
 /// `link_start`: a fresh nonce, the sign-in page opened in the owner's browser, and the node waiting for what the
-/// owner signs there. With the sponsor on (`sponsor::on`) and on a live chain where the node's key can't pay its gas,
-/// the page also signs the owner up with the sponsor, and the node sets its key up for sponsored writes after the
-/// link. Starting again drops the earlier wait.
+/// owner signs there. Starting again drops the earlier wait.
 pub async fn start(node: St<'_>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
     let nonce = hex::encode(raw);
-    // A chain that doesn't answer asks for no sponsor: the link still works, and the sign-up can be asked for again.
-    let sponsor = if crate::sponsor::on() { needs_funds(node).await.ok().flatten().map(|g| g.chain_id) } else { None };
-    // The relay is the page's own site, so the node waits on the site it opened, and its sponsor is that site's.
+    // A node that can't pay its gas on a live chain asks the page to offer the owner one transfer for it.
+    let fund = needs_funds(node).await.ok().flatten().map(|g| g.chain_id);
+    // The relay is the page's own site, so the node waits on the site it opened.
     let site = reachable_site().await;
-    if sponsor.is_some() {
-        crate::sponsor::remember_site(&site);
-    }
-    let url = page(&site, &me, &nonce, sponsor);
-    *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), sponsor, ..Waiting::default() };
+    let url = page(&site, &me, &nonce, fund);
+    *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), ..Waiting::default() };
     let opened = open(&url).is_ok();
     let n = node.clone();
     tokio::spawn(async move {
@@ -244,38 +235,19 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
             Ok(link) => store::write_json(&path(), &link).map(|_| link),
             Err(e) => Err(e),
         };
-        let link = outcome.as_ref().ok().cloned();
         {
             let mut w = waiting();
             if w.nonce.as_deref() != Some(&nonce) {
                 return; // a newer sign-in took over
             }
-            *w = Waiting { error: outcome.err(), sponsor, funds: (link.is_some() && sponsor.is_some()).then_some(Funds::Waiting), ..Waiting::default() };
+            *w = Waiting { error: outcome.as_ref().err().cloned(), ..Waiting::default() };
         }
-        let Some(link) = link else {
-            n.events.emit("identity", ());
-            return;
-        };
-        linked(&n, &link);
-        if sponsor.is_some() {
-            let set_up = match n.key() {
-                Ok(keys) => crate::sponsor::delegate(keys, FUNDS_WAIT).await,
-                Err(e) => Err(e),
-            };
-            {
-                let mut w = waiting();
-                if w.nonce.is_none() && w.funds == Some(Funds::Waiting) {
-                    w.funds = Some(if set_up.is_ok() { Funds::Arrived } else { Funds::TimedOut });
-                    w.error = set_up.as_ref().err().cloned();
-                }
-            }
-            if set_up.is_ok() {
-                funded(&n);
-            }
-            n.events.emit("chain", ());
+        match outcome {
+            Ok(link) => linked(&n, &link),
+            Err(_) => n.events.emit("identity", ()),
         }
     });
-    Ok(json!({ "url": url, "opened": opened, "sponsor": sponsor }))
+    Ok(json!({ "url": url, "opened": opened }))
 }
 
 /// What follows a sign-in, by the site or by the owner's own wallet: the node is on the network from now on (R1.35).
@@ -350,25 +322,6 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
     waiting().wallet = None;
     linked(node, &link);
     status(node)
-}
-
-/// The node's key is set up for sponsored writes: what waited on gas tries again now.
-fn funded(node: St) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: String::new(),
-        what: "Sponsored actions are on".into(),
-        kind: "deposit".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some("The network pays the gas of this node's first three writes: its identity, its metadata, and its first deposit. Send it USDC of your own for that deposit, which stays yours as your agents' call deposit. Everything after the three needs your own gas".into()),
-    });
-    crate::autolist::retry_now();
-    FUNDED.notify_waiters();
-    node.events.emit("activity", ());
 }
 
 /// `unlink`: forgets the owner's signature. The owner's wallet is untouched; signing in again links it again.
@@ -521,9 +474,6 @@ mod tests {
         *waiting() = Waiting::default();
     }
 
-    // The whole sponsored start, from the sign-in to the identity and a listing paid by the sponsor, is
-    // `sponsor::tests::a_node_with_no_gas_starts_through_the_sponsor`.
-
     /// UNBROWSE_SITE at run time goes first, then the build's site, then the public ones, each once.
     #[test]
     fn the_site_set_at_run_time_then_the_builds_come_first() {
@@ -534,16 +484,17 @@ mod tests {
         assert_eq!(sites_from(Some(""), None).len(), 2, "an empty one is none");
     }
 
-    /// The page signs the owner up with the sponsor only when told the chain, and all of it rides in the fragment. With
-    /// the sponsor off, the default, nothing is asked beside the link (`start` passes `None`).
+    /// The sign-in page names the node and the nonce, and the chain to fund the node on when it can't pay its gas,
+    /// in the fragment only. Nothing asks the site for money: no sponsor and no grant (spec §76).
     #[test]
-    fn the_sponsor_is_asked_for_in_the_fragment_only_when_the_node_needs_it() {
+    fn the_sign_in_page_carries_the_node_the_nonce_and_what_to_fund() {
         let node = "0xAbC0000000000000000000000000000000000001";
-        assert_eq!(page("https://unbrowse.ai", node, "n1", None), "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1");
-        let with = page("https://unbrowse.ai", node, "n1", Some(5042002));
-        assert_eq!(with, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1&sponsor=5042002");
-        assert!(!with.split('#').next().unwrap().contains("sponsor"), "nothing of it before the fragment");
-        assert!(!with.contains("grant"), "no grant is asked for: a new owner is never sent USDC to spend");
+        let url = page("https://unbrowse.ai", node, "n1", None);
+        assert_eq!(url, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1");
+        let short = page("https://unbrowse.ai", node, "n1", Some(5042002));
+        assert_eq!(short, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1&fund=5042002");
+        assert!(!short.split('#').next().unwrap().contains("fund"), "nothing of it before the fragment");
+        assert!(!short.contains("sponsor") && !short.contains("grant"));
     }
 
     /// Before sign-in the node is local: it joins nothing and writes nothing to the chain, its first agent key working

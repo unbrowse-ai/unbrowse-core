@@ -59,9 +59,9 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 
 | Command | What it does and prints |
 |---|---|
-| `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool, account delegate and block, or that Settlement isn't deployed. Reads no chain |
+| `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool and block, or that Settlement isn't deployed. Reads no chain |
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
-| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, the tokens and pool the network file doesn't name, and `UnbrowseAccount`, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet, `UNBROWSE_ARC_MAINNET_UNB` names the UNB to build on (§7). Prints the addresses, the sponsor's wrangler vars (`SPONSOR_CHAIN_ID`, `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE`, `SPONSOR_REGISTRY`), writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
 
 ### max-fetch
 
@@ -146,12 +146,6 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `sign-in --wallet <address>` | **Running node.** Starts a sign-in with a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
 | `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Signs in with what the wallet signed, then the same as `sign-in` |
 
-### start-funds
-
-| Command | What it does and prints |
-|---|---|
-| `start-funds` | **Running node.** With the sponsor on (`UNBROWSE_SPONSOR=1`, off by default), on a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, and the USDC to send for its first deposit); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
-
 ### telemetry
 
 | Command | What it does and prints |
@@ -201,7 +195,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `auto-stake`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `auto-stake`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -287,10 +281,12 @@ JPEG. An unknown command is refused.
 | Command | Body | What it does |
 |---|---|---|
 | `identity` | | The node's address, and whether its key was just created |
-| `link_status` | | The linked owner, whether a sign-in is waited on, and the sponsored start it asked for |
+| `link_status` | | The linked owner, and whether a sign-in is waited on |
+| `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
+| `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
 | `unlink` | | Forgets the owner's signature |
-| `funding` | | On a live chain: what the key lacks for gas, and where it stands with the sponsor |
+| `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
 | `share_route` | `{id, on}` | One route shared or kept off, delisting it if listed |
 | `delist_all` | | Delists every route this node lists |
@@ -388,8 +384,7 @@ setting where both exist.
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
-| `UNBROWSE_SITE` | The site tried first for sign-in, its relay, the sponsor and the linked owner's events (`https://…`, no path) |
-| `UNBROWSE_SPONSOR` | `1` turns the sponsored start on: the sign-in signs the owner up with the site's sponsor and the node's first three writes are offered to it. Off by default: the site runs no sponsor, and the owner is deciding whether to keep it |
+| `UNBROWSE_SITE` | The site tried first for sign-in, its relay and the linked owner's events (`https://…`, no path) |
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
 | `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |

@@ -118,11 +118,6 @@ sol!(
     UnbPool,
     "contracts/UnbPool.json"
 );
-sol!(
-    #[sol(rpc)]
-    UnbrowseAccount,
-    "contracts/UnbrowseAccount.json"
-);
 sol! {
     /// What the node reads of `Listings`: the EIP-712 digest a listing's contributor signs.
     #[sol(rpc)]
@@ -486,10 +481,6 @@ pub struct Deployment {
     /// The epochs a proven domain waits before its escrow is released (`LeanSettlement.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
-    /// The EIP-7702 delegate (`UnbrowseAccount`) a node's key points at so that a sponsor can pay the gas of writes the
-    /// key signed. One per network, deployed beside Settlement; zero in a deployment made before it existed.
-    #[serde(default)]
-    pub delegate: Address,
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
@@ -507,7 +498,6 @@ impl Default for Deployment {
             settlement: Address::ZERO,
             dnssec: Address::ZERO,
             escrow_wait: 0,
-            delegate: Address::ZERO,
             chain_id: 0,
             block: 0,
             code: String::new(),
@@ -539,7 +529,6 @@ fn code_hash() -> String {
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
-    all.extend_from_slice(&UnbrowseAccount::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 
@@ -886,7 +875,7 @@ pub struct PoolSeed {
     pub unb: f64,
 }
 
-/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, and the account delegate beside it, on the USDC, UNB and pool `existing`
+/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
 /// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
 /// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
@@ -993,50 +982,7 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    // The delegate holds no state and names no other contract, so one serves every node's key, at the same address on
-    // every network: made through the chain's CREATE2 factory, or taken where it already is.
-    let delegate = deploy_delegate(&p).await?;
-    let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait: ESCROW_WAIT, delegate, chain_id, block, code: code_hash() })
-}
-
-/// The salt the account delegate is made under through the CREATE2 factory: with its code fixed, it fixes its address.
-fn delegate_salt() -> FixedBytes<32> {
-    keccak256("unbrowse.UnbrowseAccount")
-}
-
-/// Where the CREATE2 factory (`arc::CREATE2_FACTORY`) puts the account delegate: the same on every chain the factory is
-/// on, Arc's networks and Anvil.
-pub fn delegate_address() -> Address {
-    arc::CREATE2_FACTORY.create2_from_code(delegate_salt(), &UnbrowseAccount::BYTECODE[..])
-}
-
-/// The account delegate on this chain: the one at `delegate_address` when its code is UnbrowseAccount's, else made
-/// there through the CREATE2 factory, else (a chain with no factory) deployed plainly.
-async fn deploy_delegate(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone)) -> Result<Address, String> {
-    let at = delegate_address();
-    let runtime = keccak256(&UnbrowseAccount::DEPLOYED_BYTECODE[..]);
-    let code = p.get_code_at(at).await.map_err(|e| e.to_string())?;
-    if !code.is_empty() {
-        return if keccak256(&code) == runtime { Ok(at) } else { Err(format!("{at:#x}, where the account delegate goes, holds other code")) };
-    }
-    if p.get_code_at(arc::CREATE2_FACTORY).await.map_err(|e| e.to_string())?.is_empty() {
-        let r = crate::rpc::mined!(UnbrowseAccount::deploy_builder(p), "deploy the account delegate");
-        return r.contract_address.filter(|_| r.status()).ok_or_else(|| "deploying the account delegate was reverted".to_string());
-    }
-    // The factory takes the salt and the creation code, and creates at `at`. Another deploy on the same chain may make
-    // it first (two nodes starting one devnet): then this one collides, and the delegate it made is the one.
-    let sent = through_factory(p, Bytes::from([delegate_salt().as_slice(), &UnbrowseAccount::BYTECODE[..]].concat())).await;
-    if keccak256(&p.get_code_at(at).await.map_err(|e| e.to_string())?) != runtime {
-        return Err(format!("the CREATE2 factory didn't make the account delegate at {at:#x}: {}", sent.err().unwrap_or_else(|| "reverted".into())));
-    }
-    Ok(at)
-}
-
-/// Sends `data` (a salt and creation code) to the CREATE2 factory.
-async fn through_factory(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone), data: Bytes) -> Result<(), String> {
-    let r = crate::rpc::mined!(alloy::contract::CallBuilder::new_raw(p, data).to(arc::CREATE2_FACTORY), "deploy the account delegate");
-    r.status().then_some(()).ok_or_else(|| "reverted".into())
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait: ESCROW_WAIT, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -1168,8 +1114,8 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Wa
 }
 
 /// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
-/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write goes to the sponsor, or is
-/// refused and the owner told where to get gas, only when it is that write the node can't pay for. A write whose
+/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused and the owner told where
+/// to get gas only when it is that write the node can't pay for. A write whose
 /// estimate fails is left to fail as it is sent, with the chain's own reason. Nothing is checked on the devnet, where
 /// Anvil tops the signer up. What the node is short of, said as the owner is told it; `None` when it can pay.
 pub(crate) async fn short_of<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<Option<String>, String>
@@ -1186,7 +1132,7 @@ where
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }
 
-/// Whether the write `call` would go out now: the node pays for it, or the sponsor would (`sponsor::offers`).
+/// Whether the write `call` would go out now: the node can pay for it.
 pub(crate) async fn can_send<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
 where
     P: Provider + Clone,
@@ -1194,7 +1140,7 @@ where
 {
     match short_of(call, me).await? {
         None => Ok(()),
-        Some(short) => crate::sponsor::offers(call, me).await.map(|_| ()).map_err(|why| format!("{short}; {why}")),
+        Some(short) => Err(short),
     }
 }
 
@@ -1588,7 +1534,6 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let units = d.usdc_units(amount);
     // One call, and no approval first: the key signs USDC's EIP-3009 authorisation for Settlement to pull the deposit
     // (Arc's USDC has `receiveWithAuthorization`, and so does the devnet's), naming its own account as the one credited.
-    // On a new node it is the third of its three sponsored writes (`rpc::batch`).
     use alloy::sol_types::SolCall;
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
@@ -1608,7 +1553,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     Ok(tx)
 }
 
-/// How long a deposit's authorisation is good for: long enough for a sponsored relay and its retries.
+/// How long a deposit's authorisation is good for: long enough for the write and its retries.
 const DEPOSIT_AUTH_SECS: u64 = 3_600;
 
 sol! {
@@ -1692,6 +1637,22 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     Ok(Some(amount))
 }
 
+/// About how much USDC the owner should send the node's address for it to deposit `short` at once: where the
+/// deposit's USDC is the chain's gas, a deposit leaves the gas the node keeps (`top_up`), so that is sent too.
+pub async fn to_fund(chain: &Chain, me: Address, short: f64) -> Option<f64> {
+    let d = chain.deployed().ok()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let held = d.usdc_f(USDC::new(d.usdc, &p).balanceOf(me).call().await.ok()?);
+    let keep = match chain.network() {
+        Some(net) if gas_is_usdc(net, &d) => {
+            let price = p.get_gas_price().await.ok()?;
+            store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
+        }
+        _ => 0.0,
+    };
+    Some((short + keep - held).max(0.0))
+}
+
 /// Whether the deployment's USDC is the chain's gas token: the network's own USDC interface, whose balance is the
 /// account's gas. Read from the deployment and the network table, never from the network's name.
 pub fn gas_is_usdc(net: &arc::Network, d: &Deployment) -> bool {
@@ -1704,10 +1665,6 @@ pub async fn request_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), amoun
     let tx = send!(LeanSettlement::new(d.settlement, &p).requestWithdraw(d.usdc_units(amount)), "the withdrawal request");
     log("Asked to withdraw from the deposit", "withdraw", Some(-amount), &tx, Some("Completes two epochs after the request".into()));
     Ok(tx)
-}
-
-pub async fn withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
-    withdraw_to(chain, keys, None).await
 }
 
 /// Pays out the withdrawal asked for, and with `to` (the owner's linked wallet) sends it on there in the same write.
@@ -2274,8 +2231,8 @@ pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Strin
 
 /// Runs Settlement's burn batch (R4.6) once this epoch's is due: it swaps the burn buffer, a capped share of the pool
 /// at a time, for UNB, and burns it. Anyone may run it, and it repays its caller from the buffer
-/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself,
-/// never through the sponsor. `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
+/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself.
+/// `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
 /// more than the repayment, the pool can't swap (the buffer waits), or the node can't pay the gas. When `when` is
 /// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
 /// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run.
@@ -3070,8 +3027,7 @@ pub fn claim_reserve(price: u128) -> U256 {
     U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
 }
 
-/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for (a claim
-/// is never one of the sponsor's three writes), so a short balance sends a smaller batch rather than none; an error
+/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, so a short balance sends a smaller batch rather than none; an error
 /// saying where to get gas when it can't pay for one. The devnet's Anvil tops the signer up, so a full batch there.
 async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
@@ -3551,10 +3507,6 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
 
 /// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
 /// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
-pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
-    withdraw_vested_to(chain, keys, None).await
-}
-
 /// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
 /// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
 pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
@@ -4061,14 +4013,6 @@ mod tests {
         assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None).is_ok(), "the testnet takes stand-ins");
     }
 
-    /// The account delegate has one address wherever the CREATE2 factory is: the factory's, its salt and its code's.
-    #[test]
-    fn the_account_delegate_has_one_address_on_every_network() {
-        let at = delegate_address();
-        assert_eq!(at, arc::CREATE2_FACTORY.create2(delegate_salt(), keccak256(&UnbrowseAccount::BYTECODE[..])));
-        assert_ne!(at, Address::ZERO);
-    }
-
     #[test]
     fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
         let day = 86_400;
@@ -4147,11 +4091,11 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
-        assert_eq!(f.deployment.map(|d| (d.settlement, d.delegate, d.block)), Some((d.settlement, d.delegate, 9)), "the owner's copy wins");
+        assert_eq!(f.deployment.map(|d| (d.settlement, d.block)), Some((d.settlement, 9)), "the owner's copy wins");
 
         std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
@@ -4463,7 +4407,6 @@ mod tests {
         let d = file.deployment.clone().unwrap();
         assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
         assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6), "the network's own USDC, its decimals recorded");
-        assert!(!probe.get_code_at(d.delegate).await.unwrap().is_empty(), "the account delegate is deployed beside Settlement");
         println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, gas_f(funded - probe.get_balance(owner).await.unwrap()));
         assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
         assert!(deploy_shared(&l, &keys, Some(seed)).await.unwrap_err().contains("already deployed"), "never a second Settlement");
@@ -4554,7 +4497,7 @@ mod tests {
         assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-        // Settlement and the account delegate is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        // the route stakes and Settlement are deployed. One that names a token the pool doesn't trade is refused before anything is sent.
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
@@ -4569,8 +4512,7 @@ mod tests {
         let d2 = on_pool.deployment.unwrap();
         assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
         assert_ne!(d2.settlement, d.settlement);
-        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only Settlement and the delegate were deployed");
-        assert!(!probe.get_code_at(d2.delegate).await.unwrap().is_empty());
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only the route stakes and Settlement were deployed");
         assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
         // An RPC that answers as another chain is never taken for the network.
@@ -5100,14 +5042,14 @@ mod tests {
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
 
         // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
-        assert!(withdraw_vested(&chain, &server).await.unwrap().is_none(), "nothing vested yet");
+        assert!(withdraw_vested_to(&chain, &server, None).await.unwrap().is_none(), "nothing vested yet");
         for _ in 0..14 {
             advance_day(&chain).await.unwrap();
         }
         let before = wallet(&chain, &server).await.unwrap();
         assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
         assert_eq!(before.vesting, 0.0, "none left vesting");
-        withdraw_vested(&chain, &server).await.unwrap().expect("vested earnings to withdraw");
+        withdraw_vested_to(&chain, &server, None).await.unwrap().expect("vested earnings to withdraw");
         let drawn = wallet(&chain, &server).await.unwrap();
         assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
         assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
@@ -5115,10 +5057,10 @@ mod tests {
         assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
 
         request_withdraw(&chain, &keys, 999.0).await.unwrap();
-        assert!(withdraw(&chain, &keys).await.is_err(), "not before two epochs");
+        assert!(withdraw_to(&chain, &keys, None).await.is_err(), "not before two epochs");
         advance_day(&chain).await.unwrap();
         advance_day(&chain).await.unwrap();
-        withdraw(&chain, &keys).await.unwrap();
+        withdraw_to(&chain, &keys, None).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
         assert!((w.deposit - (19_000.0 - 0.25)).abs() < 1e-9, "999 withdrawn after the served call's 0.25");
         let board = board(&chain).await.unwrap();

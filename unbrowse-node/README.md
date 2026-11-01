@@ -11,11 +11,11 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | | |
 |---|---|
 | Every command, owner command, agent primitive, environment variable and build flag | [CLI.md](../docs/CLI.md) |
-| A new owner from install to first earnings: the address, the sign-in, the sponsored start | [ONBOARDING.md](../docs/ONBOARDING.md) |
+| A new owner from install to first earnings: the address, the sign-in, paying its own way | [ONBOARDING.md](../docs/ONBOARDING.md) |
 | The peer network | [NETWORK.md](../docs/NETWORK.md) |
 | Sharing routes: bodies, listings, automatic sharing, fetching and paying | [SHARING.md](../docs/SHARING.md) |
 | What every write costs and where a fee goes | [MONEY.md](../docs/MONEY.md) |
-| Releases, networks, the sponsor, running a node as a service | [OPERATIONS.md](../docs/OPERATIONS.md) |
+| Releases, networks, the landing site, running a node as a service | [OPERATIONS.md](../docs/OPERATIONS.md) |
 | Every test suite | [TESTING.md](../docs/TESTING.md) |
 | The whole system | [ARCHITECTURE.md](../docs/ARCHITECTURE.md) |
 
@@ -159,8 +159,8 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
-  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the
-  window, with the page live; every call of a route that pays with a card asks too. The owner adds a card with
+  that came over https and a field whose frame is on that page's site. The node asks the owner nothing first (R1.31):
+  what to ask its user before paying is the agent's call, and the activity log names the card and the page. The owner adds a card with
   `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
@@ -258,23 +258,22 @@ The node runs Anvil in `~/.unbrowse/devnet` and deploys the contracts there itse
 contracts its network file names (`app/networks/<name>.json`). It pays another contributor's fee for a route by itself,
 once, when it fetches the body, up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC). Its own routes are
 free to its own agents, listed or not: no voucher, no line, nothing against a key's cap. A route made from another
-contributor's body only ever goes over HTTPS to public internet addresses ([SHARING.md](../docs/SHARING.md)). It
-lists the routes its agents keep using
+contributor's body only ever goes over HTTPS to public internet addresses ([SHARING.md](../docs/SHARING.md)). Until its
+owner signs in it is local: it joins nothing and lists nothing. From sign-in on it lists the routes its agents keep using
 (`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
-`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its first
-three writes (its identity, its metadata, its first deposit); every later write, and every fee, the node pays itself
-(`app/src/sponsor.rs`).
+`app/src/peers.rs`). Every write and every fee the node pays itself, in USDC on Arc: there is no sponsor (spec §76). A
+node that only earns needs a few cents once, for its identity.
 
 ```bash
 unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas
 unbrowse-node wallet address --copy      # the address alone, and on the clipboard
-unbrowse-node start-funds                # on a live chain with no gas: sign up for sponsored actions
+unbrowse-node sign-in                    # sign in to the network (Privy on the site, or --wallet <address>)
 unbrowse-node share                      # what the node lists by itself, and why each route waits
 unbrowse-node network [on|off|light|full]
 ```
 
 The detail: [MONEY.md](../docs/MONEY.md) (every cost, the split, decimals), [ONBOARDING.md](../docs/ONBOARDING.md) (the
-sponsored start), [SHARING.md](../docs/SHARING.md) (what is shared and how) and [NETWORK.md](../docs/NETWORK.md) (the
+sign-in and paying its own way), [SHARING.md](../docs/SHARING.md) (what is shared and how) and [NETWORK.md](../docs/NETWORK.md) (the
 peer network). The contracts are [`unbrowse-settlement`](../unbrowse-settlement).
 
 ## Usage telemetry
