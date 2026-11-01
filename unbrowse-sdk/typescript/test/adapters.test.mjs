@@ -31,6 +31,9 @@ function answer(req, body) {
     case "POST /v1/do":
       if (body.goal === "search HN stories") return [200, { how: "called", route: HN, result: call(body.inputs?.q ?? "rust") }];
       if (body.goal === "read a page" && body.url) return [422, { error: "the node has no browser: install Chrome, or download Chrome for Testing in the Unbrowse app's Settings" }];
+      // A node with the browser add-on names the case and says how to get it, or that it is fetching it now.
+      if (body.goal === "learn a page" && body.url) return [422, { error: "this needs the node's browser", code: "browser_missing", browser: "missing", missing: ["chromium"], install: "unbrowse browser install", fetch: false }];
+      if (body.goal === "learn a page soon" && body.url) return [422, { error: "this needs the node's browser", code: "browser_missing", browser: "installing", missing: ["chromium"], install: "unbrowse browser install", fetch: true }];
       if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal" }];
     case "POST /v1/routes/hn-search/call":
@@ -153,6 +156,11 @@ for (const [fw, a] of Object.entries(ADAPTERS)) {
     const noBrowser = await a.run(t, "unbrowse_do", { goal: "read a page", url: "https://example.com/page" });
     assert.equal(noBrowser.code, "browser_missing");
     assert.match(noBrowser.hint, /still calls the routes the node has/);
+    const named = await a.run(t, "unbrowse_do", { goal: "learn a page", url: "https://example.com/page" });
+    assert.equal(named.code, "browser_missing");
+    assert.match(named.hint, /`unbrowse browser install` on the node's machine/, "the node's own way to get it");
+    const fetching = await a.run(t, "unbrowse_do", { goal: "learn a page soon", url: "https://example.com/page" });
+    assert.match(fetching.hint, /fetching its browser now: try again in a minute/);
     const unreachable = MODULES[fw].unbrowseTools({ token: TOKEN, baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 });
     assert.equal((await a.run(unreachable, "unbrowse_whoami", {})).code, "unreachable", "a node that isn't running");
   });
