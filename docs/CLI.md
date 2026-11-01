@@ -73,7 +73,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `domain prove-http <domain> --send` | **Running node:** the same, then sends the request, paying the deposit, and prints its round id; refused while the site doesn't serve this wallet. The node's pass draws and settles the round |
 | `domain status <domain>` | **Running node:** the domain's wallet and how it was proven (`dnssec`, `http` or `none`), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether it is seasoned, and its open or binding round (`domain_status`), as JSON |
 | `domain witness` | Whether the node is a domain witness (the `witness` setting, on by default) |
-| `domain witness on` \| `domain witness off` | Turns it on or off from the next pass: off, the node takes itself off the witness list; answers it already gave stay at stake |
+| `domain witness on` \| `domain witness off` | Turns it on or off from the next pass: off, the node takes itself off the witness list; answers it already gave keep their deposits until they settle or season |
 
 ### max-fetch
 
@@ -277,7 +277,7 @@ and both SDKs read that file, so a primitive added fails them until each surface
 |---|---|---|---|
 | `POST /v1/do` `{goal, url?, inputs?, session?, browser?}` | `unbrowse_do` | `do` | Calls the route for the goal; else tries other contributors' listings for the page's site; else walks the page and learns one; else opens it for the agent to drive. The reply's `how` is `called`, `network`, `learned` or `browse`. `browser` (`auto`, `if_present`, `never`) says whether it may use the browser; a goal that needs one it can't use answers 422 `browser_missing` ([guides/the-browser.md](guides/the-browser.md#3-browser_missing)) |
 | `POST /v1/browse` `{do, site?, goal?, session?}` | `unbrowse_browse` | `browse` | Drives the node's browser by hand, learning from each step. `["ask_owner", "<what>"]` hands the page to the owner and waits (5 minutes, `--timeout` up to 1800 s). Each session (the MCP client's, else `session`) has its own tab in a site's browser |
-| `GET /v1/routes?q=` | `unbrowse_search` | `search` | This node's routes and other nodes' for the query, ranked together; a network route is `remote: true` with its fee, `over_max` when over the per-fetch maximum, and `checked` when more than one owner answered |
+| `GET /v1/routes?q=` | `unbrowse_search` | `search` | This node's routes and other nodes' for the query, ranked together; a network route is `remote: true` with its fee, `over_max` when over the per-fetch maximum, `site_policy` when its site's own policy refuses it (delisted, or under the site's fee floor, R4.17), and `checked` when more than one owner answered |
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
