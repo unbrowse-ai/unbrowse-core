@@ -2000,6 +2000,15 @@ struct FrameQuery {
     walk: String,
 }
 
+/// What a picture is, read from its own first bytes: a PNG (`screencast::FORMAT` off a Mac), else a JPEG.
+fn picture_type(pic: &[u8]) -> &'static str {
+    if pic.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
 /// `GET /owner/frame?walk=…`: the latest picture of a walk (the newest walk's without one), as a JPEG.
 async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Query<FrameQuery>) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2008,7 +2017,7 @@ async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Que
     }
     // The pictures of a page the owner is watching to take over (`hands:<site>`), else a walk's.
     match crate::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
-        Some(jpeg) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        Some(pic) => ([(axum::http::header::CONTENT_TYPE, picture_type(&pic)), (axum::http::header::CACHE_CONTROL, "no-store")], pic).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
     }
 }
@@ -2129,6 +2138,13 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
+    #[test]
+    fn a_picture_is_served_as_what_it_is() {
+        assert_eq!(picture_type(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"), "image/png");
+        assert_eq!(picture_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+    }
 
     /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
     /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.
