@@ -934,6 +934,76 @@
       ],
       "additionalProperties": false
     },
+    "Earnings": {
+      "title": "Earnings",
+      "type": "object",
+      "properties": {
+        "routes": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "serving": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "verifying": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "delegating": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "vesting": {
+          "type": "number"
+        },
+        "withdrawable": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "routes",
+        "serving",
+        "verifying",
+        "delegating",
+        "vesting",
+        "withdrawable"
+      ],
+      "additionalProperties": false
+    },
+    "EarningsLine": {
+      "title": "EarningsLine",
+      "type": "object",
+      "properties": {
+        "earned": {
+          "type": "number"
+        },
+        "vesting": {
+          "type": "number"
+        },
+        "withdrawable": {
+          "type": "number"
+        },
+        "withdrawn": {
+          "type": "number"
+        },
+        "to_bond": {
+          "type": "number"
+        },
+        "uncollected": {
+          "type": "number"
+        },
+        "held": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "earned",
+        "vesting",
+        "withdrawable",
+        "withdrawn",
+        "to_bond",
+        "uncollected",
+        "held"
+      ],
+      "additionalProperties": false
+    },
     "EntryStanding": {
       "title": "EntryStanding",
       "type": "object",
@@ -1913,6 +1983,12 @@
         "deposit_usdc": {
           "type": "number"
         },
+        "renew_by": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "keys": {
           "type": "array",
           "items": {
@@ -1959,6 +2035,7 @@
       "required": [
         "wallet",
         "deposit_usdc",
+        "renew_by",
         "keys"
       ],
       "additionalProperties": false
@@ -3689,6 +3766,50 @@
       ],
       "additionalProperties": false
     },
+    "WalletRenew": {
+      "title": "WalletRenew",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opened": {
+          "type": "boolean"
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "type": "string"
+              },
+              "data": {
+                "type": "string"
+              },
+              "what": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to",
+              "data",
+              "what"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "url",
+        "opened",
+        "calls"
+      ],
+      "additionalProperties": false
+    },
     "Whoami": {
       "title": "Whoami",
       "type": "object",
@@ -4481,6 +4602,26 @@
       }
     },
     {
+      "command": "collect_earnings",
+      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "collectEarnings",
+        "py": "collect_earnings"
+      }
+    },
+    {
       "command": "collect_pool",
       "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
       "input": {
@@ -4686,6 +4827,23 @@
       "sdk": {
         "ts": "earnFromUse",
         "py": "earn_from_use"
+      }
+    },
+    {
+      "command": "earnings",
+      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Earnings"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "earnings",
+        "py": "earnings"
       }
     },
     {
@@ -6385,6 +6543,23 @@
       "sdk": {
         "ts": "walletPhrase",
         "py": "wallet_phrase"
+      }
+    },
+    {
+      "command": "wallet_renew",
+      "description": "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/WalletRenew"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "walletRenew",
+        "py": "wallet_renew"
       }
     },
     {

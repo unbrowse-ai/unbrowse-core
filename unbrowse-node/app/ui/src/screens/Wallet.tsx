@@ -8,10 +8,11 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle }
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Progress } from "@/components/quartz/ui/progress";
+import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { Stat, StatDescription, StatGroup, StatLabel, StatUnit, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Agent, AgentSpend, OwnerNodes, Restored, WalletGrant, Wallet as WalletData } from "../core";
+import type { Agent, AgentSpend, Earnings, EarningsLine, OwnerNodes, Restored, WalletGrant, WalletRenew, Wallet as WalletData } from "../core";
 import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
@@ -108,6 +109,7 @@ export function Wallet() {
         }
       />
       {w.error && <p className="type-body text-fail-text">{w.error}</p>}
+      <RenewBanner />
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <StatGroup>
@@ -151,7 +153,7 @@ export function Wallet() {
         <Panel>
           <PanelHeader>
             <PanelTitle>Earned by day</PanelTitle>
-            <PanelMeta>From the chain's claims</PanelMeta>
+            <PanelMeta>From the chain's claims and collections</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
             {days.length ? (
@@ -162,17 +164,6 @@ export function Wallet() {
                 <p className="type-body text-text-2">Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.</p>
               </>
             )}
-            <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 type-label">
-              <dt className="text-text-2">As contributor (55% of each fee)</dt>
-              <dd className="text-end text-text-1 data">{amount(d?.earned.entries ?? 0, { decimals: 3 })} USDC</dd>
-              <dt className="text-text-2">As the serving node (your share of 5%)</dt>
-              <dd className="text-end text-text-1 data">{amount(d?.earned.holding ?? 0, { decimals: 3 })} USDC</dd>
-              <dt className="text-text-2">Vesting</dt>
-              <dd className="text-end text-text-1 data">{amount(d?.vesting ?? 0, { decimals: 3 })} USDC</dd>
-              <dt className="text-text-2">Vested, ready to withdraw</dt>
-              <dd className="text-end text-text-1 data">{amount(d?.vested ?? 0, { decimals: 3 })} USDC</dd>
-            </dl>
-            <p className="type-body-sm text-text-2">Earnings vest for 14 epochs before they leave the contract, so a fraud proof can still claw back a recent payout.</p>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="type-body-sm text-text-2">The node claims once it's worth the gas, always before the lines' window closes.</span>
               <div className="flex flex-wrap gap-2">
@@ -184,6 +175,8 @@ export function Wallet() {
         </Panel>
 
       </div>
+
+      <EarningsPanel />
 
       <Panel>
         <PanelHeader>
@@ -224,20 +217,21 @@ export function Wallet() {
         <div className="grid gap-4 lg:grid-cols-2">
           <Panel>
             <PanelHeader>
-              <PanelTitle>Entry bond</PanelTitle>
+              <PanelTitle>Your bond</PanelTitle>
               <PanelMeta>Join price now {amount(d?.join_price ?? 0, { decimals: 0 })} UNB</PanelMeta>
             </PanelHeader>
             <PanelBody className="gap-3 p-4">
               <Progress mode="meter" value={d?.bond_filled ?? 0} max={Math.max(d?.bond_target ?? 0, 1)} warnAt={null} failAt={null} aria-label="UNB bonded against the bond's target" />
               <p className="type-body text-text-1 data">
-                {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB bonded. Until the bond reaches its target, up to half of each claim is withheld into it.
+                {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB bonded{d && d.bond_assigned > 0 ? `, ${amount(d.bond_assigned, { decimals: 0 })} of it staked on routes` : ""}.
               </p>
+              <BondExplained />
               {d && d.bond_unbonding > 0 && (
                 <p className="type-body-sm text-text-2">
                   {amount(d.bond_unbonding)} UNB unbonding{unbondReady ? ", ready now." : `, free from epoch ${d.bond_unbond_epoch}.`}
                 </p>
               )}
-              <p className="type-body-sm text-text-2">One bond per wallet stands behind every entry you list and every route you serve. It never raises what you earn or where you rank; calling routes needs none.</p>
+
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="secondary" onClick={() => setMove("bond")}>Post bond</Button>
                 <Button size="sm" variant="secondary" onClick={() => setMove("unbond")} disabled={!(above > 0)}>Unbond</Button>
@@ -284,6 +278,7 @@ export function Wallet() {
           </TableBody>
         </Table>
 
+        <DelegationPanel />
         <WalletNodes />
         <RecoveryPhrase onRestored={() => w.reload()} />
         <KeyBackup onRestored={() => w.reload()} />
@@ -517,6 +512,154 @@ function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   );
 }
 
+/** The bond, said plainly (spec §74.3: the bond is the UNB a listing wallet locks behind its identity). */
+export function BondExplained() {
+  return (
+    <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
+      <li>Your bond is UNB locked behind your identity. It is what a fraud proof takes, and the only thing it takes.</li>
+      <li>You post nothing up front. Until the bond is full, up to half of each payout buys UNB for it; after that you're paid in full.</li>
+      <li>It comes back 30 days after you stop listing. Its value moves with UNB's price.</li>
+      <li>Wrong data, downtime or a broken route never cost your bond. They cost you picks and ratings.</li>
+    </ul>
+  );
+}
+
+/** The four places earnings come from, each with what is vesting, withdrawable, held and still to collect. */
+const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying" | "delegating">; label: string; said: string; always?: boolean }[] = [
+  { key: "routes", label: "From your routes", said: "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", always: true },
+  { key: "verifying", label: "From verifying", said: "Your share of the routes' pools your stake checks, by stake", always: true },
+  { key: "delegating", label: "From delegating", said: "What your delegations earned, after each verifier's commission" },
+  { key: "serving", label: "From serving", said: "Your share of the 5% for serving a route's recipe" },
+];
+
+/**
+ * Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and delegating, each apart, with
+ * what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect. Read from the chain
+ * (`earnings`), exact to the unit.
+ */
+function EarningsPanel() {
+  const e = useLive<Earnings>("earnings", undefined, 30000);
+  const act = useAction();
+  const d = e.data;
+  const shown = SOURCES.filter((s) => s.always || (d && (d[s.key].earned > 0 || d[s.key].uncollected > 0)));
+  const toCollect = d ? d.verifying.uncollected + d.delegating.uncollected : 0;
+  const usdc = (v: number) => (v > 0 ? amount(v, { decimals: 5 }) : "0");
+  const rows = (key: string, l: EarningsLine): [string, number][] => [
+    ["Vesting", l.vesting],
+    ["Ready to withdraw", l.withdrawable],
+    ["Withdrawn", l.withdrawn],
+    ["Into your bond", l.to_bond],
+    ...(key === "verifying" || key === "delegating" ? ([["To collect", l.uncollected], ["Held", l.held]] as [string, number][]) : []),
+  ];
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Earnings</PanelTitle>
+        {d && <PanelMeta>{usdc(d.withdrawable)} USDC ready, {usdc(d.vesting)} vesting</PanelMeta>}
+      </PanelHeader>
+      <PanelBody className="gap-3 p-4">
+        <div className="grid gap-3 md:grid-cols-3">
+          {shown.map(({ key, label, said }) => {
+            const l = d?.[key];
+            return (
+              <div key={key} className="flex flex-col gap-2 rounded-md bg-well p-3">
+                <div>
+                  <div className="type-label font-medium text-text-1">{label}</div>
+                  <div className="type-body-sm text-text-2">{said}</div>
+                </div>
+                <div className="type-heading text-text-1 data">{l ? `${usdc(l.earned)} USDC` : "…"}</div>
+                {l && (
+                  <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 type-body-sm">
+                    {rows(key, l).map(([k, v]) => (
+                      <div key={k} className="contents">
+                        <dt className="text-text-2">{k}</dt>
+                        <dd className={`text-end data ${v > 0 ? "text-text-1" : "text-text-3"}`}>{usdc(v)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <p className="type-body-sm text-text-2">
+          In USDC. Every payout vests for 14 days before you can withdraw it, so a fraud proof can still reach a recent one. Until your bond is full, up to half
+          goes into it as UNB. Verifying and delegating earnings wait in their pools until you collect them. Held is what your stake earned while a fraud vote
+          runs on a route you back: paid back if the vote spares you.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="secondary" disabled={!(toCollect > 0)} pending={act.busy === "collect"} onClick={() => act.run("collect", "collect_earnings").then(() => e.reload())}>
+            {toCollect > 0 ? `Collect ${usdc(toCollect)} USDC` : "Nothing to collect"}
+          </Button>
+          <Button size="sm" disabled={!(d && d.withdrawable > 0)} pending={act.busy === "vested"} onClick={() => act.run("vested", "withdraw_vested").then(() => e.reload())}>Withdraw ready</Button>
+        </div>
+        {(e.error || act.error) && <p className="type-body text-fail-text">{e.error ?? act.error}</p>}
+      </PanelBody>
+    </Panel>
+  );
+}
+
+/** Delegating, explained where it is done: UNB lent to a verifier counts in its bond and shares its route fees. */
+function DelegationPanel() {
+  const [open, setOpen] = useState(false);
+  const [wallet, setWallet] = useState("");
+  const [amt, setAmt] = useState("");
+  const act = useAction();
+  const ok = /^0x[0-9a-fA-F]{40}$/.test(wallet.trim()) && Number(amt) > 0;
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Delegate to a verifier</PanelTitle>
+      </PanelHeader>
+      <PanelBody className="gap-3 p-4">
+        <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
+          <li>Delegate UNB to a verifier and it counts in that verifier's bond, so it can stake more on the routes it checks.</li>
+          <li>You share its route fees after its commission, the cut it keeps of its delegators' part. A change of commission waits 30 days.</li>
+          <li>You share its risk too: a fraud proof that takes its stake takes delegated UNB with it, in proportion.</li>
+          <li>Taking it back waits 30 days. Holding UNB alone earns nothing.</li>
+        </ul>
+        <div>
+          <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>Delegate</Button>
+        </div>
+      </PanelBody>
+      <Dialog
+        open={open}
+        onOpenChange={(o) => !o && setOpen(false)}
+        title="Delegate UNB to a verifier"
+        description="The UNB leaves your bond for the verifier's. You earn its route fees after its commission, and share its risk."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
+            <Button disabled={!ok} pending={act.busy === "delegate"} onClick={async () => { if (await act.run("delegate", "delegate", { wallet: wallet.trim(), amount: Number(amt) })) setOpen(false); }}>Delegate</Button>
+          </>
+        }
+      >
+        <Field label="The verifier's wallet" autoComplete="off" spellCheck={false} value={wallet} onChange={(e) => setWallet(e.target.value)} />
+        <Field label="Amount" suffix="UNB" inputMode="numeric" value={amt} onChange={(e) => setAmt(e.target.value)} />
+        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      </Dialog>
+    </Panel>
+  );
+}
+
+/** Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step. */
+export function RenewBanner() {
+  const link = useLive<OwnerLink>("link_status");
+  const nodes = useLive<OwnerNodes>("owner_nodes", undefined, 60000);
+  const act = useAction();
+  const [sent, setSent] = useState<WalletRenew | null>(null);
+  const by = link.data?.owner ? nodes.data?.renew_by : null;
+  if (!by) return null;
+  return (
+    <Status status="warn">
+      Your wallet's grant to this node's agents runs out on {date(by)}. After that they pay from this node's own deposit.{" "}
+      {sent ? (sent.opened ? "Renew it in the page that opened in your browser." : `Open ${sent.url} to renew it.`) : (
+        <Button size="xs" pending={act.busy === "renew"} onClick={async () => setSent((await act.run<WalletRenew>("renew", "wallet_renew")) ?? null)}>Renew</Button>
+      )}
+    </Status>
+  );
+}
+
 /**
  * One wallet owning several nodes (spec §76.1): the owner's wallet, its deposit, and every agent key it granted, on this
  * node and its others, each spending from that one deposit up to its own cap. While the wallet hasn't granted this
@@ -527,6 +670,7 @@ function WalletNodes() {
   const signedIn = !!link.data?.owner;
   const nodes = useLive<OwnerNodes>("owner_nodes", undefined, 60000);
   const grant = useLive<WalletGrant>("wallet_grant", undefined, 60000);
+  const act = useAction();
   if (!signedIn) return null;
   const n = nodes.data;
   const g = grant.data;
@@ -562,7 +706,10 @@ function WalletNodes() {
         )}
         {g && g.calls.length > 0 && (
           <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">To pay from your wallet's deposit, send these from your wallet {short(g.wallet)}:</p>
+            <p className="type-body text-text-1">To pay from your wallet's deposit, grant this node's keys from your wallet {short(g.wallet)}: in one step in your browser, or send these yourself.</p>
+            <div>
+              <Button size="sm" pending={act.busy === "grant"} onClick={() => act.run("grant", "wallet_renew")}>Grant in my browser</Button>
+            </div>
             {g.calls.map((c) => (
               <div key={c.data} className="flex flex-col gap-1 rounded-md bg-well p-3">
                 <span className="type-body-sm text-text-2">{c.what}</span>

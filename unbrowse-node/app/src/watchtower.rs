@@ -71,7 +71,7 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// The lines this node holds for other nodes' payers.
 pub fn held() -> Result<Vec<PaidLine>, String> {
-    store::read_json_strict(&held_path())
+    store::read_json_strict(&held_path(), &unbrowse_files::WATCHING)
 }
 
 /// Keeps checked lines of one stream, in epoch `now`. A line already held is replaced by the same line under a newer
@@ -97,7 +97,7 @@ fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
         }
     }
     all.extend(fresh);
-    store::write_json(&held_path(), &all)
+    store::write_json(&held_path(), &unbrowse_files::WATCHING, &all)
 }
 
 /// Lets go of lines claimed or that can't be any more, leaving every other line, kept since or not.
@@ -105,7 +105,7 @@ fn forget(gone: &[(alloy::primitives::Address, alloy::primitives::Address, u64, 
     let _one = lock();
     let mut all = held()?;
     all.retain(|o| !gone.contains(&chain::owed_key(o)));
-    store::write_json(&held_path(), &all)
+    store::write_json(&held_path(), &unbrowse_files::WATCHING, &all)
 }
 
 /// Checks lines a node handed this one and keeps them to claim if their payer doesn't.
@@ -185,13 +185,13 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
 }
 
 /// What this node last handed its towers of each stream: (agent, epoch, lines, voucher total).
-type Mark = (u32, u64, usize, U256);
+pub(crate) type Mark = (u32, u64, usize, U256);
 
 /// Hands every agent's stream for this epoch and the last to the node's towers, each once it has changed since it was
 /// last handed over. Called once a pass of the claim loop, so the towers hold a stream within a minute of a line.
 pub async fn hand_over(node: &Node) {
     let (Ok(keys), Ok(now)) = (node.key(), chain::current_epoch(&node.chain).await) else { return };
-    let mut handed: Vec<Mark> = store::read_json(&handed_path());
+    let mut handed: Vec<Mark> = store::read_json(&handed_path(), &unbrowse_files::HANDED);
     let before = handed.len();
     handed.retain(|m| m.1.saturating_add(1) >= now);
     let mut changed = handed.len() != before;
@@ -211,7 +211,7 @@ pub async fn hand_over(node: &Node) {
         }
     }
     if changed {
-        let _ = store::write_json(&handed_path(), &handed);
+        let _ = store::write_json(&handed_path(), &unbrowse_files::HANDED, &handed);
     }
 }
 
@@ -385,7 +385,7 @@ mod tests {
 
         /// What the node holds as a tower, read from its own folder.
         fn watching(&self) -> Vec<PaidLine> {
-            store::read_json(&self.home.join("devnet").join("watching.json"))
+            store::read_json(&self.home.join("devnet").join("watching.json"), &unbrowse_files::WATCHING)
         }
     }
 

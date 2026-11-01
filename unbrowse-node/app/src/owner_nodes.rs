@@ -79,6 +79,43 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
 }
 
+/// How long before a wallet's grant runs out the app asks the owner to renew it (§76.2 item 3): the week the node
+/// renews its own key in.
+pub const RENEW_BEFORE_SECS: u64 = agents::RENEW_BEFORE_SECS;
+
+/// The grants the sign-in page sends from the owner's wallet for this node's live keys, at each key's cap and expiry
+/// (never without one). Without `wallet` (a first sign-in, the wallet not known yet), every live key; with it, only
+/// those the wallet doesn't grant at that cap and expiry. Empty off a deployment.
+pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::PageGrant> {
+    let Ok(d) = node.chain.deployed() else { return vec![] };
+    let mut out = Vec::new();
+    for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
+        let Ok(agent) = a.address.parse::<Address>() else { continue };
+        if let Some(w) = wallet {
+            if chain::grant_of(&node.chain, w, agent).await.is_ok_and(|g| covers(g, a.cap_unb, a.expires)) {
+                continue;
+            }
+        }
+        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_unb).to_string(), expiry: a.expires });
+    }
+    out
+}
+
+/// The soonest a wallet grant to one of this node's live keys runs out, when that is within `RENEW_BEFORE_SECS`.
+async fn renew_due(node: St<'_>, w: Address) -> Option<u64> {
+    let now = store::now();
+    let mut soonest = None;
+    for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > now) {
+        let Ok(agent) = a.address.parse::<Address>() else { continue };
+        if let Ok(Some((_, e))) = chain::grant_of(&node.chain, w, agent).await {
+            if e != 0 && e < now + RENEW_BEFORE_SECS {
+                soonest = Some(soonest.map_or(e, |s: u64| s.min(e)));
+            }
+        }
+    }
+    soonest
+}
+
 /// Which payer each live key names from here, by the chain: the owner's wallet while it grants the key (live, not
 /// revoked, not expired), else the node's own. A switch takes effect from the next voucher epoch when the key already
 /// has lines in this one, so a stream keeps the payer it began under. Run with the keys' upkeep (`agents::keep_granted`),
@@ -86,6 +123,26 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
 pub async fn follow(node: St<'_>) {
     let Ok(w) = wallet(node) else { return };
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
+    // Asked once for each grant that is about to run out: renew it in one step (§76.2 item 3).
+    if let Some(e) = renew_due(node, w).await {
+        let told = store::home().join("renew-told.json");
+        if store::read_json::<u64>(&told, &unbrowse_files::RENEW_TOLD) != e {
+            let _ = store::write_json(&told, &unbrowse_files::RENEW_TOLD, &e);
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "This node".into(),
+                site: String::new(),
+                what: "Renew your wallet's grant to this node's agents".into(),
+                kind: "key".into(),
+                result: "asked".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(format!("It runs out at {e} (unix time); until it is renewed the agents pay from this node's own deposit after that. Renew in one step: the window's Renew, or `unbrowse-node nodes renew`.")),
+            });
+            node.events.emit("activity", ());
+        }
+    }
     for a in agents::list().into_iter().filter(|a| !a.revoked) {
         let Ok(agent) = a.address.parse::<Address>() else { continue };
         let Ok(g) = chain::grant_of(&node.chain, w, agent).await else { continue };
@@ -141,6 +198,9 @@ pub struct OwnerNodes {
     pub wallet: String,
     pub deposit_usdc: f64,
     pub keys: Vec<WalletKey>,
+    /// When the soonest of the wallet's grants to this node's keys runs out, once that is within a week: the owner
+    /// renews it in one step (`wallet_renew`). None while nothing is due.
+    pub renew_by: Option<u64>,
 }
 
 pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
@@ -161,7 +221,7 @@ pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
             name: here.map(|a| a.name.clone()),
         });
     }
-    Ok(OwnerNodes { wallet: w.to_checksum(None), deposit_usdc: chain::spendable_usdc(&node.chain, w).await?, keys })
+    Ok(OwnerNodes { wallet: w.to_checksum(None), deposit_usdc: chain::spendable_usdc(&node.chain, w).await?, keys, renew_by: renew_due(node, w).await })
 }
 
 #[cfg(test)]
@@ -269,8 +329,23 @@ mod tests {
         assert_eq!((here.len(), here[0].agent.to_lowercase(), there[0].agent.to_lowercase()), (1, kb.address.to_lowercase(), ka.address.to_lowercase()));
         assert!(mine.keys.iter().all(|k| k.cap_usdc == agents::AUTO_CAP_USDC && !k.revoked), "each with its own 5 USDC cap");
 
-        // The wallet revokes a's key: a's stream begun this epoch keeps the wallet; the next is a's own again.
+        assert_eq!(mine.renew_by, None, "nothing to renew: the grant runs to the key's own expiry, 30 days on");
+        assert!(page_grants(&b, Some(owner.address())).await.is_empty(), "the page has nothing to send");
+        assert_eq!(page_grants(&b, None).await.len(), 1, "a first sign-in's page sends b's one key");
+        // A grant that runs out in two days is asked to be renewed, in one step, at the key's own expiry.
         let p = chain::as_signer(owner.clone()).await.unwrap();
+        let d = b.chain.deployed().unwrap();
+        let soon = store::now() + 2 * 86_400;
+        let short = chain::LeanSettlement::new(d.settlement, &p).authorizeAgent(kb.address.parse().unwrap(), d.usdc_units(agents::AUTO_CAP_USDC), soon).send().await.unwrap().get_receipt().await.unwrap();
+        assert!(short.status());
+        assert_eq!(list(&b).await.unwrap().renew_by, Some(soon), "asked to renew before it runs out");
+        let again = page_grants(&b, Some(owner.address())).await;
+        assert_eq!(again.iter().map(|g| (g.agent.to_lowercase(), g.expiry)).collect::<Vec<_>>(), [(kb.address.to_lowercase(), kb.expires)], "the renewal runs to the key's expiry");
+        send_from_wallet(grant(&b).await.unwrap()).await;
+        assert_eq!(list(&b).await.unwrap().renew_by, None, "renewed in one step");
+        assert!(chain::authorize_call(&b.chain, kb.address.parse().unwrap(), 5.0, 0).is_err(), "never a grant that doesn't expire");
+
+        // The wallet revokes a's key: a's stream begun this epoch keeps the wallet; the next is a's own again.
         let d = a.chain.deployed().unwrap();
         let revoked = chain::LeanSettlement::new(d.settlement, &p).revokeAgent(ka.address.parse().unwrap()).send().await.unwrap().get_receipt().await.unwrap();
         assert!(revoked.status());

@@ -170,7 +170,7 @@ fn today_path() -> std::path::PathBuf {
 }
 
 fn today() -> Today {
-    store::read_json::<Today>(&today_path()).on(store::now() / 86_400)
+    store::read_json::<Today>(&today_path(), &unbrowse_files::AUTOLIST).on(store::now() / 86_400)
 }
 
 /// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
@@ -251,7 +251,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     for id in this_pass(&ready, s.list_per_day(), day.listed) {
         // Counted before the write: a listing that lands but answers an error still counts against the day.
         day.listed += 1;
-        let _ = store::write_json(&today_path(), &day);
+        let _ = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
         match crate::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);

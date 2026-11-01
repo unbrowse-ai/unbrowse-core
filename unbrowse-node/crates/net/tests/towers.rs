@@ -67,14 +67,20 @@ async fn node<T: Towers>(reg: &Arc<Reg>, id: &str, towers: Option<Arc<T>>) -> Ne
     net
 }
 
-async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
-    for _ in 0..300 {
-        if let Some(t) = f().await {
-            return t;
+/// Waits until `f` gives a value, asking every 100 ms for 30 s. A wait that runs out names the line that waited, so
+/// a failure says which condition it was.
+#[track_caller]
+fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> impl std::future::Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        for _ in 0..300 {
+            if let Some(t) = f().await {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        panic!("timed out after 30 s waiting at {at}");
     }
-    panic!("timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

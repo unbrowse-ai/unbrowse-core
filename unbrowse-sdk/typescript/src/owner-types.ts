@@ -91,6 +91,12 @@ export type Earning = W.Earning;
 export type WalletGrant = W.WalletGrant;
 /** The owner's wallet, its deposit, and every agent key it granted on this node and its others. */
 export type OwnerNodes = W.OwnerNodes;
+/** What the owner's wallet renews in one step before its grants run out. */
+export type WalletRenew = W.WalletRenew;
+/** What the wallet earned, by where it came from: its routes, serving, verifying and delegating. */
+export type Earnings = W.Earnings;
+/** One source's earnings: earned, vesting, withdrawable, withdrawn, withheld into the bond, to collect, held. */
+export type EarningsLine = W.EarningsLine;
 
 /** A passkey the node keeps for a site. Its credential and key never leave the vault. */
 export type Passkey = W.Passkey;

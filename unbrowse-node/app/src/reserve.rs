@@ -69,7 +69,7 @@ pub struct Sent {
 /// The poster's book for one deployment: the leaves waiting for the next root, who sent each and when, and the roots
 /// it posted, each with its leaf list.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Book {
+pub(crate) struct Book {
     pending: Vec<(FixedBytes<32>, Address, u64)>,
     posted: Vec<Posted>,
     last: u64,
@@ -102,7 +102,7 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
         return Err("the reserve's poster takes leaves only from a sender with an ERC-8004 identity".into());
     }
     let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut b: Book = store::read_json(&book_path(&d));
+    let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
     if b.pending.iter().any(|(l, _, _)| *l == s.leaf) || b.posted.iter().any(|p| p.leaves.contains(&s.leaf)) {
         return Ok(());
     }
@@ -110,13 +110,13 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
         return Err(format!("at most {PER_SENDER} leaves a sender in a root"));
     }
     b.pending.push((s.leaf, s.from, store::now()));
-    store::write_json(&book_path(&d), &b)
+    store::write_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS, &b)
 }
 
 /// The roots the poster posted from `since` (a block) on, each with its leaf list.
 pub fn roots(chain: &chain::Chain, since: u64) -> Vec<Posted> {
     let Ok(d) = chain.deployed() else { return vec![] };
-    let b: Book = store::read_json(&book_path(&d));
+    let b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
     b.posted.into_iter().filter(|p| p.block >= since).collect()
 }
 
@@ -126,7 +126,7 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     let d = chain.deployed()?;
     let leaves: Vec<FixedBytes<32>> = {
         let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let b: Book = store::read_json(&book_path(&d));
+        let b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
         if b.pending.is_empty() || store::now() < b.last.saturating_add(interval()) {
             return Ok(None);
         }
@@ -136,11 +136,11 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     let (tx, block) = chain::post_root(chain, keys, root).await?;
     let posted = Posted { root, leaves: leaves.clone(), block, tx };
     let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut b: Book = store::read_json(&book_path(&d));
+    let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
     b.pending.retain(|(l, _, _)| !leaves.contains(l));
     b.posted.push(posted.clone());
     b.last = store::now();
-    store::write_json(&book_path(&d), &b)?;
+    store::write_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS, &b)?;
     store::log_activity(&store::Activity {
         at: store::now(),
         who: "Node".into(),
