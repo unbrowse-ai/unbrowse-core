@@ -106,7 +106,11 @@ sol! {
         function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
         function close(bytes32 pair) external;
         function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
-        function commitment(bytes32 pair, address submitter) external pure returns (bytes32);
+        function commitment(bytes32 key, address submitter, bytes32 evidence) external pure returns (bytes32);
+        function evidenceOf(bytes calldata sigA, bytes calldata sigB) external pure returns (bytes32);
+        function leakEvidenceOf(bytes calldata publicValues, bytes calldata proof) external pure returns (bytes32);
+        function payerDigest(address staker, address payer) external view returns (bytes32);
+        function pin(address wallet, bytes32 digest, bytes calldata sig) external;
         function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
         function cases(bytes32 pair) external view returns (
             address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
