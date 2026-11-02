@@ -206,7 +206,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         // pay once their window is closing.
         let read = ProviderBuilder::new().connect_http(url());
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
-        let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&read).await?;
         let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
         let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
         if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
