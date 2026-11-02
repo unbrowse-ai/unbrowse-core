@@ -105,6 +105,21 @@ pub fn preview_done(s: &Settings, now: u64) -> bool {
 /// payouts, so it needs nothing up front.
 pub const BOND_NOTE: &str = "Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.";
 
+/// The routes as this deployment lists them. A listing is signed under one deployment, and its book is that
+/// deployment's (`listing::load_book`): a route listed under contracts the network has since deployed again isn't
+/// listed under these, so it reads as not listed and lists afresh. Without this, every route a node listed before a
+/// redeploy read as listed and shared, and none was ever listed under the new contracts, so no other node found them.
+/// A route the owner delisted stays delisted.
+pub fn listed_here(mut routes: Vec<Route>, book: &crate::listing::Book) -> Vec<Route> {
+    for r in &mut routes {
+        let elsewhere = r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().map_or(true, |e| !book.holds(e)));
+        if elsewhere {
+            r.listing = None;
+        }
+    }
+    routes
+}
+
 /// Where each route stands, and the routes that may be listed, most used first. `since` is when the owner signed in,
 /// `None` before they have. Nothing here reads the chain: what the owner said, what the route is, and how it has been
 /// used.
@@ -220,7 +235,8 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     let s = store::load_settings();
-    let (ready, standing) = plan(&store::load_routes(), &s, signed_in_since());
+    let routes = listed_here(store::load_routes(), &crate::listing::load_book(&node.chain));
+    let (ready, standing) = plan(&routes, &s, signed_in_since());
     tell_preview(&s, &standing);
     let now = store::now();
     let ready: Vec<String> = {
@@ -363,8 +379,16 @@ pub fn previewed() {
 }
 
 pub fn view() -> View {
+    view_of(store::load_routes())
+}
+
+/// `view` as the running node sees it: routes listed under another deployment read as not listed (`listed_here`).
+pub fn view_on(chain: &chain::Chain) -> View {
+    view_of(listed_here(store::load_routes(), &crate::listing::load_book(chain)))
+}
+
+fn view_of(routes: Vec<Route>) -> View {
     let s = store::load_settings();
-    let routes = store::load_routes();
     let (ready, mut standing) = plan(&routes, &s, signed_in_since());
     let st = state();
     let day = today();
@@ -487,6 +511,38 @@ mod tests {
 
     /// The first listing waits for the owner to see what is shared, or for a day after the node told them: a node run
     /// from a shell alone isn't stuck.
+    /// A route listed under contracts the network has since deployed again isn't listed under these: it reads as not
+    /// listed and lists afresh; one listed in this deployment's book stays listed, and one the owner delisted stays
+    /// delisted.
+    #[test]
+    fn a_route_listed_under_an_earlier_deployment_lists_again() {
+        use alloy::primitives::FixedBytes;
+        let listed = |id: &str, entry: FixedBytes<32>, live: bool| {
+            let mut r = route(id, "shop.example", 0, 0);
+            r.listing = Some(store::Listing { entry_id: format!("{entry:#x}"), tx: String::new(), listed_at: 1, live });
+            r
+        };
+        let content_id = format!("sha256:{}", "ab".repeat(32));
+        let here = chain::content_entry_id(&content_id);
+        let signed = crate::listing::SignedListing {
+            route_id: "here".into(),
+            site: "shop.example".into(),
+            content_id,
+            agent_id: "42".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "search items".into(), response: None, price: Default::default() },
+            sig: String::new(),
+        };
+        let mut book = crate::listing::Book::default();
+        book.listings.push(crate::listing::Kept { listing: signed, leaf: FixedBytes::ZERO, root: None });
+        let routes = listed_here(vec![listed("here", here, true), listed("before", FixedBytes::repeat_byte(2), true), listed("delisted", FixedBytes::repeat_byte(3), false)], &book);
+        let of = |id: &str| routes.iter().find(|r| r.id == id).unwrap().listing.clone();
+        assert!(of("here").is_some(), "listed in this deployment's book");
+        assert!(of("before").is_none(), "listed under the earlier deployment: lists afresh");
+        assert!(of("delisted").is_some_and(|l| !l.live), "the owner's delist stands");
+    }
+
     #[test]
     fn the_preview_is_seen_or_told_a_day_before() {
         let now = 1_000_000;
