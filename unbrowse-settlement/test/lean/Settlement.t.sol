@@ -494,7 +494,8 @@ contract LeanSettlementTest is Test {
         Signed memory x = _stream(agentPk, e0, 20, 14);
         assertEq(_chargeable(x.v), 1);
         vm.expectEmit(true, true, true, true, address(s));
-        emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 17);
+        // It pays as a passed line, and the event says it failed, so no reader counts it as a pass of the entry.
+        emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 17, false);
         _claim(x, 17);
         assertEq(earned(contributor), usd(5.5 ether)); // 55%
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), usd(3 ether)); // 30%
@@ -1038,7 +1039,7 @@ contract LeanSettlementTest is Test {
         Signed memory x = _signed();
         uint256 supply = unb.totalSupply();
         vm.expectEmit(true, true, true, true, address(s));
-        emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 0);
+        emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 0, true);
         vm.expectEmit(false, false, false, true, address(s));
         emit LeanSettlement.BurnBuffered(usd(0.5 ether), usd(0.5 ether));
         _claim(x, 0);
