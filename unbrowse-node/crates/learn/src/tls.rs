@@ -119,4 +119,56 @@ mod tests {
         let _ = super::os_verified();
         super::blocking().build().expect("a client");
     }
+
+    /// Live, not fixture: the incident's own site publishes four hosts whose chains run through
+    /// the compromised intermediates. Both transports the node uses must refuse every one of them
+    /// — the Chrome-shaped one on its bundled list, and the one that asks the OS — while a chain
+    /// from an ordinary certificate still works. The offline test above checks the lists hold no
+    /// such root; this one checks a served chain that actually reaches one is rejected.
+    ///
+    /// Sync, not async: `ChromeFetch` owns a runtime of its own, and starting one from inside
+    /// another is exactly what the runtime refuses.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn a_chain_from_the_compromised_intermediates_is_refused() {
+        use crate::http::ChromeFetch;
+        use crate::replay::{Fetch, Request};
+
+        const HOSTS: [&str; 4] = [
+            "dv-g3b-emudhra.we-have-a-problem.com",
+            "dv-g3b-aaa-emudhra.we-have-a-problem.com",
+            "dv-g3b-noct-emudhra.we-have-a-problem.com",
+            "dv-g3b-aaa-noct-emudhra.we-have-a-problem.com",
+        ];
+
+        let os = super::blocking().build().expect("an os-verified client");
+        for host in HOSTS {
+            let url = url::Url::parse(&format!("https://{host}/")).expect("a url");
+
+            let mut chrome = ChromeFetch::new().expect("the chrome-shaped transport");
+            let refused_by_bundled_list = chrome
+                .fetch(&Request {
+                    method: "GET".into(),
+                    url: url.clone(),
+                    headers: vec![],
+                    body: None,
+                    exchange: 0,
+                })
+                .is_err();
+            assert!(
+                refused_by_bundled_list,
+                "the bundled-list transport accepted {host}"
+            );
+
+            let refused_by_os = os.get(url.as_str()).send().is_err();
+            assert!(refused_by_os, "the os-verified client accepted {host}");
+        }
+
+        // The refusals above are about that chain, not about TLS in general.
+        let ordinary = os
+            .get("https://example.com/")
+            .send()
+            .expect("an ordinary certificate still works");
+        assert!(ordinary.status().is_success(), "{}", ordinary.status());
+    }
 }
