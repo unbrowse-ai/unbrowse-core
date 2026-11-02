@@ -223,6 +223,9 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false };
                 match pages_arg(&args) {
                     pages if !pages.is_empty() => do_pages(node, a, body, pages).await,
+                    // Pages were asked for and none could be read: answering the goal's route instead would answer a
+                    // page nobody named.
+                    _ if pages_unread(&args) => Err((StatusCode::BAD_REQUEST, "pages: a list of urls, or of {url, goal, inputs}; none here is one".into())),
                     _ => do_goal(node, a, body).await,
                 }
             })
@@ -416,10 +419,18 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
     },
 ];
 
-/// A string argument, empty when it isn't one.
+/// An argument as the value it means: a client that writes a list or an object as JSON text (`"[\"a\"]"`) means the
+/// list or the object, so it is read as one; anything else is itself.
+fn decoded(v: Option<&Value>) -> Option<Value> {
+    match v? {
+        Value::String(s) if matches!(s.trim_start().chars().next(), Some('[' | '{')) => Some(serde_json::from_str(s.trim()).unwrap_or_else(|_| Value::String(s.clone()))),
+        other => Some(other.clone()),
+    }
+}
+
 /// A list of strings an agent passed (`fields`); a lone string is a list of one.
 fn list_arg(args: &Value, k: &str) -> Vec<String> {
-    match args.get(k) {
+    match decoded(args.get(k)).as_ref() {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect(),
         Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
         _ => Vec::new(),
