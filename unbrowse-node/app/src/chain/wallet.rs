@@ -179,7 +179,7 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
     let spendable = s.spendable(me).call().await.map_err(|e| e.to_string())?;
     let keep = match chain.network() {
         Some(net) if gas_is_usdc(net, &d) => {
-            let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+            let price = crate::chain::gas_price(&p).await?;
             store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
         }
         _ => 0.0,
@@ -310,7 +310,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     // the node keeps to claim a full batch of what its agents signed (`claim_reserve`).
     if let Some(net) = chain.network().filter(|n| gas_is_usdc(n, &d)) {
         let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
-        let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&p).await?;
         let keep = claim_reserve(price);
         if have < keep {
             return Err(needs_gas(net, me, have, keep));
@@ -416,7 +416,7 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
     let held = if gas_is_usdc(net, &d) {
-        let claims = gas_f(claim_reserve(p.get_gas_price().await.map_err(|e| e.to_string())?));
+        let claims = gas_f(claim_reserve(crate::chain::gas_price(&p).await?));
         held.saturating_sub(units(reserve.max(claims), d.usdc_decimals, Round::Up))
     } else {
         held
@@ -443,7 +443,7 @@ pub async fn to_fund(chain: &Chain, me: Address, short: f64) -> Option<f64> {
     let held = d.usdc_f(USDC::new(d.usdc, &p).balanceOf(me).call().await.ok()?);
     let keep = match chain.network() {
         Some(net) if gas_is_usdc(net, &d) => {
-            let price = p.get_gas_price().await.ok()?;
+            let price = crate::chain::gas_price(&p).await.ok()?;
             store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
         }
         _ => 0.0,
