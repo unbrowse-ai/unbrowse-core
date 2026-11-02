@@ -367,8 +367,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
     event Released(address indexed identity, bytes32 indexed id, uint256 amount);
+    /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
+    ///         free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2).
     event Claimed(
-        address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index
+        address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index, bool passed
     );
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
@@ -1375,7 +1377,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // It joins the burn buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
         o.burn += amount - paid - platformCut - toContributor;
 
-        emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
+        emit Claimed(v.payer, v.agent, line.entryId, amount, line.index, line.passed);
     }
 
     /// @dev Splits the serving share `share` equally among the distinct servers the line names (R4.3, R7.6). A seeder

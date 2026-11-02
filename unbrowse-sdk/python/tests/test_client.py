@@ -92,6 +92,9 @@ def answer(method, path, query, headers, body):
         if goal == "search hotels":
             skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
+        if goal == "find python libraries":
+            offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "search PyPI packages", "fee_usdc": 0.01}], "next": "If one does what you asked, call it with unbrowse_call and its entry_id"}
+            return 200, {"how": "learned", "picked_by": "the rule", "route": dict(HN, id="pypi", what=goal), "result": call, "network_offers": offers}
         if goal == "search stories":
             return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
         # No route does it, so the page is walked: a node without its browser says so, and so does one told never.
@@ -311,6 +314,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
         self.assertEqual(r.network_skipped.max_fetch_usdc, 0.05)
         self.assertIn("over the owner's maximum", r.network_skipped.why)
+
+    def test_do_offers_the_sites_routes_listed_in_other_words(self):
+        r = self.node().do("find python libraries", url="https://pypi.org/search/?q=numpy")
+        self.assertEqual(r.how, "learned")
+        self.assertEqual([(e.entry_id, e.what, e.fee_usdc) for e in r.network_offers.entries], [("0x" + "d" * 64, "search PyPI packages", 0.01)])
+        self.assertIn("unbrowse_call", r.network_offers.next)
+        self.assertIsNone(self.node().do("search hotels", url="https://hotels.example/").network_offers)
 
     def test_do_says_when_it_learned_the_route_and_which_route_failed_first(self):
         r = self.node().do("search HN comments", url="https://hn.algolia.com/?q=rust&type=comment")

@@ -101,6 +101,8 @@ pub fn types() -> Map<String, Value> {
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),
         ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
+        // The site's listings in other words than the goal's, for the agent to judge and call by entry id (R3.2).
+        ("NetworkOffers", all(json!({ "entries": list(all(json!({ "entry_id": s(), "what": s(), "fee_usdc": num() }))), "next": s() }))),
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
             "Reputation",
@@ -111,11 +113,11 @@ pub fn types() -> Map<String, Value> {
             "DoResult",
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
-                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
+                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
                 variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes() }),
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
-                    "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
+                    "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
                 variant("how", &["pages"], json!({ "ms": int(), "count": { "type": "object", "additionalProperties": int() }, "pages": list(r("PageAnswer")),
                     "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "next": s() }), &["ms", "count", "pages", "fields"], true),
             ] }),
