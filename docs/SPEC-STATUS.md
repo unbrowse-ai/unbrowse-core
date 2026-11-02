@@ -12,15 +12,15 @@ concept pages ([`concepts/`](concepts/papers.md)) explain the ideas, and each on
 
 ## Counts
 
-319 rules were first checked against `main` at `e8f59f82` on 31 October 2026, and the rows were re-checked against
+322 rules were first checked against `main` at `e8f59f82` on 31 October 2026, and the rows were re-checked against
 `main` at `f30d4264` on 3 November 2026. A status of "built" names a code path the auditor read, not a doc that says
 so. The counts below are counted from the rows of the two parts.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (162 rules) | 64 | 42 | 14 | 23 | 19 | 0 |
-| §6–§11 (157 rules) | 66 | 12 | 2 | 10 | 65 | 2 |
-| **All 319** | **130** | **54** | **16** | **33** | **84** | **2** |
+| §0–§5 (163 rules) | 66 | 42 | 14 | 21 | 20 | 0 |
+| §6–§11 (159 rules) | 70 | 11 | 1 | 10 | 65 | 2 |
+| **All 322** | **136** | **53** | **15** | **31** | **85** | **2** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -34,8 +34,9 @@ builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
 R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to the earliest root (`Listings.sol`:
 R1.3, R2.4, R2.15, R2.16, R2.18, R3.13, R3.22), fraud proofs (R2.11, R6.6), a node's own routes free to its own agents
-(R3.12, R3.34), and contracts with no admin (R1.10, R10.3). Rules the papers retired in spec §79 (no relayer, no pay
-on fetch) and §80 (no reserve builders part) are n/a.
+(R3.12, R3.34), and contracts with no admin (R1.10, R10.3). Rules the papers retired in spec §78 (no ratings), §79 (no
+relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against the papers' staging at faa967d it added
+the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built.
 
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
@@ -44,7 +45,9 @@ Statuses:
 §0's informative note on versioned files and protocols adds no rule, so it isn't counted; it is built (roadmap item 9,
 [part 1 §0](spec-status/part-1.md#0-conventions)).
 
-Annex A was not re-checked on 3 November. It has 123 parameters. 44 match the code, 7 match in part, 5 have another
-value in the code, 47 have nothing in the code yet, 18 are launch or owner decisions, and 2 are unknown. Roadmap item 8
-added the twelve `domain.*` parameters and set `escrow.wait`, all of them built in `Domains.sol`, and built
-`routes.site_hosts_max`.
+Annex A was re-checked on 3 November against the papers' `protocol/params.toml` at staging faa967d. Of its 132
+parameters, 84 match the code, 10 match in part, 1 has another value in the code (`liveness.detection_lag`), 19 have
+nothing in the code yet, 16 are launch or owner decisions or left open, and 2 are unknown. It also keeps, marked
+retired, the 12 keys the papers removed (`relay.margin`, now `fees.batch_margin`; `fees.fetch_authorisation`; the
+refund right's `min_sites` and `min_epochs`; `partner.*`; `pool.fee_later*`; `agent.confirm_*`;
+`launch.gate_payers`; `bond.share_multiple`).

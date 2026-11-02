@@ -7,7 +7,7 @@ paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the an
 The rows were re-checked against unbrowse-core `main` at `f30d4264` on 3 November 2026, first read at `e8f59f82`.
 Every "built" below names a code path that was read, not a doc that says so. Where the spec and the code disagree, this
 page says what the code does; the spec is not changed here. Rules the papers have since retired (spec §79: no relayer,
-no pay on fetch) are **n/a**, and say so.
+no pay on fetch; §78: no ratings) are **n/a**, and say so. Rule texts follow the papers' staging at faa967d.
 
 - [How to read the tables](#how-to-read-the-tables)
 - [Counts](#counts)
@@ -17,7 +17,7 @@ no pay on fetch) are **n/a**, and say so.
 - [§2 Routes, entries and listing](#2-routes-entries-and-listing)
 - [§3 Calling and paying](#3-calling-and-paying)
 - [§4 Fees and the split](#4-fees-and-the-split)
-- [§5 Reports, ratings and ranking](#5-reports-ratings-and-ranking)
+- [§5 Reports and ranking](#5-reports-and-ranking)
 - [What moves the most rules](#what-moves-the-most-rules)
 
 ---
@@ -43,17 +43,17 @@ is **n/a**.
 |---|---|---|---|---|---|---|---|
 | §0 | 7 | 0 | 1 | 2 | 0 | 4 | 0 |
 | §1 | 35 | 11 | 10 | 6 | 3 | 5 | 0 |
-| §2 | 29 | 15 | 10 | 1 | 1 | 2 | 0 |
+| §2 | 30 | 16 | 10 | 1 | 1 | 2 | 0 |
 | §3 | 37 | 15 | 11 | 3 | 5 | 3 | 0 |
 | §4 | 32 | 18 | 4 | 2 | 4 | 4 | 0 |
-| §5 | 22 | 5 | 6 | 0 | 10 | 1 | 0 |
-| **All** | **162** | **64** | **42** | **14** | **23** | **19** | **0** |
+| §5 | 22 | 6 | 6 | 0 | 8 | 2 | 0 |
+| **All** | **163** | **66** | **42** | **14** | **21** | **20** | **0** |
 
 Chapter 5's ranking is built (roadmap item 7, 31 October 2026): every node computes each entry's standing from the
-chain's claimed lines, keeps a default per route, and explores unverified entries. Ratings, commit-reveal, rebuttal,
-declared faults in the ranking and re-runs are not built, and no failure report or canary reaches the chain yet.
-Chapter 4's free-failure cap is built (`FailureCap.sol`); its gaps are execute lines, the false-fail gate and robots
-delisting. Chapters 1 to 3 are mostly built: listing writes nothing to the chain, a first claim carries the signed
+chain's claimed lines, keeps a default per route, and explores unverified entries. Spec §78 removed ratings.
+Commit-reveal, rebuttal, declared faults in the ranking and re-runs are not built, and no failure report or canary
+reaches the chain yet. Chapter 4's free-failure cap is built (`FailureCap.sol`); its gaps are execute lines, the
+false-fail gate and robots delisting. Chapters 1 to 3 are mostly built: listing writes nothing to the chain, a first claim carries the signed
 listing, and credit goes to the earliest root. What differs: the contract keys everything by wallet address and counts
 epochs by timestamp, and the receipt line carries fewer fields than the spec's.
 
@@ -165,6 +165,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R2.28 | Refuse sign-in to unbound hosts; public unbound only when named and tagged; HTTPS only; no private address | client | **partly** | Session values to an off-site or call-time host are refused (`share.rs` `bound`); redirects are followed hop by hop, dropping the session and body across origins (`http.rs` `next_hop`). Every request of a route this node didn't learn itself goes over HTTPS to public addresses only, checked at connect time and on every hop (`egress.rs` `Egress::Foreign`, `share::egress`; `someone_elses_route_goes_over_https_only`), and a refused call makes no line. Gap: a public call to an unbound host isn't tagged "host not verified"; a route the node learned itself may still use plain HTTP or a place addressed plainly (`Egress::Own`) |
 | R2.29 | A client without a browser binds by (a) and (b), or a same-owner node's certificate | client | **partly** | A node may run with no browser installed (`update.rs`: an install with no browser gets none; `import.rs` takes its session from a cookie file), and every node binds a fetched body's hosts by (a) and (b) alone (`share.rs` `bound`, R2.27). Gap: no node certificates (R1.18), so no same-owner binding of kind (c) |
 | R2.14 | A listing is signed: route, content id, agent id, version, supersedes, terms | — | **built** | `listing.rs` `SignedListing`, `typed::Listing` (EIP-712 under Settlement's domain), `terms_hash`; `a_listing_with_any_field_changed_fails_its_signature` |
+| R2.14a | Share by default from sign-in: `used` mode lists after 3 days or 5 passes, 5 a day; `all` mode after a first pass, 20 a day; opt out per route, site or all | client | **built** | `autolist.rs` (`earned`, `DAYS_EARNED` 3, `RUNS_EARNED` 5, `this_pass`), `store.rs` `ShareMode::per_day` (5 used, 20 all); a route's own `share`, an excluded host and `share_routes` off keep routes off, and turning sharing off delists nothing (`delist_route`, `delist_all`). Listing starts at sign-in after the owner was shown which routes (R2.8), and the node tells the owner once, on first run, that it shares |
 | R2.15 | Listing is free, writes nothing to the chain; clients check the signature and the root | client | **built** | `main.rs` `list_route` signs and keeps the listing and writes nothing for it: no `listEntry` (Settlement has none) and no `setFee`. The chain learns of a listing at its first claim (`Listings.showAndClaim`, R2.18) and sees only roots, one over every listing still pending (`listing.rs` `post_pending`), or the reserve poster's (R2.20). Checks: `listing.rs` `verify` (signature to the identity's owner or a key it granted, posted root, and once credited, live and the contributor's) |
 | R2.16 | Listings accumulate; live until withdrawn, delisted by the site, or ended by fraud | client; contract | **built** | Only live listings count (`listing.rs` `verify`). A withdrawal is `delistEntry` for a credited entry, or a signed withdrawal for one no claim has shown (`listing::sign_withdrawal`, `share::announce_delist`); relisting restores it (`relistEntry`, `main.rs` `list_route`). A site's policy delists its routes (`sitepolicy.rs`, R4.17). A fraud proof ends the contributor's entries for claims (`LeanSettlement.forfeit` ends its tenure; `RouteStakes.forfeitLeak` takes a leaking entry down) |
 | R2.17 | Anyone posts a Merkle root with `postRoot`, no bond; the poster publishes the leaf list | contract | **partly** | `postRoot`, `rootBlock`; `test_postRoot_anyoneWithNoBond_recordsTheBlock`, `test_postRoot_postedAgainKeepsItsFirstBlock`. Gap: the leaf list stays in the node's book (`listing.rs` `Posted`); each listing travels with its own proof instead |
@@ -206,7 +207,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R3.18 | A decision model may only turn a pass into a fail | client | **not built** | The judge is used only while learning (`learn.rs` `clef`) |
 | R3.19 | On failure try the next entry, then the browser; a no-body try is a failed line | client | **partly** | `network_goal` tries the next candidate, then `do_goal` walks the page; a try with no body writes a failed line (`api/call.rs` `call_entry`, `network_line(entry, None, false)`), free within the payer's free-failure cap and paid in full past it (R4.22). Gap: a failed write stops the fallback (it may have landed) |
 | R3.20 | An execute line passes only for a call that passed | client | **not built** | No execute lines |
-| R3.21 | Ratings never decide payment; a write's read-back feeds the rating | client | **partly** | Payment follows the call's own check, and there are no ratings. Gap: no read-back |
+| R3.21 | The mechanical check decides payment; no ratings (spec §78); a write's read-back runs after a delay | client | **partly** | Payment follows the call's own check (R3.17), and there are no ratings. Gap: no read-back (R5.6) |
 | R3.22 | `claim` and `claimBatch` check signature, cap, expiry, proof; a first claim carries the signed listing and root proof; the payer claims as a backstop | contract; client | **built** | `claim`, `claimBatch`, `_verify`, `_claim`; a line on an entry no claim has credited goes through `Listings.showAndClaim` with its signed listing, root and proof (`chain/claims.rs`). The payer's node claims what its payees left once half the window's last epoch has passed (`chain/served.rs` `backstop_due`), and a server refuses a payer whose backstop is overdue (`backstop_overdue`, in `network.rs` `verify_body_voucher`) |
 | R3.23 | Each line paid once from the deposit; never more than signed; payees within the deposit | contract | **built** | `spentLine`, `_claimed` against `cumulative` and the cap, `InsufficientDeposit`; `test_claim_double_rejected`, `test_claim_overCumulative_rejected`, `test_claim_insufficientDeposit_rejected`, `invariant_settlementUsdcEqualsItsLiabilities` |
 | R3.24 | A claim is final when made | contract | **built** | No path reverses a claim. The node counts a claim once its block is final (`rpc::finalized`); one a reorg drops is claimed again (`a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again`) |
@@ -244,7 +245,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R4.14 | `claimEscrow` by DNSSEC proof; after a wait, escrow and later shares go to the wallet | contract | **built** | `Domains.claimEscrow` checks the proof with `FixedDNSSEC` on the IANA anchors; `escrowWait` (14) epochs later `releaseEscrow` pays the escrow and `payee` sends later shares straight to the wallet; a newer proof alone names another wallet; a proof replaces an HTTP binding (`test_escrow_*`, `test_http_aDnssecProofOverridesAnHttpBindingDuringItsWindow`, `...AfterItsWindow`) |
 | R4.15 | A domain without DNSSEC proves control by HTTP witnesses: request, draw, commit and reveal, 3 of 5 bind, answer deposits held apart from the bond, a re-check until seasoning, limited powers, the backlog for DNSSEC | contract; client | **built** | `Domains.requestDomain`, `draw`, `commit`, `reveal`, `settle`, `recheck`, `release`; the node's duty and `domain prove-http` (`witness.rs`). `test_http_*`, `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`, `DomainsInvariants`, and the Anvil test `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` |
 | R4.16 | What happens to unclaimed escrow is OPEN | — | **n/a** | OPEN (owner). Nothing expires it today |
-| R4.17 | `setSitePolicy`: floor, execute price, delisting, a host list of up to 64 | contract; client | **built** | `Domains.setSitePolicy` stores all four for the domain's wallet and checks each host (exact, lowercase, a path prefix, no wildcard, at most 64: `test_http_aPolicyListsOnlyExactLowercaseHosts`); an HTTP-bound wallet sets a price or hosts only once seasoned. The node honours the floor, the delisting and the hosts (`sitepolicy.rs`, R3.32, R3.36, R2.27); the execute price is R4.11's |
+| R4.17 | `setSitePolicy`: floor, execute price, delisting, a host list of up to 64 | contract; client | **built** | `Domains.setSitePolicy` stores all four for the domain's wallet and checks each host (exact, lowercase, a path prefix, no wildcard, at most 64: `test_http_aPolicyListsOnlyExactLowercaseHosts`); an HTTP-bound wallet sets a price or hosts only once seasoned. The node honours the floor, the delisting and the hosts (`sitepolicy.rs`, R3.32, R3.36, R2.27); the execute price is R4.11's. A policy is cleared when its domain's wallet changes or its binding is overturned (`Domains.sol` `delete _policies`, `test_http_anOverturnedOwnersPolicyGoesWithIt`) |
 | R4.32 | A site delists by robots rules naming `Unbrowse`, re-read each epoch | client | **not built** | `robots.rs` `allowed` evaluates rules, and no call path reads a site's robots.txt |
 | R4.18 | A site owner listing its own routes earns both shares | contract | **built** | The contributor's share and the escrow are paid independently (`_claim`) |
 | R4.19 | Reputation counts a use only on a domain someone else claimed | client | **not built** | No reputation |
@@ -263,23 +264,23 @@ protocol takes one name in libp2p and isn't run side by side.
 
 ---
 
-## §5 Reports, ratings and ranking
+## §5 Reports and ranking
 
 The ranking is built (`app/src/rank/reputation.rs`, read from the chain by `chain::reputation_history`; formula and
 parameters in [SHARING.md §7](../SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses)). Every node
-computes it from claimed lines up to the finalized block, over closed epochs. Ratings are not built: the node writes
-nothing to the ERC-8004 Reputation Registry (its address is known, `arc.rs`, and unread). No failure report or canary
+computes it from claimed lines up to the finalized block, over closed epochs. There are no ratings (spec §78): the node
+writes nothing to the ERC-8004 Reputation Registry (its address is known, `arc.rs`, and unread). No failure report or canary
 set has a place on the chain yet.
 
 | Rule | Says | Binds | Status | Evidence |
 |---|---|---|---|---|
-| R5.1 | One rating per paid use, as ERC-8004 feedback bound to its line | client | **not built** | No ratings |
-| R5.2 | Entry reputation `ρ_r`, weighted by payer and decayed | client | **partly** | `standings`: each counted use weighs `w(j) = g(age, spend, spread)` (`Record::weight`, zero without a record) and decays by `δ = 0.5^(1/7)` an epoch. Gap: no ratings, so `o_k` is 1 for every claimed line: a failed line within the free-failure cap never reaches the chain, and one claimed past it counts as a pass, since `Claimed` carries no pass mark (`chain::reputation_history`) |
-| R5.3 | A good rating counts from any payer, weighted | client | **not built** | No ratings |
+| R5.1 | Removed (spec §78): no ratings | — | **n/a** | Retired by spec §78. The node writes nothing to the ERC-8004 Reputation Registry; each paid use is checked by the caller and signed pass or fail into its voucher (R3.17) |
+| R5.2 | Entry reputation `ρ_r`, weighted by payer and decayed | client | **partly** | `standings`: each counted use weighs `w(j) = g(age, spend, spread)` (`Record::weight`, zero without a record) and decays by `δ = 0.5^(1/7)` an epoch. Gap: `o_k` is 1 for every claimed line: a failed line within the free-failure cap never reaches the chain, and one claimed past it counts as a pass, since `Claimed` carries no pass mark (`chain::reputation_history`) |
+| R5.3 | A passed line counts in shared reputation from any payer, weighted | client | **built** | `rank::reputation::standings` counts each claimed line of a payer the contributor isn't linked to (R5.18), weighted by `Record::weight`; test `the_default_follows_passed_independent_use`. A failed line claimed past the free-failure cap counts too, as a pass (R5.2) |
 | R5.4 | Failures count in shared reputation only from verified persons; else a local 2-hour demotion | client | **partly** | A failure counts only if `Personhood::verified`, once per person per route per epoch; a use that ran and failed here demotes the entry locally for 2 hours (`demote`, `LOCAL_DEMOTION`); tests `a_failure_counts_only_from_a_verified_person_once_a_route_a_day`, `an_entry_that_failed_here_goes_last_for_two_hours`. Gap: no proof is chosen (`NoProofYet` verifies nobody, R1.34) and failure reports have no channel; R5.12 voiding not built |
 | R5.5 | Reputation that travels counts only payers with a record, on domains others claimed | client | **not built** | No reputation |
-| R5.6 | A write's skill names a read-back that feeds the rating | client | **not built** | No read-back |
-| R5.7 | Reports and ratings committed in the epoch, revealed after | client | **not built** | No commit-reveal |
+| R5.6 | A write's skill names a read-back the client runs after a delay; whether it gates the pass is OPEN | client | **not built** | No read-back |
+| R5.7 | Reports committed in the epoch, revealed after | client | **not built** | No commit-reveal |
 | R5.8 | 5% of public fetches are canaries, committed and revealed | — | **partly** | Client side: a revealed set counts once its epoch closed, from the operator (`platform()`), matching its first commitment (`CanaryReveal::commitment`); a canary line is never a use. Gap: Settlement has no place for commitments or reveals, and no operator runs canaries |
 | R5.9 | The canary operator is disclosed, paid from the platform's share | — | **n/a** | Operational role; none runs. Who runs it later is OPEN |
 | R5.10 | A canary misreport cuts `w(j)` and the right | client | **partly** | A misreporting payer has no standing for `CANARY_PENALTY` (30 epochs); test `a_payer_that_misreports_a_canary_has_no_standing_for_the_penalty`. Gap: the refund-right refusal (no gate, R5.11) |
@@ -305,7 +306,7 @@ here; the papers explain them.
 
 | Work | Rules it would move |
 |---|---|
-| Ratings, commit-reveal, rebuttal and a place on the chain for failures and canaries | R1.33, R4.19, R5.1 to R5.15 |
+| Reports on the chain: commit-reveal, rebuttal, and a place for failures and canaries | R1.33, R4.19, R5.2, R5.4 to R5.15 |
 | The false-fail gate, and the rest of the payer's record in Settlement | R3.25, R4.26, R4.27 |
 | The spec's line fields: kind, author, domain and the unanswered request | R3.14, R7.11 |
 | Execute lines, and skills the node lists and fetches | R3.30, R4.9 to R4.11, R4.23 |

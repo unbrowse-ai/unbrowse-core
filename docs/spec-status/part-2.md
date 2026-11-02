@@ -18,29 +18,31 @@ Statuses:
 
 The checks were first made on commit `e8f59f82` (Merge #85) by reading the code, not the docs, and the rows were
 re-checked against `main` at `f30d4264` on 3 November 2026. Rules the papers have since retired (spec §79: no relayer,
-no pay on fetch; §80: no reserve builders part) are **n/a**, and say so. Settlement is deployed on Arc testnet
+no pay on fetch; §80: no reserve builders part) are **n/a**, and say so. Rule texts follow the papers' staging at faa967d. Settlement is deployed on Arc testnet
 (`unbrowse-node/app/networks/arc-testnet.json`); mainnet's network file has `"deployment": null`.
 
 ## Summary
 
 | Section | built | partly | differs | not built | n/a | unknown | Rules |
 |---|---|---|---|---|---|---|---|
-| §6 The entry bond, capacity and forfeit | 27 | 1 | 1 | 2 | 4 | 0 | 35 |
-| §7 Serving | 14 | 7 | 0 | 0 | 7 | 0 | 28 |
+| §6 The entry bond, capacity and forfeit | 28 | 1 | 1 | 2 | 4 | 0 | 36 |
+| §7 Serving | 15 | 7 | 0 | 0 | 7 | 0 | 29 |
 | §8 Bounties (spec §80, staging 6ab23ea) | 15 | 0 | 0 | 0 | 15 | 0 | 30 |
-| §9 Supply, allocation and distribution | 0 | 3 | 1 | 5 | 23 | 1 | 33 |
+| §9 Supply, allocation and distribution | 2 | 2 | 0 | 5 | 23 | 1 | 33 |
 | §10 What no version may change | 10 | 1 | 0 | 2 | 3 | 1 | 17 |
 | §11 Launch | 0 | 0 | 0 | 1 | 13 | 0 | 14 |
-| **All** | **66** | **12** | **2** | **10** | **65** | **2** | **157** |
+| **All** | **70** | **11** | **1** | **10** | **65** | **2** | **159** |
 
 Of the 65 n/a, 44 are rules the spec marks removed or retired (R6.18, R6.19, R6.22, R7.2, R7.7, R7.8, R7.10, R7.14,
 R8.7, R8.8, R8.13 to R8.25, R9.5 to R9.11, R9.12a, R9.13, R9.17 to R9.26, R10.8, R11.2). The other 21 are launch,
 governance, disclosure or owner decisions.
 
-Annex A: of 114 parameters, 47 match the code, 9 match in part, 5 have another value in the code, 35 have nothing in
-the code yet, 16 are launch or owner decisions the code doesn't hold, and 2 are unknown. Annex C: of the 22 open
-parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait` (now
-set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
+Annex A, against the papers' `protocol/params.toml` at staging faa967d: of 132 parameters, 84 match the code, 10
+match in part, 1 has another value in the code, 19 have nothing in the code yet, 16 are launch or owner decisions or
+left open, and 2 are unknown; 12 more keys the papers retired are kept as **retired**. Annex C: of the 19 open
+parameters, the code has already settled 10 (`fees.suggested_detail` at §77.1's interim 0.01 USDC, `escrow.wait` at
+14 epochs, `fraud.detector`, `fraud.proof_system`, in effect `liveness.reports`, `privacy.relay` and
+`escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
 
 ### What matters most to an owner
 
@@ -65,7 +67,6 @@ set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rat
 8. **Liveness is each node's own** (R7.11, R7.21). A caller sets an entry aside from its own failed tries, at once,
    and keeps the count across restarts. It takes a site's listings from one source when only one answers. Per-peer
    budgets bound what a node answers (R7.18, R7.26).
-9. **UNB's decimals are already fixed** at 18 (R9.2); the spec leaves them open.
 
 ## Where the evidence lives
 
@@ -112,6 +113,7 @@ set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rat
 | R6.33 | Backers whose stake is taken are marked for `mark_epochs`; while marked, pool earnings are burned when collected, delegators' part too | contract | **built** | `RouteStakes._mark`, `marked`, `collect`, `_split`; `test_fraud_aMarkedBackersEarningsAreBurned` |
 | R6.34 | The accident vote: frozen for `vote_epochs`, earnings held, committed and revealed juror votes, a quorum majority spares backers and pays their held earnings | contract | **built** | `FraudCourt.commitVote`/`revealVote`/`close`/`isJuror`, `markBroken`, `RoutePool.Frozen`; Settlement's `atBase` (set and reset as `S_a` crosses `B_a`) and per-route entry counts (`jurorOf`); `ListingsVoteTest`, `test_aFrozenBackersEarningsAreHeldThenPaidOrBurned`, `test_juror_timeAtBaseAndEntriesOnTheRouteAreExact`, `test_juror_aBaseThatFallsToTheBondCountsFromItsClose`, `test_fraud_aVersionMarkedBrokenFirstSparesTheBackers`. Distinct payers are counted per contributor at each claim up to ten |
 | R6.35 | A node MAY verify by use: stake `agent.auto_stake` across the routes its agents pay for, keep-alive only when the pool repays a check, self-submit check lines, let the agent pick routes within `agent.check_budget`, and show the risk | client | **built** | `autostake.rs` (`targets`, `moves`, `expected_take`, `net_per_unb`, `pass`, `candidates`, `verify`, `backing`), the verifier's `check_due`; `auto-stake` CLI, `setAutoStake`/`set_auto_stake`, the window's Earn from routes I use; turning it on needs a budget above 0, which the node never picks (`earn_from_use`, spec §76.1 item 3); agent tools `unbrowse_verify_candidates` and `unbrowse_verify`; tests `stake_follows_paid_use`, `rebalancing_takes_off_unused_routes_and_ignores_drift`, `the_keep_alive_pays_only_when_the_pool_repays_it`, `candidates_rank_by_take_per_unb_less_checks`, `picks_share_the_budget_and_checks_keep_to_the_check_budget` |
+| R6.36 | A leaked credential is prevented, detected, proven and taken down | contract, client | **built** | Prevent: `recipe::of_route` runs the pinned detector (`unbrowse_detector`) on the exact bytes a listing publishes, and `list_route` refuses a recipe it flags. Detect: every fetched body is scanned before it runs or is kept (`share::fetch`), a flagged one set aside and recorded (`leak::found`). Prove: the SP1 leak prover, committed and revealed to `FraudCourt.revealLeak` (`leak::pass`), the leaker's bond alone forfeited (`RouteStakes.forfeitLeak`). Take down: on `Leaked` the node stops serving and seeding the body and never pays for it again (`leak::take_down`, `leak::taken_down` in `share::release`); the event names the domain hash. `test/lean/Leak.t.sol`, `LeakGroth16.t.sol`. The detector's per-pattern false-positive rates are a release matter, not code |
 | R6.12 | Capacity `K_a = $2.00 + 0.2·V_a` a day; clients skip a wallet over it | client | **not built** | `Bond.capacity` exists and is fuzzed (`testFuzz_capacityIgnoresStake`); nothing calls it, and `api::network_goal` checks no capacity. When built, `V_a` counts the full contributor share of the lines a wallet's entries served, whatever the route pool took (R6.26): the `Claimed` amount, not net of `Pooled` |
 | R6.13 | Capacity reads no price and no stake; the audit and an on-chain refusal are OPEN | client | **not built** | Follows R6.12. `Bond.capacity` takes no stake input |
 | R6.14 | A claim is withdrawable 14 epochs after; vested claims never clawed back; a leaving wallet gets bond and withheld UNB back after 30 epochs; unbond exceeds vest | contract | **built** | `_vest`, `withdrawVested`, `VEST_EPOCHS` 14; the constructor refuses `unbondEpochs <= VEST_EPOCHS`; `leave` unbonds the whole bond, needing no stake left on routes; `test_claim_earningsVestThenWithdraw`, `testFuzz_aWalletThatLeavesGetsBackExactlyWhatItHeld`, `test_pool_assignedBondStaysUntilTakenOffAndCooled` |
@@ -154,6 +156,7 @@ set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rat
 | R7.26 | Admission: key proof, `agentId`, metadata lists the peer ID, position; cached an epoch; a failing peer may still query, rate-limited, never enters a table; no bond | client | **built** | `admission::admit` (`Unregistered`, `NotItsNode`, `IndexTooHigh`, `Misplaced`) after Noise; `admission_ttl` 1 day; `BucketInserts::Manual`. Limits (`budget.rs`): a token bucket per peer and protocol, listings (`LISTINGS_RATE` 32, then 1 a second), bodies (`BODY_RATE` 20, then 1 a second) and Kademlia streams (`KAD_RATE`), with peers that fail sharing one more bucket per protocol; a refusal at once past it; 16 serving slots, payers first and one kept for a newcomer (`Slots`). Tests in `crates/net/tests/budgets.rs` |
 | R7.27 | No provider or no checked listing falls back to an index node, then the browser | client | **partly** | `network_goal` goes from the table (and listings read before, `share::known_on`) straight to the browser. The chain search that does an index node's work (`network::search_network`) answers `unbrowse_search` only |
 | R7.28 | A contributor's delist or reprice goes out as a signed change notice on the site's gossip topic; keepers, holders and listers subscribe; a notice only makes a node read the chain again; only signed notices from admitted sources are read; gossipsub peer scoring | client | **built** | `unbrowse_net::changes` (`Change`, `topic`, `score`, `topic_score`), `Net::watch`, `Net::publish_change`, `Net::changes`; `share::announce` from `delist_route`, `set_pricing` and `reprice`; `share::on_change` (re-reads, drops a delisted kept copy, releases or re-prices a held route; for an entry the chain doesn't hold yet, drops a kept copy on its contributor's signed withdrawal, `share::announce_delist`, `listing::sign_withdrawal`); tests `crates/net/tests/changes.rs` and the five-node test. The rule itself is missing from `papers/protocol.md` since 7681ba38 |
+| R7.29 | Per-peer budgets: token buckets for listings, bodies and hash-table streams, a shared bucket for strangers, refusal at once with a reason, fixed slots, payers first and a newcomer's slot | client | **built** | `crates/net/src/budget.rs`: `LISTINGS_RATE`, `BODY_RATE`, `KAD_RATE`, `STRANGERS_LISTINGS`, `STRANGERS_BODIES`, `STRANGERS_KAD`, `SLOTS` 16 with one for a newcomer, `SLOTS_PER_PEER` 4, `SLOT_WAIT` 2 s, a free slot to the peer that paid for the most bodies within `PAID_FOR` (an hour); tests in `crates/net/tests/budgets.rs` (`a_paying_peer_is_served_ahead_of_a_non_paying_one_when_slots_are_full`, `a_newcomer_still_gets_served`) |
 
 ## §8. Bounties
 
@@ -197,7 +200,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | Rule | What it says | Binds | Status | Evidence, and the gap |
 |---|---|---|---|---|
 | R9.1 | 1,000,000,000 UNB minted once on Arc; nothing mints after | contract | **unknown** | The mainnet UNB's source isn't in this repo; the operator names it with `UNBROWSE_ARC_MAINNET_UNB` (`unbrowse-settlement/README.md` §6). The test `UNB` mints on demand (`faucet`, owner only). Decided by the mainnet token's source and deployed bytecode |
-| R9.2 | UNB decimals OPEN | | **differs** | Fixed at 18: `chain::UNB_DECIMALS`, and `chain::named` refuses any other |
+| R9.2 | UNB's decimals are 18 | | **built** | `chain::UNB_DECIMALS` 18 (`chain/amounts.rs`), and `chain::named` refuses a UNB of other decimals |
 | R9.3 | Genesis allocates all supply: reserve 10%, treasury 5% and 10%, team 8%, airdrop 0, public pool 67% | contract | **not built** | No distribution contract |
 | R9.4 | The public launch pool on Argus; its LP lock and Unbrowse's own pool OPEN; no airdrop | | **n/a** | Launch |
 | R9.4a | The team buys up to 7% at launch, disclosed, never shown as outside demand | | **n/a** | Launch and disclosure |
@@ -224,8 +227,8 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | R9.24 | Retired by spec §73: partner bonds | | **removed** | Delegation replaces them (R6.30) |
 | R9.25 | Retired by spec §73 | | **removed** | |
 | R9.26 | Retired by spec §73 | | **removed** | |
-| R9.27 | The pool is named in Settlement; every protocol swap goes through it; call payments never do | contract | **partly** | `pool` (immutable, named at construction), `_checkPool`, `poolBuy` and `_tryBuy` for withholding and `burnBatch`; payments stay USDC (`_claim`). A stand-in `UnbPool` is deployed unless the network file names a pool (`chain::deploy_as`). Not built: bond buys (wallets post UNB they hold), bounty and onboarding swaps |
-| R9.28 | 4% fee to liquidity providers pro rata, 3% from 20,000 daily active agents; D-fee3 OPEN | contract | **partly** | `UnbPool.FEE_BPS` 400, left in the reserves for shareholders. No step down to 3% |
+| R9.27 | The pool is UNB's existing public pool, named in Settlement; a deploy seeds none; every protocol swap goes through it; call payments never do | contract | **partly** | `pool` (immutable, named at construction), `_checkPool`, `poolBuy` and `_tryBuy` for withholding and `burnBatch`; payments stay USDC (`_claim`). Over UNB's own v4 pool the adapter is `V4UnbPool` (`chain/deploy.rs`). Gap: a deploy whose network file names no pool deploys and seeds a stand-in `UnbPool` (`chain::deploy_as`); no bond buys (wallets post UNB they hold). Bounties swap nothing, as R8.8 says |
+| R9.28 | The public pool charges its own 4% fee to liquidity providers, not a protocol rule; D-fee3 OPEN | contract | **built** | The stand-in `UnbPool.FEE_BPS` 400 stays in the reserves for liquidity providers; over UNB's own v4 pool, `V4UnbPool` swaps at the pool key's fee and sets none |
 | R9.28a | A 4% trade tax to Unbrowse, PROPOSED | | **not built** | |
 | R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) fills the burn buffer and is bought and burned once an epoch (`burnBatch`, `IBurnable.burn`; `test_burnBatchSwapsTheBufferForUnbAndBurnsIt`); a batch that can't swap reverts and the buffer waits. Dibs bounties burn their 5% share and silenced stakes themselves (`Bounties._burn`). Not built: the other sources |
 | R9.30 | Unburned supply only shrinks; the burn share is disclosed as a buyback | | **n/a** | Disclosure. `docs/MONEY.md` says the share buys UNB and burns it, without the word buyback |
@@ -244,7 +247,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | R10.8 | Retired (spec §80): the builders part | | **n/a** | Retired by spec §80. There is no builders part |
 | R10.9 | The reserve never matches earnings | contract | **not built** | No reserve. Nothing in the code matches earnings |
 | R10.10 | A bond is forfeited only for provable fraud, and burned | contract | **built** | As R6.17 |
-| R10.11 | Splits, withdrawal delay, bond rule, withheld share, route pool, fraud terms, bounty values, escrow wait, vesting and unbonding, the free-failure cap and the batch margin change only by redeploy | contract | **partly** | Constants or constructor immutables: the split, `WITHDRAW_DELAY`, `bondOpen`, `bondFloor`, `ALPHA_BPS`, `FALL_BPS`, `MIN_MEAN_JOINS`, `JOIN_WINDOW`, `Bond.WITHHOLD_BPS`, `Bond.ENTRY_SHARE_BPS`, `RoutePool.CHECK_EVERY`, the `FraudCourt` and `RouteStakes` terms, `escrowWait`, `VEST_EPOCHS`, `unbondEpochs`, `FailureCap`'s `FAIL_RATE_BPS`, `FAIL_MIN_LINES` and `FAIL_WINDOW`, `BATCH_MARGIN_BPS`, and the `Bounties` values. Gap: the bounty values hold only where a deployment names `Bounties`, and none does by default (R8.11) |
+| R10.11 | Splits, withdrawal delay, bond rule, withheld share, route pool, fraud terms, bounty values, escrow wait, the HTTP domain proof's terms, vesting and unbonding, the free-failure cap and the batch margin change only by redeploy | contract | **partly** | Constants or constructor immutables: the split, `WITHDRAW_DELAY`, `bondOpen`, `bondFloor`, `ALPHA_BPS`, `FALL_BPS`, `MIN_MEAN_JOINS`, `JOIN_WINDOW`, `Bond.WITHHOLD_BPS`, `Bond.ENTRY_SHARE_BPS`, `RoutePool.CHECK_EVERY`, the `FraudCourt` and `RouteStakes` terms, `escrowWait`, the `Domains` constants (`WITNESSES`, `MAJORITY`, `SEASONING`, `STAKE_BPS`, `DEPOSIT_BPS`, `FEE_BPS`, `RECHECK_BPS`, `SEED_DELAY`, `MAX_PROBES`), `VEST_EPOCHS`, `unbondEpochs`, `FailureCap`'s `FAIL_RATE_BPS`, `FAIL_MIN_LINES` and `FAIL_WINDOW`, `BATCH_MARGIN_BPS`, and the `Bounties` values. Gap: the bounty values hold only where a deployment names `Bounties`, and none does by default (R8.11) |
 | R10.12 | Launch and proposed values are fixed at mainnet; open ones set before | | **n/a** | Launch |
 | R10.13 | Everything else, prices included, is set by the market or each client | | **built** | `setFee` per contributor; `peers::market_fee` repricing; `max_fetch_usdc` per owner |
 | R10.14 | No council, no vote; UNB carries no vote | | **built** | The lean contracts have no governance; UNB is a plain ERC-20. The Phase 1 `Settlement.sol` has a council (`approveEpoch`), and the node never deploys it |
@@ -276,13 +279,16 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 ## Annex A. Parameters against the code
 
 "Match": **yes**, **partly**, **no** (the code has another value), **not built** (nothing in the code holds it),
-**n/a** (launch or owner decision), **unknown**.
+**n/a** (launch or owner decision, or a value the spec leaves open), **unknown**, or **retired** (a key the papers
+removed, kept here with the section that removed it). Checked against `protocol/params.toml` on the papers' staging at
+faa967d and the code at `f30d4264`, 3 November 2026. The `rating.*` keys keep their names though spec §78 removed
+ratings; they now weigh reports.
 
 | Parameter | Spec | Code, and its source | Match |
 |---|---|---|---|
 | `supply.total` | 1,000,000,000 UNB | Mainnet UNB not in this repo; test `UNB` has no cap | unknown |
 | `supply.minted_after_launch` | 0 UNB | Test `UNB.faucet` mints on demand; the mainnet token isn't in this repo (as R10.2) | unknown |
-| `supply.decimals` | not set, open | 18 (`chain::UNB_DECIMALS`, enforced by `chain::named`) | no |
+| `supply.decimals` | 18 | 18 (`chain::UNB_DECIMALS`, `chain/amounts.rs`; `chain::named` refuses a UNB of other decimals) | yes |
 | `allocation.reserve` | 10% | no allocation in the code | not built |
 | `allocation.treasury_1` | 5% | | not built |
 | `allocation.treasury_2` | 10% | | not built |
@@ -299,18 +305,19 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `fees.server` | 5% | `HOLDERS_PCT` 5, split among the distinct named servers | yes |
 | `fees.burn` | 5% | the remainder of `_claim`, with the unserved share and dust | yes |
 | `fees.platform` | 5% | `PLATFORM_PCT` 5, paid at once | yes |
-| `fees.skill_author` | 90% | no skill calls | not built |
-| `fees.skill_burn` | 5% | | not built |
-| `fees.skill_platform` | 5% | | not built |
+| `fees.skill_author` | 90% | `SKILL_AUTHOR_PCT` 90 (`LeanSettlement.sol` `_claim`), on a line whose entry's listing names no site; no execute lines | yes |
+| `fees.skill_burn` | 5% | the remainder of a skill line, at least 5% | yes |
+| `fees.skill_platform` | 5% | `PLATFORM_PCT` 5, as on a detail line | yes |
 | `fees.smallest_unit` | $0.000001 | Arc USDC at 6 decimals (`networks/*.json` `existing.usdc`); a devnet's test USDC has 18 | yes |
-| `fees.suggested_detail` | $0.01 | `main.rs` `STARTING_FEE` 0.01 | yes |
-| `fees.fetch_authorisation` | 1 epoch | no pay-on-fetch | not built |
+| `fees.suggested_detail` | not set, open (§77; was $0.01) | `main.rs` `STARTING_FEE` 0.01 USDC: §77.1's interim default, which stands until the owner decides | n/a |
+| `fees.fetch_authorisation` | retired (spec §79: no pay on fetch) | nothing | retired |
 | `fees.burn_batch_max_share` | 0.5% | `LeanSettlement.sol` `BURN_BATCH_BPS` 50 | yes |
-| `refund.min_lines` | 20 | no refund right | not built |
-| `refund.min_sites` | 3 | | not built |
-| `refund.min_epochs` | 2 epochs | | not built |
-| `refund.max_fail_rate` | 25% | | not built |
-| `refund.window` | 30 epochs | | not built |
+| `fees.batch_margin` | 10% | `LeanSettlement.sol` `BATCH_MARGIN_BPS` 1,000, over `BATCH_GAS` 250,000 at the base fee, for the `burnBatch` caller | yes |
+| `refund.min_lines` | 20 | `FailureCap.sol` `FAIL_MIN_LINES` 20 | yes |
+| `refund.min_sites` | retired (spec §70.1 item 2: the free-failure cap replaces the refund right) | nothing | retired |
+| `refund.min_epochs` | retired (spec §70.1 item 2) | nothing | retired |
+| `refund.max_fail_rate` | 25% | `FailureCap.sol` `FAIL_RATE_BPS` 2,500 | yes |
+| `refund.window` | 30 epochs | `FailureCap.sol` `FAIL_WINDOW` 30 voucher epochs, the voucher's own included | yes |
 | `refund.false_fail_gate` | 10% | | not built |
 | `rating.canary_share` | 5% | no canaries run; the client reads none (Settlement has no place for them) | not built |
 | `rating.complaints_per_day` | 1 | `COMPLAINTS_PER_DAY` (`rank/reputation.rs`): one failure per verified person per route per epoch | yes |
@@ -339,7 +346,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `bond.fraud_weight` | 10 | 10 in `Bond.joinPressure` (`FRAUD_WEIGHT` is declared and unread); no fraud is ever counted | yes |
 | `bond.withheld_share` | 50% | `Bond.WITHHOLD_BPS` 5,000 (`WITHHELD_BPS` is declared and unread) | yes |
 | `bond.per_wallet` | 1 | one `BondState` per address | yes |
-| `bond.share_multiple` | removed (spec §71) | `SHARE_MULTIPLE_BPS` and the R6.22 target are gone | n/a |
+| `bond.share_multiple` | retired (spec §71) | `SHARE_MULTIPLE_BPS` and the R6.22 target are gone | retired |
 | `route_pool.entry_share` | 0.70 | `Bond.ENTRY_SHARE_BPS` 7,000 (`Bond.entryPart`) | yes |
 | `route_pool.check_every` | 4 epochs | `RoutePool.CHECK_EVERY` 4 (`RouteStakes.CHECK_EVERY`, `chain::CHECK_EVERY`) | yes |
 | `fraud.reporter_share` | 0.25 | `LeanSettlement.REPORTER_BPS`, `FraudCourt.REPORTER_BPS` 2,500 | yes |
@@ -350,8 +357,15 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `fraud.juror_epochs` | 90 epochs | `FraudCourt.JUROR_EPOCHS` 90 (read as joined that long ago) | partly |
 | `fraud.juror_payers` | 10 | `FraudCourt.JUROR_PAYERS` 10, `RouteStakes.payersOf` | yes |
 | `fraud.quorum` | 20 | `FraudCourt.QUORUM` 20 | yes |
+| `fraud.detector` | not set, open | `FraudCourt.DETECTOR` 1, the `unbrowse_detector` crate the node pins (`recipe::of_route`) | n/a |
+| `fraud.proof_system` | not set, open | SP1, checked on chain by a Groth16 verifier (`FraudCourt.verifier`, `ISP1Verifier`; `test/lean/LeakGroth16.t.sol`) | n/a |
 | `agent.auto_stake` | 0 UNB (off) | `Settings.auto_stake_unb` 0 | yes |
 | `agent.check_budget` | 0.10 USDC | `Settings.check_budget_usdc`, `store::CHECK_BUDGET_USDC` 0.10 | yes |
+| `agent.key_cap` | 5 USDC an epoch | `agents::AUTO_CAP_USDC` 5, the automatic key's cap at each renewal | yes |
+| `sharing.days` | 3 | `autolist::DAYS_EARNED` 3 | yes |
+| `sharing.runs` | 5 | `autolist::RUNS_EARNED` 5 | yes |
+| `sharing.list_per_day` | 5 | `ShareMode::Used` `per_day` 5 (`store.rs`), unless the owner sets `list_per_day` | yes |
+| `sharing.list_per_day_all` | 20 | `ShareMode::All` `per_day` 20 | yes |
 | `bond.resize` | not set | the spec's values stand in the code | n/a |
 | `claims.vest` | 14 epochs | `VEST_EPOCHS` 14 | yes |
 | `claims.unbond` | 30 epochs | `chain::UNBOND` 30 → `unbondEpochs`; the constructor refuses 14 or less. Only bond above the base price and the stake assigned to routes unbonds (R6.14) | yes |
@@ -360,7 +374,8 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `liveness.penalty_cap` | 32 epochs | `providers::MAX_EXCLUSION` 32, used by `share::Dark` | yes |
 | `liveness.detection_lag` | 1 epoch | 0: an entry is off at once for the rest of its dark epoch (`share::Dark::off_until`) | no |
 | `liveness.reports` | not set | each caller's own tries, no reports | n/a |
-| `serving.provider_record` | 1 hour | `provider_ttl` 1 hour, `provider_refresh` 20 minutes (`Config::new`) | yes |
+| `serving.provider_record` | 1 hour | `provider_ttl` 1 hour (`Config::new`) | yes |
+| `serving.provider_refresh` | 20 minutes | `provider_refresh` 20 minutes (`Config::new`) | yes |
 | `serving.max_providers` | 20 | 20 for bodies (`MAX_BODY_PROVIDERS`); up to 32 for a site (`MAX_PROVIDERS`) | partly |
 | `serving.listings_rate` | burst 32, then 1 a second | `LISTINGS_RATE` (`budget.rs`) | yes |
 | `serving.body_rate` | burst 20, then 1 a second | `BODY_RATE` (`budget.rs`) | yes |
@@ -379,34 +394,34 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `bounty.platform` | 5% | `Bounties.PLATFORM_BPS` 500, out of the builder's part | yes |
 | `bounty.minimum` | 1,000 UNB | `Bounties.UNIT` 1,000e18 | yes |
 | `bounty.respond_window` | 30 epochs (launch) | `Bounties.RESPOND_WINDOW` 30, a constant, always on | yes |
-| `partner.loan_cap` | 30% | no partner bonds | not built |
-| `partner.idle_recall` | 14 epochs | | not built |
-| `pool.fee` | 4% | `UnbPool.FEE_BPS` 400, to liquidity providers | yes |
-| `pool.fee_later` | 3% | no step down | not built |
-| `pool.fee_later_agents` | 20,000 | | not built |
+| `partner.loan_cap` | retired (spec §73: delegation replaces partner bonds) | nothing | retired |
+| `partner.idle_recall` | retired (spec §73) | nothing | retired |
+| `pool.fee` | 4%, the public pool's own fee (R9.28) | the stand-in `UnbPool.FEE_BPS` 400, to liquidity providers; over UNB's own v4 pool, `V4UnbPool` swaps at the pool key's fee | yes |
+| `pool.fee_later` | retired (spec §72: the public pool's fee is its own) | nothing | retired |
+| `pool.fee_later_agents` | retired (spec §72) | nothing | retired |
 | `pool.seed_lock` | not set | the stand-in's seed shares go to the deployer, unlocked (`chain::deploy_as`, `addLiquidity(…, me)`); 1,000 shares locked at `0x…dEaD` (`MINIMUM_LIQUIDITY`) | n/a |
-| `pool.seeding` | Argus launchpad | | n/a |
+| `pool.seeding` | UNB's existing public pool on Arc | `V4UnbPool` over UNB's v4 pool when the network file names one (`chain/deploy.rs`), else a stand-in `UnbPool` the deploy seeds; named once at construction, not by a `setPool` | partly |
 | `pool.own_lp` | not set | | n/a |
 | `pool.trade_tax` | 4% | | not built |
 | `pool.trade_tax_to` | Unbrowse | | not built |
-| `agent.confirm_over` | $25.00 | no confirmation for fees; a fetch over `max_fetch_usdc` (0.05 USDC, `store::MAX_FETCH_USDC`) is refused, one under it paid with nothing to approve | no |
+| `agent.confirm_over` | retired (spec §72: approvals are the agent's) | no confirmation for fees; a fetch over `max_fetch_usdc` is refused | retired |
 | `agent.max_fetch` | 0.05 USDC | `store::MAX_FETCH_USDC` 0.05, the default of the owner's `max_fetch_usdc`: a network fee up to it is paid without asking (spec §72 item 2) | yes |
-| `agent.confirm_timeout` | 5 minutes | none for fees; the owner's ask waits 300 s (`hands::ASK_WAIT`), used for card payments | no |
-| `launch.gate_payers` | 50 | | n/a |
+| `agent.confirm_timeout` | retired (spec §72) | none for fees; the owner's ask for hands waits 300 s (`hands::ASK_WAIT`) | retired |
+| `launch.gate_payers` | retired (spec §72: three opening gates) | | retired |
 | `launch.pilot_agents` | 1,000 | | n/a |
 | `launch.pilot_length` | not set | | n/a |
-| `relay.margin` | 10% | `LeanSettlement.sol` `RELAY_MARGIN_BPS` 1,000, for the `burnBatch` caller only | partly |
-| `listing.reserve_root_interval` | 1 hour | no reserve; each node posts its own roots (`listing::publish`) | not built |
+| `relay.margin` | retired (spec §79), now `fees.batch_margin` | | retired |
+| `listing.reserve_root_interval` | 1 hour | `reserve.rs` `interval`, 3,600 s, on a node run as the root poster; no rewards reserve runs one (R2.20) | partly |
 | `routes.description_max` | not set | no limit; a signed listing is at most 7 KiB (`peers::MAX_SIGNED_BYTES`) and an agent is shown 300 characters (`api::listed_text`) | n/a |
 | `routes.binding_window` | 30 epochs | | not built |
 | `routes.optout_recheck` | 1 epoch | `unbrowse-learn`'s `robots.rs` evaluates rules; nothing calls it | not built |
-| `routes.site_hosts_max` | 64 | `Domains.sol` `HOSTS_MAX` 64 | built |
-| `escrow.wait` | 14 epochs | `Domains.sol` `escrowWait`, the deploy's `chain::ESCROW_WAIT` 14 | built |
-| `domain.witnesses`, `domain.majority` | 5, 3 | `Domains.sol` `WITNESSES` 5, `MAJORITY` 3 | built |
-| `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd` an `epochLength` apart | built |
-| `domain.stake`, `domain.deposit`, `domain.witness_fee`, `domain.recheck` | 10%, 2%, 0.2%, 10% of `bond.floor` | `STAKE_BPS` 1,000, `DEPOSIT_BPS` 200, `FEE_BPS` 20, `RECHECK_BPS` 1,000 | built |
-| `domain.seasoning` | 90 epochs | `SEASONING` 90 | built |
-| `domain.seed_delay`, `domain.max_probes`, `domain.draw_history` | 8 blocks, 64, 8,191 blocks | `SEED_DELAY` 8, `MAX_PROBES` 64, `HISTORY_BLOCKS` 8,191 | built |
+| `routes.site_hosts_max` | 64 | `Domains.sol` `HOSTS_MAX` 64 | yes |
+| `escrow.wait` | not set, open (§76.2 item 11, §81) | `Domains.sol` `escrowWait`, fixed at deploy: 14 epochs on the devnet and testnet (`chain::ESCROW_WAIT`, the network file's `escrow_wait`) | n/a |
+| `domain.witnesses`, `domain.majority` | 5, 3 | `Domains.sol` `WITNESSES` 5, `MAJORITY` 3 | yes |
+| `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd` an `epochLength` apart | yes |
+| `domain.stake`, `domain.deposit`, `domain.witness_fee`, `domain.recheck` | 10%, 2%, 0.2%, 10% of `bond.floor` | `STAKE_BPS` 1,000, `DEPOSIT_BPS` 200, `FEE_BPS` 20, `RECHECK_BPS` 1,000 | yes |
+| `domain.seasoning` | 90 epochs | `SEASONING` 90 | yes |
+| `domain.seed_delay`, `domain.max_probes`, `domain.draw_history` | 8 blocks, 64, 8,191 blocks | `SEED_DELAY` 8, `MAX_PROBES` 64, `HISTORY_BLOCKS` 8,191 | yes |
 | `escrow.unclaimed` | not set | it stays in Settlement; nothing expires it | n/a |
 
 ## Annex C. Open items against the code
@@ -415,7 +430,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 
 | Parameter | What the code does now |
 |---|---|
-| `supply.decimals` | Picked: 18 (`chain::UNB_DECIMALS`) |
+| `fees.suggested_detail` | Picked for now: 0.01 USDC (`STARTING_FEE`), §77.1's interim default |
 | `rating.rebuttal_window` | Nothing; no ratings |
 | `rating.escalation_start` | Nothing |
 | `rating.canary_penalty` | 30 epochs, as a client default (`CANARY_PENALTY`) |
@@ -426,11 +441,13 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | `bond.resize` | Uses the spec's 250,000 and 50,000 UNB |
 | `liveness.reports` | Picked in effect: nobody reports; each caller sets an entry aside from its own tries (`share::Dark`) |
 | `privacy.relay` | Picked in effect: no relay; a provider sees every body it serves and to whom |
-| `partner.loan_cap` | Nothing; no partner bonds |
+| `fraud.detector` | Picked: version 1 (`FraudCourt.DETECTOR`, the `unbrowse_detector` crate) |
+| `fraud.proof_system` | Picked: SP1 with a Groth16 verifier (`FraudCourt.verifier`) |
 | `pool.seed_lock` | The stand-in pool's seed shares are the deployer's, unlocked |
 | `pool.own_lp` | Nothing |
 | `launch.pilot_length` | Nothing |
 | `routes.description_max` | No limit set; the 7 KiB signed-listing bound caps it in practice |
+| `escrow.wait` | Picked at deploy: 14 epochs on the devnet and testnet (`chain::ESCROW_WAIT`) |
 | `escrow.unclaimed` | Picked in effect: kept in Settlement for good |
 
 ### C.2 to C.4
