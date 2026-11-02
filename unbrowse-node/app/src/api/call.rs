@@ -33,6 +33,8 @@ pub(super) struct Use {
     entry: alloy::primitives::FixedBytes<32>,
     contributor: alloy::primitives::Address,
     server: Option<alloy::primitives::Address>,
+    /// The peer that served the body: its receipt goes there over the peer network when its node isn't on this machine.
+    server_peer: Option<unbrowse_net::PeerId>,
     epoch: u64,
     held: Option<chain::Reserved>,
     body: Vec<u8>,
@@ -51,6 +53,14 @@ pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool)
     let mut sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{to:#x}")).await;
     if sent.is_err() && to != u.contributor {
         sent = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await;
+    }
+    // A node on another machine has no endpoint here: the line goes to the peer that served the body, over the peer
+    // network, which keeps it to claim as its own (`watchtower::Watch`). A node too old to know the line for its own
+    // holds it as a watchtower, which claims it before the window closes.
+    if sent.is_err() {
+        if let (Some(peer), Some(net)) = (u.server_peer, node.net.get()) {
+            sent = network::hand_receipt(&node.chain, node.keys.as_ref(), net, peer, a.index, u.epoch, line.index).await;
+        }
     }
     if let Err(e) = sent {
         note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
@@ -170,7 +180,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     };
     share::tried(node, entry, epoch, true);
     let inputs = inputs_for(&got.route, page, given);
-    let mut paying = Use { entry, contributor, server: got.server, epoch, held: Some(held), body: got.body };
+    let mut paying = Use { entry, contributor, server: got.server, server_peer: got.server_peer, epoch, held: Some(held), body: got.body };
     // A read is never answered by a route that writes (#25). The signed listing doesn't say whether a route writes, so
     // that is known only from the body: it was served, the server did its work, and the fetch is billed as a passed
     // line. The body is kept, paid for, for a goal that asks for a change; nothing ran.
