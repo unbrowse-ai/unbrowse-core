@@ -158,7 +158,7 @@ impl Reserved {
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
         // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
-            if e.contains("cap") || e.contains("deposit") {
+            if e.contains("daily limit") || e.contains("doesn't cover") {
                 sut_unreachable!("a reserved call's line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "passed": passed, "error": e }));
             }
         }
@@ -239,7 +239,11 @@ pub(super) fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, depo
     let held: f64 = places.iter().filter(|((_, e), _)| e + 1 >= epoch).map(|(_, h)| h).sum();
     let owed = unclaimed(folder, epoch)? + held;
     if owed + amount > deposit + 1e-9 {
-        return Err(format!("the deposit of {deposit} USDC doesn't cover this call on top of the {owed} USDC already signed for"));
+        return Err(format!(
+            "the balance this agent pays from (${}) doesn't cover this call on top of the ${} it already used: the owner adds funds in the Unbrowse app, under Money",
+            crate::money::usdc(deposit),
+            crate::money::usdc(owed)
+        ));
     }
     Ok(())
 }
@@ -252,7 +256,7 @@ pub(super) fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> R
     let signed: f64 = all.iter().map(|r| r.amount).sum();
     let pending: f64 = all.iter().filter(|r| !r.claimed).map(|r| r.amount).sum();
     if signed.max(spent + pending) + extra > cap + 1e-9 {
-        return Err(format!("this would pass the key's cap of {cap} USDC for today"));
+        return Err(format!("this would pass this agent's daily limit of ${}: the owner can raise it in the Unbrowse app, under Money", crate::money::usdc(cap)));
     }
     Ok(())
 }

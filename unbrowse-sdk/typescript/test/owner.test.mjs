@@ -29,7 +29,7 @@ const COMMANDS = {
   settings: () => settings,
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
-  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
+  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_usdc: a.cap_usdc, cap_unb: a.cap_usdc, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
@@ -56,6 +56,7 @@ const COMMANDS = {
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
   passkey_never: (a) => a.site,
   passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
+  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
     if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
@@ -146,13 +147,13 @@ test("a command posts its arguments to /owner/{cmd} with the owner's token", asy
 test("named methods send the node's own argument names", async () => {
   const o = owner();
   await o.createAgent({ name: "claude", capUsdc: 5, days: 30 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 }, "the node's own name for the cap, in USDC");
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 }, "the cap in USDC, and under its old name for a node from before the rename");
   // An older caller's capUnb is the same cap.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 });
   // An older caller's approvalUsd still compiles and is dropped: no call waits for the owner.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 });
   await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
   assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
   assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");
@@ -200,6 +201,16 @@ test("money moves by the node's current commands: the deposit in USDC, the bond 
   assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.equal(p.auto, true);
   assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
+});
+
+test("money reads one balance in dollars, as decimal strings, with each agent's daily limit", async () => {
+  const o = owner();
+  const m = await o.money();
+  assert.equal(last().url, "/owner/money");
+  assert.equal(m.balance, "12.50");
+  assert.equal(m.needed_to_start, "0.00");
+  assert.deepEqual(m.agents[0], { index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" });
+  assert.match(m.add_funds_url, /\/fund\/#node=0xabc&chain=5042002&min=0\.00&nonce=/);
 });
 
 test("passkeys and updates read as the node keeps them", async () => {

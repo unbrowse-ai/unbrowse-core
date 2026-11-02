@@ -111,7 +111,7 @@ names the route that broke. A write that fails is answered as it failed, never t
 
 `search(query)` and `call(route_id, inputs)` are there when you already hold a route id. `search` returns this
 node's routes first; when it has none, routes other nodes serve on the network, marked `remote=True` with a `fee`
-in UNB.
+in USDC.
 
 ### Writes and retries
 
@@ -282,9 +282,10 @@ from unbrowse.local import owner_token
 
 owner = UnbrowseOwner(token=owner_token())  # or UNBROWSE_OWNER_TOKEN
 
-new = owner.agent_create("claude", cap_unb=5, days=30)  # spends up to 5 USDC an epoch
+new = owner.agent_create("claude", cap_usdc=5, days=30)  # spends up to 5 USDC a day
 # new["setup"] carries the agent's token and is shown once: hand it to the agent.
 owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
+m = owner.money()  # one balance in dollars: m["balance"], m["needed_to_start"], each agent's daily limit
 
 for name, payload in owner.events():  # ("open", None) first; ends when the node restarts
     print(name, payload)

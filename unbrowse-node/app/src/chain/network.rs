@@ -215,5 +215,11 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     }
     let domains = s.domains().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's domain proofs on {}: {e}", net.name)))?;
     let escrow_wait = Domains::new(domains, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?;
+    // A key's cap is a daily limit because an epoch is a day: a Settlement counting epochs of another length would make
+    // every limit the owner sets, and every "today" the node says, wrong.
+    let epoch_length: u64 = s.epochLength().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's epoch on {}: {e}", net.name)))?;
+    if epoch_length != EPOCH {
+        return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_length} s, not a day; update the network file", net.name)));
+    }
     Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, ..d.clone() })
 }

@@ -19,7 +19,7 @@ const cols = [_]look.Col{
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
-        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test USDC on the local chain.");
+        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the network's public record, so anyone can recompute it.");
         h.end();
     }
     const rows = a.store.list(.board);
@@ -35,7 +35,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         };
         if (rows.len == 0 and a.store.loaded(.board)) {
             look.rule(c);
-            look.empty(c, "No entries listed on this chain yet. List a route and it appears here once an agent pays for it.");
+            look.empty(c, "No routes listed on this network yet. List a route and it appears here once an agent pays for it.");
         }
         for (rows, 0..) |r, i| {
             const you = me.len > 0 and std.ascii.eqlIgnoreCase(me, r.contributor);
@@ -65,10 +65,10 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
             const cell = look.cellBox(c, cols[5]);
             defer cell.end();
-            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, r.earned, 3)}), false);
+            look.figure(c, c.print("${s}", .{fmt.usdcd(fa, r.earned, 3)}), false);
         }
     }
-    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; bonds and holdings never enter it.");
+    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; security holds and holdings never enter it.");
     entries(a, c);
 }
 
@@ -100,7 +100,7 @@ fn entries(a: *App, c: *ui.Context) void {
         };
         if (routes.len == 0 and a.store.loaded(.entries)) {
             look.rule(c);
-            look.empty(c, "No live entries on this chain yet.");
+            look.empty(c, "No live routes on this network yet.");
         }
         for (routes) |r| {
             for (r.entries, 0..) |e, i| {
@@ -143,11 +143,11 @@ fn entries(a: *App, c: *ui.Context) void {
                 }
                 const cell = look.cellBox(c, entry_cols[5]);
                 defer cell.end();
-                look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, e.fee, 3)}), false);
+                look.figure(c, c.print("${s}", .{fmt.usdcd(fa, e.fee, 3)}), false);
             }
         }
     }
-    look.small(c, "Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the chain itself; stake never enters it.");
+    look.small(c, "Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the network's public record itself; stake never enters it.");
 }
 
 pub fn dialogs(a: *App, c: *ui.Context) void {

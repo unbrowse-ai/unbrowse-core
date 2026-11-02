@@ -1,7 +1,7 @@
 # Connect your agent
 
 Any agent that speaks MCP or HTTP can use the node. It needs a running node and an agent key: make one in the window
-(**Wallet**, **New agent key**) or with `unbrowse agent new <name>`, and keep the setup it prints
+(**Money**, **Add agent**) or with `unbrowse agent new <name>`, and keep the setup it prints
 ([your-first-call.md](../start/your-first-call.md#1-make-an-agent-key)).
 
 | Endpoint | What it is |
@@ -20,7 +20,7 @@ Each request carries `Authorization: Bearer <token>`. Both surfaces are made fro
 | `unbrowse_call` | `POST /v1/routes/{id}/call` | Call a route by its id with new inputs |
 | `unbrowse_logins` | `GET /v1/logins` | The vault's logins and cards, by reference only |
 | `unbrowse_whoami` | `GET /v1/whoami` | Which agent key this is, and the node it's live on |
-| `unbrowse_verify_candidates` | `GET /v1/verify` | When the owner turned on Earn from routes I use: routes ranked by what verifying them pays per UNB, less checks |
+| `unbrowse_verify_candidates` | `GET /v1/verify` | When the owner turned on Earn from routes I use: routes ranked by what verifying them pays per UNB point, less checks |
 | `unbrowse_verify` | `POST /v1/verify` | Stake on a route and check it through an entry the agent picks; the agent answers for that entry |
 | `unbrowse_report` | `POST /v1/report` | Report a problem with Unbrowse itself (wrong data, a block page answered as a success, a failed call). The node scrubs it and files it as a public GitHub issue |
 
@@ -34,10 +34,12 @@ Run the `claude mcp add` line from the key's setup:
 claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
 ```
 
-Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` derives that
-agent's token from the root key on this machine, checks the agent is live on the node, and runs
-`claude mcp add --scope user --transport http unbrowse <node>/mcp` with it (`app/src/bin/unb.rs` `connect`). The key
-must already exist.
+Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` starts the node
+if it isn't running and waits for it, takes the agent's token from `unbrowse-node agent token` (which reads the root
+key wherever the node keeps it: the Keychain, or `~/.unbrowse/root.key` on a Linux machine with no keystore), checks
+the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it
+(`app/src/bin/unb.rs` `connect`). With no index it connects the agent the node makes itself on its first run, so
+`npm i -g unbrowse && unbrowse connect` works on a fresh machine.
 
 Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
 `unbrowse skill` ([the-skill.md](../reference/the-skill.md)).
@@ -65,10 +67,10 @@ Not built: plugins that connect an agent for you (no `integrations/` directory i
 
 ## Limits on an agent
 
-Each key has a spending cap per epoch in USDC and an expiry, set on the chain when it is authorised and enforced
-there too; the owner can revoke it (Wallet, Revoke: an on-chain write, from the next epoch on). The node pays another
-contributor's fee itself, never more for one fetch than `max_fetch_usdc` (0.05 USDC by default), with nothing for
-the owner to approve. A card checkout and a page only a person can pass are the two things that wait for the owner
-([the-app.md](../start/the-app.md#what-asks-you)). How the node keeps secrets from agents: [SECURITY.md](../../SECURITY.md#how-the-node-keeps-secrets).
+Each key has a daily limit in dollars and an expiry, which the network enforces as well as the node; the owner can
+revoke it (Money, Revoke), and the revocation holds from the next day on. Agents pay from the node's own balance; paying
+from your account instead is an Advanced option. The node pays another contributor's fee itself, never more for one
+fetch than `max_fetch_usdc` ($0.05 by default), with nothing for the owner to approve. A card checkout and a page only a person can pass are the two things that wait for the owner
+([the-app.md](../start/the-app.md#what-the-node-asks-you)). How the node keeps secrets from agents: [SECURITY.md](../../SECURITY.md#how-the-node-keeps-secrets).
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [The agent skill](../reference/the-skill.md).

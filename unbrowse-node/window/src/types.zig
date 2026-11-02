@@ -104,7 +104,7 @@ pub const Agent = struct {
     index: u32 = 0,
     name: []const u8 = "",
     address: []const u8 = "",
-    cap_unb: f64 = 0,
+    cap_usdc: f64 = 0,
     expires: f64 = 0,
     created: f64 = 0,
     revoked: bool = false,
@@ -121,7 +121,7 @@ pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind
 pub const Restored = struct { address: []const u8 = "", previous: ?[]const u8 = null };
 
 pub const Deployment = struct { unb: []const u8 = "", settlement: []const u8 = "", chain_id: f64 = 0, block: f64 = 0 };
-pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", deployment: ?Deployment = null };
+pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", network: []const u8 = "devnet", deployment: ?Deployment = null, settlement_missing: bool = false };
 pub const Earned = struct { entries: f64 = 0, holding: f64 = 0, lines: f64 = 0, by_day: []const [2]f64 = &.{} };
 pub const Wallet = struct {
     address: []const u8 = "",
@@ -219,7 +219,7 @@ pub const CallEvent = struct {
     agent_index: ?u32 = null,
     ok: ?bool = null,
     ms: ?f64 = null,
-    paid_unb: ?f64 = null,
+    paid_usdc: ?f64 = null,
     at: f64 = 0,
     /// Milliseconds since the epoch (0 from an older node: `at` then).
     at_ms: f64 = 0,
@@ -292,6 +292,21 @@ pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry
 /// is within a week (`owner_nodes`).
 pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null };
 
+/// The Money screen, in dollars (`money`): every sum a decimal string of USDC, but the security hold, in UNB points.
+pub const MoneyAgent = struct { index: u32 = 0, name: []const u8 = "", daily_limit: []const u8 = "0.00", spent_today: []const u8 = "0.00", pays_from: []const u8 = "node" };
+pub const MoneyParts = struct { at_address: []const u8 = "0.00", kept_for_fees: []const u8 = "0.00", deposit: []const u8 = "0.00", account_deposit: ?[]const u8 = null, signed: []const u8 = "0.00" };
+pub const MoneyEarnings = struct { available: []const u8 = "0.00", on_hold: []const u8 = "0.00", security_hold: []const u8 = "0.00" };
+pub const Money = struct {
+    balance: []const u8 = "0.00",
+    available_to_spend: []const u8 = "0.00",
+    needed_to_start: []const u8 = "0.00",
+    add_funds_url: ?[]const u8 = null,
+    payments: []const u8 = "starting",
+    parts: MoneyParts = .{},
+    agents: []const MoneyAgent = &.{},
+    earnings: MoneyEarnings = .{},
+};
+
 /// The owner's wallet linked to this node, and a sign-in waited on.
 pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null };
 
@@ -321,6 +336,7 @@ pub const Res = enum {
     link_status,
     earnings,
     owner_nodes,
+    money,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -347,6 +363,7 @@ pub const Res = enum {
             .link_status => OwnerLink,
             .earnings => Earnings,
             .owner_nodes => OwnerNodes,
+            .money => Money,
         };
     }
 

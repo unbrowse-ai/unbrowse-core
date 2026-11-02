@@ -188,6 +188,12 @@ export type RouteFailure = { routeId: string; error: string | null };
  */
 export type NetworkSkipped = { entries: { entryId: string; feeUsdc: number }[]; maxFetchUsdc: number; why: string };
 
+/**
+ * A route other contributors list did the goal, but its fee couldn't be paid: this agent's daily limit, or the balance
+ * it pays from, didn't cover it. The node went on without it; `why` says so, and what the owner can do.
+ */
+export type PaymentRefused = { entryId: string; error: string; why: string };
+
 /** The other contributor's entry a `network` answer used: its words are the lister's, unchecked. */
 export type NetworkEntry = { id: string; contributor: string; fee: number; listedAs: { site: string; what: string }; reputation?: Reputation };
 
@@ -204,6 +210,7 @@ export type DoResult<T = Json> =
       pickedBy: string | null;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
+      paymentRefused: PaymentRefused | null;
     }
   /**
    * Another contributor's route did it: the node fetched its body, paid its fee itself (up to the owner's per-fetch
@@ -230,6 +237,7 @@ export type DoResult<T = Json> =
       why: string;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
+      paymentRefused: PaymentRefused | null;
     };
 
 /** A route that browsing has learned, as a browse reply names it. */

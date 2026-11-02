@@ -26,11 +26,19 @@ class Activity(TypedDict):
     note: Optional[str]
 
 
+class AddFunds(TypedDict):
+    url: str
+    opened: bool
+
+
 class _AgentRequired(TypedDict):
     index: int
     name: str
     address: str
+    cap_usdc: float
+    """The most the key spends a day, in USDC."""
     cap_unb: float
+    """@deprecated The same as cap_usdc, under its name from before fees were USDC."""
     expires: int
     created: int
     revoked: bool
@@ -145,6 +153,7 @@ class _CallResultRequired(TypedDict):
     error: Optional[str]
     paid_usdc: Optional[float]
     paid_unb: Optional[float]
+    """@deprecated The same as paid_usdc, under its name from before fees were USDC."""
     possible_commit: bool
     retry: Optional[Retry]
     truncated: Optional[Truncated]
@@ -211,6 +220,7 @@ class ChainStatus(TypedDict):
     rpc: str
     network: str
     deployment: Optional[Deployment]
+    settlement_missing: bool
 
 
 class Checked(TypedDict):
@@ -297,6 +307,7 @@ class _DoResultBrowseRequired(TypedDict):
 class DoResultBrowse(_DoResultBrowseRequired, total=False):
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    payment_refused: PaymentRefused
 
 
 class _DoResultCalledRequired(TypedDict):
@@ -309,6 +320,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    payment_refused: PaymentRefused
 
 
 class _DoResultNetworkRequired(TypedDict):
@@ -638,6 +650,39 @@ class LoginsResult(TypedDict):
     cards: List[Card]
 
 
+class Money(TypedDict):
+    balance: str
+    available_to_spend: str
+    needed_to_start: str
+    add_funds_url: Optional[str]
+    payments: Literal["test", "open", "not_open", "offline", "starting"]
+    parts: MoneyParts
+    agents: List[MoneyAgentsItem]
+    earnings: MoneyEarnings
+
+
+class MoneyAgentsItem(TypedDict):
+    index: int
+    name: str
+    daily_limit: str
+    spent_today: str
+    pays_from: Literal["node", "account"]
+
+
+class MoneyEarnings(TypedDict):
+    available: str
+    on_hold: str
+    security_hold: str
+
+
+class MoneyParts(TypedDict):
+    at_address: str
+    kept_for_fees: str
+    deposit: str
+    account_deposit: Optional[str]
+    signed: str
+
+
 class NetworkEntry(TypedDict):
     id: str
     contributor: str
@@ -747,6 +792,12 @@ class Passkeys(TypedDict):
     on: bool
     never: List[str]
     passkeys: List[Passkey]
+
+
+class PaymentRefused(TypedDict):
+    entry_id: str
+    error: str
+    why: str
 
 
 class Pricing(TypedDict):
@@ -1183,7 +1234,7 @@ class VerifyArgs(TypedDict):
     entry: str
     """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB to have staked on the route; 0 takes it off."""
+    """UNB points to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):
@@ -1341,6 +1392,7 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 # What the web window's page may do with each command: send it, ask the owner first, or never.
 OWNER_WEB: Dict[str, str] = {
     "activity": "sent",
+    "add_funds": "sent",
     "advance_day": "sent",
     "agent_create": "sent",
     "agent_revoke": "sent",
@@ -1391,6 +1443,7 @@ OWNER_WEB: Dict[str, str] = {
     "link_wallet": "sent",
     "list_route": "sent",
     "mark_broken": "sent",
+    "money": "sent",
     "node_info": "sent",
     "owner_nodes": "sent",
     "passkey_enrol": "never",
@@ -1461,13 +1514,17 @@ class OwnerCommands:
         """What happened on the node, the latest first: the last 200 lines unless limit says how many."""
         return self.command("activity", _args({}, limit=limit))
 
+    def add_funds(self) -> AddFunds:
+        """Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened."""
+        return self.command("add_funds")
+
     def advance_day(self) -> None:
         """Moves the devnet's clock one epoch forward."""
         return self.command("advance_day")
 
-    def agent_create(self, name: str, cap_unb: float, days: int) -> NewAgent:
+    def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> NewAgent:
         """Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once."""
-        return self.command("agent_create", {"name": name, "cap_unb": cap_unb, "days": days})
+        return self.command("agent_create", _args({"name": name, "cap_usdc": cap_usdc, "days": days}, cap_unb=cap_unb))
 
     def agent_revoke(self, index: int) -> Agent:
         """Revokes an agent key here at once, then on the chain."""
@@ -1660,6 +1717,10 @@ class OwnerCommands:
     def mark_broken(self, id: str, version: float) -> str:
         """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""
         return self.command("mark_broken", {"id": id, "version": version})
+
+    def money(self) -> Money:
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        return self.command("money")
 
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
