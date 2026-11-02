@@ -43,7 +43,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::PRICING, at: "pricing.json", round: round::<store::Pricing>, found: |v| v["auto"] == false && v["lines"] == 7 },
         Check { format: &f::HELD, at: "held.json", round: round::<Vec<store::HeldRoute>>, found: |v| v[0]["site"] == "shop.example" && v[0]["fee"] == 0.02 },
         // A threshold keys no longer carry is read past.
-        Check { format: &f::AGENTS, at: "agents.json", round: round::<Vec<crate::agents::Agent>>, found: |v| v[0]["index"] == 1 && v[0]["cap_unb"] == 5.0 && v[0].get("approval_usd").is_none() },
+        Check { format: &f::AGENTS, at: "agents.json", round: round::<Vec<crate::agents::Agent>>, found: |v| v[0]["index"] == 1 && v[0]["cap_usdc"] == 5.0 && v[0]["cap_unb"] == 5.0 && v[0].get("approval_usd").is_none() },
         Check { format: &f::VAULT, at: "vault.json", round: round::<Vec<crate::vault::Login>>, found: |v| v[0]["account"] == "me" && v[0]["code"] == false },
         Check { format: &f::VAULT_SEALED, at: "vault.sealed.json", round: round::<BTreeMap<String, String>>, found: |v| v["password|shop.example|me"] == "c2VhbGVk" && v.get("v").is_some() },
         Check { format: &f::CARDS, at: "cards.json", round: round::<Vec<crate::vault::CardInfo>>, found: |v| v[0]["last4"] == "4242" },

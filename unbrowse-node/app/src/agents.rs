@@ -13,37 +13,74 @@ use unbrowse_core::{KeyStore, RootKey};
 use crate::store::{self, Activity};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "AgentWire", into = "AgentWire")]
 pub struct Agent {
     pub index: u32,
     pub name: String,
     pub address: String,
-    /// The most this key may spend in one epoch, in UNB.
-    pub cap_unb: f64,
+    /// The most this key may spend in one epoch (a day), in USDC.
+    pub cap_usdc: f64,
     /// Seconds since the epoch after which the key is refused.
     pub expires: u64,
     pub created: u64,
     pub revoked: bool,
     /// The authorisation transaction on the chain, once made.
-    #[serde(default)]
     pub tx: Option<String>,
     /// Drawn fresh for this key and part of its token: a key made again under the same index never shares a token
     /// with one made before it. None for a key made before salts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salt: Option<String>,
     /// Made by the node itself (`ensure_first`), not by the owner: the node renews its expiry (`keep_granted`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
     /// The owner set this key's cap (`set_cap`, under Advanced). A key the node made itself whose cap the owner never
     /// set takes the default (`AUTO_CAP_USDC`) at each renewal, so a node made when the default was higher comes down
     /// to it at its next renewal and keeps working until then.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cap_set: bool,
     /// Whose deposit the key's vouchers draw on, from which voucher epoch: `(epoch, Some(wallet))` once the owner's
     /// wallet granted this key (`authorizeAgent` sent from the wallet, spec §76.1 item 1.7), so several nodes signed in
     /// with one wallet share its deposit, each with its own key and cap; `(epoch, None)` back to the node's own wallet.
     /// Empty: the node's own, as every key before. A stream already begun in an epoch keeps the payer it began under.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payers: Vec<(u64, Option<String>)>,
+}
+
+/// An agent key as `agents.json` and the owner's API write it. The cap goes out under both names: `cap_usdc`, and
+/// `cap_unb`, its name from before fees were USDC, kept so an older node reading this file, and a client reading the
+/// API, still find it. Either reads back, `cap_usdc` first.
+#[derive(Serialize, Deserialize)]
+struct AgentWire {
+    index: u32,
+    name: String,
+    address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap_usdc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap_unb: Option<f64>,
+    expires: u64,
+    created: u64,
+    revoked: bool,
+    #[serde(default)]
+    tx: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    salt: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cap_set: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payers: Vec<(u64, Option<String>)>,
+}
+
+impl From<AgentWire> for Agent {
+    fn from(w: AgentWire) -> Self {
+        let AgentWire { index, name, address, cap_usdc, cap_unb, expires, created, revoked, tx, salt, auto, cap_set, payers } = w;
+        Agent { index, name, address, cap_usdc: cap_usdc.or(cap_unb).unwrap_or(0.0), expires, created, revoked, tx, salt, auto, cap_set, payers }
+    }
+}
+
+impl From<Agent> for AgentWire {
+    fn from(a: Agent) -> Self {
+        let Agent { index, name, address, cap_usdc, expires, created, revoked, tx, salt, auto, cap_set, payers } = a;
+        AgentWire { index, name, address, cap_usdc: Some(cap_usdc), cap_unb: Some(cap_usdc), expires, created, revoked, tx, salt, auto, cap_set, payers }
+    }
 }
 
 impl Agent {
@@ -132,7 +169,7 @@ pub fn token_of(root: &RootKey, a: &Agent) -> String {
 }
 
 /// Creates the next agent key and returns it with its one-time setup string.
-pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u16) -> Result<(Agent, String), String> {
+pub fn create(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16) -> Result<(Agent, String), String> {
     if name.trim().is_empty() {
         return Err("give the agent a name".into());
     }
@@ -151,7 +188,7 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         index,
         name: name.trim().to_string(),
         address: key.address.to_checksum(),
-        cap_unb,
+        cap_usdc,
         expires: store::now() + days.max(1) * 86_400,
         created: store::now(),
         revoked: false,
@@ -174,7 +211,7 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         ms: None,
         unb: None,
         tx: None,
-        note: Some(format!("cap {cap_unb} USDC a day")),
+        note: Some(format!("cap {cap_usdc} USDC a day")),
     });
     let token = token_of(&root, &agent);
     let setup = format!(
@@ -214,14 +251,14 @@ pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64
         if expires <= now {
             continue;
         }
-        let cap = if renew && !a.cap_set { AUTO_CAP_USDC } else { a.cap_unb };
+        let cap = if renew && !a.cap_set { AUTO_CAP_USDC } else { a.cap_usdc };
         let write = match chain(a) {
             None => false,
             Some(None) => true,
             Some(Some((have, exp))) => (have - cap).abs() > 1e-9 || (exp != 0 && exp < expires),
         };
-        if write || expires != a.expires || cap != a.cap_unb {
-            out.push((Agent { expires, cap_unb: cap, ..a.clone() }, write));
+        if write || expires != a.expires || cap != a.cap_usdc {
+            out.push((Agent { expires, cap_usdc: cap, ..a.clone() }, write));
         }
     }
     out
@@ -243,14 +280,14 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
             }
         }
     }
-    let chain = |a: &Agent| if online { grants.get(&a.index).copied() } else { Some(Some((a.cap_unb, 0))) };
+    let chain = |a: &Agent| if online { grants.get(&a.index).copied() } else { Some(Some((a.cap_usdc, 0))) };
     let was: std::collections::HashMap<u32, Agent> = all.iter().map(|a| (a.index, a.clone())).collect();
     for (a, write) in to_grant(&all, &chain, store::now()) {
-        if was.get(&a.index).is_some_and(|w| w.expires != a.expires || w.cap_unb != a.cap_unb) {
-            set_terms(a.index, a.cap_unb, a.expires);
+        if was.get(&a.index).is_some_and(|w| w.expires != a.expires || w.cap_usdc != a.cap_usdc) {
+            set_terms(a.index, a.cap_usdc, a.expires);
         }
         if online && write {
-            match crate::chain::authorize(&node.chain, keys, a.index, a.cap_unb, a.expires).await {
+            match crate::chain::authorize(&node.chain, keys, a.index, a.cap_usdc, a.expires).await {
                 Ok(tx) => set_tx(a.index, &tx),
                 Err(e) => eprintln!("agent keys: granting {}'s on the chain: {e}", a.name),
             }
@@ -267,7 +304,7 @@ fn set_terms(index: u32, cap: f64, expires: u64) {
     let Ok(mut all) = list_strict() else { return };
     for a in all.iter_mut().filter(|a| a.index == index && !a.revoked) {
         a.expires = expires;
-        a.cap_unb = cap;
+        a.cap_usdc = cap;
     }
     let _ = save(&all);
 }
@@ -283,8 +320,8 @@ pub fn set_cap(index: u32, cap_usdc: f64) -> Result<Agent, String> {
     let held = Held::take()?;
     let mut all = list_strict()?;
     let a = all.iter_mut().find(|a| a.index == index && !a.revoked).ok_or("no live agent key with that index")?;
-    let before = a.cap_unb;
-    a.cap_unb = cap_usdc;
+    let before = a.cap_usdc;
+    a.cap_usdc = cap_usdc;
     a.cap_set = true;
     let out = a.clone();
     save(&all)?;
@@ -353,6 +390,18 @@ pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
 mod tests {
     use super::*;
 
+    /// A key's cap reads under its name and under its old one (`cap_unb`, from before fees were USDC), and is written
+    /// under both, so a file or a client from before the rename still finds it.
+    #[test]
+    fn a_keys_cap_reads_under_either_name_and_is_written_under_both() {
+        let old: Agent = serde_json::from_value(serde_json::json!({ "index": 1, "name": "a", "address": "0x1", "cap_unb": 5.0, "expires": 9, "created": 1, "revoked": false })).unwrap();
+        assert_eq!(old.cap_usdc, 5.0);
+        let new: Agent = serde_json::from_value(serde_json::json!({ "index": 1, "name": "a", "address": "0x1", "cap_usdc": 7.0, "cap_unb": 7.0, "expires": 9, "created": 1, "revoked": false })).unwrap();
+        assert_eq!(new.cap_usdc, 7.0);
+        let out = serde_json::to_value(&new).unwrap();
+        assert_eq!((out["cap_usdc"].as_f64(), out["cap_unb"].as_f64()), (Some(7.0), Some(7.0)));
+    }
+
     fn keys() -> unbrowse_core::MemoryStore {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
@@ -383,15 +432,15 @@ mod tests {
     fn grants_are_written_where_the_chain_lacks_them_and_the_nodes_own_key_is_renewed() {
         let now = 1_000_000;
         let day = 86_400;
-        let mine = Agent { index: 0, name: "mine".into(), address: String::new(), cap_unb: AUTO_CAP_USDC, expires: now + 2 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
-        let theirs = Agent { index: 1, name: "theirs".into(), expires: now + 20 * day, auto: false, cap_unb: 10.0, ..mine.clone() };
+        let mine = Agent { index: 0, name: "mine".into(), address: String::new(), cap_usdc: AUTO_CAP_USDC, expires: now + 2 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
+        let theirs = Agent { index: 1, name: "theirs".into(), expires: now + 20 * day, auto: false, cap_usdc: 10.0, ..mine.clone() };
         let lapsed = Agent { index: 2, name: "lapsed".into(), expires: now - 1, auto: false, ..mine.clone() };
         let gone = Agent { index: 3, name: "gone".into(), revoked: true, ..theirs.clone() };
         let all = [mine.clone(), theirs.clone(), lapsed, gone];
         let seen = |out: Vec<(Agent, bool)>| out.into_iter().map(|(a, w)| (a.index, a.expires, w)).collect::<Vec<_>>();
 
         // Local: the chain is the record itself, so nothing is written; the node's own key is renewed.
-        let local = |a: &Agent| Some(Some((a.cap_unb, 0)));
+        let local = |a: &Agent| Some(Some((a.cap_usdc, 0)));
         assert_eq!(seen(to_grant(&all, &local, now)), [(0, now + AUTO_DAYS * day, false)]);
 
         // Signed in, the chain holding no grant: both live keys are granted, at the expiry each has here.
@@ -399,9 +448,9 @@ mod tests {
         assert_eq!(seen(to_grant(&all, &none, now)), [(0, now + AUTO_DAYS * day, true), (1, now + 20 * day, true)]);
 
         // The chain current: nothing to write but the renewal, which the chain then lacks.
-        let current = |a: &Agent| Some(Some((a.cap_unb, a.expires)));
+        let current = |a: &Agent| Some(Some((a.cap_usdc, a.expires)));
         assert!(to_grant(std::slice::from_ref(&theirs), &current, now).is_empty(), "the owner's key is current");
-        let lower = |a: &Agent| Some(Some((a.cap_unb / 2.0, a.expires)));
+        let lower = |a: &Agent| Some(Some((a.cap_usdc / 2.0, a.expires)));
         assert_eq!(to_grant(std::slice::from_ref(&theirs), &lower, now).len(), 1, "a lower cap on the chain is raised");
 
         // A chain that couldn't be read writes nothing, and never takes an unknown grant for a different one.
@@ -417,26 +466,26 @@ mod tests {
         assert_eq!(AUTO_CAP_USDC, 5.0);
         let now = 1_000_000;
         let day = 86_400;
-        let old = Agent { index: 0, name: FIRST.into(), address: String::new(), cap_unb: 100.0, expires: now + 20 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
+        let old = Agent { index: 0, name: FIRST.into(), address: String::new(), cap_usdc: 100.0, expires: now + 20 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
         let chain = |_: &Agent| Some(Some((100.0, now + 20 * day)));
         assert!(to_grant(std::slice::from_ref(&old), &chain, now).is_empty(), "before its renewal an older key keeps its cap and works");
         let due = Agent { expires: now + day, ..old.clone() };
         let chain = |_: &Agent| Some(Some((100.0, now + day)));
         let out = to_grant(std::slice::from_ref(&due), &chain, now);
-        assert_eq!(out.iter().map(|(a, w)| (a.cap_unb, a.expires, *w)).collect::<Vec<_>>(), [(AUTO_CAP_USDC, now + AUTO_DAYS * day, true)], "renewed at the new default, and written");
-        let raised = Agent { cap_unb: 50.0, cap_set: true, ..due };
+        assert_eq!(out.iter().map(|(a, w)| (a.cap_usdc, a.expires, *w)).collect::<Vec<_>>(), [(AUTO_CAP_USDC, now + AUTO_DAYS * day, true)], "renewed at the new default, and written");
+        let raised = Agent { cap_usdc: 50.0, cap_set: true, ..due };
         let out = to_grant(&[raised], &chain, now);
-        assert_eq!(out[0].0.cap_unb, 50.0, "a cap the owner set is kept at renewal");
+        assert_eq!(out[0].0.cap_usdc, 50.0, "a cap the owner set is kept at renewal");
 
         let _home = store::scratch_home("agents-cap");
         let keys = keys();
         let a = ensure_first(&keys, 7788).unwrap().unwrap();
-        assert_eq!(a.cap_unb, AUTO_CAP_USDC, "a fresh node's first key");
+        assert_eq!(a.cap_usdc, AUTO_CAP_USDC, "a fresh node's first key");
         assert!(set_cap(a.index, 0.0).is_err() && set_cap(a.index, f64::NAN).is_err(), "a cap is above zero");
         assert!(set_cap(9, 20.0).is_err(), "no such key");
         let up = set_cap(a.index, 20.0).unwrap();
-        assert_eq!((up.cap_unb, up.cap_set), (20.0, true));
-        assert_eq!(list()[0].cap_unb, 20.0);
+        assert_eq!((up.cap_usdc, up.cap_set), (20.0, true));
+        assert_eq!(list()[0].cap_usdc, 20.0);
         let chain = |_: &Agent| Some(Some((AUTO_CAP_USDC, up.expires)));
         assert!(to_grant(&list(), &chain, store::now())[0].1, "the raised cap is written to the chain");
     }
@@ -495,7 +544,7 @@ mod tests {
         old[0]["approval_usd"] = serde_json::json!(5.0);
         std::fs::write(home.join("agents.json"), old.to_string()).unwrap();
         let read = by_token(&keys, &token(&keys, &a)).expect("the old key still opens the node");
-        assert_eq!((read.index, read.cap_unb, read.expires), (a.index, a.cap_unb, a.expires));
+        assert_eq!((read.index, read.cap_usdc, read.expires), (a.index, a.cap_usdc, a.expires));
         let (b, _) = create(&keys, "second", 1.0, 30, 7788).unwrap();
         assert_eq!(b.index, a.index + 1, "a new key is numbered after the old one");
         assert!(!std::fs::read_to_string(home.join("agents.json")).unwrap().contains("approval_usd"), "the threshold is no longer written");

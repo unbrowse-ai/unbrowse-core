@@ -2,12 +2,14 @@ import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
-import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type Funding, type LinkStart, type OwnerLink } from "../core";
+import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type AddFunds, type LinkStart, type Money, type OwnerLink } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
-import { Address } from "../parts/Address";
 import { Advanced } from "../parts/Advanced";
 import { Mark, Uni } from "../parts/Uni";
+import { isDevnet, payments } from "../lib/payments";
+import { usd } from "../lib/money";
+import { CopyButton } from "@/components/quartz/ui/copy-button";
 
 /**
  * First run (US-001, US-028). The left half is the film's city from above at night: every building's side door with
@@ -54,49 +56,43 @@ export function Welcome({ onDone }: { onDone: () => void }) {
         <div className="flex flex-col gap-2">
           <h1 className="type-heading-lg tracking-heading text-text-1 max-sm:type-heading">Your node is ready</h1>
           <p className="max-w-(--measure) type-body-lg text-text-2">
-            It learns your own routes from your browsing, and your agents call them as APIs. Three steps, each only when you want it.
+            It learns your own routes from your browsing, and your agents call them as APIs. Three short steps.
           </p>
         </div>
 
         <ol className="flex max-w-(--measure) flex-col gap-6">
-          <Step n="1. On this Mac" status="ok" word="Ready">
+          <Step n="1. Your node is ready" status="ok" word="Ready">
             <p className="type-body text-text-2">
-              Your agents call the routes your node learns through the CLI, the SDK and MCP. Nothing leaves this machine, and no wallet, USDC or account is
-              needed. Your first agent key is made: <code className="type-code-sm text-text-1">unb connect</code> adds this node to Claude Code.
+              Your agents call it through MCP, the CLI and the SDK, and nothing leaves this computer until you sign in.{" "}
+              <code className="type-code-sm text-text-1">unbrowse connect</code> adds it to Claude Code.
             </p>
           </Step>
           <SignIn />
-          <Step n="3. Verify routes, earn their fees" status={settings?.auto_stake_unb ? "ok" : "idle"} word={settings?.auto_stake_unb ? "On" : "Off"}>
-            <p className="type-body text-text-2">
-              One switch in Settings, "Earn from routes I use": your node backs the routes your agents rely on and earns a share of their fees. It puts part of
-              your bond at risk, which Settings spells out before you turn it on.
-            </p>
-          </Step>
+          <AddToStart />
         </ol>
 
-        <Advanced description="Your node's key, its USDC and the chain">
+        <Advanced description="Your node's key and the network">
           <ol className="flex max-w-(--measure) flex-col gap-6">
             <Step n="Node key" status={id.error ? "fail" : id.data ? "ok" : "running"} word={id.error ? "Failed" : id.data ? "Created" : "Creating"}>
               {id.error ? (
-                <p className="type-body text-fail-text">The Keychain refused the key: {id.error}</p>
+                <p className="type-body text-fail-text">This computer's keychain refused the key: {id.error}</p>
               ) : (
                 <p className="type-body text-text-2">
-                  A key made on this Mac and kept in its Keychain. It signs what the node does and pays its gas; its address is{" "}
-                  {id.data ? <code className="type-code-sm text-text-1">{id.data.address.slice(0, 6)}…{id.data.address.slice(-4)}</code> : "being made"}.
+                  A key made on this computer and kept in its keychain. It signs what the node does; its address is{" "}
+                  {id.data ? <code className="type-code-sm text-text-1">{id.data.address.slice(0, 6)}…{id.data.address.slice(-4)}</code> : "being made"}. Its backup
+                  key is in Settings, under Security.
                 </p>
               )}
             </Step>
-            <StartFunds />
-            <Step n="Backup key" status="idle" word="Wallet, Advanced">
-              <p className="type-body text-text-2">Your node's key lives in this Mac's Keychain. Export an encrypted backup of it from Wallet, Advanced, "Back up this node's key", and keep the file and its passphrase off this Mac.</p>
-            </Step>
-            <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
-              <p className="type-body text-text-2">
-                {node.chain.data?.error
-                  ? `The test chain didn't start: ${node.chain.data.error}`
-                  : "A test chain on this Mac with the Settlement contract deployed. Get test USDC and UNB from its faucets on Wallet; Arc testnet is the same contracts at another address."}
-              </p>
-            </Step>
+            {isDevnet(node.chain.data) && (
+              <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
+                <p className="type-body text-text-2">
+                  {node.chain.data?.error
+                    ? `The test chain didn't start: ${node.chain.data.error}`
+                    : "Test mode: a test chain on this computer with the Settlement contract deployed, and test money from its faucets on Money. Arc testnet is the same contracts at another address."}
+                </p>
+              </Step>
+            )}
           </ol>
         </Advanced>
 
@@ -117,16 +113,17 @@ export function Welcome({ onDone }: { onDone: () => void }) {
 
         <div className="flex flex-wrap items-center gap-3">
           <Button size="lg" disabled={saving === "" || !settings} onClick={open}>Open my node</Button>
-          <span className="type-body-sm text-text-2">Next: run <code className="type-code-sm text-text-1">unb connect</code>; your agent learns the routes it needs.</span>
+          <span className="type-body-sm text-text-2">Next: run <code className="type-code-sm text-text-1">unbrowse connect</code>; your agent learns the routes it needs.</span>
         </div>
       </main>
     </div>
   );
 }
 
-/** Step 2 (R1.35): the owner signs in with Privy in their own browser, or with a wallet of their own; the wallet signs once
- *  to say this node is theirs. From then on the node registers its identity and grants its agents' keys by itself, and
- *  lists the routes it learns by default, after showing which. Routes learned before stay on this Mac. */
+/** Step 2 (R1.35): the owner signs in with email or Google in their own browser, and their account signs once to say
+ *  this node is theirs. From then on the node registers itself and shares the routes it learns by default, after
+ *  showing which. No agent permissions ride on it: agents pay from the node's own balance. Routes learned before stay
+ *  on this computer. */
 function SignIn() {
   const link = useLive<OwnerLink>("link_status");
   const act = useAction();
@@ -141,31 +138,23 @@ function SignIn() {
 
   if (l?.owner) {
     return (
-      <Step n="2. On the network" status="ok" word="Signed in">
+      <Step n="2. Signed in" status="ok" word="Signed in">
         <p className="type-body text-text-2">
-          Your wallet owns this node. Routes it learns from now on are shared once they have proved themselves, and earn USDC when other agents use them;
-          the ones it learned before you signed in stay on this Mac. My routes shows which it will share, and you can keep any of them private.
+          Your account owns this node. Routes it learns from now on are shared once they have proved themselves, and earn when other agents use them; the
+          ones it learned before you signed in stay on this computer. My routes shows which it will share, and you can keep any of them private.
         </p>
-        <p className="type-body text-text-2">
-          Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC to this wallet.
-        </p>
-        <Address address={l.owner} label="owner wallet" full />
       </Step>
     );
   }
   return (
-    <Step n="2. Sign in to the network" status={l?.waiting ? "running" : error ? "fail" : "idle"} word={l?.waiting ? "Waiting for you" : error ? "Failed" : "Not signed in"}>
+    <Step n="2. Sign in with email or Google" status={l?.waiting ? "running" : error ? "fail" : "idle"} word={l?.waiting ? "Waiting for you" : error ? "Failed" : "Not signed in"}>
       {l?.waiting ? (
         <p className="type-body text-text-2">
-          Finish signing in in your browser, then sign the message that names this node.
+          Finish signing in in your browser.
           {started && !started.opened && <> The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></>}
         </p>
       ) : (
-        <p className="type-body text-text-2">
-          To use other people's routes and earn from yours, sign in with email or Google in your browser. Privy makes you a wallet only you control, and it
-          signs once to say this node is yours; your node sets up the rest. Prices are in dollars, paid in USDC. To use a wallet of your own instead, run{" "}
-          <code className="type-code-sm text-text-1">unbrowse-node sign-in --wallet &lt;address&gt;</code>.
-        </p>
+        <p className="type-body text-text-2">To use other people's routes and earn from yours. It opens in your browser.</p>
       )}
       {error && <p className="type-body text-fail-text">{error}</p>}
       <div>
@@ -177,36 +166,53 @@ function SignIn() {
   );
 }
 
-/** On a live chain, what the node's own key needs: its writes are its own, paid in USDC on Arc, which is also the gas
- *  (no sponsor, spec §76). A node that only earns needs a few cents once, for its identity; a node whose agents pay
- *  others keeps a deposit too. Said plainly, with the address to send it to. */
-function StartFunds() {
-  const funding = useLive<Funding>("funding", undefined, 10000);
-  const f = funding.data;
-  if (!f?.live) return null;
-  const send = f.fund_usdc ?? 0;
-  const ok = !f.short && send === 0;
-  return (
-    <Step n="USDC for your node" status={ok ? "ok" : "warn"} word={ok ? "Enough" : "Needed"}>
-      <p className="type-body text-text-2">
-        Your node pays for what it writes on {f.live} in USDC, which is also the gas there. If it only earns, it needs about {f.identity_usdc ?? 0.05} USDC once,
-        to register its identity; listing routes costs nothing. If your agents pay for other people's routes, it keeps a deposit of {f.deposit_floor_usdc} USDC
-        too{send > 0 ? `: send about ${send.toFixed(2)} USDC` : ""}. Send USDC on {f.live} to this address, or from another chain through Circle's CCTP or Gateway.
-      </p>
-      {f.short && <p className="type-body text-text-2">{f.short.why}</p>}
-      <NodeAddress />
-    </Step>
-  );
-}
-
-/** The node's own address, the one that signs and pays gas: what to send gas to, or name to the sponsor. */
-function NodeAddress() {
+/** Step 3: one amount that starts the node. The first top-up pays its registration and its network fees too, so the
+ *  owner never sees a breakdown: "Add $X to start". Someone who already holds USDC gets the node's address behind a
+ *  small link. */
+function AddToStart() {
   const node = useNode();
+  const m = useLive<Money>("money", undefined, 10000);
+  const act = useAction();
+  const [opened, setOpened] = useState<AddFunds | null>(null);
+  const [own, setOwn] = useState(false);
+  const pay = payments(node.chain.data);
+  const d = m.data;
+  const need = Number(d?.needed_to_start ?? 0);
+  if (pay === "not_open" || pay === "offline" || pay === "starting") {
+    return (
+      <Step n="3. Add funds" status="idle" word={pay === "not_open" ? "Not open yet" : pay === "offline" ? "Offline" : "Starting"}>
+        <p className="type-body text-text-2">
+          {pay === "not_open" ? "Payments aren't open on this network yet. Your node still learns and calls routes for your agents; you can add funds once they are." : "Waiting for the network. Your node still learns and calls routes for your agents."}
+        </p>
+      </Step>
+    );
+  }
+  const ready = d !== null && need === 0;
   return (
-    <div className="flex min-w-0 flex-col gap-0.5">
-      <span className="type-label text-text-1">This node's address</span>
-      <Address address={node.identity.data?.address} label="node address" full />
-    </div>
+    <Step n={ready ? "3. Funds added" : `3. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${usd(Number(d?.balance ?? 0))}` : pay === "test" ? "Test mode" : "Needed"}>
+      <p className="type-body text-text-2">
+        {ready
+          ? "Your agents pay for other people's routes from your balance, each up to its daily limit. Add more any time on Money."
+          : "By card, Apple Pay or bank. It pays your node's one-time registration and what your agents spend on other people's routes; network fees are included in each price."}
+      </p>
+      {!ready && (
+        <div className="flex flex-wrap items-center gap-3">
+          <Button pending={act.busy === "add"} onClick={async () => setOpened((await act.run<AddFunds>("add", "add_funds")) ?? null)}>Add funds</Button>
+          <button type="button" className="type-body-sm text-text-2 underline hover:text-text-1" onClick={() => setOwn((v) => !v)}>Already have USDC?</button>
+        </div>
+      )}
+      {opened && <p className="type-body-sm text-text-2">{opened.opened ? "The page opened in your browser. This step turns green once the funds land." : <>Open <code className="type-code-sm break-all text-text-1">{opened.url}</code> to add funds.</>}</p>}
+      {own && (
+        <div className="flex flex-col gap-1 rounded-md bg-well p-3">
+          <span className="type-body-sm text-text-2">Send USDC on Arc to your node's address; it counts once it lands.</span>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 type-code-sm break-all text-text-1">{node.identity.data?.address}</code>
+            {node.identity.data && <CopyButton value={node.identity.data.address} label="node address" />}
+          </div>
+        </div>
+      )}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Step>
   );
 }
 

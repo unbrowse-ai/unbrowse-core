@@ -5,7 +5,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { AreaId } from "../App";
 import type { BoardRow, RouteEntries, Wallet } from "../core";
 import { useLive } from "../node";
-import { count, short, amount } from "../lib/money";
+import { count, short, usd3 } from "../lib/money";
 
 /** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
 export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
@@ -19,7 +19,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Leaderboard</PageHeaderTitle>
-            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Earnings are USDC; test USDC on the local chain.</PageHeaderDescription>
+            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the network's public record, so anyone can recompute it.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
@@ -39,7 +39,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
           {board.error ? (
             <TableRow><TableCell colSpan={6} className="type-body text-fail-text">{board.error}</TableCell></TableRow>
           ) : rows.length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No entries listed on this chain yet. List a route and it appears here once an agent pays for it.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No routes listed on this network yet. List a route and it appears here once an agent pays for it.</TableCell></TableRow>
           ) : (
             rows.map((r, i) => {
               const you = me.data && r.contributor.toLowerCase() === me.data.address.toLowerCase();
@@ -60,14 +60,14 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
                   <TableCell className="text-end data">{count(r.entries)}</TableCell>
                   <TableCell className="text-end data">{count(r.lines)}</TableCell>
                   <TableCell className="text-end data">{count(r.sites)}</TableCell>
-                  <TableCell className="text-end data">{amount(r.earned, { decimals: 3 })} USDC</TableCell>
+                  <TableCell className="text-end data">{usd3(r.earned)}</TableCell>
                 </TableRow>
               );
             })
           )}
         </TableBody>
       </Table>
-      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; the bond and holding routes never enter it.</p>
+      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; the security hold and holding routes never enter it.</p>
 
       <Entries live={routes} />
     </>
@@ -99,7 +99,7 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
           {live.error ? (
             <TableRow><TableCell colSpan={6} className="type-body text-fail-text">{live.error}</TableCell></TableRow>
           ) : routes.length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No live entries on this chain yet.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No live routes on this network yet.</TableCell></TableRow>
           ) : (
             routes.flatMap((r) =>
               r.entries.map((e, i) => (
@@ -124,7 +124,7 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
                   <TableCell className="type-code-sm text-text-1">{short(e.contributor)}</TableCell>
                   <TableCell className="text-end data">{count(e.counted_uses)}</TableCell>
                   <TableCell className="text-end data">{Math.round(e.pass_rate * 100)}%</TableCell>
-                  <TableCell className="text-end data">{amount(e.fee, { decimals: 3 })} USDC</TableCell>
+                  <TableCell className="text-end data">{usd3(e.fee)}</TableCell>
                 </TableRow>
               )),
             )
@@ -132,7 +132,7 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
         </TableBody>
       </Table>
       <p className="type-body-sm text-text-2">
-        Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the chain itself; stake never enters it.
+        Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the network's public record itself; stake never enters it.
       </p>
     </>
   );

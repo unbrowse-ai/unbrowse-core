@@ -127,11 +127,16 @@ the phrase.
 
 ## "Settlement isn't deployed on arc-testnet yet"
 
-**Why.** The node is pointed at a live network (`chain` in Settings, or `UNBROWSE_CHAIN`) where the Settlement
-contract isn't deployed, so the wallet's payment views have nothing to read. Routes, browsing and the vault still work.
+**Why.** The node runs on a live network (a release runs on Arc testnet; `chain` in Settings, or `UNBROWSE_CHAIN`, can
+name another) whose network file names no Settlement contract yet, so payments aren't open there: the windows say
+"Payments aren't open on this network yet". Routes, browsing, the vault and your own agents' calls still work; paid
+routes from other contributors and earnings wait.
 
-**Fix.** For payments, use the local devnet: clear `chain` in Settings (and unset `UNBROWSE_CHAIN`). The node then runs
-Anvil in `~/.unbrowse/devnet` and deploys the contracts itself.
+**Fix.** Nothing to do on your side: the node reads the network file again by itself and takes Settlement once a
+release names it (`unbrowse-node chain` shows what it reads). Whoever runs the network deploys it with `unbrowse-node
+chain deploy` ([OPERATIONS.md](OPERATIONS.md)). To try payments now with test money, run a node on the local devnet:
+set `chain` to `devnet` in Settings (or `UNBROWSE_CHAIN=devnet`) with Foundry's Anvil installed; the node then runs
+Anvil in `~/.unbrowse/devnet` and deploys the contracts itself. A devnet's balances are test money and stay there.
 
 ## "couldn't join the peer network ... 0 USDC for gas"
 

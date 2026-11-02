@@ -89,7 +89,8 @@ pub fn types() -> Map<String, Value> {
         (
             "CallResult",
             obj(
-                json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(), "paid_unb": num_null(),
+                json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
+                    "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
                     "ignored_inputs": list(s()), "inputs": list(s()),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
@@ -98,6 +99,7 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
+        ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),
         ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
@@ -109,11 +111,11 @@ pub fn types() -> Map<String, Value> {
             "DoResult",
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
-                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped") }), &["route", "result"], true),
+                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
                 variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes() }),
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
-                    "network_skipped": r("NetworkSkipped") }), &["site", "page", "why", "next"], true),
+                    "network_skipped": r("NetworkSkipped"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
                 variant("how", &["pages"], json!({ "ms": int(), "count": { "type": "object", "additionalProperties": int() }, "pages": list(r("PageAnswer")),
                     "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "next": s() }), &["ms", "count", "pages", "fields"], true),
             ] }),
@@ -178,6 +180,16 @@ pub fn types() -> Map<String, Value> {
                 "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(),
                 "other_chains": or_null(all(json!({ "cctp_domain": int(), "cctp_messenger": s(), "gateway_minter": s() }))) })),
         ),
+        // The Money screen's one reply (`money.rs`): decimal strings of USDC, but the security hold, in UNB points.
+        (
+            "Money",
+            all(json!({ "balance": s(), "available_to_spend": s(), "needed_to_start": s(), "add_funds_url": s_null(),
+                "payments": one_of(&["test", "open", "not_open", "offline", "starting"]),
+                "parts": all(json!({ "at_address": s(), "kept_for_fees": s(), "deposit": s(), "account_deposit": s_null(), "signed": s() })),
+                "agents": list(all(json!({ "index": int(), "name": s(), "daily_limit": s(), "spent_today": s(), "pays_from": one_of(&["node", "account"]) }))),
+                "earnings": all(json!({ "available": s(), "on_hold": s(), "security_hold": s() })) })),
+        ),
+        ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
         ("ShareMode", one_of(&["used", "all", "off"])),
         (
             "ShareBlocked",
@@ -282,9 +294,11 @@ pub fn types() -> Map<String, Value> {
         (
             "Agent",
             obj(
-                json!({ "index": int(), "name": s(), "address": s(), "cap_unb": num(), "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
+                json!({ "index": int(), "name": s(), "address": s(), "cap_usdc": { "type": "number", "description": "The most the key spends a day, in USDC." },
+                    "cap_unb": { "type": "number", "description": "@deprecated The same as cap_usdc, under its name from before fees were USDC." },
+                    "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
                     "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })) }),
-                &["index", "name", "address", "cap_unb", "expires", "created", "revoked", "tx"],
+                &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
         ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s() }))),
@@ -344,7 +358,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "domains": s(), "escrow_wait": int(), "delegate": s(), "chain_id": int(),
                 "block": int(), "code": s() })),
         ),
-        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")) }))),
+        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")), "settlement_missing": yes() }))),
         (
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),

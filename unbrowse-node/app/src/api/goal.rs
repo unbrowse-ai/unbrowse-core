@@ -110,14 +110,21 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Ok(answered);
     }
+    let unpaid = payment_refused(&failures);
     if failed.is_none() {
-        failed = failures.into_iter().next();
+        failed = failures.into_iter().next().map(|mut f| {
+            f.as_object_mut().map(|o| o.remove("payment"));
+            f
+        });
     }
     let skipped = skipped.said();
     if !store::load_settings().map_while_browsing {
         let mut why = "no route does that, and the owner has turned learning off".to_string();
         if let Some(s) = &skipped {
             why = format!("{why}. {}", s["why"].as_str().unwrap_or_default());
+        }
+        if let Some(u) = &unpaid {
+            why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
@@ -179,13 +186,30 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if let Some(s) = skipped {
         reply["network_skipped"] = s;
     }
+    if let Some(u) = unpaid {
+        reply["payment_refused"] = u;
+    }
     Ok(reply)
+}
+
+/// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
+/// (the agent's daily limit, or the balance it pays from): the node went on without it, and the owner can fix that.
+pub(super) fn payment_refused(failures: &[Value]) -> Option<Value> {
+    let f = failures.iter().find(|f| f["payment"] == true)?;
+    let said = f["error"].as_str().unwrap_or_default();
+    let why = format!("A route other contributors list does this, but its fee couldn't be paid ({said}), so the node went on without it. The owner can add funds or raise this agent's daily limit in the Unbrowse app, under Money.");
+    Some(json!({ "entry_id": f["entry_id"], "error": said, "why": why }))
+}
+
+/// A sum of USDC as the agent's owner reads it: dollars, to the cent or finer where it has more.
+fn dollars(x: f64) -> String {
+    format!("${}", crate::money::usdc(x))
 }
 
 /// Why an entry at `fee` (USDC a fetch) is never paid for: it costs more than the owner's per-fetch maximum, and the
 /// node never pays more (R3.3). None when it may be paid: at or under the maximum.
 pub(super) fn over_max(fee: f64, max: f64) -> Option<String> {
-    (fee > max + 1e-9).then(|| format!("it costs {fee} USDC to fetch, over the owner's maximum of {max} USDC a fetch, and the node never pays more"))
+    (fee > max + 1e-9).then(|| format!("it costs {} to fetch, over the owner's maximum of {} a fetch, and the node never pays more", dollars(fee), dollars(max)))
 }
 
 /// The entries other contributors list that do the goal but cost more to fetch than the owner's maximum: passed
@@ -202,9 +226,10 @@ impl Skipped {
         let cheapest = self.entries.iter().map(|(_, fee)| *fee).min_by(f64::total_cmp)?;
         let n = self.entries.len();
         let why = format!(
-            "{n} route{} other contributors list for this site do this, but the cheapest costs {cheapest} USDC to fetch, over the owner's maximum of {} USDC a fetch: the node never pays more, so it didn't use {}. The owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>).",
+            "{n} route{} other contributors list for this site do this, but the cheapest costs {} to fetch, over the owner's maximum of {} a fetch: the node never pays more, so it didn't use {}. The owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>).",
             if n == 1 { "" } else { "s" },
-            self.max,
+            dollars(cheapest),
+            dollars(self.max),
             if n == 1 { "it" } else { "them" },
         );
         Some(json!({ "entries": self.entries.iter().map(|(id, fee)| json!({ "entry_id": id, "fee_usdc": fee })).collect::<Vec<_>>(), "max_fetch_usdc": self.max, "why": why }))
@@ -287,6 +312,9 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
                 rank::reputation::demote(id);
                 failures.push(json!({ "entry_id": entry, "error": r["error"] }))
             }
+            // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
+            // so in plain words (`payment_refused`), not only among the entries tried.
+            Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
             Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
         }
     }

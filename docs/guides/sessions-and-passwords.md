@@ -23,7 +23,7 @@ Delete an export once it's in: it holds every secret in plain text.
 
 An import reads the file you chose and nothing else. A stored password goes beside the root key: the system's
 keystore, or sealed in `~/.unbrowse/vault.sealed.json` on a node whose root key is a file (`app/src/vault.rs`). A
-derived password is made from the root key when it is typed and never stored, so the recovery phrase brings it back on
+derived password is made from the root key when it is typed and never stored, so the backup key brings it back on
 a new machine. Agents fill `vault:<site>:<account>` and the node types the value, only into a field whose page and
 own frame are on that login's site.
 
@@ -54,7 +54,7 @@ The node then says so and points to the other two ways: export the cookies to a 
 
 Always available: let the node open the site in its browser and sign in there, with a vault login
 (`fill @e4 vault:<site>:<account>`) or by hand on the window's Browser screen when an agent asks
-([the-app.md](../start/the-app.md#what-asks-you)). The session stays in the site's profile; after a sign-in by hand,
+([the-app.md](../start/the-app.md#what-the-node-asks-you)). The session stays in the site's profile; after a sign-in by hand,
 the window offers to keep the login in the vault.
 
 ## Passkeys and cards

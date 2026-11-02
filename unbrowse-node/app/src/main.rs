@@ -22,6 +22,7 @@ mod leak;
 mod learn;
 mod listing;
 mod link;
+mod money;
 mod network;
 mod owner_nodes;
 mod earnings;
@@ -314,13 +315,13 @@ struct NewAgent {
 
 /// Creates the key and, once the owner has signed in, sets its cap and expiry on the chain (authorizeAgent), so the
 /// contract enforces them too. A local node writes nothing to the chain: signing in grants it (`agents::keep_granted`).
-async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Result<NewAgent, String> {
-    let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, node.info.api_port)?;
+async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
+    let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
     if link::signed_in(node).is_none() {
         node.events.emit("activity", ());
         return Ok(NewAgent { agent, setup });
     }
-    match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
+    match chain::authorize(&node.chain, node.key()?, agent.index, cap_usdc, agent.expires).await {
         Ok(tx) => {
             agents::set_tx(agent.index, &tx);
             agent.tx = Some(tx);
@@ -737,20 +738,25 @@ struct ChainStatus {
     /// `devnet`, or the live network the node runs on.
     network: String,
     deployment: Option<chain::Deployment>,
+    /// A live network that answers but has no Settlement this node can use: payments aren't open there yet. Never on
+    /// the devnet, whose contracts the node deploys itself.
+    settlement_missing: bool,
 }
 
 fn chain_status(node: St) -> ChainStatus {
     let d = node.chain.deployment.locked().clone();
     let mut error = node.chain_error.locked().clone();
+    let mut settlement_missing = false;
     let (network, rpc) = match node.chain.network() {
         Some(net) => {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
+            settlement_missing = error.is_none() && d.is_none();
             error = error.or_else(|| node.chain.deployed().err());
             (net.name.to_string(), chain::url().to_string())
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
-    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d }
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
@@ -1353,7 +1359,7 @@ async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
     chain::board(&node.chain).await
 }
 
-/// `unbrowse-node agent new <name> [cap_unb] [days]`: a key for an agent on a machine where no
+/// `unbrowse-node agent new <name> [cap_usdc] [days]`: a key for an agent on a machine where no
 /// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
 fn agent_new(args: &[String]) -> i32 {
     const USAGE: &str = "usage: unbrowse-node agent new <name> [cap_usdc, 5 by default] [days]";
@@ -1391,7 +1397,7 @@ fn agent_new(args: &[String]) -> i32 {
     // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: signing in grants the key
     // (`agents::keep_granted`).
     if link::signed_in_now().is_none() {
-        eprintln!("the key works for this node's own and free routes now; signing in grants it on the chain to pay for others'");
+        eprintln!("this agent uses this node's own and free routes now; once you sign in and add funds it pays for other people's routes too, up to its daily limit");
         println!("{setup}");
         return 0;
     }
@@ -1431,7 +1437,10 @@ fn agent_token_cli(args: &[String]) -> i32 {
         Some(i) => live.iter().find(|a| a.index == i),
         None => live.iter().find(|a| a.auto).or_else(|| live.first()),
     }) else {
-        eprintln!("no live agent key{} yet: the node makes its first one once it has started", index.map(|i| format!(" {i}")).unwrap_or_default());
+        match index {
+            Some(i) => eprintln!("no live agent key {i}: add an agent in the Unbrowse app (Money, Agents) or with `unbrowse agent new <name>`"),
+            None => eprintln!("no live agent key yet: the node makes its first one once it has started"),
+        }
         return 3;
     };
     let root = match root_store().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).map_err(|e| e.to_string())) {
@@ -1514,6 +1523,42 @@ fn browser_cli(args: &[String]) -> i32 {
 
 /// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
 /// withdrawable, withdrawn, withheld into the bond, still to collect and held.
+/// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
+/// limit, earnings, and where to add funds (`money`).
+fn money_cli() -> i32 {
+    match owner_call("money", serde_json::json!({})) {
+        Ok(v) => {
+            let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
+            match v["payments"].as_str() {
+                Some("not_open") => println!("Payments aren't open on this network yet."),
+                Some("offline") => println!("Payments offline: the node can't reach the network now; it tries again by itself."),
+                Some("starting") => println!("Starting: the node is still connecting to the network."),
+                _ => {
+                    let test = if v["payments"] == "test" { " (test mode)" } else { "" };
+                    println!("Balance: ${}{test}", s(&v["balance"]));
+                    println!("Available to spend: ${}", s(&v["available_to_spend"]));
+                    if s(&v["needed_to_start"]) != "0.00" {
+                        println!("Add ${} to start.", s(&v["needed_to_start"]));
+                    }
+                }
+            }
+            for a in v["agents"].as_array().into_iter().flatten() {
+                println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
+            }
+            let e = &v["earnings"];
+            println!("Earnings: ${} available, ${} on hold; security hold {} UNB points", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
+            if let Some(url) = v["add_funds_url"].as_str() {
+                println!("Add funds: {url}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn earnings_cli() -> i32 {
     match owner_call("earnings", serde_json::json!({})) {
         Ok(v) => {
@@ -1528,7 +1573,7 @@ fn earnings_cli() -> i32 {
             row("from serving", &v["serving"]);
             row("from verifying", &v["verifying"]);
             row("from delegating", &v["delegating"]);
-            println!("in all: {} USDC vesting, {} withdrawable (unbrowse-node wallet: withdraw it to your wallet)", v["vesting"], v["withdrawable"]);
+            println!("in all: ${} on hold, ${} available to cash out to your account (the Money screen's Cash out)", money::usdc(v["vesting"].as_f64().unwrap_or(0.0)), money::usdc(v["withdrawable"].as_f64().unwrap_or(0.0)));
             0
         }
         Err(e) => {
@@ -1608,12 +1653,12 @@ fn agent_cap_cli(args: &[String]) -> i32 {
         _ => None,
     };
     let Some((index, cap)) = parsed else {
-        eprintln!("usage: unbrowse-node agent cap <index> <usdc an epoch>   (agent indexes: the window's Access, or the SDK's agents())");
+        eprintln!("usage: unbrowse-node agent cap <index> <dollars a day>   (agent indexes: the window's Access, or the SDK's agents())");
         return 2;
     };
     match owner_call("agent_set_cap", serde_json::json!({ "index": index, "cap_usdc": cap })) {
         Ok(a) => {
-            println!("{}: {} USDC an epoch, kept at every renewal and granted on the chain", a["name"].as_str().unwrap_or_default(), a["cap_unb"]);
+            println!("{}: a daily limit of ${}, kept at every renewal", a["name"].as_str().unwrap_or_default(), money::usdc(a["cap_usdc"].as_f64().unwrap_or(0.0)));
             0
         }
         Err(e) => {
@@ -1930,9 +1975,9 @@ fn max_fetch_cli(args: &[String]) -> i32 {
         [] => {
             let max = s.max_fetch();
             if max == 0.0 {
-                println!("0 USDC: the node pays for no fetch, and uses only free routes and its own");
+                println!("$0: the node pays for no fetch, and uses only free routes and its own");
             } else {
-                println!("{max} USDC: the most the node pays to fetch one route; a route that costs more is passed over");
+                println!("${}: the most the node pays to fetch one route; a route that costs more is passed over", money::usdc(max));
             }
             return 0;
         }
@@ -1940,18 +1985,18 @@ fn max_fetch_cli(args: &[String]) -> i32 {
             Ok(max) => {
                 s.max_fetch_usdc = max;
                 if max == 0.0 {
-                    "0 USDC: from now the node pays for no fetch, and uses only free routes and its own".to_string()
+                    "$0: from now the node pays for no fetch, and uses only free routes and its own".to_string()
                 } else {
-                    format!("{max} USDC: from now the node pays at most this to fetch one route")
+                    format!("${}: from now the node pays at most this to fetch one route", money::usdc(max))
                 }
             }
             Err(_) => {
-                eprintln!("the most the node pays to fetch one route is a sum of USDC, zero or more (e.g. 0.05)");
+                eprintln!("the most the node pays to fetch one route is a sum of dollars, zero or more (e.g. 0.05)");
                 return 2;
             }
         },
         _ => {
-            eprintln!("usage: unbrowse-node max-fetch [usdc]");
+            eprintln!("usage: unbrowse-node max-fetch [dollars]");
             return 2;
         }
     };
@@ -2666,6 +2711,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
+                    _ = FUNDED.notified() => wait = BOOT_RETRY,
                 }
             }
         }
@@ -2742,6 +2788,9 @@ async fn claim_loop(n: &Arc<Node>) {
                 Err(e) => eprintln!("bond: {e}"),
             }
         }
+        // Which deposit each key pays from, read again each pass: a wallet's deposit that ran dry moves its keys to the
+        // node's own within a minute, not at the next hourly upkeep.
+        owner_nodes::follow(n).await;
         top_up(n).await;
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
@@ -2754,19 +2803,21 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
+/// Woken when the node's own top-up deposits: a node that couldn't pay to register its identity (its first top-up)
+/// tries to join again at once, so the first top-up also registers it.
+pub static FUNDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Moves Settlement's USDC the wallet holds into the deposit while the deposit is below the owner's floor, at most once
-/// a pass, for an owner who holds USDC of their own. Whether it deposited.
+/// a pass, for an owner who holds USDC of their own. Whether it deposited. It does this even while the owner's wallet
+/// grants every key (spec §76.1): a key falls back to the node's own deposit whenever the wallet's can't cover a call
+/// (`owner_nodes::pays_from_wallet`), so that deposit is kept filled. The gas the node needs stays in its wallet.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
-    // Keys that pay from the owner's wallet's deposit (spec §76.1) need nothing of the node's: its USDC stays its gas.
-    let live: Vec<_> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()).collect();
-    if !live.is_empty() && live.iter().all(|a| a.pays_from().is_some()) {
-        return false;
-    }
     let s = store::load_settings();
     match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
         Ok(Some(_)) => {
             n.events.emit("activity", ());
+            FUNDED.notify_waiters();
             true
         }
         Ok(None) => false,
@@ -2799,6 +2850,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("money") {
+        std::process::exit(money_cli());
     }
     if args.get(1).map(String::as_str) == Some("earnings") {
         std::process::exit(earnings_cli());
@@ -2942,7 +2996,7 @@ fn main() {
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {
                     match agents::ensure_first(keys, n.info.api_port) {
-                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unb connect` registers it with Claude Code)", a.name),
+                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unbrowse connect` registers it with Claude Code)", a.name),
                         Ok(None) => {}
                         Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
                     }
