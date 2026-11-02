@@ -91,7 +91,7 @@ abstract contract ListingsBase is Test {
         pool.addLiquidity(SEED, SEED, 0, address(this));
         IIdentityRegistry registry = _registry();
         (RouteStakes books, Domains dm) = _books();
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, registry, books, dm);
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, registry, books, dm, address(0));
         ls = s.listings();
         agent = vm.addr(AGENT_PK);
         alice = vm.addr(ALICE_PK);

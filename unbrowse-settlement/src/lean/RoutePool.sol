@@ -238,7 +238,8 @@ library RoutePool {
     }
 
     /// @notice Takes `amount` of `who`'s stake off route `r`, the warm part first: it stops counting at once and cools
-    ///         until `coolUntil` (R6.31). What it earned until now stays owed.
+    ///         until `coolUntil` (R6.31). What it earned until now stays owed. A `coolUntil` of zero drops it from the
+    ///         wallet's assignment at once, uncooled: only a dibs stake moving off a failed route does that (R8.5).
     function unstake(Book storage bk, bytes32 r, address who, uint256 amount, uint64 now_, uint64 coolUntil) internal {
         (Route storage R, Stake storage s) = _own(bk, r, who, now_);
         uint128 w = s.warm;
@@ -253,6 +254,10 @@ library RoutePool {
             bk.lapsing[r][s.lapse] -= amount;
         }
         _release(bk, s, who, now_);
+        if (coolUntil == 0) {
+            bk.assigned[who] -= amount;
+            return;
+        }
         s.cool += uint128(amount);
         s.coolUntil = coolUntil;
         bk.cooling[who] += amount;

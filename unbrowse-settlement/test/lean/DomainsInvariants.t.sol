@@ -323,7 +323,7 @@ contract DomainsInvariants is Test {
         usdc = new USDC(6);
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(
-            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("dom-platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), books, dm
+            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("dom-platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), books, dm, address(0)
         );
         h = new DomainsHandler(s, unb, usdc);
         unb.transferOwnership(address(h));

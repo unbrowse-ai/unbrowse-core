@@ -27,6 +27,11 @@ interface IBurnable {
     function burn(uint256 amount) external;
 }
 
+/// @dev What Settlement asks of the bounties it names: that they name it back.
+interface INamesSettlement {
+    function settlement() external view returns (address);
+}
+
 /// @title Unbrowse Settlement, the lean design (spec §27)
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
@@ -272,6 +277,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         contract (`RouteStakes.failures`), which alone writes to it, in claims. Its `failFree` and
     ///         `chargeableFailures` say whether a payer's failed line is free.
     FailureCap public immutable failures;
+    /// @notice The dibs bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
+    ///         none. Their one power here is `dibs`: filling a wallet's bond with UNB they pay in, and assigning it to a
+    ///         route as dibs stake.
+    address public immutable bounties;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -407,6 +416,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///        other is refused (`WrongStakes`).
     /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
     ///        is refused (`WrongStakes`).
+    /// @param bounties_ The dibs bounties, deployed just before naming this contract, or zero for none; ones naming
+    ///        another are refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -418,7 +429,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         IUnbPool pool_,
         IIdentityRegistry identity_,
         RouteStakes stakes_,
-        Domains domains_
+        Domains domains_,
+        address bounties_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -447,6 +459,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
         failures = stakes_.failures();
+        if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
+        bounties = bounties_;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -712,12 +726,27 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         wallet's alone. Listing needs none up front — the bond also fills from withheld claims (R6.9).
     function postBond(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        _fill(msg.sender, msg.sender, amount);
+    }
+
+    /// @dev Fills `who`'s bond with `amount` UNB drawn from `from`.
+    function _fill(address who, address from, uint256 amount) private {
         _accrue();
-        _foldBase(msg.sender);
-        _bond[msg.sender].filled += amount;
-        _track(msg.sender);
-        unb.safeTransferFrom(msg.sender, address(this), amount);
-        emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
+        _foldBase(who);
+        _bond[who].filled += amount;
+        _track(who);
+        unb.safeTransferFrom(from, address(this), amount);
+        emit BondFilled(who, amount, _bond[who].filled);
+    }
+
+    /// @notice Only `bounties`: fills `who`'s bond with `amount` UNB drawn from them (a builder's part, R8.10, or the
+    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as dibs stake;
+    ///         with `from` set, `who`'s dibs stake on the failed route `from` moves to `to` instead (R8.5). Returns the
+    ///         stake put on `to`.
+    function dibs(address who, uint256 amount, bytes32 from, bytes32 to) external returns (uint256) {
+        if (msg.sender != bounties) revert NotAuthorized();
+        if (amount != 0) _fill(who, msg.sender, amount);
+        return to == 0 ? 0 : stakes.dibs(who, from, to, amount, _bond[who].filled);
     }
 
     /// @notice Starts taking bond above the base price out; it waits unbondEpochs (R6.14). Only bond over both the base
