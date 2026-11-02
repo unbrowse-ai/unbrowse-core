@@ -16,8 +16,9 @@ interface IBurnableUnb {
 ///         `fraudEpoch`), the existing fraud path, made while a payment was still vesting forfeits it: anyone may burn
 ///         it (`clawback`), and it is burned rather than paid when it would otherwise vest. Vested UNB is the
 ///         recipient's, as in Settlement.
-/// @dev UNAUDITED. Shared by `RewardsReserve` and `Bounties`. One bucket per epoch in a ring of `VEST_EPOCHS` slots, so
-///      withdrawing walks `VEST_EPOCHS` slots whatever the history. Each bucket keeps the recipient's conviction count
+/// @dev UNAUDITED. Used by `RewardsReserve` for sponsorship; `Bounties` holds its releases whole instead, so it can
+///      reopen them. One bucket per epoch in a ring of `VEST_EPOCHS` slots, so withdrawing walks `VEST_EPOCHS` slots
+///      whatever the history. Each bucket keeps the recipient's conviction count
 ///      when it was opened: a conviction after that, in an epoch before the bucket vests, claws the bucket back.
 abstract contract UnbVesting {
     using SafeERC20 for IERC20;

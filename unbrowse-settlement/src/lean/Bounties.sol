@@ -5,286 +5,279 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
-import {IUnbPool} from "./IUnbPool.sol";
-import {UnbVesting} from "./UnbVesting.sol";
+import {RouteStakes} from "./RouteStakes.sol";
+import {IBurnableUnb} from "./UnbVesting.sol";
 
-/// @title Capability bounties: USDC commitments released by passed paid calls (proposed spec §80, R8.1 to R8.36)
-/// @notice Anyone may `commit` USDC to a capability (`RewardsReserve.capabilityId`) until a deadline. Commitments stack
-///         per capability in posting order: one open position per committer and capability, topped up by a second
-///         commit. Nobody judges a release. The only trigger is a passed paid call on the capability, which the reserve
-///         records from Settlement's own record and passes on here (`onCall`, R8.34):
-///           (a) the committer's own passed paid call releases its whole position to the builder of the entry that
-///               answered it (R8.30(a), R8.31);
-///           (b) every other payer's passed paid call is counted volume: its price, times `sponsoredWeightBps` when the
-///               reserve sponsored it (R8.30(b)). Positions consume counted volume in posting order: the oldest open
-///               position takes it until it has `multipleBps / BPS` (2.5) times its amount, and is then released; only
-///               volume beyond that counts toward the next (R8.30, §80.1). A position released this way is split
-///               between the builders of the entries that answered its counted volume, pro rata (R8.31): each claims
-///               its share with `claimShare`.
-///         A builder's released USDC buys UNB through Settlement's pool (`convert`), split 90% to the builder (vesting
-///         `VEST_EPOCHS`, clawed back by a conviction while it vests), 5% burned and 5% to the platform (R8.8, R8.9). A
-///         position not released by its deadline is refunded to its committer in full (`refund`, R8.6), by anyone.
+/// @title Capability bounties in UNB, paid on the poster's own passed call (spec §80, owner's settings of 2 Nov 2026)
+/// @notice Anyone may `commit` UNB to a capability (`RewardsReserve.capabilityId`), in multiples of `UNIT` (1,000 UNB).
+///         Bounties never expire. Each poster holds one position per capability, topped up by a second commit;
+///         positions from several posters stack and each is released or withdrawn on its own.
 ///
-///         The bound this buys (R8.36(c)), with Settlement's split and the reserve's 20% + 10%: on a domain the
-///         attacker doesn't own, releasing another committer's `C` takes 2.5`C` of counted volume, which costs at least
-///         `C` (an unsponsored dollar loses 40 cents and counts a dollar; a sponsored one loses 10 cents and counts a
-///         quarter). It does NOT hold on a domain the attacker owns (spec §80.2 item 4, OPEN for the owner): there an
-///         unsponsored dollar loses only 10 cents, so `C` is released for 0.25`C`. The candidate fix, deducting
-///         volume-released commitments from the site's escrow claim, is not built.
-/// @dev UNAUDITED. No owner and no admin: escrowed USDC leaves only as a release to builders or a refund to its
-///      committer. All parameters are PROPOSED, fixed at construction by the reserve, which makes this contract.
-///      Choices where §80 is silent: counted volume taken by a position that then passes its deadline unreleased is not
-///      carried to the next (it refunds in full; the volume is spent); a top-up counts calls from its epoch on; one call
-///      draws on at most `MAX_STEPS` positions.
-contract Bounties is UnbVesting, ReentrancyGuard {
+///         Nobody judges a release. The one trigger is the poster's own passed paid call on the capability (R8.30(a)),
+///         which the reserve records from Settlement's own record and passes on here (`onCall`, R8.34): the position is
+///         released to the entry that answered that call. The first builder whose route passes for the poster gets
+///         it; a copy of that route listed later is credited to the earliest lister by `Listings` (R2.18), so it takes
+///         nothing.
+///
+///         A release is held `VEST_EPOCHS` epochs, as a claim vests (R8.11). If in that time the builder fails, the
+///         position opens again to the next builder (`reopen`, anyone may): its entry goes dark (delisted, or its
+///         contributor left), it moves to an earlier lister (the release went to a copy), a leak proof takes the route
+///         down for its contributor, or a fraud proof convicts the contributor. Otherwise anyone may `collect` it: 90%
+///         to the builder, 5% to the platform, the rest (at least 5%) burned (R8.9).
+///
+///         A poster may withdraw its own open position (`requestWithdraw`, then `withdraw` `WITHDRAW_WAIT` epochs
+///         later). The wait outlasts the reserve's record window, so a passed call the poster made up to the epoch it
+///         asked can still be recorded and release the position first: the poster can't use the route and take its
+///         bounty back. A released position can't be withdrawn.
+/// @dev UNAUDITED. No owner and no admin: escrowed UNB leaves only to a builder, the platform and the burn on
+///      `collect`, or back to its poster on `withdraw`. Settings the owner fixed (2 Nov 2026): UNB only, multiples of
+///      1,000 UNB, 90 / 5 / 5, no deadline, withdrawable, the next builder on the first's failure. §80's volume
+///      release (R8.30(b), R8.31's pro-rata split) is not built: it compares USDC volume with a commitment, which in
+///      UNB needs a USDC-to-UNB rate R0.6 and R10.17 forbid, and its split contradicts "first builder first". Without
+///      it the own-site hole of §80.2 item 4 does not arise. Reopening on fraud replaces R8.11's burn of a convicted
+///      builder's bounty UNB.
+contract Bounties is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint256 private constant BPS = 10_000;
-    /// @notice The builder's, the burn's and the platform's shares of the UNB a release buys (90 / 5 / 5).
+    /// @notice A bounty is a whole number of these (`bounty.minimum`, owner: "in 1000s"). UNB has 18 decimals.
+    uint256 public constant UNIT = 1_000e18;
+    /// @notice The builder's and the platform's shares of a release (90 / 5); the burn takes the rest (R8.9).
     uint256 public constant BUILDER_BPS = 9_000;
-    uint256 public constant BURN_BPS = 500;
-    /// @notice The most positions one call's counted volume reaches; volume past them counts for nothing.
-    uint256 public constant MAX_STEPS = 16;
-    /// @notice As Settlement's swaps: at most 1% price impact, and at most 0.5% of the pool's USDC per swap.
-    uint256 private constant MAX_IMPACT_BPS = 100;
-    uint256 private constant IMPACT_PROBE = 100;
-    uint256 private constant SWAP_SHARE_BPS = 50;
+    uint256 public constant PLATFORM_BPS = 500;
+    /// @notice A release is held this long before it can be collected, as Settlement's claims vest
+    ///         (`LeanSettlement.VEST_EPOCHS`).
+    uint64 public constant VEST_EPOCHS = 14;
+    /// @notice Epochs from a withdrawal request to the withdrawal: the reserve's record window (`REPORT_WINDOW`, 2)
+    ///         plus one, so every call from the request's epoch or earlier can be recorded first.
+    uint64 public constant WITHDRAW_WAIT = 3;
+    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     enum State {
         None,
         Open,
-        Refunded,
-        ReleasedOwn, // (a): all of it to one builder
-        ReleasedVolume // (b): split by `countedBy`, claimed with `claimShare`
+        Released, // held for `VEST_EPOCHS` to its builder; `reopen` or `collect`
+        Paid,
+        Withdrawn,
+        Merged // folded into its poster's reopened position on the capability; holds nothing
+    }
+
+    enum Failure {
+        None,
+        Dark, // the entry is delisted or its contributor left
+        Moved, // the entry now belongs to an earlier lister: the release went to a copy
+        TakenDown, // a leak proof took the route down for its contributor
+        Convicted // a fraud proof convicted the contributor after the release
     }
 
     struct Position {
-        address committer;
-        uint64 deadline; // unix seconds; released only through it, refundable after
-        uint64 since; // the epoch it was opened or last topped up; calls before it don't count
+        address poster;
         State state;
+        uint64 since; // the epoch it was opened; the poster's calls before it don't release it
+        uint64 exitAt; // the epoch a requested withdrawal may be made from; zero: none requested
+        uint64 releasedAt; // the epoch it was released in
+        uint32 frauds; // the builder's convictions when released
+        address builder;
         bytes32 capId;
+        bytes32 entryId; // the entry that answered the releasing call
         uint256 amount;
-        uint256 counted; // counted volume it has taken, at most `neededFor(amount)`
-        uint256 paid; // USDC moved out of it: shares claimed, or the whole of a refund or an own release
     }
 
     /// @notice The reserve, the only caller of `onCall`.
     address public immutable reserve;
-    uint256 public immutable multipleBps;
-    uint256 public immutable sponsoredWeightBps;
-    uint256 public immutable minCommit;
-    uint64 public immutable maxDuration;
+    LeanSettlement public immutable settlement;
 
     mapping(uint256 => Position) private _positions;
     uint256 public nextId = 1;
-    /// @notice The position a committer has open on a capability, if any.
+    /// @notice A poster's latest position on a capability.
     mapping(bytes32 => mapping(address => uint256)) public positionOf;
-    mapping(bytes32 => uint256[]) private _queue;
-    mapping(bytes32 => uint256) private _head;
-    /// @notice Counted volume each builder answered for a position (R8.31).
-    mapping(uint256 => mapping(address => uint256)) public countedBy;
-    /// @notice USDC released to a builder and not yet converted to UNB.
-    mapping(address => uint256) public releasedTo;
-    /// @notice USDC this contract holds for others: every position's amount less what it paid out, and every builder's
-    ///         unconverted release.
-    uint256 public liability;
+    /// @notice UNB committed and open on each capability: the board clients sort by (R8.35).
+    mapping(bytes32 => uint256) public openOn;
+    /// @notice UNB this contract holds for others: every open or released position's amount.
+    uint256 public held;
 
-    event Committed(uint256 indexed id, bytes32 indexed capId, address indexed committer, uint256 amount, uint64 deadline);
-    /// @notice `builder` answered `volume` of position `id`'s counted volume.
-    event Counted(uint256 indexed id, address indexed builder, uint256 volume, uint256 counted);
-    /// @notice Position `id` was released: to `builder` alone when `own` (rule a), else split by its counted volume.
-    event Released(uint256 indexed id, address indexed builder, uint256 amount, bool own);
-    event ShareClaimed(uint256 indexed id, address indexed builder, uint256 amount);
-    event Refunded(uint256 indexed id, address indexed committer, uint256 amount);
-    event Converted(address indexed builder, uint256 usdcIn, uint256 unbOut, uint256 toBuilder, uint256 burned, uint256 toPlatform);
+    event Committed(uint256 indexed id, bytes32 indexed capId, address indexed poster, uint256 amount, uint256 total);
+    event WithdrawRequested(uint256 indexed id, uint64 exitAt);
+    event Withdrawn(uint256 indexed id, address indexed poster, uint256 amount);
+    /// @notice Position `id` was released by its poster's passed call, answered by `entryId` of `builder`.
+    event Released(uint256 indexed id, bytes32 indexed entryId, address indexed builder, uint256 amount);
+    /// @notice Position `id`'s builder failed (`why`); it is open again.
+    event Reopened(uint256 indexed id, address indexed builder, Failure why);
+    /// @notice The poster's newer open position `from` was folded into its reopened position `into`.
+    event Merged(uint256 indexed from, uint256 indexed into, uint256 amount);
+    event Collected(uint256 indexed id, address indexed builder, uint256 toBuilder, uint256 burned, uint256 toPlatform);
 
     error NotReserve();
     error BadAmount();
-    error BadDeadline();
     error NotOpen();
+    error NotPoster();
+    error NotRequested();
     error TooEarly();
-    error NothingReleased();
-    error NoPool();
-    error NoLiquidity();
-    error PriceImpact();
-    error PoolFailed();
+    error NotReleased();
+    error NotFailed();
+    error Failed();
 
-    constructor(
-        LeanSettlement settlement_,
-        address reserve_,
-        uint256 multipleBps_,
-        uint256 sponsoredWeightBps_,
-        uint256 minCommit_,
-        uint64 maxDuration_
-    ) UnbVesting(settlement_) {
-        if (multipleBps_ == 0 || sponsoredWeightBps_ > BPS || minCommit_ == 0) revert BadAmount();
+    constructor(LeanSettlement settlement_, address reserve_) {
+        settlement = settlement_;
         reserve = reserve_;
-        multipleBps = multipleBps_;
-        sponsoredWeightBps = sponsoredWeightBps_;
-        minCommit = minCommit_;
-        maxDuration = maxDuration_;
     }
 
-    function _usdc() private view returns (IERC20) {
-        return settlement.usdc();
+    function _unb() private view returns (IERC20) {
+        return settlement.unb();
     }
 
-    // ─────────────────────────────────────────────────────────────── commitments
+    // ─────────────────────────────────────────────────────────────── posters
 
-    /// @notice The counted volume that releases a position of `amount`: `multipleBps / BPS` times it, rounded up.
-    function neededFor(uint256 amount) public view returns (uint256) {
-        return (amount * multipleBps + BPS - 1) / BPS;
-    }
-
-    /// @notice Escrows `amount` USDC for `capId` until `deadline`. A committer with a position open on the capability
-    ///         tops it up: its deadline becomes the later of the two, and calls count for it from this epoch on.
-    function commit(bytes32 capId, uint256 amount, uint64 deadline) external nonReentrant returns (uint256 id) {
-        if (amount < minCommit) revert BadAmount();
-        if (deadline <= block.timestamp || deadline > block.timestamp + maxDuration) revert BadDeadline();
-        _usdc().safeTransferFrom(msg.sender, address(this), amount);
-        uint64 e = settlement.epoch();
+    /// @notice Escrows `amount` UNB, a whole number of `UNIT`s, for `capId`. A poster with a position open on the
+    ///         capability tops it up, which also cancels a withdrawal it asked for.
+    function commit(bytes32 capId, uint256 amount) external nonReentrant returns (uint256 id) {
+        if (amount == 0 || amount % UNIT != 0) revert BadAmount();
+        _unb().safeTransferFrom(msg.sender, address(this), amount);
         id = positionOf[capId][msg.sender];
         Position storage p = _positions[id];
-        if (id != 0 && p.state == State.Open && block.timestamp <= p.deadline) {
+        if (id != 0 && p.state == State.Open) {
             p.amount += amount;
-            if (deadline > p.deadline) p.deadline = deadline;
-            p.since = e;
+            p.exitAt = 0;
         } else {
             id = nextId++;
-            _positions[id] = Position(msg.sender, deadline, e, State.Open, capId, amount, 0, 0);
+            p = _positions[id];
+            p.poster = msg.sender;
+            p.state = State.Open;
+            p.since = settlement.epoch();
+            p.capId = capId;
+            p.amount = amount;
             positionOf[capId][msg.sender] = id;
-            _queue[capId].push(id);
         }
-        liability += amount;
-        emit Committed(id, capId, msg.sender, amount, _positions[id].deadline);
+        openOn[capId] += amount;
+        held += amount;
+        emit Committed(id, capId, msg.sender, amount, p.amount);
     }
 
-    /// @notice Refunds an unreleased position past its deadline to its committer, in full (R8.6). Anyone may.
-    function refund(uint256 id) external nonReentrant returns (uint256 amount) {
+    /// @notice Starts the caller's withdrawal of its open position `id`, possible `WITHDRAW_WAIT` epochs from now. A
+    ///         passed call of the poster's recorded meanwhile still releases it.
+    function requestWithdraw(uint256 id) external {
         Position storage p = _positions[id];
+        if (p.poster != msg.sender) revert NotPoster();
         if (p.state != State.Open) revert NotOpen();
-        if (block.timestamp <= p.deadline) revert TooEarly();
-        p.state = State.Refunded;
-        amount = p.amount;
-        p.paid = amount;
-        liability -= amount;
-        _usdc().safeTransfer(p.committer, amount);
-        emit Refunded(id, p.committer, amount);
+        uint64 at = settlement.epoch() + WITHDRAW_WAIT;
+        p.exitAt = at;
+        emit WithdrawRequested(id, at);
     }
 
-    /// @notice Credits `builder` its pro-rata share of a position released by counted volume (R8.31). Anyone may.
-    function claimShare(uint256 id, address builder) external returns (uint256 share) {
+    /// @notice Returns the caller's open position `id` to it in full, once its requested wait is over.
+    function withdraw(uint256 id) external nonReentrant returns (uint256 amount) {
         Position storage p = _positions[id];
-        if (p.state != State.ReleasedVolume) revert NotOpen();
-        uint256 v = countedBy[id][builder];
-        if (v == 0) revert NothingReleased();
-        countedBy[id][builder] = 0;
-        share = p.amount * v / p.counted;
-        p.paid += share;
-        releasedTo[builder] += share;
-        emit ShareClaimed(id, builder, share);
+        if (p.poster != msg.sender) revert NotPoster();
+        if (p.state != State.Open) revert NotOpen();
+        if (p.exitAt == 0) revert NotRequested();
+        if (settlement.epoch() < p.exitAt) revert TooEarly();
+        p.state = State.Withdrawn;
+        amount = p.amount;
+        openOn[p.capId] -= amount;
+        held -= amount;
+        _unb().safeTransfer(msg.sender, amount);
+        emit Withdrawn(id, msg.sender, amount);
     }
 
     function positionOfId(uint256 id) external view returns (Position memory) {
         return _positions[id];
     }
 
-    /// @notice USDC committed and still open on `capId`: positions open and not past their deadline. The board clients
-    ///         sort by (R8.35).
-    function openOn(bytes32 capId) external view returns (uint256 total) {
-        uint256[] storage q = _queue[capId];
-        for (uint256 i = _head[capId]; i < q.length; ++i) {
-            Position storage p = _positions[q[i]];
-            if (p.state == State.Open && block.timestamp <= p.deadline) total += p.amount;
-        }
-    }
-
     // ─────────────────────────────────────────────────────────────── the trigger
 
-    /// @notice A passed paid call of `amount` on `capId`, by `payer`, answered by `builder`'s entry, in voucher epoch
-    ///         `epoch_`; `sponsored` when the reserve paid on it. Only the reserve, which checked it against
-    ///         Settlement's record.
-    function onCall(bytes32 capId, address payer, address builder, uint256 amount, uint64 epoch_, bool sponsored)
-        external
-    {
+    /// @notice A passed paid call on `capId` by `payer`, answered by entry `entryId` of `builder`, in voucher epoch
+    ///         `epoch_`. Only the reserve, which checked it against Settlement's record. Releases the payer's own open
+    ///         position on the capability, if it was opened by `epoch_`. Never reverts on the call's facts, so it
+    ///         can't block the reserve's sponsorship of it.
+    function onCall(bytes32 capId, address payer, bytes32 entryId, address builder, uint64 epoch_) external {
         if (msg.sender != reserve) revert NotReserve();
-        // (a) the committer's own call releases its whole position to the builder that answered it.
-        uint256 own = positionOf[capId][payer];
-        if (own != 0) {
-            Position storage p = _positions[own];
-            if (p.state == State.Open && block.timestamp <= p.deadline && epoch_ >= p.since) {
-                p.state = State.ReleasedOwn;
-                p.paid = p.amount;
-                releasedTo[builder] += p.amount;
-                emit Released(own, builder, p.amount, true);
-            }
-        }
-        // (b) counted volume, consumed by the open positions in posting order.
-        uint256 w = sponsored ? amount * sponsoredWeightBps / BPS : amount;
-        uint256[] storage q = _queue[capId];
-        uint256 h = _head[capId];
-        for (uint256 steps; w != 0 && h < q.length && steps < MAX_STEPS; ++steps) {
-            uint256 id = q[h];
-            Position storage p = _positions[id];
-            if (p.state != State.Open || block.timestamp > p.deadline) {
-                ++h; // released, refunded or refundable: off the queue
-                continue;
-            }
-            if (p.since > epoch_ || p.committer == payer) break;
-            uint256 room = neededFor(p.amount) - p.counted;
-            uint256 take = w < room ? w : room;
-            p.counted += take;
-            countedBy[id][builder] += take;
-            w -= take;
-            emit Counted(id, builder, take, p.counted);
-            if (take == room) {
-                p.state = State.ReleasedVolume;
-                ++h;
-                emit Released(id, address(0), p.amount, false);
-            }
-        }
-        _head[capId] = h;
+        uint256 id = positionOf[capId][payer];
+        if (id == 0) return;
+        Position storage p = _positions[id];
+        if (p.state != State.Open || epoch_ < p.since) return;
+        p.state = State.Released;
+        p.exitAt = 0;
+        p.releasedAt = settlement.epoch();
+        p.frauds = settlement.stakes().frauds(builder);
+        p.builder = builder;
+        p.entryId = entryId;
+        openOn[capId] -= p.amount;
+        emit Released(id, entryId, builder, p.amount);
     }
 
-    // ─────────────────────────────────────────────────────────────── conversion
+    // ─────────────────────────────────────────────────────────────── builders
 
-    /// @notice Buys UNB through Settlement's pool with the caller's released USDC, as much as one swap may (0.5% of the
-    ///         pool's USDC, at most 1% price impact), and splits it: 90% vests to the caller, 5% is burned, 5% goes to
-    ///         the platform. Only the builder, so nobody else picks the moment of its swap. A swap that can't be made
-    ///         reverts and the release waits.
-    function convert() external nonReentrant returns (uint256 usdcIn, uint256 unbOut) {
-        address builder = msg.sender;
-        uint256 owed = releasedTo[builder];
-        if (owed == 0) revert NothingReleased();
-        IUnbPool p = settlement.pool();
-        if (address(p) == address(0)) revert NoPool();
-        usdcIn = owed;
-        uint256 most = p.reserveUsdc() * SWAP_SHARE_BPS / BPS;
-        if (most < usdcIn) usdcIn = most;
-        unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
-        if (unbOut == 0) revert NoLiquidity();
-        uint256 sliver = usdcIn / IMPACT_PROBE;
-        if (sliver == 0) sliver = 1;
-        if (unbOut * sliver * BPS < p.quoteUnbOut(sliver) * usdcIn * (BPS - MAX_IMPACT_BPS)) revert PriceImpact();
-        IERC20 usdc = _usdc();
+    /// @notice Why released position `id`'s builder has failed, read from the existing listing and fraud records;
+    ///         `None` when it hasn't, or the position isn't released.
+    function failureOf(uint256 id) public view returns (Failure) {
+        Position storage p = _positions[id];
+        if (p.state != State.Released) return Failure.None;
+        (address contributor,,, bool live) = settlement.entry(p.entryId);
+        if (contributor != p.builder) return Failure.Moved;
+        if (!live) return Failure.Dark;
+        RouteStakes stakes = settlement.stakes();
+        bytes32 key = stakes.takedownKey(contributor, settlement.entryRoute(p.entryId));
+        if (stakes.takenDown(key)) return Failure.TakenDown;
+        if (stakes.frauds(contributor) > p.frauds) return Failure.Convicted;
+        return Failure.None;
+    }
+
+    /// @notice Opens released position `id` again because its builder failed (`failureOf`): the next builder whose
+    ///         route passes for the poster is paid instead, or the poster may withdraw. Anyone may. A poster keeps one
+    ///         open position per capability, so one it opened meanwhile is folded into this one, and a withdrawal it
+    ///         had asked of that one must be asked again.
+    function reopen(uint256 id) external {
+        Failure why = failureOf(id);
+        if (why == Failure.None) revert NotFailed();
+        Position storage p = _positions[id];
+        address was = p.builder;
+        p.state = State.Open;
+        p.builder = address(0);
+        p.entryId = 0;
+        openOn[p.capId] += p.amount;
+        uint256 cur = positionOf[p.capId][p.poster];
+        if (cur != id) {
+            Position storage q = _positions[cur];
+            if (q.state == State.Open) {
+                uint256 moved = q.amount;
+                q.amount = 0;
+                q.state = State.Merged;
+                q.exitAt = 0;
+                p.amount += moved;
+                emit Merged(cur, id, moved);
+            }
+            positionOf[p.capId][p.poster] = id;
+        }
+        emit Reopened(id, was, why);
+    }
+
+    /// @notice The split of a release of `amount` (R8.9): builder ⌊90%⌋, platform ⌊5%⌋, the burn the rest.
+    function split(uint256 amount) public pure returns (uint256 toBuilder, uint256 toPlatform, uint256 burned) {
+        toBuilder = amount * BUILDER_BPS / BPS;
+        toPlatform = amount * PLATFORM_BPS / BPS;
+        burned = amount - toBuilder - toPlatform;
+    }
+
+    /// @notice Pays released position `id` out once it has been held `VEST_EPOCHS` epochs and its builder hasn't
+    ///         failed. Anyone may: the UNB goes where the split says, never to the caller.
+    function collect(uint256 id) external nonReentrant {
+        Position storage p = _positions[id];
+        if (p.state != State.Released) revert NotReleased();
+        if (settlement.epoch() < p.releasedAt + VEST_EPOCHS) revert TooEarly();
+        if (failureOf(id) != Failure.None) revert Failed();
+        p.state = State.Paid;
+        uint256 amount = p.amount;
+        held -= amount;
+        (uint256 toBuilder, uint256 toPlatform, uint256 burned) = split(amount);
         IERC20 unb = _unb();
-        releasedTo[builder] = owed - usdcIn;
-        liability -= usdcIn;
-        uint256 usdcBefore = usdc.balanceOf(address(this));
-        uint256 unbBefore = unb.balanceOf(address(this));
-        usdc.forceApprove(address(p), usdcIn);
-        p.swapUsdcForUnb(usdcIn, unbOut, address(this));
-        usdc.forceApprove(address(p), 0);
-        uint256 got = unb.balanceOf(address(this)) - unbBefore;
-        if (usdc.balanceOf(address(this)) + usdcIn != usdcBefore || got < unbOut) revert PoolFailed();
-        unbOut = got;
-        uint256 toBuilder = got * BUILDER_BPS / BPS;
-        uint256 burned = got * BURN_BPS / BPS;
-        uint256 toPlatform = got - toBuilder - burned;
-        _vest(builder, toBuilder);
-        _burnUnb(burned);
+        unb.safeTransfer(p.builder, toBuilder);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
-        emit Converted(builder, usdcIn, got, toBuilder, burned, toPlatform);
+        if (burned != 0) {
+            try IBurnableUnb(address(unb)).burn(burned) {}
+            catch {
+                unb.safeTransfer(BURN, burned);
+            }
+        }
+        emit Collected(id, p.builder, toBuilder, burned, toPlatform);
     }
 }

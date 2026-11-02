@@ -24,7 +24,7 @@ import {Bounties} from "./Bounties.sol";
 ///         site escrow repays it first when released. Sponsorship vests `VEST_EPOCHS` epochs and a conviction made
 ///         while it vests claws it back (`UnbVesting`).
 ///
-///         Every recorded call then goes to `bounties`, flagged sponsored when the reserve paid on it.
+///         Every recorded call then goes to `bounties`, where a poster's own passed call releases its UNB bounty.
 /// @dev UNAUDITED. Spec §80 / R8.26 to R8.36 (unbrowse-papers PR #43). Sponsorship is paid when a claimed call is
 ///      recorded here, not inside the claim (R8.27 says "when the line is claimed"): the proof is the same voucher and
 ///      pass mark, but Settlement has under a kilobyte left under EIP-170 and a hook inside the claim could be starved
@@ -84,11 +84,6 @@ contract RewardsReserve is UnbVesting, ReentrancyGuard {
     error BadParam();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`rewards`).
-    /// @param bountyMultipleBps Bounties: the others' weighted volume that releases a commitment in full, as a multiple
-    ///        of it (proposed 25,000: 2.5×).
-    /// @param sponsoredWeightBps Bounties: the weight a sponsored call's volume counts at (proposed 2,500: 1/4).
-    /// @param minCommit Bounties: the least USDC one commitment may be.
-    /// @param maxDuration Bounties: the latest a deadline may be, in seconds from its commit.
     constructor(
         LeanSettlement settlement_,
         uint64 launchAt_,
@@ -96,11 +91,7 @@ contract RewardsReserve is UnbVesting, ReentrancyGuard {
         uint256 builderBps_,
         uint256 payerBps_,
         uint256 capPerCapability_,
-        uint256 capPerDay_,
-        uint256 bountyMultipleBps,
-        uint256 sponsoredWeightBps,
-        uint256 minCommit,
-        uint64 maxDuration
+        uint256 capPerDay_
     ) UnbVesting(settlement_) {
         if (builderBps_ + payerBps_ > BPS) revert BadParam();
         launchAt = launchAt_;
@@ -109,7 +100,7 @@ contract RewardsReserve is UnbVesting, ReentrancyGuard {
         payerBps = payerBps_;
         capPerCapability = capPerCapability_;
         capPerDay = capPerDay_;
-        bounties = new Bounties(settlement_, address(this), bountyMultipleBps, sponsoredWeightBps, minCommit, maxDuration);
+        bounties = new Bounties(settlement_, address(this));
     }
 
     // ─────────────────────────────────────────────────────────────── capabilities
@@ -165,7 +156,7 @@ contract RewardsReserve is UnbVesting, ReentrancyGuard {
         (uint256 toBuilder, uint256 toPayer, uint256 usdcValue) =
             _sponsor(capId, domainHash, builder, payer, line.amount, epoch_);
         emit CallRecorded(capId, key, builder, payer, line.amount, toBuilder, toPayer, usdcValue);
-        bounties.onCall(capId, payer, builder, line.amount, epoch_, usdcValue != 0);
+        bounties.onCall(capId, payer, line.entryId, builder, epoch_);
     }
 
     // ─────────────────────────────────────────────────────────────── sponsorship

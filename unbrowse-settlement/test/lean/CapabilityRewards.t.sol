@@ -17,8 +17,9 @@ import {UnbVesting} from "../../src/lean/UnbVesting.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 import {LEAK_PROGRAM} from "../utils/Stakes.sol";
 
-/// The capability rewards on a whole Settlement: the reserve's launch sponsorship and the USDC bounties, driven only by
-/// passed paid calls Settlement has claimed (proposed spec §8). The rates are the proposed ones.
+/// The capability rewards on a whole Settlement: the reserve's launch sponsorship and the UNB bounties, driven only by
+/// passed paid calls Settlement has claimed (spec §80). Sponsorship rates are the proposed ones; the bounty settings
+/// are the owner's of 2 November 2026.
 abstract contract CapWorld is Test {
     uint64 constant EPOCH = 1 days;
     uint256 constant BOND_FLOOR = 2 ether;
@@ -31,10 +32,7 @@ abstract contract CapWorld is Test {
     uint256 constant PAYER_BPS = 1_000;
     uint256 constant CAP_PER_CAP = 50_000 ether;
     uint256 constant CAP_PER_DAY = 137_000 ether;
-    uint256 constant MULTIPLE_BPS = 25_000;
-    uint256 constant SPONSORED_WEIGHT_BPS = 2_500;
-    uint256 constant MIN_COMMIT = 1 ether;
-    uint64 constant MAX_DURATION = 365 days;
+    uint256 constant UNIT = 1_000 ether;
     // A deep pool at one USDC a UNB, so the sizes here barely move it.
     uint256 constant SEED = 1_000_000_000 ether;
     uint256 constant RESERVE_UNB = 10_000_000 ether;
@@ -108,11 +106,7 @@ abstract contract CapWorld is Test {
             BUILDER_BPS,
             PAYER_BPS,
             CAP_PER_CAP,
-            CAP_PER_DAY,
-            MULTIPLE_BPS,
-            SPONSORED_WEIGHT_BPS,
-            MIN_COMMIT,
-            MAX_DURATION
+            CAP_PER_DAY
         );
         if (wrongSettlement != address(0)) return;
         s = new LeanSettlement(
@@ -182,7 +176,7 @@ abstract contract CapWorld is Test {
         usdc.faucet(who, 1e12 ether);
         vm.startPrank(who);
         usdc.approve(address(s), type(uint256).max);
-        usdc.approve(address(b), type(uint256).max);
+        unb.approve(address(b), type(uint256).max);
         s.deposit(1e11 ether);
         s.authorizeAgent(a, type(uint128).max, 0);
         vm.stopPrank();
@@ -260,8 +254,7 @@ contract CapabilityRewardsTest is CapWorld {
 
     function test_wiring_settlementRefusesAReserveNamingAnother() public {
         RewardsReserve wrong = new RewardsReserve(
-            LeanSettlement(makeAddr("elsewhere")), launchAt, SPONSOR_FOR, BUILDER_BPS, PAYER_BPS, CAP_PER_CAP,
-            CAP_PER_DAY, MULTIPLE_BPS, SPONSORED_WEIGHT_BPS, MIN_COMMIT, MAX_DURATION
+            LeanSettlement(makeAddr("elsewhere")), launchAt, SPONSOR_FOR, BUILDER_BPS, PAYER_BPS, CAP_PER_CAP, CAP_PER_DAY
         );
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(
@@ -274,7 +267,7 @@ contract CapabilityRewardsTest is CapWorld {
         s.oweSponsorship(DOMAIN_HASH, 1);
         uint64 e = s.epoch();
         vm.expectRevert(Bounties.NotReserve.selector);
-        b.onCall(CAP_A, payer, builder, 1 ether, e, false);
+        b.onCall(CAP_A, payer, ENTRY_A, builder, e);
     }
 
     // ─────────────────────────────────────────── the trigger
@@ -358,15 +351,17 @@ contract CapabilityRewardsTest is CapWorld {
         assertEq(r.owedUnb(), full - toBuilder);
     }
 
-    function test_sponsor_noBatchPriceYet_paysNothing_andTheCallIsUnsponsored() public {
+    /// Bounties need no USDC-to-UNB rate: with none, sponsorship pays nothing and a bounty still releases.
+    function test_sponsor_noBatchPriceYet_paysNothing_butABountyStillReleases() public {
         // A fresh world whose Settlement never ran a batch.
         vm.store(address(s), bytes32(uint256(_slotOfLastBurnUsdc())), bytes32(0));
         assertEq(s.lastBurnUsdc(), 0);
+        unb.faucet(committer, 1_000 ether);
         vm.prank(committer);
-        uint256 id = b.commit(CAP_A, 100 ether, uint64(block.timestamp + 30 days));
-        _call(payer, ENTRY_A, 100 ether, true);
+        uint256 id = b.commit(CAP_A, 1_000 ether);
+        _call(committer, ENTRY_A, 100 ether, true);
         assertEq(r.vestingOf(builder), 0);
-        assertEq(b.positionOfId(id).counted, 100 ether, "an unsponsored call counts in full");
+        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.Released));
     }
 
     /// The storage slot of `lastBurnUsdc`, found by writing a marker and reading it back.
@@ -426,8 +421,7 @@ contract CapabilityRewardsTest is CapWorld {
 
     function _reserveLaunching(uint64 at) internal returns (RewardsReserve) {
         return new RewardsReserve(
-            s, at, SPONSOR_FOR, BUILDER_BPS, PAYER_BPS, CAP_PER_CAP, CAP_PER_DAY, MULTIPLE_BPS, SPONSORED_WEIGHT_BPS,
-            MIN_COMMIT, MAX_DURATION
+            s, at, SPONSOR_FOR, BUILDER_BPS, PAYER_BPS, CAP_PER_CAP, CAP_PER_DAY
         );
     }
 
@@ -555,188 +549,403 @@ contract CapabilityRewardsTest is CapWorld {
         assertEq(r.vestingOf(builder) + r.vestedOf(builder), 0);
     }
 
-    // ─────────────────────────────────────────── bounties
+    // ─────────────────────────────────────────── bounties (UNB, the owner's settings of 2 Nov 2026)
 
-    function _commit(address who, bytes32 cap, uint256 amount, uint64 forSecs) internal returns (uint256 id) {
+    function _commit(address who, bytes32 cap, uint256 amount) internal returns (uint256 id) {
+        unb.faucet(who, amount);
         vm.prank(who);
-        id = b.commit(cap, amount, uint64(block.timestamp + forSecs));
+        id = b.commit(cap, amount);
     }
 
-    function test_bounty_commitEscrows_andRefusesBadTerms() public {
-        uint256 bal = usdc.balanceOf(address(b));
-        _commit(committer, CAP_A, 100 ether, 30 days);
-        assertEq(usdc.balanceOf(address(b)) - bal, 100 ether);
-        assertEq(b.liability(), 100 ether);
-        vm.startPrank(committer);
-        vm.expectRevert(Bounties.BadAmount.selector);
-        b.commit(CAP_A, MIN_COMMIT - 1, uint64(block.timestamp + 1 days));
-        vm.expectRevert(Bounties.BadDeadline.selector);
-        b.commit(CAP_A, 10 ether, uint64(block.timestamp));
-        vm.expectRevert(Bounties.BadDeadline.selector);
-        b.commit(CAP_A, 10 ether, uint64(block.timestamp + MAX_DURATION + 1));
-        vm.stopPrank();
+    function _state(uint256 id) internal view returns (Bounties.State) {
+        return b.positionOfId(id).state;
     }
 
-    function test_bounty_stacks_perCapability_andTopsUpPerCommitter() public {
-        uint256 a = _commit(committer, CAP_A, 100 ether, 30 days);
-        uint256 a2 = _commit(committer, CAP_A, 50 ether, 60 days);
-        assertEq(a, a2, "one position per committer");
-        Bounties.Position memory p = b.positionOfId(a);
-        assertEq(p.amount, 150 ether);
-        assertEq(p.deadline, uint64(block.timestamp + 60 days));
-        uint256 c = _commit(payer2, CAP_A, 70 ether, 30 days);
-        assertTrue(c != a);
-        assertEq(b.openOn(CAP_A), 220 ether);
-        assertEq(b.openOn(CAP_B), 0);
-    }
-
-    function test_bounty_a_theCommittersOwnCallReleasesAllOfIt() public {
-        _commit(committer, CAP_A, 100 ether, 30 days);
-        _call(committer, ENTRY_A, 1 ether, true);
-        assertEq(b.releasedTo(builder), 100 ether);
-        assertEq(b.openOn(CAP_A), 0);
-    }
-
-    function test_bounty_a_onlyOnTheCommittedCapability() public {
-        _commit(committer, CAP_A, 100 ether, 30 days);
-        _call(committer, ENTRY_B, 1 ether, true);
-        assertEq(b.openOn(CAP_A), 100 ether);
-    }
-
-    function test_bounty_a_aCallFromBeforeTheCommitDoesntCount() public {
-        Call memory c = _call(committer, ENTRY_A, 1 ether, false);
-        _warp(1);
-        _commit(committer, CAP_A, 100 ether, 30 days);
-        _record(c);
-        assertEq(b.openOn(CAP_A), 100 ether);
-    }
-
-    function test_bounty_b_othersVolumeAt2point5x_releasesAll_notBefore() public {
-        // Past the launch window: no sponsorship, every call counts in full.
-        vm.warp(uint256(launchAt) + SPONSOR_FOR);
-        uint256 id = _commit(committer, CAP_A, 100 ether, 30 days);
-        _call(payer, ENTRY_A, 249 ether, true);
-        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.Open), "under 2.5x: nothing");
-        assertEq(b.openOn(CAP_A), 100 ether);
-        _call(payer2, ENTRY_A, 1 ether, true);
-        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.ReleasedVolume));
-        assertEq(b.claimShare(id, builder), 100 ether);
-        assertEq(b.releasedTo(builder), 100 ether);
-        assertEq(b.openOn(CAP_A), 0);
-    }
-
-    function test_bounty_b_splitProRataBetweenTheBuildersThatAnswered() public {
-        vm.warp(uint256(launchAt) + SPONSOR_FOR);
+    /// Two entries on one capability: `ENTRY_A` (builder) and a second, by builder2, bound to the same task.
+    function _twoBuilders() internal returns (bytes32 cap, bytes32 second) {
         bytes32 task = keccak256("one job");
-        bytes32 a2 = _id("cap-a2");
-        _list(builder2, a2, DOMAIN);
+        second = _id("cap-a2");
+        _list(builder2, second, DOMAIN);
         vm.prank(builder);
         r.bindTask(ENTRY_A, task);
         vm.prank(builder2);
-        r.bindTask(a2, task);
-        bytes32 cap = r.capabilityOf(ENTRY_A);
-        assertEq(cap, r.capabilityOf(a2));
-        uint256 id = _commit(committer, cap, 100 ether, 30 days);
-        _call(payer, ENTRY_A, 50 ether, true);
-        _call(payer, a2, 200 ether, true);
-        assertEq(b.claimShare(id, builder), 20 ether);
-        assertEq(b.claimShare(id, builder2), 80 ether);
-        vm.expectRevert(Bounties.NothingReleased.selector);
-        b.claimShare(id, builder);
-        assertEq(b.positionOfId(id).paid, 100 ether);
+        r.bindTask(second, task);
+        cap = r.capabilityOf(ENTRY_A);
+        assertEq(cap, r.capabilityOf(second));
     }
 
-    function test_bounty_b_sponsoredCallsCountAQuarter() public {
-        uint256 id = _commit(committer, CAP_A, 10 ether, 30 days);
-        _call(payer, ENTRY_A, 99 ether, true);
-        assertGt(r.vestingOf(builder), 0, "sponsored");
-        assertEq(b.positionOfId(id).counted, 99 ether / 4, "a quarter");
-        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.Open), "24.75 < 25");
-        _call(payer, ENTRY_A, 1 ether, true);
-        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.ReleasedVolume), "100 sponsored = 25 counted");
+    function test_bounty_escrowsUnb_inWholeThousands_only() public {
+        assertEq(b.UNIT(), UNIT);
+        uint256 id = _commit(committer, CAP_A, 3 * UNIT);
+        assertEq(unb.balanceOf(address(b)), 3 * UNIT);
+        assertEq(b.held(), 3 * UNIT);
+        assertEq(b.openOn(CAP_A), 3 * UNIT);
+        assertEq(b.positionOfId(id).poster, committer);
+        unb.faucet(committer, 10 * UNIT);
+        uint256[4] memory bad = [uint256(0), UNIT - 1, UNIT + 1, UNIT * 3 / 2];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.prank(committer);
+            vm.expectRevert(Bounties.BadAmount.selector);
+            b.commit(CAP_A, bad[i]);
+        }
+        assertEq(usdc.balanceOf(address(b)), 0, "no USDC escrow");
     }
 
-    /// R8.30: volume that releases one commitment counts toward no other. Two stacked commitments of C need 5C.
-    function test_bounty_b_volumeIsConsumed_inPostingOrder() public {
-        vm.warp(uint256(launchAt) + SPONSOR_FOR);
-        uint256 first = _commit(committer, CAP_A, 10 ether, 30 days);
-        uint256 second = _commit(payer2, CAP_A, 10 ether, 30 days);
-        _call(payer, ENTRY_A, 30 ether, true);
-        assertEq(uint8(b.positionOfId(first).state), uint8(Bounties.State.ReleasedVolume));
-        assertEq(b.positionOfId(second).counted, 5 ether, "only the volume beyond the first's 25");
-        assertEq(uint8(b.positionOfId(second).state), uint8(Bounties.State.Open));
-        _call(payer, ENTRY_A, 20 ether, true);
-        assertEq(uint8(b.positionOfId(second).state), uint8(Bounties.State.ReleasedVolume), "50 = 2 x 25");
+    function test_bounty_stacks_perCapability_andTopsUpPerPoster() public {
+        uint256 a = _commit(committer, CAP_A, UNIT);
+        uint256 a2 = _commit(committer, CAP_A, 2 * UNIT);
+        assertEq(a, a2, "one position per poster");
+        assertEq(b.positionOfId(a).amount, 3 * UNIT);
+        uint256 c = _commit(payer2, CAP_A, UNIT);
+        assertTrue(c != a);
+        assertEq(b.openOn(CAP_A), 4 * UNIT);
+        assertEq(b.openOn(CAP_B), 0);
     }
 
-    function test_bounty_b_aCommittersOwnCall_releasesItsOwn_andCountsForOthers() public {
-        vm.warp(uint256(launchAt) + SPONSOR_FOR);
-        uint256 older = _commit(committer, CAP_A, 10 ether, 30 days);
-        uint256 own = _commit(payer2, CAP_A, 100 ether, 30 days);
-        _call(payer2, ENTRY_A, 25 ether, true);
-        assertEq(uint8(b.positionOfId(own).state), uint8(Bounties.State.ReleasedOwn));
-        assertEq(b.releasedTo(builder), 100 ether);
-        assertEq(uint8(b.positionOfId(older).state), uint8(Bounties.State.ReleasedVolume), "counted for the other");
-        assertEq(b.positionOfId(own).counted, 0, "never counted for its own");
+    function test_bounty_thePostersOwnPassedCall_releasesIt_toTheEntryThatAnswered() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        Bounties.Position memory p = b.positionOfId(id);
+        assertEq(uint8(p.state), uint8(Bounties.State.Released));
+        assertEq(p.builder, builder);
+        assertEq(p.entryId, ENTRY_A);
+        assertEq(b.openOn(CAP_A), 0, "off the board");
+        assertEq(b.held(), UNIT, "held until collected");
     }
 
-    function test_bounty_deadline_noReleaseAfter_refundInFullOnlyAfter() public {
-        vm.warp(uint256(launchAt) + SPONSOR_FOR);
-        uint256 id = _commit(committer, CAP_A, 100 ether, 3 days);
+    function test_bounty_aReleasingCallIsStillSponsored() public {
+        _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 10 ether, true);
+        assertGt(r.vestingOf(builder), 0, "the reserve paid on it");
+        assertGt(r.vestingOf(committer), 0);
+    }
+
+    function test_bounty_onlyOnTheCommittedCapability() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_B, 1 ether, true);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+    }
+
+    function test_bounty_aCallFromBeforeTheCommitDoesntCount() public {
+        Call memory c = _call(committer, ENTRY_A, 1 ether, false);
+        _warp(1);
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _record(c);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+    }
+
+    /// No volume release: however much others call the capability, only the poster's own pass releases its bounty.
+    function testFuzz_bounty_othersCallsNeverRelease(uint256 seed, uint8 n) public {
+        n = uint8(bound(n, 1, 8));
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        for (uint256 i; i < n; ++i) {
+            uint256 amount = bound(uint256(keccak256(abi.encode(seed, i))), 1 ether, 120_000 ether);
+            _call(i % 2 == 0 ? payer : payer2, ENTRY_A, amount, true);
+        }
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+        assertEq(b.openOn(CAP_A), UNIT);
+    }
+
+    function test_bounty_neverExpires() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        vm.warp(block.timestamp + 3650 days);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+        assertEq(b.openOn(CAP_A), UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Released), "ten years on, still releasable");
+    }
+
+    function test_bounty_collect_afterTheHold_splits90builder_5platform_5burned() public {
+        uint256 id = _commit(committer, CAP_A, 7 * UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        _warp(13);
         vm.expectRevert(Bounties.TooEarly.selector);
-        b.refund(id);
-        _call(payer, ENTRY_A, 200 ether, true); // 200 of the 250 that releases it
-        vm.warp(block.timestamp + 3 days + 1);
-        _call(payer, ENTRY_A, 100 ether, true);
-        assertEq(uint8(b.positionOfId(id).state), uint8(Bounties.State.Open), "past its deadline nothing releases it");
-        _call(committer, ENTRY_A, 1 ether, true);
-        assertEq(b.releasedTo(builder), 0, "not even its committer");
-        uint256 bal = usdc.balanceOf(committer);
-        vm.prank(makeAddr("anyone"));
-        assertEq(b.refund(id), 100 ether, "in full (R8.6)");
-        assertEq(usdc.balanceOf(committer) - bal, 100 ether);
-        vm.expectRevert(Bounties.NotOpen.selector);
-        b.refund(id);
-        assertEq(b.liability(), 0);
-    }
-
-    function test_bounty_released_cantBeRefunded() public {
-        uint256 id = _commit(committer, CAP_A, 100 ether, 3 days);
-        _call(committer, ENTRY_A, 1 ether, true);
-        vm.warp(block.timestamp + 4 days);
-        vm.expectRevert(Bounties.NotOpen.selector);
-        b.refund(id);
-    }
-
-    function test_bounty_convert_buysUnb_90builder_5burn_5platform() public {
-        _commit(committer, CAP_A, 100 ether, 30 days);
-        _call(committer, ENTRY_A, 1 ether, true);
-        uint256 quote = pool.quoteUnbOut(100 ether);
+        b.collect(id);
+        _warp(1);
         uint256 supply = unb.totalSupply();
-        vm.prank(builder);
-        (uint256 usdcIn, uint256 unbOut) = b.convert();
-        assertEq(usdcIn, 100 ether);
-        assertEq(unbOut, quote);
-        assertEq(b.vestingOf(builder), quote * 9000 / 10_000);
-        assertEq(unb.balanceOf(platform), quote - quote * 9000 / 10_000 - quote * 500 / 10_000);
-        assertEq(supply - unb.totalSupply(), quote * 500 / 10_000);
-        assertEq(b.liability(), 0);
-        assertEq(b.releasedTo(builder), 0);
-        vm.prank(builder);
-        vm.expectRevert(Bounties.NothingReleased.selector);
-        b.convert();
-        _warp(14);
-        vm.prank(builder);
-        assertEq(b.withdrawVested(), quote * 9000 / 10_000);
+        uint256 bal = unb.balanceOf(builder);
+        uint256 plat = unb.balanceOf(platform);
+        vm.prank(makeAddr("anyone"));
+        b.collect(id);
+        assertEq(unb.balanceOf(builder) - bal, 6_300 ether, "90%");
+        assertEq(unb.balanceOf(platform) - plat, 350 ether, "5%");
+        assertEq(supply - unb.totalSupply(), 350 ether, "5% burned");
+        assertEq(unb.balanceOf(address(b)), 0);
+        assertEq(b.held(), 0);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Paid));
+        vm.expectRevert(Bounties.NotReleased.selector);
+        b.collect(id);
     }
 
-    function test_bounty_convert_onlyTheBuilderMovesItsOwn() public {
-        _commit(committer, CAP_A, 100 ether, 30 days);
+    /// R8.9 in integers: builder ⌊90%⌋, platform ⌊5%⌋, burn the rest, never less than 5%, summing to the release.
+    function testFuzz_split_conserves_andBurnsAtLeastFivePct(uint256 amount) public view {
+        amount = bound(amount, 0, type(uint256).max / 10_000);
+        (uint256 toBuilder, uint256 toPlatform, uint256 burned) = b.split(amount);
+        assertEq(toBuilder + toPlatform + burned, amount);
+        assertEq(toBuilder, amount * 9_000 / 10_000);
+        assertEq(toPlatform, amount * 500 / 10_000);
+        assertGe(burned * 10_000, amount * 500);
+        assertLe(burned, amount * 500 / 10_000 + 2, "dust only: two floors, at most 2 wei");
+    }
+
+    /// Every whole-thousand bounty splits exactly, with no dust.
+    function testFuzz_collect_wholeThousands_splitsExactly(uint256 k) public {
+        k = bound(k, 1, 1_000_000);
+        uint256 id = _commit(committer, CAP_A, k * UNIT);
         _call(committer, ENTRY_A, 1 ether, true);
-        vm.prank(makeAddr("stranger"));
-        vm.expectRevert(Bounties.NothingReleased.selector);
-        b.convert();
-        assertEq(b.releasedTo(builder), 100 ether);
+        _warp(14);
+        uint256 supply = unb.totalSupply();
+        uint256 bal = unb.balanceOf(builder);
+        uint256 plat = unb.balanceOf(platform);
+        b.collect(id);
+        assertEq(unb.balanceOf(builder) - bal, k * 900 ether);
+        assertEq(unb.balanceOf(platform) - plat, k * 50 ether);
+        assertEq(supply - unb.totalSupply(), k * 50 ether);
+    }
+
+    // ── withdrawal
+
+    function test_bounty_withdraw_needsARequest_andTheWait_thenReturnsInFull() public {
+        uint256 id = _commit(committer, CAP_A, 2 * UNIT);
+        vm.startPrank(committer);
+        vm.expectRevert(Bounties.NotRequested.selector);
+        b.withdraw(id);
+        b.requestWithdraw(id);
+        assertEq(b.positionOfId(id).exitAt, s.epoch() + b.WITHDRAW_WAIT());
+        vm.expectRevert(Bounties.TooEarly.selector);
+        b.withdraw(id);
+        vm.stopPrank();
+        _warp(3);
+        uint256 bal = unb.balanceOf(committer);
+        vm.prank(committer);
+        assertEq(b.withdraw(id), 2 * UNIT);
+        assertEq(unb.balanceOf(committer) - bal, 2 * UNIT, "in full");
+        assertEq(b.held(), 0);
+        assertEq(b.openOn(CAP_A), 0);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Withdrawn));
+        vm.prank(committer);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.withdraw(id);
+        // A later call by the poster releases nothing.
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Withdrawn));
+    }
+
+    function test_bounty_withdraw_eachPosterOnlyItsOwn() public {
+        uint256 mine = _commit(committer, CAP_A, UNIT);
+        uint256 theirs = _commit(payer2, CAP_A, 2 * UNIT);
+        vm.prank(payer2);
+        vm.expectRevert(Bounties.NotPoster.selector);
+        b.requestWithdraw(mine);
+        vm.prank(committer);
+        b.requestWithdraw(mine);
+        _warp(3);
+        vm.prank(payer2);
+        vm.expectRevert(Bounties.NotPoster.selector);
+        b.withdraw(mine);
+        vm.prank(committer);
+        b.withdraw(mine);
+        assertEq(uint8(_state(theirs)), uint8(Bounties.State.Open), "the other poster's stays");
+        assertEq(b.openOn(CAP_A), 2 * UNIT);
+        assertEq(unb.balanceOf(address(b)), 2 * UNIT);
+    }
+
+    /// The race: the poster uses the route, asks to withdraw at once, and hopes to leave before the call is recorded.
+    /// The wait outlasts the record window, so the call, recorded on the window's last epoch, releases it first.
+    function testFuzz_bounty_withdrawRace_aCallUpToTheRequestReleasesFirst(uint8 callBefore, uint8 recordAt) public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _warp(1);
+        // The poster's passed call, made in the request's epoch or the one before it, and not yet recorded.
+        Call memory c = _call(committer, ENTRY_A, 1 ether, false);
+        _warp(bound(callBefore, 0, 1));
+        vm.prank(committer);
+        b.requestWithdraw(id);
+        uint64 asked = s.epoch();
+        // Recorded on any epoch the reserve still takes it.
+        uint256 at = bound(recordAt, asked, c.epoch + r.REPORT_WINDOW());
+        _warp(at - asked);
+        assertLt(s.epoch(), asked + b.WITHDRAW_WAIT(), "still waiting");
+        vm.prank(committer);
+        vm.expectRevert(Bounties.TooEarly.selector);
+        b.withdraw(id);
+        _record(c);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Released));
+        _warp(5);
+        vm.prank(committer);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.withdraw(id);
+    }
+
+    function test_bounty_withdrawWait_outlastsTheRecordWindow() public {
+        assertGt(b.WITHDRAW_WAIT(), r.REPORT_WINDOW());
+        // A call from the request's epoch can't be recorded once the wait is over.
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        Call memory c = _call(committer, ENTRY_A, 1 ether, false);
+        vm.prank(committer);
+        b.requestWithdraw(id);
+        _warp(b.WITHDRAW_WAIT());
+        vm.expectRevert(RewardsReserve.TooLate.selector);
+        _record(c);
+    }
+
+    function test_bounty_released_cantBeWithdrawn_evenIfAskedBefore() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        vm.prank(committer);
+        b.requestWithdraw(id);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(b.positionOfId(id).exitAt, 0, "the release cancels the request");
+        _warp(3);
+        vm.startPrank(committer);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.withdraw(id);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.requestWithdraw(id);
+        vm.stopPrank();
+    }
+
+    function test_bounty_aTopUpCancelsAWithdrawal() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        vm.prank(committer);
+        b.requestWithdraw(id);
+        _commit(committer, CAP_A, UNIT);
+        assertEq(b.positionOfId(id).exitAt, 0);
+        _warp(3);
+        vm.prank(committer);
+        vm.expectRevert(Bounties.NotRequested.selector);
+        b.withdraw(id);
+    }
+
+    // ── first builder first; the next if the first fails
+
+    function test_bounty_firstBuilderDark_reopens_theNextBuilderIsPaid() public {
+        (bytes32 cap, bytes32 second) = _twoBuilders();
+        uint256 id = _commit(committer, cap, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(b.positionOfId(id).builder, builder, "the first builder whose route passed for the poster");
+        vm.expectRevert(Bounties.NotFailed.selector);
+        b.reopen(id);
+        // The first builder's route goes dark inside the hold.
+        _warp(5);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Dark));
+        _warp(9);
+        vm.expectRevert(Bounties.Failed.selector);
+        b.collect(id);
+        vm.prank(makeAddr("anyone"));
+        b.reopen(id);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+        assertEq(b.openOn(cap), UNIT, "back on the board");
+        // The poster's client moves to the next route; its pass releases the bounty to that builder.
+        _call(committer, second, 1 ether, true);
+        assertEq(b.positionOfId(id).builder, builder2);
+        _warp(14);
+        uint256 bal = unb.balanceOf(builder2);
+        b.collect(id);
+        assertEq(unb.balanceOf(builder2) - bal, 900 ether);
+    }
+
+    function test_bounty_firstBuilderConvicted_reopens() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        _warp(3);
+        _convict(builder, s.epoch());
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Convicted));
+        b.reopen(id);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+    }
+
+    function test_bounty_aConvictionBeforeTheRelease_isNotItsFailure() public {
+        _convict(builder, s.epoch());
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.None));
+    }
+
+    function test_bounty_firstBuilderTakenDown_reopens() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        bytes32 key = st.takedownKey(builder, s.entryRoute(ENTRY_A));
+        vm.mockCall(address(st), abi.encodeCall(st.takenDown, (key)), abi.encode(true));
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.TakenDown));
+        b.reopen(id);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+    }
+
+    /// The release went to a copy: an earlier listing of the same content was shown and the entry is now its lister's.
+    function test_bounty_releasedToACopy_reopens() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        bytes memory moved = abi.encode(builder2, DOMAIN_HASH, uint256(0), true);
+        vm.mockCall(address(s), abi.encodeCall(s.entry, (ENTRY_A)), moved);
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Moved));
+        b.reopen(id);
+        assertEq(uint8(_state(id)), uint8(Bounties.State.Open));
+    }
+
+    function test_bounty_aReopenedBounty_canBeWithdrawn() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(id);
+        vm.prank(committer);
+        b.requestWithdraw(id);
+        _warp(3);
+        vm.prank(committer);
+        assertEq(b.withdraw(id), UNIT);
+    }
+
+    /// A poster that posted again while its first release was held keeps one open position when that release reopens:
+    /// the newer one is folded in, and the poster's next pass releases both.
+    function test_bounty_reopened_foldsInThePostersNewerOpenPosition() public {
+        uint256 first = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        uint256 second = _commit(committer, CAP_A, 2 * UNIT);
+        assertTrue(second != first);
+        vm.prank(committer);
+        b.requestWithdraw(second);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(first);
+        assertEq(uint8(_state(second)), uint8(Bounties.State.Merged));
+        assertEq(b.positionOfId(second).amount, 0);
+        assertEq(b.positionOfId(first).amount, 3 * UNIT);
+        assertEq(b.positionOf(CAP_A, committer), first);
+        assertEq(b.openOn(CAP_A), 3 * UNIT);
+        assertEq(b.held(), 3 * UNIT);
+        vm.prank(committer);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.requestWithdraw(second);
+        vm.prank(builder);
+        s.relistEntry(ENTRY_A);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(uint8(_state(first)), uint8(Bounties.State.Released));
+        assertEq(b.openOn(CAP_A), 0);
+    }
+
+    function test_bounty_aFailureAfterPayout_takesNothingBack() public {
+        uint256 id = _commit(committer, CAP_A, UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        _warp(14);
+        b.collect(id);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.None));
+        vm.expectRevert(Bounties.NotFailed.selector);
+        b.reopen(id);
+    }
+
+    function test_bounty_stacked_eachReleasedOnlyByItsOwnPoster() public {
+        uint256 mine = _commit(committer, CAP_A, UNIT);
+        uint256 theirs = _commit(payer2, CAP_A, 5 * UNIT);
+        _call(committer, ENTRY_A, 1 ether, true);
+        assertEq(uint8(_state(mine)), uint8(Bounties.State.Released));
+        assertEq(uint8(_state(theirs)), uint8(Bounties.State.Open));
+        assertEq(b.openOn(CAP_A), 5 * UNIT);
+        // A new commit after a release opens a new position.
+        uint256 again = _commit(committer, CAP_A, UNIT);
+        assertTrue(again != mine);
     }
 
     // ─────────────────────────────────────────── the wash bounds (fuzzed)
@@ -757,140 +966,132 @@ contract CapabilityRewardsTest is CapWorld {
         assertLe(back * 100, paid * 90, "wash returns at most 90%");
     }
 
-    /// Taking USDC from someone else's commitment by calls one controls costs at least what it takes: what the attacker
-    /// gets back from the calls plus the bounty USDC released to it never exceeds what it paid.
-    function testFuzz_stealingACommitment_costsAtLeastWhatItReleases(uint256 seed, uint8 n, uint256 c, bool late)
-        public
-    {
-        n = uint8(bound(n, 1, 8));
-        c = bound(c, MIN_COMMIT, 200_000 ether);
-        if (late) vm.warp(uint256(launchAt) + SPONSOR_FOR); // unsponsored volume
-        uint256 id = _commit(committer, CAP_A, c, 300 days);
-        uint256 base = _recovered(builder) + _recovered(server) + _recovered(payer);
-        uint256 paid;
-        for (uint256 i; i < n; ++i) {
-            uint256 amount = bound(uint256(keccak256(abi.encode(seed, i))), 1 ether, 120_000 ether);
-            _call(payer, ENTRY_A, amount, true);
-            paid += amount;
-        }
-        uint256 took;
-        if (b.positionOfId(id).state == Bounties.State.ReleasedVolume) took = b.claimShare(id, builder);
-        uint256 back = _recovered(builder) + _recovered(server) + _recovered(payer) - base;
-        assertLe(back + took, paid, "a release by controlled volume never pays for itself");
-        if (took >= c) assertGe(paid - back, c, "releasing all of C costs at least C");
-    }
-
-    /// KNOWN OPEN HOLE (spec §80.2 item 4, R8.36 informative; for Lewis to decide, not fixed here). On a domain the
-    /// attacker owns (its claimed escrow wallet, so no sponsorship, and the 30% site share comes back to it), a fake
-    /// unsponsored dollar loses only 10 cents and counts a whole dollar. Releasing someone's commitment `C` takes 2.5`C`
-    /// of it, costing 0.25`C`, and pays the attacker's builder `C` (0.864`C` after the swap and the 90% share). The
-    /// candidate fix is deducting volume-released commitments from the site's escrow claim, as sponsorship is (R8.33).
-    /// This test states the bound that fix would give and fails without it; it is skipped until the owner decides.
-    function test_hole_ownSiteRelease_costsLessThanTheCommitmentItReleases() public {
-        vm.skip(true);
-        vm.warp(uint256(launchAt) + SPONSOR_FOR + 1);
-        vm.mockCall(address(dm), abi.encodeCall(Domains.walletOf, (DOMAIN_HASH)), abi.encode(builder));
-        vm.mockCall(address(dm), abi.encodeCall(Domains.payee, (DOMAIN_HASH)), abi.encode(builder));
-        uint256 c = 1000 ether;
-        uint256 id = _commit(committer, CAP_A, c, 30 days);
-        uint256 base = _recovered(builder) + _recovered(server) + _recovered(payer) + usdc.balanceOf(builder);
-        _call(payer, ENTRY_A, 2500 ether, true);
-        uint256 took = b.claimShare(id, builder);
-        uint256 back = _recovered(builder) + _recovered(server) + _recovered(payer) + usdc.balanceOf(builder) - base;
-        assertEq(took, c, "released in full");
-        assertGe(2500 ether - back, c, "releasing C should cost at least C");
-    }
-
     /// What `who` got back: its Settlement earnings in USDC and its sponsorship UNB at the batch price.
     function _recovered(address who) internal view returns (uint256) {
         return s.vestingOf(who) + s.vestedOf(who) + _usdValue(r.vestingOf(who) + r.vestedOf(who));
     }
 }
 
-/// The bounties' books, driven at random: commits, refunds, calls by the committers and others, conversions and time.
+/// The bounties' books, driven at random: commits, withdrawals, calls by posters and others, routes going dark and
+/// coming back, reopenings, collections and time.
 contract BountyHandler is CapWorld {
-    address[3] internal _committers;
+    address[3] internal _posters;
     bytes32[2] internal _caps;
     bytes32[2] internal _entries;
+    address[2] internal _builders;
     uint256[] public ids;
     mapping(uint256 => bool) internal _pushed;
+    uint256 public committed;
+    uint256 public withdrawn;
+    uint256 public collected;
 
     constructor() {
         _world();
-        _committers[0] = committer;
-        _committers[1] = payer2;
-        _committers[2] = payer;
+        _posters[0] = committer;
+        _posters[1] = payer2;
+        _posters[2] = payer;
         _caps[0] = CAP_A;
         _caps[1] = CAP_C;
         _entries[0] = ENTRY_A;
         _entries[1] = ENTRY_C;
+        _builders[0] = builder;
+        _builders[1] = builder2;
     }
 
     function bounties() external view returns (Bounties) {
         return b;
     }
 
-    function usdcToken() external view returns (USDC) {
-        return usdc;
+    function unbToken() external view returns (UNB) {
+        return unb;
     }
 
-    function commit(uint256 who, uint256 cap, uint256 amount, uint256 secs) external {
-        address w = _committers[who % 3];
-        amount = bound(amount, MIN_COMMIT, 10_000 ether);
-        secs = bound(secs, 1, 30 days);
+    function capAt(uint256 i) external view returns (bytes32) {
+        return _caps[i];
+    }
+
+    function _pick(uint256 i) internal view returns (uint256 id, Bounties.Position memory p) {
+        id = ids[i % ids.length];
+        p = b.positionOfId(id);
+    }
+
+    function commit(uint256 who, uint256 cap, uint256 units) external {
+        address w = _posters[who % 3];
+        uint256 amount = bound(units, 1, 20) * UNIT;
+        unb.faucet(w, amount);
         vm.prank(w);
-        uint256 id = b.commit(_caps[cap % 2], amount, uint64(block.timestamp + secs));
+        uint256 id = b.commit(_caps[cap % 2], amount);
+        committed += amount;
         if (!_pushed[id]) {
             _pushed[id] = true;
             ids.push(id);
         }
     }
 
-    function refund(uint256 i) external {
+    function requestWithdraw(uint256 i) external {
         if (ids.length == 0) return;
-        uint256 id = ids[i % ids.length];
-        Bounties.Position memory p = b.positionOfId(id);
-        if (p.state != Bounties.State.Open || block.timestamp <= p.deadline) return;
-        b.refund(id);
+        (uint256 id, Bounties.Position memory p) = _pick(i);
+        if (p.state != Bounties.State.Open) return;
+        vm.prank(p.poster);
+        b.requestWithdraw(id);
     }
 
-    function claimShare(uint256 i, uint256 which) external {
+    function withdraw(uint256 i) external {
         if (ids.length == 0) return;
-        uint256 id = ids[i % ids.length];
-        address w = which % 2 == 0 ? builder : builder2;
-        if (b.positionOfId(id).state != Bounties.State.ReleasedVolume || b.countedBy(id, w) == 0) return;
-        b.claimShare(id, w);
+        (uint256 id, Bounties.Position memory p) = _pick(i);
+        if (p.state != Bounties.State.Open || p.exitAt == 0 || s.epoch() < p.exitAt) return;
+        vm.prank(p.poster);
+        withdrawn += b.withdraw(id);
     }
 
     function call(uint256 who, uint256 entry, uint256 amount) external {
-        address w = _committers[who % 3];
-        amount = bound(amount, 1 ether, 20_000 ether);
-        _call(w, _entries[entry % 2], amount, true);
+        bytes32 e = _entries[entry % 2];
+        (,,, bool live) = s.entry(e);
+        if (!live) return;
+        _call(_posters[who % 3], e, bound(amount, 1 ether, 20_000 ether), true);
     }
 
-    function convert(uint256 which) external {
-        address w = which % 2 == 0 ? builder : builder2;
-        if (b.releasedTo(w) == 0) return;
-        vm.prank(w);
-        b.convert();
+    function toggle(uint256 entry) external {
+        uint256 k = entry % 2;
+        (,,, bool live) = s.entry(_entries[k]);
+        vm.prank(_builders[k]);
+        if (live) s.delistEntry(_entries[k]);
+        else s.relistEntry(_entries[k]);
     }
 
-    function warp(uint256 secs) external {
-        vm.warp(block.timestamp + bound(secs, 1, 3 days));
+    function reopen(uint256 i) external {
+        if (ids.length == 0) return;
+        (uint256 id,) = _pick(i);
+        if (b.failureOf(id) == Bounties.Failure.None) return;
+        b.reopen(id);
     }
 
-    /// The rest of every position not closed, plus what builders have released and not converted.
+    function collect(uint256 i) external {
+        if (ids.length == 0) return;
+        (uint256 id, Bounties.Position memory p) = _pick(i);
+        if (p.state != Bounties.State.Released || s.epoch() < p.releasedAt + 14) return;
+        if (b.failureOf(id) != Bounties.Failure.None) return;
+        b.collect(id);
+        collected += p.amount;
+    }
+
+    function warp(uint256 epochs) external {
+        _warp(bound(epochs, 0, 3));
+    }
+
+    /// Every open or released position's amount, and the open ones on `cap`.
     function owed() external view returns (uint256 total) {
         for (uint256 i; i < ids.length; ++i) {
             Bounties.Position memory p = b.positionOfId(ids[i]);
-            if (p.state == Bounties.State.Open) total += p.amount;
-            else if (p.state == Bounties.State.ReleasedVolume) total += p.amount - p.paid;
+            if (p.state == Bounties.State.Open || p.state == Bounties.State.Released) total += p.amount;
         }
-        total += b.releasedTo(builder) + b.releasedTo(builder2);
     }
 
-    function idsLength() external view returns (uint256) {
-        return ids.length;
+    function openSum(bytes32 cap) external view returns (uint256 total) {
+        for (uint256 i; i < ids.length; ++i) {
+            Bounties.Position memory p = b.positionOfId(ids[i]);
+            if (p.state == Bounties.State.Open && p.capId == cap) total += p.amount;
+        }
     }
 }
 
@@ -900,26 +1101,36 @@ contract BountyInvariants is Test {
     function setUp() public {
         h = new BountyHandler();
         targetContract(address(h));
-        bytes4[] memory sel = new bytes4[](6);
+        bytes4[] memory sel = new bytes4[](8);
         sel[0] = BountyHandler.commit.selector;
-        sel[1] = BountyHandler.refund.selector;
-        sel[2] = BountyHandler.call.selector;
-        sel[3] = BountyHandler.convert.selector;
-        sel[4] = BountyHandler.warp.selector;
-        sel[5] = BountyHandler.claimShare.selector;
+        sel[1] = BountyHandler.requestWithdraw.selector;
+        sel[2] = BountyHandler.withdraw.selector;
+        sel[3] = BountyHandler.call.selector;
+        sel[4] = BountyHandler.toggle.selector;
+        sel[5] = BountyHandler.reopen.selector;
+        sel[6] = BountyHandler.collect.selector;
+        sel[7] = BountyHandler.warp.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
-    /// Escrowed USDC always covers every open commitment and every unconverted release.
-    function invariant_solvency_escrowCoversOpenCommitments() public view {
+    /// Escrowed UNB is exactly every open and released position: nothing stranded, nothing missing.
+    function invariant_escrowIsExactlyWhatIsHeld() public view {
         Bounties b = h.bounties();
-        assertGe(h.usdcToken().balanceOf(address(b)), b.liability());
-        assertEq(b.liability(), h.owed(), "the books are the sum of their parts");
+        assertEq(h.unbToken().balanceOf(address(b)), b.held());
+        assertEq(b.held(), h.owed(), "the books are the sum of their parts");
     }
 
-    /// Nobody but a release or a refund moves escrowed USDC: what the contract holds is exactly its liability.
-    function invariant_noUsdcStrandedOrMissing() public view {
+    /// Every UNB committed is still held, back with its poster, or paid out by a collection: never both, never neither.
+    function invariant_committedIsHeldWithdrawnOrCollected() public view {
+        assertEq(h.committed(), h.bounties().held() + h.withdrawn() + h.collected());
+    }
+
+    /// The board shows exactly the open positions on each capability.
+    function invariant_boardMatchesOpenPositions() public view {
         Bounties b = h.bounties();
-        assertEq(h.usdcToken().balanceOf(address(b)), b.liability());
+        for (uint256 i; i < 2; ++i) {
+            bytes32 cap = h.capAt(i);
+            assertEq(b.openOn(cap), h.openSum(cap));
+        }
     }
 }
