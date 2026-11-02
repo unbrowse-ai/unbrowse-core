@@ -626,6 +626,8 @@ pub struct Got {
     pub route: store::Route,
     /// The wallet of the node that served it: the use's line names it as its server.
     pub server: Option<Address>,
+    /// The peer that served it, where the use's receipt is handed when its node isn't on this machine.
+    pub server_peer: Option<PeerId>,
     /// The body's bytes, as checked against the listing's content identifier.
     pub body: Vec<u8>,
 }
@@ -738,7 +740,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
                 _ => None,
             }
         };
-        return Ok(Got { route, server, body });
+        return Ok(Got { route, server, server_peer: Some(peer), body });
     }
     // Every provider asked answered nothing, refused, or served another body: the entry served nothing.
     Err(NoBody { why: why.join("; "), dark: true, refused: false })

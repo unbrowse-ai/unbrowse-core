@@ -506,6 +506,17 @@ pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ag
     Ok(())
 }
 
+/// Hands the line paying for a use to `peer`, the node that served its body, over the peer network
+/// (`/unbrowse/tower/1`), for a node with no endpoint on this machine (`send_receipt`). The peer keeps a line paying
+/// one of its listings to claim as its own, and holds any other as a watchtower; either way the contract checks the
+/// signature and the proof, so the peer can't change what the line pays.
+pub async fn hand_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), net: &unbrowse_net::Net, peer: unbrowse_net::PeerId, agent_index: u32, epoch: u64, line: u64) -> Result<(), String> {
+    let run = chain::running_voucher(chain, keys, agent_index, epoch).await?.ok_or("no receipt lines to send")?;
+    let paid = chain::PaidLine::of(&run, line as usize).ok_or("no such receipt line")?;
+    let handed = serde_json::to_vec(&vec![paid]).map_err(|e| e.to_string())?;
+    net.hand_over(peer, handed).await.map_err(|e| format!("handing the receipt to {peer}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
