@@ -5,6 +5,7 @@ use super::*;
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
 /// whose body this node fetched before runs from that copy, with no new payment (R3.12); else its body is fetched and
 /// its fee paid by the node, within the key's cap and the owner's per-fetch maximum (`call_entry`).
+#[cfg(test)]
 pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>) -> Result<Value, Fail> {
     do_call_fields(node, a, id, inputs, Vec::new()).await
 }
@@ -139,7 +140,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
                 tx: None,
                 note: Some(why.clone()),
             });
-            let _ = node.events.emit("activity", ());
+            node.events.emit("activity", ());
             return Err((StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
         }
         Err(share::NoBody { why, dark, .. }) => {
@@ -163,7 +164,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
                     Err(e) => format!("{why}; the failed line wasn't written: {e}"),
                 }),
             });
-            let _ = node.events.emit("activity", ());
+            node.events.emit("activity", ());
             return Err((StatusCode::BAD_GATEWAY, format!("no node served this route's body, so nothing reached the site ({why})")));
         }
     };
@@ -194,7 +195,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             tx: None,
             note: Some("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".into()),
         });
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
         let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
         return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
     }
@@ -320,7 +321,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         });
     }
     node.events.tell("call", &started.end(&r, paid));
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated, "fields": r.fields });
     if !ignored.is_empty() {
         out["ignored_inputs"] = json!(ignored);

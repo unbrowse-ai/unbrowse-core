@@ -244,7 +244,7 @@ const ONE_RECORD_DEPTH: usize = 8;
 
 /// What the answer holds read as one record: its own fields, at any depth up to `ONE_RECORD_DEPTH`, but not the
 /// lists of records inside it, which are read as lists.
-fn held_one(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
+fn held_one(answer: &Value, fields: &[Field], _asked: &[String]) -> Holding {
     let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: false };
     r.walk(answer, 0, ONE_RECORD_DEPTH);
     r.text = r.text.to_lowercase();

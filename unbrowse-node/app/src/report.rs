@@ -1783,8 +1783,7 @@ mod tests {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
-                loop {
-                    let Ok(n) = stream.read(&mut chunk) else { break };
+                while let Ok(n) = stream.read(&mut chunk) {
                     if n == 0 {
                         break;
                     }

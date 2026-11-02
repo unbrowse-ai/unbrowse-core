@@ -984,7 +984,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // for that thing by itself; a list that only mentions it, or a part of it, answers something else.
     // The thing the page names: what it was asked for, and the last piece of its own address (`/price/bitcoin`).
     let mut subject: Vec<String> = query_values.to_vec();
-    if let Some(last) = url::Url::parse(&view.url).ok().and_then(|u| u.path_segments().and_then(|s| s.filter(|p| !p.is_empty()).last().map(String::from))) {
+    if let Some(last) = url::Url::parse(&view.url).ok().and_then(|u| u.path_segments().and_then(|mut s| s.rfind(|p| !p.is_empty()).map(String::from))) {
         subject.push(last);
     }
     let one = wants_one(goal) && !subject.is_empty();
@@ -2083,7 +2083,7 @@ mod tests {
             .map(|(i, n)| serde_json::json!({"name": n, "symbol": format!("C{i}"), "price": format!("{}.50", 100 * (i + 1))})).collect();
         let got = picked("https://ex.example/prices/bitcoin", goal, vec![
             walked("GET", "https://ex.example/prices/bitcoin", "<html><body>Bitcoin</body></html>", true),
-            walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!(config).to_string().repeat(1), false),
+            walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!(config).to_string().clone(), false),
             walked("GET", "https://api.ex.example/markets/all/assets", &serde_json::json!({"result": {"data": assets}}).to_string(), false),
         ]);
         assert_eq!(got.as_deref(), Ok("GET /markets/all/assets"));

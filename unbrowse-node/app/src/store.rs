@@ -364,7 +364,7 @@ pub fn load_routes() -> Vec<Route> {
         .filter_map(|e| read_json_opt(&e.path(), &unbrowse_files::ROUTE))
         .map(relabel)
         .collect();
-    out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
+    out.sort_by_key(|r: &Route| std::cmp::Reverse(r.learned_at));
     out
 }
 

@@ -187,7 +187,7 @@ fn build_with(
     // Pages are the browser's job too: a route is the site's API calls. Keep
     // the goal page only when the goal itself is one (a server-rendered search
     // page); every other document is minted, never replayed.
-    let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
+    let goal = first.exchanges.iter().rposition(&is_target).ok_or(GraphError::NoTarget)?;
     let read = if full { BTreeSet::new() } else { pages_read(first, goal) };
     // An upload is one step: its chunks, and the status probes and preflights to the same address among them, are
     // its parts, and its last chunk (the answer later steps read) stands for the whole. The ids the page made up for
@@ -361,9 +361,9 @@ fn build_with(
                 order.push(p);
             }
             None => {
-                for p in 0..steps.len() {
-                    if !done[p] {
-                        done[p] = true;
+                for (p, d) in done.iter_mut().enumerate() {
+                    if !*d {
+                        *d = true;
                         order.push(p);
                     }
                 }
@@ -1128,7 +1128,7 @@ mod tests {
         let b = Trace { exchanges: vec![api, page("BBB")], inputs: vec![] };
         let g = build(&[a, b], |e| e.url.path() == "/api/list").unwrap();
         let target = g.steps.last().unwrap();
-        let field = target.fields.iter().find(|f| f.loc == Loc::Path(1).into()).unwrap();
+        let field = target.fields.iter().find(|f| f.loc == Loc::Path(1)).unwrap();
         assert!(matches!(field.class, Class::Constant { .. }), "the shared segment is the route's address");
         assert!(!target.needs_browser);
     }

@@ -297,7 +297,7 @@ mod tests {
         }
     }
 
-    fn field<'a>(g: &'a Graph, step: usize, loc: Loc) -> &'a Class {
+    fn field(g: &Graph, step: usize, loc: Loc) -> &Class {
         &g.steps[step].fields.iter().find(|f| f.loc == loc).unwrap_or_else(|| panic!("no {loc} in step {step}: {:?}", g.steps[step].fields)).class
     }
 

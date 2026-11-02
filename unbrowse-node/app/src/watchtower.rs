@@ -293,7 +293,7 @@ mod tests {
         assert!(!due(e, (e + 1) * EPOCH), "nor when the payer's claim goes");
         assert!(!due(e, (e + 1) * EPOCH + EPOCH / 2), "nor when the serving node's does");
         assert!(due(e, closes - TOWER_LEAD), "but in the last stretch");
-        assert!(TOWER_LEAD >= EPOCH / 8, "with hours left to get the claim in");
+        const { assert!(TOWER_LEAD >= EPOCH / 8, "with hours left to get the claim in") };
     }
 
     /// A tower's store is bounded in all and for each payer; a line handed again under a newer voucher replaces the
