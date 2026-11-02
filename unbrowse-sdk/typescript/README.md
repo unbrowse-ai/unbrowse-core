@@ -415,6 +415,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |

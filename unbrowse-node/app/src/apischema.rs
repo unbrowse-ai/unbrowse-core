@@ -163,6 +163,10 @@ pub fn types() -> Map<String, Value> {
                 &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
             ),
         ),
+        // What an agent said of a route from its answers (`unbrowse_judge`), as the route now holds it.
+        ("WrongPage", all(json!({ "page": s(), "why": s() }))),
+        ("Judged", all(json!({ "wrong_pages": list(r("WrongPage")), "named": yes(), "fields": list(s()) }))),
+        ("JudgeResult", all(json!({ "route": r("Route"), "judged": r("Judged"), "next": s() }))),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",

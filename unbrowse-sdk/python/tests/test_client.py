@@ -121,6 +121,12 @@ def answer(method, path, query, headers, body):
             "report": "queued", "why": "the relay didn't answer (offline?); the node keeps it and sends it later", "fingerprint": "1392a3941a151c5e",
             "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
         }
+    if route == "POST /v1/routes/hn-search/judge":
+        if body.get("verdict") not in ("right", "wrong"):
+            return 400, {"error": "verdict is right or wrong"}
+        hn = {"id": "hn-search", "site": "hn.algolia.com", "what": body.get("what") or "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+        wrong = [{"page": "https://hn.algolia.com/?q=x", "why": body.get("why", "")}] if body["verdict"] == "wrong" and body.get("url") else []
+        return 200, {"route": hn, "judged": {"wrong_pages": wrong, "named": bool(body.get("what")), "fields": body.get("fields") or []}, "next": "unbrowse_do with your goal and this url now passes the route over"}
     if route == "POST /v1/browse":
         if body.get("session") == "no-browser":
             return 422, MISSING
@@ -431,6 +437,16 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["url"], "/v1/logins")
         self.assertEqual((card.label, card.last4, card.number, card.cvv), ("visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"))
 
+    def test_a_judgment_goes_in_the_apis_names_and_says_what_the_route_now_holds(self):
+        r = self.node().judge("hn-search", "wrong", url="https://hn.algolia.com/?q=x#top", why="no stories", what="", fields=[])
+        self.assertEqual(last()["url"], "/v1/routes/hn-search/judge")
+        # Empty optional fields aren't sent, as the node would read them as given; the route's id rides in the path.
+        self.assertEqual(last()["body"], {"verdict": "wrong", "url": "https://hn.algolia.com/?q=x#top", "why": "no stories"})
+        self.assertEqual([(w.page, w.why) for w in r.wrong_pages], [("https://hn.algolia.com/?q=x", "no stories")])
+        self.assertEqual(r.route.id, "hn-search")
+        kept = self.node().judge("hn-search", "right", what="search HN stories by date", fields=["hits[].title"])
+        self.assertEqual((kept.named, kept.fields, kept.route.what), (True, ["hits[].title"], "search HN stories by date"))
+
     def test_a_report_goes_in_the_apis_names_and_comes_back_saying_it_was_scrubbed_and_queued(self):
         r = self.node().report("wrong_data", "returned another repo", "treg", "firecrawl", route_id="r1", url="https://github.com/superdesigndev/treg?tab=1")
         self.assertEqual(last()["url"], "/v1/report")
@@ -455,6 +471,7 @@ class ClientTest(unittest.TestCase):
             "candidates": node.candidates,
             "verify": lambda: node.verify("0x01", "0x02", 1),
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
+            "judge": lambda: node.judge("hn-search", "right"),
         }
         for p in manifest["primitives"]:
             for m in p["sdk"]:

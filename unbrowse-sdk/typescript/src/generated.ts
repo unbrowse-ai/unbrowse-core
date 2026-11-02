@@ -311,6 +311,8 @@ export type HandsInput =
     };
 export type HandsPage = { site: string; url: string; walk: string; width: number; height: number; held: boolean };
 export type Identity = { address: string; created: boolean };
+export type JudgeResult = { route: Route; judged: Judged; next: string };
+export type Judged = { wrong_pages: WrongPage[]; named: boolean; fields: string[] };
 export type KeptRoute = {
   id: string;
   site: string;
@@ -660,6 +662,7 @@ export type WalletGrant = {
 };
 export type WalletRenew = { url: string | null; opened: boolean; calls: { to: string; data: string; what: string }[] };
 export type Whoami = { agent: string; address: string; node: string; browser?: BrowserState; browser_fetch?: boolean };
+export type WrongPage = { page: string; why: string };
 
 // ---- the agent API ----
 
@@ -713,6 +716,23 @@ export interface AgentPrimitives {
       fields?: string[];
     };
     result: CallResult;
+  };
+  unbrowse_judge: {
+    args: {
+      /** The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id). */
+      route_id: string;
+      /** wrong: its answer doesn't do the page (url) or isn't what it's named for (what). right: it does; keep fields as its defaults, or take back a wrong for url. */
+      verdict: "right" | "wrong";
+      /** The page you asked for, as you gave it to unbrowse_do. */
+      url?: string;
+      /** What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url. */
+      why?: string;
+      /** What the route's answer really is, in plain words, when its name says something else. */
+      what?: string;
+      /** The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields. */
+      fields?: string[];
+    };
+    result: JudgeResult;
   };
   unbrowse_verify_candidates: {
     args: Record<string, never>;
@@ -779,6 +799,7 @@ export const PRIMITIVES = {
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
+  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "route_id", "url", "verdict", "what", "why"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_verify_candidates: { tool: "unbrowse_verify_candidates", method: "GET", path: "/v1/verify", renamed: [], args: [], required: [], sdk: ["candidates"], cli: "verify-candidates" },
   unbrowse_verify: { tool: "unbrowse_verify", method: "POST", path: "/v1/verify", renamed: [], args: ["amount", "entry", "route"], required: ["route", "entry", "amount"], sdk: ["verify"], cli: "verify" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },

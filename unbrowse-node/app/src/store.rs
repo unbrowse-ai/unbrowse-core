@@ -248,7 +248,67 @@ pub struct Route {
     /// for `*`, the whole answer. Empty until then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
+    /// What agents said of the route after reading its answers (`unbrowse_judge`): the pages it doesn't do, and
+    /// whether its name and its default fields are an agent's. The agent driving a page can tell an empty list, a
+    /// suggestion box or the wrong tab from the answer it asked for; the node keeps what it says rather than guess it
+    /// from the words.
+    #[serde(default, skip_serializing_if = "Judged::is_empty")]
+    pub judged: Judged,
     pub graph: Graph,
+}
+
+/// What agents judged of a route (`unbrowse_judge`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Judged {
+    /// The pages an agent said the route's answer doesn't do: `unbrowse_do` for one of them passes the route over and
+    /// learns the page afresh, or opens it for the agent's hands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrong: Vec<WrongPage>,
+    /// `what` is an agent's words for what the route's answer is, so a learn of the same call keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
+    /// `fields` are the paths an agent said are the answer: they stay the defaults, never chosen again by the node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fields: bool,
+}
+
+impl Judged {
+    pub fn is_empty(&self) -> bool {
+        *self == Judged::default()
+    }
+
+    /// The verdict that the route doesn't do `url`'s page, if an agent gave one.
+    pub fn wrong_for(&self, url: &str) -> Option<&WrongPage> {
+        let page = page_key(url)?;
+        self.wrong.iter().find(|w| w.page == page)
+    }
+}
+
+/// A page an agent said the route doesn't do, and why, in its words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WrongPage {
+    /// The page as `page_key` writes it.
+    pub page: String,
+    pub why: String,
+    /// The agent that said so, and when.
+    pub by: String,
+    pub at: u64,
+}
+
+/// A page as a verdict names it: its scheme, host, path without a trailing slash, and query values in order, with no
+/// fragment and no empty values. `/search/x/` and `/search/x` are one page; `?tab=marketplace` makes another.
+pub fn page_key(url: &str) -> Option<String> {
+    let u = url::Url::parse(url.trim()).ok()?;
+    let mut query: Vec<(String, String)> = u.query_pairs().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    query.sort();
+    let path = percent_encoding::percent_decode_str(u.path().trim_end_matches('/')).decode_utf8_lossy().into_owned();
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let mut key = format!("{}://{}{port}{}", u.scheme(), u.host_str()?.to_lowercase(), path);
+    if !query.is_empty() {
+        key.push('?');
+        key.push_str(&query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&"));
+    }
+    Some(key)
 }
 
 /// The listing a fetched route's body came from.
@@ -347,6 +407,7 @@ impl Route {
             fetched: None,
             share: None,
             fields: Vec::new(),
+            judged: Judged::default(),
             graph,
         })
     }
@@ -435,6 +496,15 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         route.stats = old.stats;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
+        // What agents judged of the call stands through a learn of it: the pages it doesn't do, and an agent's name
+        // and fields over the learn's goal and the node's own choice.
+        if old.judged.named {
+            route.what = old.what;
+        }
+        if old.judged.fields {
+            route.fields = old.fields;
+        }
+        route.judged = old.judged;
     }
     write_route(&route)?;
     Ok((route, true))

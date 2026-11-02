@@ -1,0 +1,104 @@
+//! An agent's word on a route, from reading its answers (`unbrowse_judge`): a page it doesn't do, what its answer
+//! really is, and which of the answer's fields are the answer. The agent that drives a page knows what it asked for and
+//! can tell an empty list, a suggestion box or the wrong tab from it; the node keeps what the agent says rather than
+//! match words to guess it, and the next `unbrowse_do` acts on it.
+
+use super::*;
+
+/// The longest name an agent gives a route, and the most fields and pages it keeps of what agents said.
+const LONGEST_NAME: usize = 200;
+const MOST_FIELDS: usize = 64;
+const MOST_WRONG_PAGES: usize = 200;
+
+pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
+    let id = text_arg(args, "route_id");
+    let wrong = match text_arg(args, "verdict").as_str() {
+        "wrong" => true,
+        "right" => false,
+        _ => return Err((StatusCode::BAD_REQUEST, "verdict is right or wrong".into())),
+    };
+    let url = text_arg(args, "url").trim().to_string();
+    let why = text_arg(args, "why").trim().to_string();
+    let what = text_arg(args, "what").split_whitespace().collect::<Vec<_>>().join(" ");
+    let fields = list_arg(args, "fields");
+    let route = store::load_route(&id)
+        .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
+    let page = match url.is_empty() {
+        true => None,
+        false => Some(store::page_key(&url).ok_or((StatusCode::BAD_REQUEST, "url isn't a page's address".to_string()))?),
+    };
+    if wrong && page.is_none() && what.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "say which page its answer was wrong for (url), or what its answer really is (what)".into()));
+    }
+    if wrong && page.is_some() && why.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "say why its answer was wrong for the page (why): the owner reads it".into()));
+    }
+    if what.chars().count() > LONGEST_NAME {
+        return Err((StatusCode::BAD_REQUEST, format!("what is at most {LONGEST_NAME} characters")));
+    }
+    if fields.len() > MOST_FIELDS {
+        return Err((StatusCode::BAD_REQUEST, format!("fields keeps at most {MOST_FIELDS} paths")));
+    }
+    // A route on the network is named by its listing, which peers read: renaming it here would say one thing on this
+    // node and another there.
+    if !what.is_empty() && (route.listing.is_some() || route.fetched.is_some()) {
+        return Err((StatusCode::CONFLICT, "this route is named by its listing on the network, so it isn't renamed here: judge the page wrong (url) instead, or report it with unbrowse_report".into()));
+    }
+    let by = a.name.clone();
+    let judged = store::update_route(&id, |r| {
+        if let Some(page) = &page {
+            r.judged.wrong.retain(|w| &w.page != page);
+            if wrong {
+                r.judged.wrong.push(store::WrongPage { page: page.clone(), why: why.clone(), by: by.clone(), at: store::now() });
+                let over = r.judged.wrong.len().saturating_sub(MOST_WRONG_PAGES);
+                r.judged.wrong.drain(..over);
+            }
+        }
+        if !what.is_empty() {
+            r.what = what.clone();
+            r.judged.named = true;
+        }
+        if !fields.is_empty() {
+            r.fields = fields.clone();
+            r.judged.fields = true;
+        }
+    })
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .ok_or((StatusCode::NOT_FOUND, "the route was deleted meanwhile".to_string()))?;
+    let mut said = Vec::new();
+    if let Some(page) = &page {
+        said.push(if wrong { format!("wrong for {page}: {why}") } else { format!("right for {page}") });
+    }
+    if !what.is_empty() {
+        said.push(format!("renamed from \"{}\"", route.what));
+    }
+    if !fields.is_empty() {
+        said.push(format!("{} default fields", fields.len()));
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: judged.site.clone(),
+        what: format!("Judged {}", judged.what),
+        kind: "judge".into(),
+        result: if wrong { "wrong" } else { "right" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(said.join("; ")),
+    });
+    let next = match (wrong, &page) {
+        (true, Some(_)) => "unbrowse_do with your goal and this url now passes the route over: the node learns the page afresh, or opens it for your hands when loading it isn't enough. Drive it to what you want, and the call your steps send becomes the route.",
+        (true, None) => "Kept: the route goes by its new name, so a goal in its old words no longer finds it. Give unbrowse_do a url to learn the route that does your goal.",
+        (false, _) => "Kept: later calls of the route hand back these fields by default, and a page judged right is the route's again.",
+    };
+    Ok(json!({
+        "route": route_json(&judged),
+        "judged": {
+            "wrong_pages": judged.judged.wrong.iter().map(|w| json!({ "page": w.page, "why": w.why })).collect::<Vec<_>>(),
+            "named": judged.judged.named,
+            "fields": if judged.judged.fields { judged.fields.clone() } else { Vec::new() },
+        },
+        "next": next,
+    }))
+}
