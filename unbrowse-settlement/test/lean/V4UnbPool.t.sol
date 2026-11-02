@@ -316,7 +316,7 @@ contract SettlementOnV4ForkTest is V4Fork {
 
     LeanSettlement s;
     address platform = makeAddr("platform");
-    address relayer = makeAddr("relayer");
+    address submitter = makeAddr("submitter");
     uint256 agentPk = 0xA11CE;
     address agent;
     address earner;
@@ -396,7 +396,7 @@ contract SettlementOnV4ForkTest is V4Fork {
         uint256 bought = adapter.quoteUnbOut(buffer);
         uint256 dead = unb.balanceOf(BURN);
         uint256 held = unb.balanceOf(address(s));
-        vm.prank(relayer);
+        vm.prank(submitter);
         uint256 g = gasleft();
         (uint256 usdcIn, uint256 burned,) = s.burnBatch();
         emit log_named_uint("burn batch, gas", g - gasleft());
@@ -470,7 +470,7 @@ contract SettlementOnV4ForkTest is V4Fork {
         sigs[0] = abi.encodePacked(r, ss, sv);
         bytes32[][] memory ps = new bytes32[][](1);
         ps[0] = Merkle.proof(leaves, 0);
-        vm.prank(relayer);
+        vm.prank(submitter);
         s.claimBatch(vs, sigs, ls, ps);
     }
 }

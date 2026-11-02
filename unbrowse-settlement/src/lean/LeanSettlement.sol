@@ -211,9 +211,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The most of the pool's USDC reserve one `burnBatch` swaps, in basis points (R4.6,
     ///         `fees.burn_batch_max_share`, 0.5%). What the cap leaves waits in the buffer for a later epoch.
     uint256 private constant BURN_BATCH_BPS = 50;
-    /// @notice The relayer margin m over the gas a write's sender paid (R1.7, `relay.margin`, 10%). `burnBatch` repays
-    ///         its caller at it: W = g·(1 + m).
-    uint256 private constant RELAY_MARGIN_BPS = 1000;
+    /// @notice The margin m over the gas a `burnBatch` caller is repaid (R4.6, `fees.batch_margin`, 10%): W = g·(1 + m).
+    ///         It is the one repayment of gas left; there is no relayer (spec §79).
+    uint256 private constant BATCH_MARGIN_BPS = 1000;
     /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the
     ///         stand-in pool, the transaction's own 21,000 included. Fixed, so a caller can't raise it by spending more;
     ///         priced at the base fee, which a caller can't set either (R1.7).
@@ -991,8 +991,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Swaps the burn buffer for UNB through the pool and destroys the UNB (R4.6): burned, when the token can
     ///         burn, else sent to the burn address. Anyone may call it, and it runs at most once an epoch. One swap
     ///         takes at most BURN_BATCH_BPS of the pool's USDC reserve; what that leaves waits for a later epoch. The
-    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the relayer margin
-    ///         (R1.7). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
+    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the batch margin
+    ///         (`fees.batch_margin`). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
     ///         breaks its word) reverts with `Refused(why)`: nothing moves, and the epoch's batch is still to run. A
     ///         buffer no bigger than the repayment is refused (`ZeroAmount`) and waits.
     /// @dev Gas reads as USDC (on Arc the gas is USDC), so no price feed enters the repayment; on a chain whose gas is
@@ -1002,7 +1002,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 e = epoch();
         if (e < nextBurnEpoch) revert TooEarly();
         nextBurnEpoch = e + 1;
-        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + RELAY_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
+        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + BATCH_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
         uint256 buffer = burnBuffer;
         if (reimbursed >= buffer) revert ZeroAmount();
         (usdcIn, unbBurned) = this.poolBuy(buffer - reimbursed, type(uint256).max);

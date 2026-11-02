@@ -21,7 +21,7 @@ contract DepositWithAuthorizationTest is Test {
     uint256 constant PAYER_PK = 0xA11CE;
     address payer;
     address node = makeAddr("node");
-    address relayer = makeAddr("relayer");
+    address submitter = makeAddr("submitter");
 
     function setUp() public {
         vm.warp(TestZone.T);
@@ -51,7 +51,7 @@ contract DepositWithAuthorizationTest is Test {
         bytes32 salt = keccak256("one");
         bytes memory sig = _sign(PAYER_PK, payer, 5e6, block.timestamp + 600, _nonce(payer, salt));
         assertEq(usdc.allowance(payer, address(s)), 0);
-        vm.prank(relayer);
+        vm.prank(submitter);
         s.depositWithAuthorization(payer, payer, 5e6, block.timestamp + 600, salt, sig);
         (uint256 balance,,) = s.account(payer);
         assertEq(balance, 5e6);
@@ -74,9 +74,9 @@ contract DepositWithAuthorizationTest is Test {
     function test_aSubmitterCantCreditAnotherAccount() public {
         bytes32 salt = keccak256("node");
         bytes memory sig = _sign(PAYER_PK, payer, 3e6, block.timestamp + 600, _nonce(node, salt));
-        vm.prank(relayer);
+        vm.prank(submitter);
         vm.expectRevert(bytes("FiatTokenV2: invalid signature"));
-        s.depositWithAuthorization(payer, relayer, 3e6, block.timestamp + 600, salt, sig);
+        s.depositWithAuthorization(payer, submitter, 3e6, block.timestamp + 600, salt, sig);
     }
 
     function test_anAuthorisationDepositsOnce() public {

@@ -113,7 +113,7 @@ contract LeanSettlementTest is Test {
     address holder2 = makeAddr("holder2");
     address holder3 = makeAddr("holder3");
     address siteOwner = makeAddr("siteOwner");
-    address relayer = makeAddr("relayer");
+    address submitter = makeAddr("submitter");
     address platform = makeAddr("platform");
     address constant BURN = 0x000000000000000000000000000000000000dEaD;
 
@@ -363,7 +363,7 @@ contract LeanSettlementTest is Test {
     }
 
     function _claim(Signed memory x, uint256 i) internal {
-        vm.prank(relayer);
+        vm.prank(submitter);
         _claimLine(x.v, x.sig, x.lines[i], Merkle.proof(x.leaves, i));
     }
 
@@ -1052,7 +1052,7 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(BURN), 0, "...so no USDC is sent to the burn address");
         assertEq(unb.totalSupply(), supply, "and nothing is swapped or burned until the batch");
         assertEq(pool.reserveUsdc(), usd(SEED));
-        assertEq(usdc.balanceOf(relayer), 0);
+        assertEq(usdc.balanceOf(submitter), 0);
         (uint256 bal,,) = s.account(payer);
         assertEq(bal, usd(990 ether));
         assertEq(s.claimedOf(payer, agent, e0), usd(10 ether));
@@ -1468,7 +1468,7 @@ contract LeanSettlementTest is Test {
             ls[i] = x.lines[pick[i]];
             proofs[i] = Merkle.proof(x.leaves, pick[i]);
         }
-        vm.prank(relayer);
+        vm.prank(submitter);
         s.claimBatch(vs, sigs, ls, proofs);
 
         assertEq(earned(contributor), usd(5.5 ether));
@@ -1544,7 +1544,7 @@ contract LeanSettlementTest is Test {
         // Anyone may submit the proof; the record decides whom it pays.
         vm.expectEmit(true, true, false, true, address(dm));
         emit Domains.DomainProven(h, DOMAIN, TestZone.SITE, s.epoch() + ESCROW_WAIT);
-        vm.prank(relayer);
+        vm.prank(submitter);
         dm.claimEscrow(DOMAIN, TestZone.shop());
         (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE);
@@ -1558,10 +1558,10 @@ contract LeanSettlementTest is Test {
         _warpEpochs(1);
         vm.expectEmit(true, true, false, true, address(dm));
         emit Domains.EscrowClaimed(h, TestZone.SITE, usd(3 ether));
-        vm.prank(relayer);
+        vm.prank(submitter);
         dm.releaseEscrow(DOMAIN);
         assertEq(usdc.balanceOf(TestZone.SITE), usd(3 ether));
-        assertEq(usdc.balanceOf(relayer), 0, "never the submitter");
+        assertEq(usdc.balanceOf(submitter), 0, "never the submitter");
         assertEq(s.escrow(h), 0);
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         dm.releaseEscrow(DOMAIN);
@@ -2419,8 +2419,8 @@ contract LeanSettlementTest is Test {
         uint64 e = s.epoch();
         assertEq(s.nextBurnEpoch(), 0, "no batch yet");
         vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.BurnBatched(e, relayer, usd(1 ether), bought, 0, 0);
-        vm.prank(relayer);
+        emit LeanSettlement.BurnBatched(e, submitter, usd(1 ether), bought, 0, 0);
+        vm.prank(submitter);
         (uint256 usdcIn, uint256 burned, uint256 reimbursed) = s.burnBatch();
         assertEq(usdcIn, usd(1 ether));
         assertEq(burned, bought);
@@ -2488,7 +2488,7 @@ contract LeanSettlementTest is Test {
             _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
             uint256 heldUsdc = usdc.balanceOf(address(s));
             uint256 supply = unb.totalSupply();
-            vm.prank(relayer);
+            vm.prank(submitter);
             // A pool that refuses the swap gives its own reason, and one that burns its gas fails for want of gas.
             if (i == 4) vm.expectRevert(bytes("no"));
             else if (i == 5) vm.expectRevert();
@@ -2497,7 +2497,7 @@ contract LeanSettlementTest is Test {
             assertEq(s.burnBuffer(), usd(1 ether), "the buffer waits whole");
             assertEq(usdc.balanceOf(address(s)), heldUsdc, "no USDC left the contract");
             assertEq(unb.totalSupply(), supply, "and no UNB was bought or burned");
-            assertEq(usdc.balanceOf(relayer), 0, "and its caller is paid nothing");
+            assertEq(usdc.balanceOf(submitter), 0, "and its caller is paid nothing");
             assertEq(usdc.balanceOf(BURN), 0, "and no USDC goes to the burn address");
             if (address(pools[i]) != address(0)) assertEq(usdc.allowance(address(s), address(pools[i])), 0);
             assertEq(s.nextBurnEpoch(), 0, "the epoch's batch is still to run");
@@ -2519,19 +2519,19 @@ contract LeanSettlementTest is Test {
         assertEq(s.nextBurnEpoch(), s.epoch() + 1);
     }
 
-    /// The caller is repaid from the buffer for a fixed BATCH_GAS (250,000) at the base fee, plus the 10% relayer margin
-    /// (R1.7), whatever gas it sent or spent; and that covers what a batch takes.
+    /// The caller is repaid from the buffer for a fixed BATCH_GAS (250,000) at the base fee, plus the 10% batch margin
+    /// (`fees.batch_margin`), whatever gas it sent or spent; and that covers what a batch takes.
     function test_burnBatchRepaysItsCallerGasPlusTheMargin() public {
         _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
         uint256 baseFee = 20 gwei;
         vm.fee(baseFee);
         uint256 perUnit = 10 ** (18 - _usdcDecimals());
-        vm.prank(relayer);
+        vm.prank(submitter);
         uint256 g = gasleft();
         (uint256 usdcIn,, uint256 reimbursed) = s.burnBatch();
         g -= gasleft();
         assertEq(reimbursed, 250_000 * baseFee * 11 / 10 / perUnit, "BATCH_GAS at the base fee, plus 10%");
-        assertEq(usdc.balanceOf(relayer), reimbursed, "paid to the caller");
+        assertEq(usdc.balanceOf(submitter), reimbursed, "paid to the caller");
         assertEq(usdcIn + reimbursed + s.burnBuffer(), usd(1 ether), "out of the buffer");
         assertLt(g + 21_000, 250_000, "a batch through this pool, with its transaction, takes less than it is repaid for");
     }
@@ -2712,8 +2712,6 @@ contract LeanSettlementTest is Test {
         vm.stopPrank();
         assertEq(usdc.balanceOf(address(s)), _usdcOwed(w));
     }
-
-    // ─────────────────────────────────────────── a sponsored start (R9.20)
 
     // ─────────────────────────────────────────── the route pools (R6.24 to R6.27)
 
@@ -3723,7 +3721,7 @@ contract LeanSettlementTest is Test {
         _enlist(5);
         vm.roll(b + 200);
         vm.warp(block.timestamp + 1 hours);
-        vm.prank(relayer);
+        vm.prank(submitter);
         dm.draw(id);
         address[5] memory late = _witnessesOf(id);
         for (uint256 i; i < 5; ++i) {
@@ -3925,8 +3923,8 @@ contract LeanSettlementTest is Test {
 
     function test_http_onlyDomainsTakesAWitnessStakeAndPaysEscrow() public {
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.payEscrow(keccak256(bytes(DOMAIN)), relayer, 1);
-        vm.prank(relayer);
+        s.payEscrow(keccak256(bytes(DOMAIN)), submitter, 1);
+        vm.prank(submitter);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.forfeit(contributor, 1, address(0), 0);
     }
