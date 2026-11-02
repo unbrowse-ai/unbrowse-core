@@ -16,7 +16,7 @@ interface IBurnableToken {
 }
 
 /// @title The fraud court: committed proofs and the accident vote (R6.15, R6.16, R6.31, R6.34; spec §73.5 items 3 to 6)
-/// @notice **Proofs are committed, then revealed (§73.5 item 3).** A submitter commits `commitment(pair, submitter)` and
+/// @notice **Proofs are committed, then revealed (§73.5 item 3).** A submitter commits `commitment(pair, submitter, evidenceOf(sigA, sigB))` and
 ///         reveals the proof (two listings of one route and one version with different bodies, both signed by the key
 ///         that speaks for their identity, R6.15 (a)) at least `REVEAL_DELAY` epochs later. The first reveal convicts
 ///         the fraudster at once (`RouteStakes.convict`): its whole bond is forfeited in every case. Later reveals of the
@@ -33,7 +33,7 @@ interface IBurnableToken {
 ///         **Leaked credentials (R6.15 (b), R6.36).** `revealLeak` takes a zero-knowledge proof, checked by `verifier`
 ///         against the pinned leak program `leakProgram`, that the body whose SHA-256 is a listing's content identifier
 ///         matches pattern `k` of detector version `DETECTOR`; the body stays private. It follows the same commitment
-///         rule (commit `commitment(leakOf(digest), submitter)`, reveal `REVEAL_DELAY` later, the earliest commitment
+///         rule (commit `commitment(leakOf(digest), submitter, leakEvidenceOf(publicValues, proof))`, reveal `REVEAL_DELAY` later, the earliest commitment
 ///         revealed takes the share at `close`). The penalty is the leaker's bond only (`RouteStakes.forfeitLeak`): no
 ///         proof is opened on the route, so no backer is frozen or marked, and there is no vote. The entry is taken down
 ///         and `Leaked` names the site's domain hash, so its owner and the leaker know to rotate the credential.
@@ -143,9 +143,27 @@ contract FraudCourt {
         return da < db ? keccak256(abi.encode(da, db)) : keccak256(abi.encode(db, da));
     }
 
-    /// @notice What a submitter commits to: the pair it will reveal and itself.
-    function commitment(bytes32 pair, address submitter) public pure returns (bytes32) {
-        return keccak256(abi.encode(pair, submitter));
+    /// @notice What a submitter commits to: the case it will reveal (a pair, `leakOf`, `skillOf`), itself, and the
+    ///         evidence it will reveal (`evidenceOf`, `leakEvidenceOf`, `skillEvidenceOf`). A case id alone is public, so
+    ///         a commitment to it alone could be made by anyone for every listing before any proof exists; one bound to
+    ///         the evidence can only be made by whoever holds the proof.
+    function commitment(bytes32 key, address submitter, bytes32 evidence) public pure returns (bytes32) {
+        return keccak256(abi.encode(key, submitter, evidence));
+    }
+
+    /// @notice The evidence of a fraud proof (R6.15 (a)): the two signatures, in the order `reveal` takes them.
+    function evidenceOf(bytes calldata sigA, bytes calldata sigB) public pure returns (bytes32) {
+        return keccak256(abi.encode(sigA, sigB));
+    }
+
+    /// @notice The evidence of a leak proof (R6.15 (b)): its public values and the system's proof of them.
+    function leakEvidenceOf(bytes calldata publicValues, bytes calldata proof) public pure returns (bytes32) {
+        return keccak256(abi.encode(publicValues, proof));
+    }
+
+    /// @notice The evidence of a skill-calls-a-site proof (R6.15 (c)): the byte the request's address is at.
+    function skillEvidenceOf(uint256 at) public pure returns (bytes32) {
+        return keccak256(abi.encode(at));
     }
 
     /// @notice Commits to a proof. The first commitment of a hash stands.
@@ -185,7 +203,7 @@ contract FraudCourt {
             revert BadSignature();
         }
         bytes32 pair = pairOf(da, db);
-        Commit memory c = commits[commitment(pair, msg.sender)];
+        Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
         bool committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
@@ -238,7 +256,7 @@ contract FraudCourt {
             revert NotThisLeak();
         }
         verifier.verifyProof(leakProgram, publicValues, proof);
-        (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed) = _forfeitAlone(leakOf(digest), l, sig);
+        (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed) = _forfeitAlone(leakOf(digest), leakEvidenceOf(publicValues, proof), l, sig);
         if (opened) emit Leaked(digest, entry, domainHash, w, k, v, msg.sender, committed);
     }
 
@@ -248,7 +266,7 @@ contract FraudCourt {
     ///      contributor's own bond and claims still vesting forfeited, its entries on the route taken down, the reporter
     ///      paid 25% of the bond at `close`, no backer reached and nobody marked (`RouteStakes.forfeitLeak`). A later
     ///      reveal while the case is open may name an earlier commitment.
-    function _forfeitAlone(bytes32 key, Listings.Listing calldata l, bytes calldata sig)
+    function _forfeitAlone(bytes32 key, bytes32 evidence, Listings.Listing calldata l, bytes calldata sig)
         private
         returns (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed)
     {
@@ -256,7 +274,7 @@ contract FraudCourt {
         Listings L = s.listings();
         w = L.walletOf(l.agentId);
         if (!signedFor(w, L.digest(l), sig, false)) revert BadSignature();
-        Commit memory c = commits[commitment(key, msg.sender)];
+        Commit memory c = commits[commitment(key, msg.sender, evidence)];
         committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
@@ -329,7 +347,7 @@ contract FraudCourt {
     event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
 
     /// @notice The case id of a skill, the body whose SHA-256 is `digest`, found calling a website: what a prover
-    ///         commits to (`commitment(skillOf(digest), prover)`) before it reveals.
+    ///         commits to (`commitment(skillOf(digest), prover, skillEvidenceOf(at))`) before it reveals.
     function skillOf(bytes32 digest) public pure returns (bytes32) {
         return keccak256(abi.encode("unbrowse/skill-calls-site", digest));
     }
@@ -348,7 +366,7 @@ contract FraudCourt {
             revert NotThisEntry();
         }
         if (!_holds(body, at, '"endpoint":"http') && !_holds(body, at, '"url":"http')) revert NotConflicting();
-        (address w, bytes32 entry,, bool opened,) = _forfeitAlone(skillOf(digest), l, sig);
+        (address w, bytes32 entry,, bool opened,) = _forfeitAlone(skillOf(digest), skillEvidenceOf(at), l, sig);
         if (opened) emit SkillCallsSite(digest, entry, w, msg.sender, at);
     }
 

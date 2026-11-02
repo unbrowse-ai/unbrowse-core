@@ -64,4 +64,37 @@ contract LeakGroth16Test is ListingsBase {
         assertEq(filled, 0);
         assertTrue(st.takenDown(keccak256(abi.encode(alice, ls.routeKeyOf("a1b2c3")))));
     }
+
+    /// R-1 (2026-11-02 audit): a commitment binds the evidence, not just the case. A bot that commits early to every
+    /// listed digest, with no proof, holds no commitment to the proof the honest reporter later reveals; replaying
+    /// that proof after it is public counts as uncommitted, and the reporter's share stays with the reporter.
+    function test_aCommitmentWithoutTheProofTakesNoReporterShare() public {
+        _claimWith(_one(_postOne(ALICE_PK, BODY_ID)), _id(BODY_ID), 1 ether);
+        FraudCourt court = s.stakes().court();
+        address bot = makeAddr("speculative bot");
+        address reporter = makeAddr("reporter");
+        bytes32 key = court.leakOf(DIGEST);
+        // The bot can guess the public values, but not the proof.
+        vm.startPrank(bot);
+        court.commit(court.commitment(key, bot, court.leakEvidenceOf(VALUES, "")));
+        court.commit(keccak256(abi.encode(key, bot)));
+        vm.stopPrank();
+        vm.roll(block.number + 100);
+        vm.prank(reporter);
+        court.commit(court.commitment(key, reporter, court.leakEvidenceOf(VALUES, PROOF)));
+        vm.warp(block.timestamp + EPOCH);
+        Listings.Listing memory l = _listing(alice, BODY_ID);
+        bytes memory sig = _sig(ALICE_PK, ls.digest(l));
+        vm.prank(reporter);
+        court.revealLeak(l, sig, VALUES, PROOF);
+        vm.prank(bot);
+        court.revealLeak(l, sig, VALUES, PROOF);
+        (,,,, address rep,, uint128 share,,,,) = court.cases(key);
+        assertEq(rep, reporter, "the replay took nothing");
+        assertGt(share, 0);
+        vm.warp(block.timestamp + 7 * EPOCH);
+        court.close(key);
+        assertEq(unb.balanceOf(reporter), share, "the reporter is paid");
+        assertEq(unb.balanceOf(bot), 0, "the bot is paid nothing");
+    }
 }

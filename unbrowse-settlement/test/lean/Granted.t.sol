@@ -151,7 +151,7 @@ contract GrantedKeysTest is ListingsBase {
         bytes memory body = bytes(SKILL_BODY);
         bytes32 key = court.skillOf(sha256(body));
         vm.prank(reporter);
-        court.commit(court.commitment(key, reporter));
+        court.commit(court.commitment(key, reporter, court.skillEvidenceOf(1)));
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.TooEarly.selector);
         court.revealSkill(x.listing, x.sig, body, 1);

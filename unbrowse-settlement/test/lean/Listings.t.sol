@@ -798,7 +798,8 @@ contract ListingsFraudTest is ListingsBase {
     }
 
     function _commit(uint256 pk, string memory content, address by) internal {
-        bytes32 c = court.commitment(_pair(pk, content), by);
+        (,bytes memory sa,, bytes memory sb) = _conflict(pk, content);
+        bytes32 c = court.commitment(_pair(pk, content), by, court.evidenceOf(sa, sb));
         vm.prank(by);
         court.commit(c);
     }
@@ -969,11 +970,11 @@ contract ListingsFraudTest is ListingsBase {
         Listings.Listing memory a = _listing(fresh, "sha256:fresh-body");
         Listings.Listing memory b = _listing(fresh, OTHER);
         bytes32 pair = court.pairOf(ls.digest(a), ls.digest(b));
-        vm.prank(sybil);
-        court.commit(court.commitment(pair, sybil));
-        _warp(1);
         bytes memory sa = _sig(FRESH_PK, ls.digest(a));
         bytes memory sb = _sig(FRESH_PK, ls.digest(b));
+        vm.prank(sybil);
+        court.commit(court.commitment(pair, sybil, court.evidenceOf(sa, sb)));
+        _warp(1);
         vm.prank(sybil);
         court.reveal(a, sa, b, sb);
         (, uint32 k) = st.proofsOn(route, _id("sha256:fresh-body"));

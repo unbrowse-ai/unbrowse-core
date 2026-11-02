@@ -72,7 +72,7 @@ contract LeakTest is ListingsBase {
     }
 
     function _commit(address by) internal {
-        bytes32 c = court.commitment(court.leakOf(DIGEST), by);
+        bytes32 c = court.commitment(court.leakOf(DIGEST), by, court.leakEvidenceOf(_values(DIGEST, K, 1), ""));
         vm.prank(by);
         court.commit(c);
     }
