@@ -285,6 +285,12 @@ impl Skipped {
 /// (`tried`) or off the ranking is skipped, and one whose fee is over the owner's per-fetch maximum is passed over as if
 /// it weren't offered (it comes back in `Skipped`). The failures come back so the agent hears what was tried before the
 /// browser.
+/// Whether a pick may explore an unverified entry (R3.4): never for a goal that changes state, and only while the payer's
+/// next failed line is free under its free-failure cap, so a failed exploration costs it nothing.
+pub(super) fn explores(writes: bool, fail_free: bool) -> bool {
+    !writes && fail_free
+}
+
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
     let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
         Ok(Some((found, _))) => found,
@@ -321,7 +327,13 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, !writes_goal(goal), rank::reputation::draws(), rank::reputation::demoted);
+    // Exploration only for a payer whose next failed line is still free (R3.4, R4.20): a failed exploration then costs
+    // it nothing. Unknown (the chain didn't answer) is no exploration.
+    let fail_free = match chain::payer_of(node.keys.as_ref(), a.index, epoch) {
+        Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
+        Err(_) => false,
+    };
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
