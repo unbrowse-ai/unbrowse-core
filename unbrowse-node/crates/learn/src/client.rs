@@ -397,17 +397,17 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         let body = run.target.response_body.as_deref().unwrap_or_default();
-        // The route's target is the site's page (its results are rendered into the HTML): answer with the state it
-        // embeds when that holds what the page shows, else with the page read (`page::answer`).
+        let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
+        // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer
+        // with the state it embeds when that holds what the page shows, else with the page read (`page::answer`).
         let like = graph.steps.last().and_then(|s| s.response_shape.as_ref());
-        if crate::page::is_html(body) && serde_json::from_str::<Value>(body).is_err() {
+        if crate::page::is_markup(&content_type, body) && serde_json::from_str::<Value>(body).is_err() {
             return (Ok(crate::page::answer_like(body, &run.target.url, like).0), ledger);
         }
         if let Some(v) = run.target.json_body_like(like) {
             return (Ok(v), ledger);
         }
         // A target that serves its data as text (a feed, XML, Markdown, plain text): the text is the answer.
-        let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
         if let Some(v) = crate::answer::text_answer(&content_type, body) {
             return (Ok(v), ledger);
         }
@@ -736,6 +736,43 @@ mod tests {
             Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
             Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] },
         ]
+    }
+
+    /// A route whose target answers with a piece of HTML (a results list a script drops into its page, served as
+    /// text/html with no document around it) is answered with that piece read as a page, not failed for not being
+    /// JSON: it was kept for what that HTML holds.
+    #[test]
+    fn a_piece_of_html_is_read_as_the_page_it_belongs_to() {
+        use crate::trace::{Exchange, Trace};
+        let fragment = r#"<ul class="results"><li><a href="/place/1">Lisbon, Portugal</a></li><li><a href="/place/2">Lisbon, Ohio</a></li></ul>"#;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let app = axum::Router::new().route("/search/results", axum::routing::get(move || async move { axum::response::Html(fragment) }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        let base = format!("http://{}", rx.recv().unwrap());
+        let results = Exchange {
+            method: "GET".into(),
+            url: format!("{base}/search/results").parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            response_body: Some(fragment.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        assert!(crate::page::is_markup("text/html; charset=utf-8", fragment) && !crate::page::is_html(fragment));
+        let g = build(&[Trace { exchanges: vec![results], inputs: vec![] }], |e| e.url.path() == "/search/results").unwrap();
+        let answer = RouteClient::new(g).call(&HashMap::new()).expect("a piece of HTML is an answer");
+        assert!(answer["text"].as_str().is_some_and(|t| t.contains("Lisbon, Portugal")), "{answer}");
+        assert!(answer["links"].as_array().is_some_and(|l| l.len() == 2), "{answer}");
     }
 
     /// A route's minted values persist across calls through the session store:

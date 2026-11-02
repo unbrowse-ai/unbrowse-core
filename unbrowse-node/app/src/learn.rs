@@ -993,7 +993,8 @@ fn short_for_a_list(h: &goal::Holding, goal: &str, asked: &[String]) -> bool {
 /// links: `page::answer`). A page whose state is a scrap of config answers with what it renders, not with that scrap.
 fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::Holding {
     let body = e.response_body.as_deref().unwrap_or_default();
-    if unbrowse_learn::page::is_html(body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
+    let content_type = e.response_header("content-type").unwrap_or(&e.response_mime);
+    if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
         return match unbrowse_learn::page::answer(body, &e.url) {
             (page, true) => goal::page_holding(&page, fields, asked),
             (state, false) => goal::holding(&state, fields, asked),

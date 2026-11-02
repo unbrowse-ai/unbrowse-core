@@ -16,6 +16,14 @@ pub fn is_html(body: &str) -> bool {
     head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<head")
 }
 
+/// Whether an answer is markup to read as a page: a whole document, or a piece of one the site serves as HTML (a
+/// results list a script drops into the page). Learning and calling read an answer by this same test, so a call kept
+/// for what its HTML holds is read the same way when it is called.
+pub fn is_markup(content_type: &str, body: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    is_html(body) || (matches!(ct.as_str(), "text/html" | "application/xhtml+xml") && body.trim_start().starts_with('<'))
+}
+
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
 /// scripts, or null when it embeds none or the one it embeds doesn't hold what the page shows (`holds_the_page`):
 /// then the page's answer is what it renders, its text and its links.
