@@ -343,13 +343,30 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         steps,
     };
     check(&recipe)?;
-    // What was removed must not survive anywhere else: in a URL template, a body template, a constant, the root.
-    let text = String::from_utf8(canonical(&recipe)).unwrap_or_default();
+    // What was removed must not survive anywhere else: in a URL template, a body template, a constant, the root. Not
+    // the response shapes: they hold the answer's key names and types, which a value often shares (a search that
+    // names the fields it searches, `"story_text"`, gets back records keyed `story_text`), and nothing in them is sent.
+    let text = String::from_utf8(canonical_json(&without_shapes(&recipe))).unwrap_or_default();
     let decoded = percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned();
     if let Some((_, at)) = removed.iter().find(|(v, _)| v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str()))) {
         return Err(refuse(format!("the value at {at} is personal and still appears elsewhere in the route")));
     }
     Ok(recipe)
+}
+
+/// The recipe as JSON with its response shapes (`response`, each step's `response_shape`) taken out: the part of it a
+/// call sends, and the constants it sends.
+fn without_shapes(r: &Recipe) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("response");
+        if let Some(steps) = m.get_mut("steps").and_then(Value::as_array_mut) {
+            for s in steps.iter_mut().filter_map(Value::as_object_mut) {
+                s.remove("response_shape");
+            }
+        }
+    }
+    v
 }
 
 /// What every body must hold to, checked on the contributor's side before it is listed and on the caller's before it
@@ -709,6 +726,23 @@ mod tests {
             field(serde_json::json!({ "in": "header", "key": "x-who" }), serde_json::json!({ "class": "constant", "value": "dummy account 42", "origin": null })),
         ]))]));
         assert!(of_route(&r).unwrap_err().contains("still appears"));
+    }
+
+    /// A value taken out that the answer also uses as a key name (a search naming the fields it searches, which the
+    /// records it gets back are keyed by) isn't left in the route: the response shapes aren't sent, so the route is
+    /// shared. The same value left in a URL is still refused.
+    #[test]
+    fn a_removed_value_the_answer_uses_as_a_key_name_is_no_leak() {
+        let shaped = |url: &str| {
+            let mut s = step(url, serde_json::json!([
+                field(serde_json::json!({ "in": "query", "key": "attr" }), serde_json::json!({ "class": "unconfirmed", "value": "story_text" })),
+            ]));
+            s["response_shape"] = serde_json::json!({ "hits": [{ "title": "string", "story_text": "string" }] });
+            s
+        };
+        assert!(of_route(&route_of(serde_json::json!([shaped("https://shop.example/api/search?attr={attr}")]))).is_ok());
+        let left = of_route(&route_of(serde_json::json!([shaped("https://shop.example/api/search/story_text?attr={attr}")])));
+        assert!(left.unwrap_err().contains("still appears"));
     }
 
     /// The same recipe written with its keys in another order and other whitespace has the same canonical bytes and the
