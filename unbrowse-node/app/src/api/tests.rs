@@ -224,6 +224,11 @@ fn a_page_finds_its_route_whatever_the_goal_is_called() {
     named[1].what = "get coin price candles for a chart".into();
     named[1].judged.named = true;
     assert!(page_routes(&named, "get live bitcoin price", "https://ex.example/prices/bitcoin").is_empty(), "an agent said it's something else");
+    // The site's own name is shared by every goal on it, and finds nothing: a store-locator call learned on the search
+    // page doesn't answer a product search because both goals say "target".
+    let mut store = route("s", "www.target.com", "read redsky aggregations web on target.com", &[]);
+    store.root = "https://www.target.com/s?searchTerm=headphones".into();
+    assert!(page_routes(&[store], "search Target products", "https://www.target.com/s?searchTerm=headphones").is_empty());
     assert!(ids("read the order book depth").is_empty());
     assert!(page_routes(&routes, "get live bitcoin price", "https://other.example/prices/bitcoin").is_empty());
     // Its answer must hold what the new goal asks for.

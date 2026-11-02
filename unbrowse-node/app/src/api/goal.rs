@@ -377,7 +377,7 @@ pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) 
 /// most shared first. Writes never answer a read, and a route an agent named (`unbrowse_judge`) is found by the
 /// agent's words alone: a word it shares with this goal (the site's own name) says nothing against what the agent said.
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
-    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    let asked = asked_of(goal, url);
     let mut found: Vec<(usize, &store::Route)> = routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
@@ -386,6 +386,14 @@ pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str)
         .collect();
     found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The words of `goal` that ask for a field, without the site's own name: every goal on a site may name it ("search
+/// Target products", "read redsky aggregations on target.com"), so it says nothing of what either asks for.
+fn asked_of(goal: &str, url: &str) -> std::collections::BTreeSet<String> {
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of)).unwrap_or_default();
+    let name = site.split('.').next().unwrap_or_default().to_lowercase();
+    unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).filter(|w| name.is_empty() || *w != name).collect()
 }
 
 /// Routes learned on another page of the collection `url` is in (the same address but its last piece), taking no
@@ -398,7 +406,7 @@ pub(super) fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &s
         (!last.is_empty() && !head.is_empty()).then(|| (u.host_str().unwrap_or_default().to_string(), head.to_string()))
     };
     let Some(mine) = parent(&u) else { return Vec::new() };
-    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    let asked = asked_of(goal, url);
     routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && r.inputs.is_empty())
