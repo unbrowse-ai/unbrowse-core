@@ -45,6 +45,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::store;
+use crate::sync::Locked;
 
 /// The public half of Unbrowse's release key (Ed25519): every role of the built-in root.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
@@ -225,7 +226,7 @@ pub struct Status {
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 
 pub fn status() -> Status {
-    let mut s = STATUS.lock().unwrap().clone().unwrap_or_default();
+    let mut s = STATUS.locked().clone().unwrap_or_default();
     s.running = RUNNING.into();
     s.enabled = enabled();
     s.min_version = s.min_version.or_else(min_version);
@@ -234,7 +235,7 @@ pub fn status() -> Status {
 }
 
 fn set(f: impl FnOnce(&mut Status)) {
-    let mut s = STATUS.lock().unwrap();
+    let mut s = STATUS.locked();
     f(s.get_or_insert_with(Status::default));
 }
 

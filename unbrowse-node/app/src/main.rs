@@ -44,6 +44,7 @@ mod vault;
 mod watchtower;
 mod witness;
 mod sitepolicy;
+mod sync;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -52,6 +53,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
+use crate::sync::{Locked, Shared};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
 /// real identity.
@@ -156,7 +158,7 @@ fn host_name() -> String {
 }
 
 fn identity(node: St) -> Result<IdentityView, String> {
-    node.identity.read().unwrap().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
+    node.identity.reading().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
 }
 
 pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.";
@@ -164,7 +166,7 @@ pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse i
 impl Node {
     /// Whether the root key can be read without a prompt. Everything that signs or checks a token waits for this.
     pub fn unlocked(&self) -> bool {
-        matches!(*self.identity.read().unwrap(), Some(Ok(_)))
+        matches!(*self.identity.reading(), Some(Ok(_)))
     }
 
     /// The key store, once reading it can't stop on a dialog.
@@ -420,7 +422,7 @@ struct RestoreView {
 fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = restore_root(keys, &words)?;
-    *node.identity.write().unwrap() = Some(open_identity(keys));
+    *node.identity.writing() = Some(open_identity(keys));
     Ok(done)
 }
 
@@ -480,7 +482,7 @@ fn export_root(root: &unbrowse_core::RootKey, passphrase: &str) -> Result<Backup
 fn wallet_import(node: St, backup: String, passphrase: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = import_root(keys, &backup, &passphrase)?;
-    *node.identity.write().unwrap() = Some(open_identity(keys));
+    *node.identity.writing() = Some(open_identity(keys));
     Ok(done)
 }
 
@@ -738,8 +740,8 @@ struct ChainStatus {
 }
 
 fn chain_status(node: St) -> ChainStatus {
-    let d = node.chain.deployment.lock().unwrap().clone();
-    let mut error = node.chain_error.lock().unwrap().clone();
+    let d = node.chain.deployment.locked().clone();
+    let mut error = node.chain_error.locked().clone();
     let (network, rpc) = match node.chain.network() {
         Some(net) => {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
@@ -2595,7 +2597,7 @@ async fn start_chain(n: &Arc<Node>) {
     loop {
         match n.chain.start().await {
             Ok(d) => {
-                *n.chain_error.lock().unwrap() = None;
+                *n.chain_error.locked() = None;
                 if let Some(net) = n.chain.network() {
                     let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
                     eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
@@ -2605,7 +2607,7 @@ async fn start_chain(n: &Arc<Node>) {
             }
             Err(e) => {
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
-                *n.chain_error.lock().unwrap() = Some(e);
+                *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());
                 tokio::time::sleep(backoff(&mut wait)).await;
             }
@@ -2925,13 +2927,13 @@ fn main() {
         let n = node.clone();
         std::thread::spawn(move || {
             let id = root_store().and_then(|k| open_identity(k.as_ref()));
-            *n.identity.write().unwrap() = Some(id);
+            *n.identity.writing() = Some(id);
             n.events.emit("identity", ());
         });
         // Once the key is readable, the node says it started: signed by that key, and naming its owner if linked.
         let n = node.clone();
         tokio::spawn(async move {
-            while n.identity.read().unwrap().is_none() {
+            while n.identity.reading().is_none() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             if n.unlocked() {

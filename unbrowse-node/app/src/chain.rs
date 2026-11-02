@@ -41,6 +41,7 @@ use unbrowse_core::{KeyStore, RootKey};
 use crate::arc;
 use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
+use crate::sync::{Locked, Shared};
 
 sol!(
     #[sol(rpc)]
@@ -342,11 +343,11 @@ fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>) -> Result<Mode, S
 static LIVE: RwLock<Option<Live>> = RwLock::new(None);
 
 pub fn live() -> Option<Live> {
-    LIVE.read().unwrap_or_else(|e| e.into_inner()).clone()
+    LIVE.reading().clone()
 }
 
 fn set_live(l: Option<Live>) {
-    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = l;
+    *LIVE.writing() = l;
 }
 
 /// Back to the devnet, for a test that started a live chain.
@@ -776,7 +777,7 @@ impl Default for Chain {
 
 impl Drop for Chain {
     fn drop(&mut self) {
-        if let Some(mut c) = self.anvil.lock().unwrap().take() {
+        if let Some(mut c) = self.anvil.locked().take() {
             let _ = c.kill();
         }
     }
@@ -913,8 +914,8 @@ impl Chain {
         check_rpc(&l).await?;
         let file = network_file(l.net)?;
         set_live(Some(l.clone()));
-        *self.live.lock().unwrap() = Some(l.clone());
-        *self.registry_from.lock().unwrap() = file.registry_from;
+        *self.live.locked() = Some(l.clone());
+        *self.registry_from.locked() = file.registry_from;
         Ok(self.settle(&l, &file).await.ok())
     }
 
@@ -927,10 +928,10 @@ impl Chain {
         };
         match &found {
             Ok(d) => {
-                *self.unavailable.lock().unwrap() = None;
-                *self.deployment.lock().unwrap() = Some(d.clone());
+                *self.unavailable.locked() = None;
+                *self.deployment.locked() = Some(d.clone());
             }
-            Err(why) => *self.unavailable.lock().unwrap() = Some(why.why().to_string()),
+            Err(why) => *self.unavailable.locked() = Some(why.why().to_string()),
         }
         found
     }
@@ -943,9 +944,9 @@ impl Chain {
         if self.deployed().is_ok() {
             return Ok(());
         }
-        let Some(l) = self.live.lock().unwrap().clone() else { return Err(Missing::Unreachable("the local chain is still starting".into())) };
+        let Some(l) = self.live.locked().clone() else { return Err(Missing::Unreachable("the local chain is still starting".into())) };
         let file = network_file(l.net).map_err(Missing::Absent)?;
-        *self.registry_from.lock().unwrap() = file.registry_from;
+        *self.registry_from.locked() = file.registry_from;
         self.settle(&l, &file).await.map(|_| ())
     }
 
@@ -990,7 +991,7 @@ impl Chain {
             if !matches!(child.try_wait(), Ok(None)) {
                 return Err(format!("Anvil couldn't start on 127.0.0.1:{}: something else holds the port", port()));
             }
-            *self.anvil.lock().unwrap() = Some(child);
+            *self.anvil.locked() = Some(child);
             started = true;
         }
         let (mark, balance) = devnet_mark()?;
@@ -1006,26 +1007,26 @@ impl Chain {
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
             if !code.is_empty() && d.code == code_hash() {
-                *self.deployment.lock().unwrap() = Some(d.clone());
+                *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }
         }
         let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
-        *self.deployment.lock().unwrap() = Some(d.clone());
+        *self.deployment.locked() = Some(d.clone());
         Ok(d)
     }
 
     pub fn deployed(&self) -> Result<Deployment, String> {
-        if let Some(d) = self.deployment.lock().unwrap().clone() {
+        if let Some(d) = self.deployment.locked().clone() {
             return Ok(d);
         }
-        Err(self.unavailable.lock().unwrap().clone().unwrap_or_else(|| "the local chain is still starting".into()))
+        Err(self.unavailable.locked().clone().unwrap_or_else(|| "the local chain is still starting".into()))
     }
 
     /// The live network the chain started on; `None` on the devnet.
     pub fn network(&self) -> Option<&'static arc::Network> {
-        self.live.lock().unwrap().as_ref().map(|l| l.net)
+        self.live.locked().as_ref().map(|l| l.net)
     }
 
     /// The ID of the chain the node runs on, once it has started: a live network's, or the devnet's.
@@ -1040,7 +1041,7 @@ impl Chain {
     /// deployment's), on the devnet its first.
     pub fn registry_from(&self) -> Result<u64, String> {
         match self.network() {
-            Some(_) => Ok(self.registry_from.lock().unwrap().or_else(|| self.deployed().ok().map(|d| d.block)).unwrap_or(0)),
+            Some(_) => Ok(self.registry_from.locked().or_else(|| self.deployed().ok().map(|d| d.block)).unwrap_or(0)),
             None => self.deployed().map(|d| d.block),
         }
     }
@@ -3118,7 +3119,7 @@ static LEDGER: Mutex<()> = Mutex::new(());
 static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn ledger() -> std::sync::MutexGuard<'static, ()> {
-    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
+    LEDGER.locked()
 }
 
 /// What paid calls in flight have set aside, by (agent, voucher epoch): each took its place under the key's cap and
@@ -3128,7 +3129,7 @@ fn ledger() -> std::sync::MutexGuard<'static, ()> {
 static HELD: Mutex<std::collections::BTreeMap<(u32, u64), f64>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<(u32, u64), f64>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    HELD.locked()
 }
 
 /// Changes an agent's receipt lines for an epoch as the file holds them now, and writes them back.
@@ -3950,7 +3951,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
 /// Tells the owner, once a line, that the chain won't pay a line this node signed: over the key's cap or the voucher,
 /// or refused for another reason. The other lines are paid without it.
 fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt]) {
-    let mut told = UNPAYABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut told = UNPAYABLE.locked();
     for r in refused {
         if !told.insert((agent, epoch, r.index)) {
             continue;
@@ -5008,13 +5009,13 @@ mod tests {
     #[tokio::test]
     async fn a_live_chain_refuses_what_only_a_devnet_does() {
         let chain = Chain::default();
-        *chain.live.lock().unwrap() = Some(Live { net: &arc::ARC_TESTNET, rpc: "http://127.0.0.1:9".parse().unwrap() });
-        *chain.unavailable.lock().unwrap() = Some("Settlement isn't deployed on arc-testnet yet".into());
+        *chain.live.locked() = Some(Live { net: &arc::ARC_TESTNET, rpc: "http://127.0.0.1:9".parse().unwrap() });
+        *chain.unavailable.locked() = Some("Settlement isn't deployed on arc-testnet yet".into());
         assert_eq!(chain.chain_id().unwrap(), arc::ARC_TESTNET.chain_id);
         assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some("arc-testnet"), "no Settlement, still the registry");
         assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
-        *chain.deployment.lock().unwrap() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
+        *chain.deployment.locked() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
     }
 
@@ -5327,7 +5328,7 @@ mod tests {
         // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used.
         let chain = Chain::default();
         assert!(chain.start().await.expect("the node starts on arc-testnet").is_none());
-        assert!(chain.anvil.lock().unwrap().is_none(), "no Anvil started");
+        assert!(chain.anvil.locked().is_none(), "no Anvil started");
         assert_eq!(url().as_str(), format!("{rpc}/"), "every provider uses the network's RPC");
         assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
         assert_eq!(deposit(&chain, &keys, 1.0).await.unwrap_err(), "Settlement isn't deployed on arc-testnet yet");

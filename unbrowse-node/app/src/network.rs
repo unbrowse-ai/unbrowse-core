@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 
 use crate::{chain, rank, store};
+use crate::sync::Locked;
 
 // ---- node discovery ----
 
@@ -306,7 +307,7 @@ static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new()
 
 /// Marks a voucher spent, unless it already was. Entries for epochs no longer accepted are dropped.
 fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) -> Result<(), String> {
-    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spent = SPENT.locked();
     spent.retain(|(_, _, e)| e + 1 >= epoch);
     if spent.iter().any(|(a, n, _)| *a == agent && *n == nonce) {
         return Err("this voucher has already paid for a body".into());
@@ -352,14 +353,14 @@ static SERVED: Mutex<Vec<(Address, Address, Address, FixedBytes<32>, u64)>> = Mu
 
 /// Notes that `server` released a body under `v`. Notes for epochs no longer claimable are dropped.
 pub fn served(server: Address, v: &BodyVoucher, epoch: u64) {
-    let mut all = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SERVED.locked();
     all.retain(|(_, _, _, _, e)| e + 1 >= epoch);
     all.push((server, v.payer, v.agent, v.entry_id, v.epoch));
 }
 
 /// Takes one of `server`'s served notes for a line paying `entry` from `payer`'s `agent`, if one is waiting.
 fn take_served(server: Address, payer: Address, agent: Address, entry: FixedBytes<32>) -> bool {
-    let mut all = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SERVED.locked();
     match all.iter().position(|(s, p, a, e, _)| *s == server && *p == payer && *a == agent && *e == entry) {
         Some(i) => {
             all.remove(i);
@@ -434,7 +435,7 @@ static REFUSED: Mutex<()> = Mutex::new(());
 
 /// Stops serving `payer` for `REFUSED_FOR` epochs from `now`, saying why.
 pub fn refuse(payer: Address, why: &str, now: u64) {
-    let _one = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
     let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);

@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
 use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, Node};
+use crate::sync::Locked;
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -858,7 +859,7 @@ async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: Vec<Page>) -
         for i in at {
             let page = bodies[i].take().expect("each page once");
             // A page an earlier call is still learning is waited for there, not walked twice.
-            if PAGES_IN_FLIGHT.lock().unwrap().insert(in_flight(&page)) {
+            if PAGES_IN_FLIGHT.locked().insert(in_flight(&page)) {
                 mine.push((i, page));
             }
         }
@@ -875,7 +876,7 @@ async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: Vec<Page>) -
                 async move {
                     let key = in_flight(&p.1);
                     let r = page_run(&node, &a, p).await;
-                    PAGES_IN_FLIGHT.lock().unwrap().remove(&key);
+                    PAGES_IN_FLIGHT.locked().remove(&key);
                     let _ = tx.send(r);
                 }
             };
