@@ -687,7 +687,7 @@ fn wallet_lines(me: &str) -> Vec<String> {
         use alloy::providers::Provider;
         let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
         let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
-        let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&p).await?;
         Ok::<_, String>((have, price))
     };
     let got = tokio::runtime::Builder::new_current_thread()
