@@ -1260,9 +1260,28 @@ fn rejected_calls(page: &str, goal: Option<&str>) -> Vec<unbrowse_learn::Step> {
         .collect()
 }
 
-/// Whether exchange `e` is one of the rejected calls: the same method, at an address the call's own template takes.
+/// Whether exchange `e` is one of the rejected calls (`same_call`).
 fn is_rejected(rejected: &[unbrowse_learn::Step], e: &Exchange) -> bool {
-    rejected.iter().any(|s| s.method.eq_ignore_ascii_case(&e.method) && crate::api::call_inputs(s, &e.url).is_some())
+    rejected.iter().any(|s| same_call(s, &e.method, &e.url))
+}
+
+/// Whether a request is the call `step` makes, whatever values it sends: the same method and host, the same path with
+/// any piece the step fills (an input, a session value, an earlier answer's) taking any value, and every query value
+/// the step fixes the same where the request sends that key. A different fixed value (`type=suggest` against
+/// `type=full`) is another call; a different search is the same one.
+fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url) -> bool {
+    let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return false };
+    if !step.method.eq_ignore_ascii_case(method) || at.host_str() != u.host_str() {
+        return false;
+    }
+    let pieces = |x: &url::Url| -> Vec<String> {
+        x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default()
+    };
+    let filled = |v: &str| v.starts_with('{') && v.ends_with('}');
+    let (want, got) = (pieces(&at), pieces(u));
+    want.len() == got.len()
+        && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g)
+        && at.query_pairs().all(|(k, v)| filled(&v) || u.query_pairs().find(|(gk, _)| *gk == k).is_none_or(|(_, gv)| gv == v))
 }
 
 /// The walk's candidates without the rejected calls.
@@ -2270,6 +2289,15 @@ mod tests {
         assert!(is_rejected(std::slice::from_ref(&rejected), &other));
         other.method = "POST".into();
         assert!(!is_rejected(std::slice::from_ref(&rejected), &other), "another method is another call");
+        // A piece the route fills from the session or an earlier answer takes any value; a fixed query value doesn't.
+        let step = |url: &str| -> unbrowse_learn::Step {
+            serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": url, "needs_browser": false, "response_shape": {}, "fields": [] })).unwrap()
+        };
+        let flags = step("https://shop.example/api/v1/raw/{path[4]}/s?term={term}&state=IA");
+        let at = |u: &str| url::Url::parse(u).unwrap();
+        assert!(same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=IA&visitor=1")));
+        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=CA")), "another fixed value is another call");
+        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/t?term=lego")), "another path is another call");
     }
 
     /// A settings file names every word somewhere deep inside it, and on/off switches named for them: it holds none of
