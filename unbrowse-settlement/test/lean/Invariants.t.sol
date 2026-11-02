@@ -738,8 +738,14 @@ contract SettlementHandler is Test {
         unb.approve(address(st), amount);
         bytes32[] memory rs = new bytes32[](3);
         (rs[0], rs[1], rs[2]) = (entries[0], entries[1], entries[2]);
+        // A delegation splits the wallet's earnings first (R6.30), and the vault's running sum rounds down: the unit or
+        // two it leaves behind stays in Settlement, as a collection's does.
+        uint256 before = this.owedUsdc();
         st.delegate(w, amount, ascending(rs));
         vm.stopPrank();
+        uint256 after_ = this.owedUsdc();
+        if (before + 4 < after_ || after_ + 4 < before) overAssigned = true;
+        if (before > after_) vaultDust += before - after_;
         delegations += 1;
     }
 
@@ -1017,7 +1023,12 @@ contract SettlementInvariants is Test {
     /// to burn or repays the batch's caller, so nothing is left over. (Only a transfer nobody asked for, which no call
     /// makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
-        assertEq(usdc.balanceOf(address(s)), h.owedUsdc() + h.vaultDust());
+        // Exact but for the vaults' rounding: a split rounds the delegators' running sum down, and a later split may
+        // give a position back part of a fraction an earlier one left, so `vaultDust` counts at most what is left.
+        uint256 held = usdc.balanceOf(address(s));
+        uint256 owed = h.owedUsdc();
+        assertGe(held, owed, "Settlement holds every USDC it owes");
+        assertLe(held - owed, h.vaultDust(), "and no more than the vaults' rounding dust beside it");
     }
 
     /// R6.14: a wallet that leaves gets back exactly the bond it had filled plus what it had unbonding (and what it asked
