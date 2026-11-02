@@ -22,6 +22,7 @@ Each request carries `Authorization: Bearer <token>`. Both surfaces are made fro
 | `unbrowse_whoami` | `GET /v1/whoami` | Which agent key this is, and the node it's live on |
 | `unbrowse_verify_candidates` | `GET /v1/verify` | When the owner turned on Earn from routes I use: routes ranked by what verifying them pays per UNB point, less checks |
 | `unbrowse_verify` | `POST /v1/verify` | Stake on a route and check it through an entry the agent picks; the agent answers for that entry |
+| `unbrowse_judge` | `POST /v1/routes/{id}/judge` | Say what you saw in a route's answer: wrong for a page (the next `unbrowse_do` for it learns the page afresh), what it really is, or which fields are the answer |
 | `unbrowse_report` | `POST /v1/report` | Report a problem with Unbrowse itself (wrong data, a block page answered as a success, a failed call). The node scrubs it and files it as a public GitHub issue |
 
 What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools).
