@@ -91,6 +91,11 @@ fn route_id() -> Value {
     args(json!({ "id": s() }), &["id"])
 }
 
+/// A dibs stake's id, as `dibs_list` answers it.
+fn dibs_id() -> Value {
+    json!({ "type": "integer", "minimum": 1 })
+}
+
 fn amount() -> Value {
     args(json!({ "amount": num() }), &["amount"])
 }
@@ -1059,6 +1064,77 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "entries",
         run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
     },
+    // ---- dibs bounties (spec §80): UNB staked on a route that doesn't exist yet ----
+    OwnerCommand {
+        name: "dibs_post",
+        description: "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
+        input: || args(json!({ "intent": s(), "amount": num() }), &["intent", "amount"]),
+        returns: || r("DibsDone"),
+        web: Web::Sent,
+        sdk_ts: "dibsPost",
+        sdk_py: "dibs_post",
+        run: |node, a| Box::pin(async move { out(dibs::post(node, arg(a, "intent")?, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_report",
+        description: "Reports a route this node lists (or an entry id of the wallet's) as the answer to a dibs stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake.",
+        input: || args(json!({ "id": dibs_id(), "route": s() }), &["id", "route"]),
+        returns: || r("DibsDone"),
+        web: Web::Sent,
+        sdk_ts: "dibsReport",
+        sdk_py: "dibs_report",
+        run: |node, a| Box::pin(async move { out(dibs::report(node, arg(a, "id")?, arg(a, "route")?).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_verify",
+        description: "Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count.",
+        input: || args(json!({ "id": dibs_id() }), &["id"]),
+        returns: || r("DibsDone"),
+        web: Web::Sent,
+        sdk_ts: "dibsVerify",
+        sdk_py: "dibs_verify",
+        run: |node, a| Box::pin(async move { out(dibs::verify(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_decline",
+        description: "Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn.",
+        input: || args(json!({ "id": dibs_id(), "report": { "type": ["integer", "null"] } }), &["id"]),
+        returns: || r("DibsDone"),
+        web: Web::Sent,
+        sdk_ts: "dibsDecline",
+        sdk_py: "dibs_decline",
+        run: |node, a| Box::pin(async move { out(dibs::decline(node, arg(a, "id")?, arg(a, "report")?).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_withdraw",
+        description: "Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays.",
+        input: || args(json!({ "id": dibs_id() }), &["id"]),
+        returns: || r("DibsDone"),
+        web: Web::Sent,
+        sdk_ts: "dibsWithdraw",
+        sdk_py: "dibs_withdraw",
+        run: |node, a| Box::pin(async move { out(dibs::withdraw(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_list",
+        description: "Every dibs stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
+        input: || args(json!({ "mine": { "type": ["boolean", "null"] } }), &[]),
+        returns: || list(r("DibsView")),
+        web: Web::Sent,
+        sdk_ts: "dibsList",
+        sdk_py: "dibs_list",
+        run: |node, a| Box::pin(async move { out(dibs::list(node, arg::<Option<bool>>(a, "mine")?.unwrap_or(false)).await?) }),
+    },
+    OwnerCommand {
+        name: "dibs_show",
+        description: "One dibs stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
+        input: || args(json!({ "id": dibs_id() }), &["id"]),
+        returns: || r("DibsView"),
+        web: Web::Sent,
+        sdk_ts: "dibsShow",
+        sdk_py: "dibs_show",
+        run: |node, a| Box::pin(async move { out(dibs::show(node, arg(a, "id")?).await?) }),
+    },
     // ---- the owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back ----
     OwnerCommand {
         name: "hands",
@@ -1403,6 +1479,13 @@ mod tests {
             ("claim_now", "reads and writes the chain"),
             ("board", "reads the chain"),
             ("entries", "reads the chain"),
+            ("dibs_post", "writes to the chain (its line and amount are checked in dibs.rs)"),
+            ("dibs_report", "writes to the chain"),
+            ("dibs_verify", "reads the receipts and writes to the chain"),
+            ("dibs_decline", "writes to the chain"),
+            ("dibs_withdraw", "writes to the chain"),
+            ("dibs_list", "reads the chain"),
+            ("dibs_show", "reads the chain"),
             ("hands_watch", "drives a browser"),
             ("update_now", "reads the package registry"),
             ("restart", "replaces the process it runs in"),

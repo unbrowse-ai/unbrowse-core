@@ -38,6 +38,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks and lapses, each route's pool, delegation vaults, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
+| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | dibs bounties (spec §80, papers PR lekt9/unbrowse-papers#46): UNB stakes on an intent, released only by the poster's own passed paid call to a reported entry, split to the builder's bond and the poster's route stake (§2b) | no: optional (`DeployLean` with `DIBS_BOUNTIES=true`); whether bounties ship in the first deployment is OPEN (R8.11) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
@@ -83,7 +84,7 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, identity, stakes, domains)`. Every
+`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
@@ -93,7 +94,8 @@ it reads its `dnssec` from them. It makes `Listings`
 (`new Listings(this, identity)`), the one contract that may credit entries from signed listings. It takes the route
 stakes' books (`stakes`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its
 epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming the address its contract after them will
-have, then Settlement (§3a).
+have, then Settlement (§3a). `bounties` is zero for none, or the dibs bounties deployed just before Settlement and
+naming it (refused with `WrongStakes` otherwise); their one power is `dibs` (§2b).
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -124,7 +126,7 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `MAX_IMPACT_BPS` | 100 (1%) | the most a swap's own size may move the pool |
 | `POOL_GAS` | 1,000,000 | the most gas one swap may use |
 | `BURN_BATCH_BPS` | 50 (0.5%) | the most of the pool's USDC reserve one `burnBatch` swaps (`fees.burn_batch_max_share`) |
-| `RELAY_MARGIN_BPS` | 1,000 (10%) | the relayer margin over gas a `burnBatch` caller is repaid at (`relay.margin`, R1.7) |
+| `BATCH_MARGIN_BPS` | 1,000 (10%) | the margin over gas a `burnBatch` caller is repaid at (`fees.batch_margin`, R4.6; there is no relayer, spec §79) |
 | `BATCH_GAS` | 250,000 | the gas a `burnBatch` caller is repaid for, whatever it used (a batch through `UnbPool` takes about 182,000) |
 | `ALPHA_BPS`, `FALL_BPS` | 1,250 each | the bond price's reaction speed, and the most it may fall in an epoch |
 | `MIN_MEAN_JOINS`, `JOIN_WINDOW` | 20, 30 epochs | the trailing mean join rate's floor and window |
@@ -327,7 +329,7 @@ The reasons (`NoSwap`) are `NoPool`, `NoLiquidity`, `PriceImpact` and `PoolFaile
 `0x…dEaD` if the token can't burn. Anyone may call it.
 
 1. It is refused (`TooEarly`) before `nextBurnEpoch`, so at most one batch swaps an epoch.
-2. Its caller's repayment is `BATCH_GAS` gas at `block.basefee`, plus the 10% relayer margin (R1.7), counted in the
+2. Its caller's repayment is `BATCH_GAS` gas at `block.basefee`, plus the 10% batch margin (`fees.batch_margin`), counted in the
    native unit (18 decimals) and divided into the USDC token's own. It is fixed, so a caller can't raise it by sending
    more gas, and the base fee is the price a caller can't set. On Arc the gas is USDC, so no price feed enters it; on a
    chain whose gas is another token it is that token's count read as USDC, not a price. A buffer no bigger than it is
@@ -497,11 +499,39 @@ the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `openOf(do
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 23,153 / 33,988; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
-creation code); `Listings` 8,005 / 8,212; `RouteStakes` 23,317 / 47,368; `FraudCourt` 20,991 / 21,315; `FailureCap`
-2,120 / 2,254; `V4UnbPool` 9,403 / 10,642.
+`LeanSettlement` 23,855 / 34,892; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
+creation code); `Listings` 8,005 / 8,212; `RouteStakes` 24,516 / 48,574 (60 bytes of room under EIP-170); `FraudCourt`
+20,991 / 21,315; `FailureCap` 2,120 / 2,254; `Bounties` 11,101 / 11,776; `V4UnbPool` 9,403 / 10,642.
 
 ---
+
+## 2b. Bounties: dibs stakes (spec §80)
+
+As spec §80 and chapter 8 (R8.1 to R8.30) have it in lekt9/unbrowse-papers staging (6ab23ea, papers PR #46 merged).
+UNAUDITED. No owner, admin, reserve, founder path, oracle, price feed or swap.
+
+`constructor(settlement, unb)`, deployed just before the Settlement it names. The adopted parameters are constants:
+`BUILDER_SHARE_BPS` 5,000 (`bounty.builder_share` 0.5), `BURN_BPS` and `PLATFORM_BPS` 500 each (`bounty.burn`,
+`bounty.platform`, of the stake, out of the builder's part, so the builder nets 40%), `UNIT` 1,000 UNB
+(`bounty.minimum`), `RESPOND_WINDOW` 30 epochs (`bounty.respond_window`), `VEST_EPOCHS` 14 (`claims.vest`); the
+withdrawal wait is Settlement's `unbondEpochs` (`claims.unbond`, 30).
+
+| Function | Who | What |
+|---|---|---|
+| `post(text, amount)` | any UNB holder | locks `amount`, a multiple of `UNIT` (1,000 UNB), on intent `keccak256(text)`; no fee, no deadline; stakes stack, one id each (R8.1 to R8.3) |
+| `report(intent, entryId)` | the entry's builder | names its live entry against an intent; nobody checks it (R8.4) |
+| `release(id, rid, agent, epoch, line)` | anyone | `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`) |
+| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request, once every report counted against it is declined (`unanswered`); a release before then still pays (R8.6) |
+| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted): the poster's dibs stake still on that route comes off it uncooled, out of its bond, back to the bounty as an open stake. The next route the poster verifies is a release of what remains, paid as any (R8.5): a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
+| `collect(gid)` | anyone | a vested grant to its builder, or burned when a fraud against it was proven before it vested (R8.11) |
+| `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | a free, public decline (`Declined`); or the whole open stake burned when a report counted against it (made on its intent since it opened) got neither a verify nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28). A requested withdrawal doesn't stop the clock (owner, option A) |
+
+Settlement's hook: `dibs(who, amount, from, to)`, only `bounties`, fills `who`'s bond with `amount` UNB drawn from them
+and, with `to` set, stakes it on `to`; with `from` set it takes `who`'s dibs stake off the failed route `from`, out of
+its bond, and sends that UNB back to the bounties (R8.5). The route stakes
+keep `dibsOn[route][wallet]`, the dibs part of a wallet's stake: `unstakeFrom` takes it off first, and `unfreeze`
+burns none of it when a proof on the route stands (R8.30), so a poster is never burned for the builder it verified.
+Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.dibs_self_dealing_loses`).
 
 ## 3. Bond, the bond arithmetic
 
@@ -818,8 +848,8 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 The node doesn't compile Solidity. It embeds the forge artifacts of the deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `Domains.json`,
-`UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool) and the
-leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
+`UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool),
+`Bounties.json` (the node calls the dibs bounties its Settlement names, never deploys them) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -828,7 +858,7 @@ After changing a contract, rebuild and copy the artifacts:
 ```sh
 cd unbrowse-settlement && forge build
 for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/Domains.sol:Domains \
-         lean/UNB.sol:UNB lean/USDC.sol:USDC lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool; do
+         lean/UNB.sol:UNB lean/USDC.sol:USDC lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool lean/Bounties.sol:Bounties; do
   cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
 done
 ```
@@ -883,7 +913,10 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   would need a loop over the wallet's routes.
 - Paying execute prices (R4.11). `Domains.setSitePolicy` stores a site's price; skill lines split 90 / 5 / 5, and an
   execute line, a site's own price, has no entry kind here yet.
-- Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76).
+- Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76),
+  and spec §79 retired the relayer and pay on fetch outright.
+- The node posts, reports, verifies, declines and withdraws dibs stakes (`unbrowse-node dibs …`), but nothing on it
+  calls `reopen`, `burnSilent` or `collect` yet: anyone may, by hand.
 
 ## Licence
 

@@ -10,7 +10,7 @@
 //   unbrowse browser install|status|remove|fetch on|off   the browser add-on: get it, see it, take it away, or let the node fetch it
 //   unbrowse update [channel …]     check for a newer release now; the node restarts into it once idle
 //   unbrowse restart                restart the running node, into the newest release here
-//   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake …   the node's own commands
+//   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake|dibs …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "auto-stake", "browser", "chain", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "agent", "auto-stake", "browser", "chain", "dibs", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
   "vault", "wallet",
 ]);
 

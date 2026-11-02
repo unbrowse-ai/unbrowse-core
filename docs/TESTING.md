@@ -194,6 +194,8 @@ forge test --match-path test/lean/DomainsInvariants.t.sol
 | `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
 | `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
 | `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
+| `test/lean/Bounties.t.sol:BountiesTest` | 39 |
+| `test/lean/Bounties.t.sol:BountiesInvariants` | 2 invariants |
 | `test/Settlement.t.sol:SettlementTest` (the Phase 1 contract) | 47 |
 | `test/EpochGate.t.sol:EpochGateTest` (the Phase 1 contract) | 2 |
 

@@ -5,7 +5,7 @@ use super::*;
 
 /// Runs Settlement's burn batch (R4.6) once this epoch's is due: it swaps the burn buffer, a capped share of the pool
 /// at a time, for UNB, and burns it. Anyone may run it, and it repays its caller from the buffer
-/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself.
+/// for a fixed gas at the base fee plus the batch margin (`fees.batch_margin`; there is no relayer, spec §79), so the node sends it as a write it pays for itself.
 /// `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
 /// more than the repayment, the pool can't swap (the buffer waits), or the node can't pay the gas. When `when` is
 /// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
