@@ -122,10 +122,18 @@ fn strings(v: &Value, out: &mut Vec<String>, depth: usize) {
 /// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
 /// it is the page read.
 pub fn answer(body: &str, base: &url::Url) -> (Value, bool) {
+    answer_like(body, base, None)
+}
+
+/// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
+/// the answer even when it holds little of the page (a search with no results is still that search's state).
+pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>) -> (Value, bool) {
     let page = read(body, base);
-    let embedded = crate::trace::embedded_json(body).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
+    let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
     match embedded {
-        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) => (state, false),
+        Some(state) if like_it(&state) || holds_the_page(&state, page["text"].as_str().unwrap_or_default()) => (state, false),
         _ => (page, true),
     }
 }
