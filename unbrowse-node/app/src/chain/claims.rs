@@ -364,7 +364,7 @@ pub async fn check_lines(
     // check and needs none (spec §76.2 item 2): the wallet stakes, and anyone may send its check.
     let staker = v.payer;
     let staker_sig = if staker == me {
-        let digest = st.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+        let digest = court.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
         alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec())
     } else {
         alloy::primitives::Bytes::new()
