@@ -3,7 +3,7 @@
 Every step driven in the node's browser is recorded, and the node distils the walk into a route. There is no separate
 "learn" command: learning is what browsing through the node does, as long as **Map while browsing** is on
 (`map_while_browsing`, Settings). With it off, browsing teaches nothing, and `unbrowse_do` with no route answers "the
-owner has turned learning off" (`api.rs` `do_goal`).
+owner has turned learning off" (`api/goal.rs` `do_goal`).
 
 ## Watch it learn
 

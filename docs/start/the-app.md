@@ -34,7 +34,7 @@ The node asks you for no confirmation (R1.31). Agents never wait for you over a 
 contributor's fee itself, up to the per-fetch maximum, and each agent key stays within its cap (`agents.rs`, `api.rs`
 `call_entry`). A card goes into a checkout, or with a route that pays by card, with no prompt: what to ask you first is
 the agent's call, and the activity log names the card and the page. The window brings itself forward only when an
-agent asks for your hands (`api.rs` `ask_owner`, `hands.rs`):
+agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
 
 | What | When | How long it waits |
 |---|---|---|

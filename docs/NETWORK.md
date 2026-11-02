@@ -390,7 +390,7 @@ sequenceDiagram
 
 The site never hears from the provider, and nothing the call sends or gets back passes through it. A provider that
 doesn't answer, or serves bytes that don't match, is set aside for that body (§8) and the next is asked. The call path
-is `api.rs` `network_goal`, `call_entry`, `run_route`; the fetch is `share::fetch`.
+is `api/goal.rs` `network_goal`, `api/call.rs` `call_entry`, `run_route`; the fetch is `share::fetch`.
 
 ---
 
@@ -549,7 +549,7 @@ and deposit top-up, each bounded, on the peer network or off it. Repricing waits
 
 **Peers.** Registry reads are bounded and retried (§2); first contact re-reads the seeds (§3); listings and body answers
 give their slot back however they end (§5, §6); a search waits 3 s on the network when the node has a route of its own
-to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
+to answer with, 15 s when it has none (`api/search.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
 
 **Peers that go offline** drop out of lookups as §4a describes: at once when they stop cleanly, within an hour when
 they crash, and a lookup never waits on one longer than `connect_timeout`.
