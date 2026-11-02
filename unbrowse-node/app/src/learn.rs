@@ -226,7 +226,8 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         cdp_endpoint = crate::browse::browser_in(&host, &profile);
     }
     let mut mint = BrowserMint {
-        browser: "in-process".into(),
+        // The walk runs in process; a step it falls back to the program for runs the node's own.
+        browser: crate::browse::step_program().unwrap_or_else(|| "in-process".into()),
         session: session.clone(),
         capture_dir: capture_dir.clone(),
         profile: Some(profile.to_string_lossy().into_owned()),
