@@ -1695,7 +1695,7 @@ class OwnerCommands:
         return self.command("deposit", {"amount": amount})
 
     def dibs_decline(self, id: int, report: Optional[int] = None) -> DibsDone:
-        """Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn."""
+        """Declines a report on one of the owner's open dibs stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn."""
         return self.command("dibs_decline", _args({"id": id}, report=report))
 
     def dibs_list(self, mine: Optional[bool] = None) -> List[DibsView]:
@@ -1714,9 +1714,9 @@ class OwnerCommands:
         """One dibs stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands."""
         return self.command("dibs_show", {"id": id})
 
-    def dibs_verify(self, id: int) -> DibsDone:
-        """Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count."""
-        return self.command("dibs_verify", {"id": id})
+    def dibs_verify(self, id: int, report: int) -> DibsDone:
+        """Releases one of the owner's open dibs stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count."""
+        return self.command("dibs_verify", {"id": id, "report": report})
 
     def dibs_withdraw(self, id: int) -> DibsDone:
         """Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays."""
