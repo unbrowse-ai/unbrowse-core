@@ -17,9 +17,9 @@ auditor read, not a doc that says so.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (161 rules) | 45 | 44 | 22 | 36 | 14 | 0 |
+| §0–§5 (161 rules) | 46 | 43 | 22 | 36 | 14 | 0 |
 | §6–§11 (145 rules) | 43 | 19 | 9 | 20 | 51 | 3 |
-| **All 306** | **88** | **63** | **31** | **56** | **65** | **3** |
+| **All 306** | **89** | **62** | **31** | **56** | **65** | **3** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy

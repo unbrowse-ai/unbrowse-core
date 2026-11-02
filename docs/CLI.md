@@ -265,7 +265,7 @@ exits 1 when the reply has an `error`.
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
-| `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>]` | `POST /v1/routes/{id}/judge` |
+| `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>] [--writes\|--reads]` | `POST /v1/routes/{id}/judge` (`--writes`: calling it changes the site, so it is held as a write, R1.25; `--reads` takes that back) |
 | `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
 | `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
 
