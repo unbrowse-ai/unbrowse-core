@@ -1,0 +1,473 @@
+//! Lines other nodes' agents signed for calls this node served: owed, streamed to watchtowers, claimed, and the
+//! board of what each contributor earned.
+
+use super::*;
+
+// ---- lines other nodes' agents signed for calls this node served ----
+
+/// A receipt line a payer's agent signed for a call this node served, with the running voucher that covers it:
+/// everything a claim needs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaidLine {
+    pub payer: Address,
+    pub agent: Address,
+    pub epoch: u64,
+    pub cumulative: U256,
+    /// The voucher's counts (R3.13): every line so far, and the passed ones. A line kept from before vouchers counted
+    /// them has none, and its old signature no longer checks.
+    #[serde(default)]
+    pub lines: u64,
+    #[serde(default)]
+    pub passed_lines: u64,
+    pub receipts_root: FixedBytes<32>,
+    pub signature: Bytes,
+    pub index: U256,
+    pub entry_id: FixedBytes<32>,
+    pub amount: U256,
+    pub passed: bool,
+    pub holders: Vec<Address>,
+    pub proof: Vec<FixedBytes<32>>,
+}
+
+impl PaidLine {
+    pub fn of(run: &Running, i: usize) -> Option<PaidLine> {
+        let (l, proof) = (run.lines.get(i)?, run.proofs.get(i)?);
+        let v = &run.voucher;
+        Some(PaidLine {
+            payer: v.payer,
+            agent: v.agent,
+            epoch: v.epoch,
+            cumulative: v.cumulative,
+            lines: v.lines,
+            passed_lines: v.passedLines,
+            receipts_root: v.receiptsRoot,
+            signature: run.sig.clone(),
+            index: l.index,
+            entry_id: l.entryId,
+            amount: l.amount,
+            passed: l.passed,
+            holders: l.holders.clone(),
+            proof: proof.clone(),
+        })
+    }
+
+    pub fn voucher(&self) -> LeanSettlement::Voucher {
+        LeanSettlement::Voucher {
+            payer: self.payer,
+            agent: self.agent,
+            epoch: self.epoch,
+            cumulative: self.cumulative,
+            lines: self.lines,
+            passedLines: self.passed_lines,
+            receiptsRoot: self.receipts_root,
+        }
+    }
+
+    pub fn line(&self) -> LeanSettlement::Line {
+        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone() }
+    }
+}
+
+// ---- a stream handed to watchtowers, and taken from one (see `watchtower`) ----
+
+/// An agent's stream for `epoch` as a watchtower takes it: the running voucher over every line written so far, signed
+/// by the agent key, with each passed line not yet seen claimed and its proof. Everything a claim of those lines needs,
+/// and nothing a tower could change: the contract checks the signature and pays the payees the lines name.
+pub async fn stream(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Vec<PaidLine>, String> {
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(vec![]) };
+    let lines = receipts(agent, epoch)?;
+    Ok((0..run.lines.len()).filter(|&i| lines.get(i).is_some_and(|r| r.passed && !r.claimed)).filter_map(|i| PaidLine::of(&run, i)).collect())
+}
+
+/// Checks lines a node handed this one to claim for it, before they are kept: one stream (a payer's agent, an epoch)
+/// whose window is still open, each line passed, inside its voucher by its proof, within its voucher's total, and
+/// signed by the voucher's agent under this deployment's Settlement, an agent the payer authorized. What only a claim
+/// can tell (the deposit, the cap, a line already spent) is left to the claim, which tries each line before it pays
+/// gas for it.
+pub async fn check_stream(chain: &Chain, lines: &[PaidLine]) -> Result<(), String> {
+    let d = chain.deployed()?;
+    let Some(first) = lines.first() else { return Err("no lines".into()) };
+    if lines.iter().any(|o| (o.payer, o.agent, o.epoch) != (first.payer, first.agent, first.epoch)) {
+        return Err("a hand-over is one stream: one payer's agent, one epoch".into());
+    }
+    for o in lines {
+        let (v, l) = (o.voucher(), o.line());
+        let sig = alloy::primitives::Signature::try_from(o.signature.as_ref()).map_err(|e| format!("the voucher's signature doesn't read: {e}"))?;
+        if sig.recover_address_from_prehash(&voucher_digest(&d, &v)).ok() != Some(v.agent) {
+            return Err("the voucher isn't signed by its agent".into());
+        }
+        if !l.passed {
+            return Err("only a passed line pays".into());
+        }
+        if l.amount > v.cumulative {
+            return Err("the line pays more than its voucher's total".into());
+        }
+        if !proves(v.receiptsRoot, line_leaf(&l), &o.proof) {
+            return Err("the line isn't in the voucher".into());
+        }
+    }
+    let now = current_epoch(chain).await?;
+    if first.epoch > now || first.epoch.saturating_add(1) < now {
+        return Err("the voucher's epoch can't be claimed now".into());
+    }
+    check_agent(chain, first.payer, first.agent).await
+}
+
+/// How long into the last epoch of a line's window its payer waits for the payees to claim before claiming what they
+/// left itself: half of it, which leaves the other half before the window closes.
+pub(super) const BACKSTOP_WAIT: u64 = EPOCH / 2;
+
+/// Whether a payer's line of `epoch` is the payer's to claim at chain time `at`: once its window's last epoch is
+/// `BACKSTOP_WAIT` old. Before then the line is its payees' to claim (R3.22).
+pub(crate) fn backstop_due(epoch: u64, at: u64) -> bool {
+    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(BACKSTOP_WAIT)
+}
+
+/// How long past a line's backstop its server waits before it takes the payer's claim as overdue (R3.22): an eighth of
+/// an epoch, room for a claim pass and its block.
+pub const BACKSTOP_GRACE: u64 = EPOCH / 8;
+
+/// The lines this node served that `payer` signed and that are still owed (unclaimed, as far as this node has seen).
+pub fn owed_of(payer: Address) -> Vec<PaidLine> {
+    store::read_json::<Vec<PaidLine>>(&owed_path(), &unbrowse_files::OWED).into_iter().filter(|o| o.payer == payer).collect()
+}
+
+/// Whether `payer`'s backstop claim is overdue (R3.22, spec §76.2 item 9): a line it signed for a body this node served
+/// is unclaimed on the chain past its backstop and the grace after it. A payee that claims its own lines (it has gas)
+/// never sees one; a server with no gas relies on the payer's backstop, and stops serving a payer that skips it.
+pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<String>, String> {
+    let owed = owed_of(payer);
+    if owed.is_empty() {
+        return Ok(None);
+    }
+    let at = chain_time(chain).await?;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
+    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
+        if !s.spentLine(spent_key(&o.voucher(), line_leaf(&o.line()))).call().await.map_err(|e| e.to_string())? {
+            return Ok(Some(format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn owed_path() -> PathBuf {
+    dir().join("owed.json")
+}
+
+/// The line a payer's agent signed, by what names it: one line of one running voucher.
+pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
+    (o.payer, o.agent, o.epoch, o.index)
+}
+
+/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
+pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
+    let _one = ledger();
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
+        return Ok(());
+    }
+    if !admit() {
+        return Err("no call this node served is waiting for that line".into());
+    }
+    all.push(line);
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
+}
+
+/// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
+pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
+    let _one = ledger();
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    all.retain(|o| !gone.contains(&owed_key(o)));
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
+}
+
+/// Claims the lines other nodes' agents signed for calls this node served, in one batch. Each is tried first: a
+/// line already spent (its payer claimed it) or outside its claim window is dropped. One whose voucher is no longer
+/// enough (later lines were claimed under a newer voucher) is kept until its window closes, since the payer's own
+/// claim with the newer voucher pays it. Lines that pass alone but not together (between them they pass their
+/// voucher or the payer's deposit) are claimed one by one, so none holds up the others.
+///
+/// Each payee claims its own lines (R3.22): this is the serving node's claim of what it served, sent as soon as the
+/// lines are worth its gas (`claim_due`). A line on an entry no claim has credited yet carries the signed listing this
+/// node holds for it (`Claim::showing`, `Listings.showAndClaim`). The payer's own claim is the backstop, once the
+/// window is half over (`backstop_due`). Batches are sized to the node's gas as the payer's are.
+pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
+    let _claiming = CLAIMING.lock().await;
+    let all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let d = chain.deployed()?;
+    if let ClaimWhen::Worth(share) = when {
+        // The lines this node served are its own to claim (R3.22), as soon as they are worth their gas, or whatever they
+        // pay once their window is closing.
+        let read = ProviderBuilder::new().connect_http(url());
+        let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
+        let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
+        let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
+        let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
+        if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
+            return Ok(None);
+        }
+    }
+    let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
+    forget_owed(&paid.gone.iter().copied().chain(paid.claimed.iter().map(owed_key)).collect::<Vec<_>>())?;
+    if let (None, Some(e)) = (&paid.tx, paid.failed) {
+        return Err(e);
+    }
+    if let Some(tx) = &paid.tx {
+        let total: f64 = paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum();
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: "Settlement".into(),
+            what: format!("Claimed {} served call{}", paid.claimed.len(), if paid.claimed.len() == 1 { "" } else { "s" }),
+            kind: "claim".into(),
+            result: "done".into(),
+            ms: None,
+            unb: Some(total),
+            tx: Some(tx.clone()),
+            note: Some(format!("Paid from the callers' deposits in USDC: {}", SPLIT.said())),
+        });
+    }
+    Ok(paid.tx)
+}
+
+/// The chain's time now: the latest block's timestamp, which the contract's epochs are counted in.
+pub async fn chain_time(chain: &Chain) -> Result<u64, String> {
+    chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    Ok(p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0))
+}
+
+/// Claims lines this node holds as a watchtower for other nodes' payers (`watchtower`), one claim pass at a time with
+/// the node's own.
+pub async fn claim_for_others(chain: &Chain, keys: &(dyn KeyStore + Sync), lines: Vec<PaidLine>) -> Result<Paid, String> {
+    let _claiming = CLAIMING.lock().await;
+    claim_paid(chain, keys, lines, "claiming for a payer whose node is away", false).await
+}
+
+/// What a claim of lines someone else's agent signed came to.
+pub struct Paid {
+    /// The last transaction sent, if any was.
+    pub tx: Option<String>,
+    /// The lines it paid.
+    pub claimed: Vec<PaidLine>,
+    /// The lines no claim can pay any more: already spent (their payer, or someone else, claimed them), or outside
+    /// their window.
+    pub gone: Vec<(Address, Address, u64, U256)>,
+    /// The first failure, if one stopped a batch.
+    pub failed: Option<String>,
+}
+
+/// Claims lines another node's agents signed, sent from this node's own key: anyone may submit a line, and it pays
+/// whom it names. Each is tried first: one already spent or outside its claim window is gone. One whose voucher is no
+/// longer enough (later lines were claimed under a newer voucher) is left as it is: the payer's own claim with the
+/// newer voucher pays it. Lines that pass alone but not together (between them they pass their voucher or the payer's
+/// deposit) are claimed one by one, so none holds up the others. Batches are sized to the node's gas as the payer's
+/// are. Called with `CLAIMING` held.
+pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLine>, what: &'static str, served: bool) -> Result<Paid, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let s = LeanSettlement::new(d.settlement, &p);
+    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    let (mut todo, mut gone) = (Vec::new(), Vec::new());
+    // Failed lines each payer may still be charged for, read the first time one of its failed lines comes up: a failed
+    // line within the payer's free-failure cap is never sent (R4.20).
+    let mut charge: std::collections::BTreeMap<Address, U256> = std::collections::BTreeMap::new();
+    for o in all {
+        let (v, l) = (o.voucher(), o.line());
+        let key = spent_key(&v, line_leaf(&l));
+        if now > o.epoch.saturating_add(1) || o.epoch > now {
+            // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server stops
+            // serving it (spec §76.2 item 9).
+            if served && now > o.epoch.saturating_add(1) && l.passed && !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+                crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", now);
+            }
+            gone.push(owed_key(&o));
+            continue;
+        }
+        if !l.passed {
+            let left = match charge.get(&o.payer) {
+                Some(n) => *n,
+                None => chargeable_failures(&p, d.settlement, &v).await?,
+            };
+            if left.is_zero() {
+                charge.insert(o.payer, left);
+                continue;
+            }
+            charge.insert(o.payer, left - U256::from(1u64));
+        }
+        if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+            // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
+            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+                gone.push(owed_key(&o));
+            }
+            continue;
+        }
+        if Claim::one(&v, &o.signature, &l, &o.proof).showing(chain, &p, &d).await?.takes(&p, &d).await {
+            todo.push(o);
+        }
+    }
+    let (mut tx, mut claimed, mut failed) = (None, Vec::new(), None);
+    let batch_of = |part: &[PaidLine]| {
+        let mut c = Claim::default();
+        for o in part {
+            c.push(&o.voucher(), &o.signature, &o.line(), &o.proof);
+        }
+        c.showing(chain, &p, &d)
+    };
+    let mut rest = &todo[..];
+    while !rest.is_empty() {
+        let ahead: Vec<_> = rest.iter().map(PaidLine::line).collect();
+        let mut size = match claim_size(&p, me, &d, &ahead).await {
+            Ok(n) => n,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
+        while size > 1 && batch_of(&rest[..size]).await?.fits(&p, &d, me).await.is_err() {
+            size /= 2;
+        }
+        let (part, after) = rest.split_at(size);
+        rest = after;
+        let batch = batch_of(part).await?;
+        if batch.takes(&p, &d).await {
+            let sent = batch.send(&p, &d, what).await;
+            match sent {
+                Ok(t) => {
+                    tx = Some(t);
+                    claimed.extend(part.iter().cloned());
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        } else {
+            for o in part {
+                let one = Claim::one(&o.voucher(), &o.signature, &o.line(), &o.proof).showing(chain, &p, &d).await?;
+                if let Ok(t) = one.send(&p, &d, what).await {
+                    tx = Some(t);
+                    claimed.push(o.clone());
+                }
+            }
+        }
+    }
+    Ok(Paid { tx, claimed, gone, failed })
+}
+
+/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
+/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
+/// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
+/// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
+pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
+    if vested.is_zero() {
+        return Ok(None);
+    }
+    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: "Settlement".into(),
+        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
+        kind: "claim".into(),
+        result: "done".into(),
+        ms: None,
+        unb: Some(d.usdc_f(vested)),
+        tx: Some(tx.clone()),
+        note: Some(match to {
+            Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
+            None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
+        }),
+    });
+    Ok(Some(tx))
+}
+
+/// Settlement's payout `call` to the node's address, and with `to`, `amount` of it sent on to `to` in the same batch.
+pub(super) async fn paid_out(
+    p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone),
+    d: &Deployment,
+    call: Bytes,
+    amount: U256,
+    to: Option<Address>,
+    what: &str,
+) -> Result<String, String> {
+    use alloy::sol_types::SolCall;
+    let mut calls = vec![(d.settlement, call)];
+    if let Some(to) = to.filter(|_| !amount.is_zero()) {
+        calls.push((d.usdc, Bytes::from(USDC::transferCall { to, value: amount }.abi_encode())));
+    }
+    let receipts = crate::rpc::batch(p, calls, what).await?;
+    if receipts.iter().any(|r| !r.status()) {
+        return Err(format!("{what} was reverted"));
+    }
+    Ok(tx_hash(receipts.last().ok_or_else(|| format!("{what} sent nothing"))?))
+}
+
+/// What a payer's lines can still be drawn on for: its deposit less any withdrawal it has asked for.
+pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
+}
+
+/// The same, in whole USDC.
+pub async fn spendable_usdc(chain: &Chain, payer: Address) -> Result<f64, String> {
+    let d = chain.deployed()?;
+    spendable(chain, payer).await.map(|u| d.usdc_f(u))
+}
+
+#[derive(Serialize)]
+pub struct BoardRow {
+    pub contributor: String,
+    pub entries: u64,
+    pub lines: u64,
+    pub earned: f64,
+    pub sites: u64,
+}
+
+/// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
+pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut rows: std::collections::HashMap<Address, (u64, u64, f64, std::collections::HashSet<String>)> = Default::default();
+    let head = p.get_block_number().await.map_err(|e| e.to_string())?;
+    for (id, contributor, _) in credited(&p, &d, d.block, Some(head)).await? {
+        let e = s.entry(id).call().await.map_err(|e| e.to_string())?;
+        if e.contributor != contributor {
+            continue;
+        }
+        let r = rows.entry(contributor).or_default();
+        r.0 += 1;
+        r.3.insert(format!("{:#x}", e.domainHash));
+    }
+    let claimed = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, Some(head)).await?;
+    for l in claimed {
+        if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
+            let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
+            let r = rows.entry(e.contributor).or_default();
+            r.1 += 1;
+            // The contributor's share; the serving share goes to whichever node served each line.
+            r.2 += d.usdc_f(ev.amount) * SPLIT.contributor_share();
+        }
+    }
+    let mut out: Vec<BoardRow> = rows
+        .into_iter()
+        .map(|(a, (entries, lines, earned, sites))| BoardRow { contributor: format!("{a:#x}"), entries, lines, earned, sites: sites.len() as u64 })
+        .collect();
+    out.sort_by(|a, b| b.lines.cmp(&a.lines).then(b.earned.total_cmp(&a.earned)));
+    Ok(out)
+}

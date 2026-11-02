@@ -3,7 +3,7 @@
 stop, the background pass claims what the callers' agents signed. For every agent key and every voucher epoch still
 in its claim window (this epoch and the last), the chain's claimed total reaches the total of the passed lines
 signed for it, within a few passes. The claim goes once the lines are worth their gas, or on the first pass after
-their epoch closes (chain.rs `claim_due`), so the wait runs until the window would close by the clock it is read in.
+their epoch closes (chain/claims.rs `claim_due`), so the wait runs until the window would close by the clock it is read in.
 """
 
 import time

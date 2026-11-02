@@ -104,18 +104,18 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 
 | Test | Where | Needs | Port |
 |---|---|---|---|
-| `claim_gas_is_a_call_plus_its_lines` | `app/src/chain.rs` | Anvil | free |
-| `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain.rs` | Anvil | free |
-| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
-| `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
-| `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
-| `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
-| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
-| `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain.rs` | Anvil | free |
-| `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain.rs` | two Anvils | 8594, 8595 |
-| `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
-| `a_new_devnet_forks_arc_testnet` | `app/src/chain.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
-| `a_node_starts_on_arc_testnet` | `app/src/chain.rs` | Arc testnet's RPC, read only | |
+| `claim_gas_is_a_call_plus_its_lines` | `app/src/chain/tests.rs` | Anvil | free |
+| `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain/tests.rs` | Anvil | free |
+| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain/tests.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
+| `pays_and_claims_on_a_local_chain` | `app/src/chain/tests.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
+| `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain/tests.rs` | the same | 8598 |
+| `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain/tests.rs` | Anvil | free |
+| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain/tests.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
+| `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain/tests.rs` | Anvil | free |
+| `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain/tests.rs` | two Anvils | 8594, 8595 |
+| `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain/tests.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
+| `a_new_devnet_forks_arc_testnet` | `app/src/chain/tests.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
+| `a_node_starts_on_arc_testnet` | `app/src/chain/tests.rs` | Arc testnet's RPC, read only | |
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `signing_in_takes_a_local_node_onto_the_network` | `app/src/link.rs` | Anvil | free |
