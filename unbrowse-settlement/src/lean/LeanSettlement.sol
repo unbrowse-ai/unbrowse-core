@@ -274,9 +274,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         contract feeds its pools. It isn't made here because this contract's creation code, which already carries
     ///         `Listings` and the DNSSEC verifier, would pass EIP-3860's 49,152 bytes.
     RouteStakes public immutable stakes;
-    /// @notice The free-failure cap claims are judged by (R4.20 to R4.25): made by the route stakes' constructor for this
-    ///         contract (`RouteStakes.failures`), which alone writes to it, in claims. Its `failFree` and
-    ///         `chargeableFailures` say whether a payer's failed line is free.
+    /// @notice The free-failure cap claims are judged by (R4.20 to R4.25): made by this contract's constructor, which
+    ///         alone writes to it, in claims. Its `failFree` and `chargeableFailures` say whether a payer's failed line
+    ///         is free.
     FailureCap public immutable failures;
     /// @notice The dibs bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
     ///         none. Their one power here is `dibs`: filling a wallet's bond with UNB they pay in, and assigning it to a
@@ -459,7 +459,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         listings = new Listings(this, identity_);
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
-        failures = stakes_.failures();
+        failures = new FailureCap(address(this));
         if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
         bounties = bounties_;
     }

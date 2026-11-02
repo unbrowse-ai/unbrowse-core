@@ -457,7 +457,6 @@ contract LeanSettlementTest is Test {
         assertEq(f.FAIL_MIN_LINES(), 20); // N = refund.min_lines
         assertEq(f.FAIL_WINDOW(), 30); // refund.window
         assertEq(f.settlement(), address(s));
-        assertEq(address(s.stakes().failures()), address(f), "the route stakes made it, for this Settlement");
     }
 
     /// Only Settlement counts lines, in a claim it has checked: no one else can raise a payer's counts or charge it.
