@@ -65,7 +65,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if !goal.trim().is_empty() && !leaves {
             crate::browse::set_goal(&on, &session, &goal);
         }
-        if learning && closes {
+        // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
+        // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
+        if learning && (closes || leaves) {
             if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
                 crate::browse::note_learned(&on, &session, &r.id);
             }
@@ -132,16 +134,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
             if leaves {
-                if let Some(r) = learn::learn_auto(&on, Some(started), &who, &eye) {
-                    crate::browse::note_learned(&on, &session, &r.id);
-                }
                 crate::browse::set_goal(&on, &session, &goal);
             }
             // What the command set off lands in the log once it settles. A command that acts on the page was learned
-            // from before its reply; this catches what landed later still.
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
-                crate::browse::note_learned(&on, &session, &r.id);
+            // from before its reply; this catches what landed later still. A page just opened set nothing off: it is
+            // learned when the agent leaves it, under the goal it was opened for, and reported then.
+            if !leaves {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
+                    crate::browse::note_learned(&on, &session, &r.id);
+                }
             }
             n.events.emit("activity", ());
         });
