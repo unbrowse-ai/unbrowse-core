@@ -31,6 +31,7 @@ use unbrowse_core::KeyStore;
 
 use crate::recipe::{self, Recipe};
 use crate::{chain, erc8004, store};
+use crate::sync::Locked;
 
 mod typed {
     alloy::sol! {
@@ -525,7 +526,7 @@ static KNOWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Keeps a listing this node read and checked, the newest version for its entry.
 pub fn remember(chain: &chain::Chain, p: &Proven) {
     let Ok(d) = chain.deployed() else { return };
-    let _one = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = KNOWN.locked();
     let path = known_path(&d);
     let mut all: std::collections::BTreeMap<String, Proven> = store::read_json(&path, &unbrowse_files::KNOWN_LISTINGS);
     let key = format!("{:#x}", p.listing.entry());

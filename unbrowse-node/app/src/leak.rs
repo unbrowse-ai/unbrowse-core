@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::listing::SignedListing;
 use crate::store::{self, Activity};
 use crate::{chain, recipe, Node};
+use crate::sync::Locked;
 
 /// What the node does with a leak it found, kept on disk (`leaks/findings.json`), one record per body.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -152,7 +153,7 @@ static PROVING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTree
 /// Runs the prover on a finding's body, in the background, writing the proof's JSON beside it.
 fn start_proving(prover: PathBuf, f: &Finding, mock: bool) {
     let Some(body) = body_path(&f.content_id) else { return };
-    if !PROVING.lock().unwrap_or_else(|e| e.into_inner()).insert(f.content_id.clone()) {
+    if !PROVING.locked().insert(f.content_id.clone()) {
         return;
     }
     let (content_id, k) = (f.content_id.clone(), f.pattern);
@@ -183,7 +184,7 @@ fn start_proving(prover: PathBuf, f: &Finding, mock: bool) {
             }
         }
         save(&l);
-        PROVING.lock().unwrap_or_else(|e| e.into_inner()).remove(&content_id);
+        PROVING.locked().remove(&content_id);
     });
 }
 

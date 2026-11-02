@@ -938,7 +938,7 @@ impl Net {
     /// The notices this node reads, from sources that count, as they come. There is one such stream: the first call
     /// takes it, and later calls get none.
     pub fn changes(&self) -> Option<mpsc::Receiver<Heard>> {
-        self.heard.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     /// The connected peers that watch `site`'s notices.
