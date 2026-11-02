@@ -326,6 +326,9 @@ export type Judgment = {
   what?: string;
   /** The paths in the answer that are what you asked for: kept as the route's default fields. */
   fields?: string[];
+  /** `true` when calling the route changes something on the site whatever its method says (a GET that unsubscribes
+   * or adds to a cart): it is held as a write from then on. `false` takes back an earlier `true`. */
+  writes?: boolean;
 };
 
 /** A page a route was judged not to do, and why. */
@@ -338,6 +341,8 @@ export type JudgeResult = {
   wrongPages: WrongPage[];
   /** Whether its name (`route.what`) is an agent's words. */
   named: boolean;
+  /** Whether an agent said calling it changes the site, so it is held as a write. */
+  writes: boolean;
   /** The default fields an agent chose, if any. */
   fields: string[];
   next: string;

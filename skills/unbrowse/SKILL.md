@@ -61,6 +61,9 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
                    url: "https://www.carousell.sg/search/iphone%2014%20pro"
                    why: "no listings: the page opened on the Certified tab"
    ```
+   If calling a route changed something on the site that its name doesn't say (a GET that unsubscribed, added to a
+   cart or sent a message), judge it with `writes: true`: it is held as a write from then on, and never called for a
+   goal that only reads.
 5. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.

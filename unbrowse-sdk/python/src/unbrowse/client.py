@@ -461,6 +461,7 @@ class UnbrowseNode:
         why: Optional[str] = None,
         what: Optional[str] = None,
         fields: Optional[Sequence[str]] = None,
+        writes: Optional[bool] = None,
     ) -> JudgeResult:
         """Tell the node what you saw in a route's answer, so its next answers are right.
 
@@ -468,9 +469,10 @@ class UnbrowseNode:
         ``why``: the answer doesn't do that page (an empty list, another thing, the wrong tab); ``do`` for it then
         passes the route over and learns the page afresh, or opens it for your hands. ``what``: your words for what
         the answer really is, which the route goes by from then on. ``verdict="right"`` with ``fields``: those paths
-        are the answer, kept as the route's defaults.
+        are the answer, kept as the route's defaults. ``writes=True``: calling it changes the site whatever its
+        method says (a GET that unsubscribes or adds to a cart), so it is held as a write; ``False`` takes that back.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": list(fields) if fields else None}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": list(fields) if fields else None, "writes": writes}
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
