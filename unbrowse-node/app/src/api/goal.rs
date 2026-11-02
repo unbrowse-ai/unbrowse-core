@@ -70,7 +70,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
         // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
         // page is walked again.
-        if matches!(&called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"])) {
+        // Not for a route whose fields an agent chose: an answer without them is the agent's to judge (a search
+        // with no results), never a reason to learn the page again.
+        if matches!(&called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"])) {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
         let this = match called {
@@ -87,7 +89,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 fail(json!("its answer lists other things, never this page's, so the page is learned"))
             }
             // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
-            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"]) => {
+            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"]) => {
                 fail(json!("it answered with no values for this page, so the page is learned"))
             }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
@@ -372,12 +374,13 @@ pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) 
 
 /// The routes learned on the page `url` names (`fits`), for a read goal worded another way: those whose goal shares
 /// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
-/// most shared first. Writes never answer a read.
+/// most shared first. Writes never answer a read, and a route an agent named (`unbrowse_judge`) is found by the
+/// agent's words alone: a word it shares with this goal (the site's own name) says nothing against what the agent said.
 pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
     let mut found: Vec<(usize, &store::Route)> = routes
         .iter()
-        .filter(|r| !r.write && r.fetched.is_none() && fits(r, url))
+        .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && fits(r, url))
         .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
         .filter(|(shared, _)| *shared > 0)
         .collect();
@@ -398,7 +401,7 @@ pub(super) fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &s
     let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
     routes
         .iter()
-        .filter(|r| !r.write && r.fetched.is_none() && r.inputs.is_empty())
+        .filter(|r| !r.write && r.fetched.is_none() && !r.judged.named && r.inputs.is_empty())
         // A route that is its page (the page read whole) is that page's thing, whatever else its text mentions.
         .filter(|r| r.graph.steps.last().and_then(|s| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).is_none_or(|t| t.path().trim_end_matches('/') != url::Url::parse(&r.root).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()))
         .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
