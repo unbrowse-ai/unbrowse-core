@@ -162,7 +162,11 @@ bounties pay in, and assigns it to a route; on a failed route, takes the poster'
 and `RouteStakes.dibs` / `dibsOn` (the poster's stake on the route, taken off on failure, spared by fraud proofs). Tests:
 `test/lean/Bounties.t.sol` (39 unit and fuzz tests, 2 invariants). No
 deployment ships bounties by default: the node's `chain::deploy` passes none, and `DeployLean` deploys them only with
-`DIBS_BOUNTIES=true` (R8.11 leaves it OPEN).
+`DIBS_BOUNTIES=true` (R8.11 leaves it OPEN). Where a Settlement names them, the owner posts, reports, verifies,
+declines, withdraws and reads stakes without calldata: `unbrowse-node dibs …`, the owner commands `dibs_*`
+(`app/src/dibs.rs`, `app/src/chain/dibs.rs`) and the SDKs' `dibsPost` … `dibsShow`; the node signs with its own key and
+refuses an amount that isn't whole thousands before signing. Nothing on the node calls `reopen`, `burnSilent` or
+`collect` yet.
 
 | Rule | What it says | Binds | Status | Evidence, and the gap |
 |---|---|---|---|---|
