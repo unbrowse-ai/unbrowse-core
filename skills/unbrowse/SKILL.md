@@ -71,7 +71,9 @@ goal, the node asks for `url` to say which.
 Nothing waits for the owner. Another contributor's route costs its fetch fee, which the node pays by itself from its
 balance, once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
 `over_max` in a search) and calling it is refused, naming both. A fee your daily limit or the balance couldn't cover
-comes back in `payment_refused`, with what the owner can do. A write that fails is never retried for you: read
+comes back in `payment_refused`, with what the owner can do. Routes others list for the site in other words than
+your goal's come back in `network_offers`, each with what it does: if one does what you asked, `unbrowse_call` its
+`entry_id` (as the `route_id`). A write that fails is never retried for you: read
 `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
 ## Logins

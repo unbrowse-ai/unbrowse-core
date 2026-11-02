@@ -213,6 +213,7 @@ export type DoResult =
       picked_by?: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
+      network_offers?: NetworkOffers;
       payment_refused?: PaymentRefused;
     }
   | {
@@ -230,6 +231,7 @@ export type DoResult =
       next: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
+      network_offers?: NetworkOffers;
       payment_refused?: PaymentRefused;
     }
   | {
@@ -414,6 +416,7 @@ export type NetworkEntry = {
   listed_as: { site: string; what: string };
   reputation: Reputation;
 };
+export type NetworkOffers = { entries: { entry_id: string; what: string; fee_usdc: number }[]; next: string };
 export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
 export type NewAgent = { agent: Agent; setup: string };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean };
