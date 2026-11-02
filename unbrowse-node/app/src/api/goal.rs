@@ -45,7 +45,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
-    let mut failed = None;
+    // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
+    // afresh or opened for the agent's hands.
+    let mut failed = found.iter().find_map(|r| r.judged.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
     // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
     let mut tried = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
@@ -53,8 +55,11 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // could save a redirect destination as a fixed path in this situation.
     // Each route that may answer, in turn: a read whose route failed tries the goal's next route for the page before
     // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
-    let tries: Vec<store::Route> =
-        found.iter().filter(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()).collect();
+    let tries: Vec<store::Route> = found
+        .iter()
+        .filter(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write) && r.judged.wrong_for(&url).is_none())
+        .map(|r| (*r).clone())
+        .collect();
     for (n, route) in tries.into_iter().enumerate() {
         if n > 0 && (route.write || !read_only_goal(&goal)) {
             break;
@@ -154,6 +159,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         Ok((route, _)) if route.write && read_only_goal(&goal) => {
             let _ = store::delete_route(&route.id);
             Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
+        }
+        // Loading the page found the very call an agent judged wrong for it: what the agent wants takes clicks or
+        // typing (another tab, a filter), so the page is handed over rather than answered with that call again.
+        Ok((route, _)) if route.judged.wrong_for(&url).is_some() => {
+            let why = route.judged.wrong_for(&url).map(|w| w.why.clone()).unwrap_or_default();
+            Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route"))
         }
         other => other,
     };

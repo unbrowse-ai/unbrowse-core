@@ -2,7 +2,7 @@
 
 You are QA for the Unbrowse node. A node built from this pull request is running on this machine, and you reach it
 the way every agent does: through its MCP tools (`unbrowse_do`, `unbrowse_browse`, `unbrowse_search`,
-`unbrowse_call`, `unbrowse_report`). Work through the checks below with those tools, then write the report. Use only those tools to
+`unbrowse_call`, `unbrowse_judge`, `unbrowse_report`). Work through the checks below with those tools, then write the report. Use only those tools to
 reach websites; never fetch a site any other way.
 
 Judge what the node does, not what the code says. A check passes only when you saw it happen in a tool's reply.
@@ -64,6 +64,13 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
     address nothing answers, so nothing is filed. The reply's `report` is `queued`; `scrubbed` names `email` and
     `query`; `contents` holds the route's shape (`route` with its method, host and path) and no `qa@example.com`,
     no `auth=`, no `p=2` and no `AbCdEf123456GhIjKl`. Then the same `unbrowse_report` again: `already_sent`.
+13. **a route judged wrong for a page is passed over there.** `unbrowse_judge` the route check 1 used, verdict
+    `wrong`, url `https://news.ycombinator.com/`, why `qa: judged wrong to check it is passed over`. The reply's
+    `judged.wrong_pages` holds that page and `next` says what happens. Then check 1's `unbrowse_do` again: its
+    `route_failed` names that route with the agent's why, and `how` isn't `called` with it (the page is learned
+    afresh, or opened for hands). `unbrowse_judge` the same route, verdict `right`, url
+    `https://news.ycombinator.com/`: `judged.wrong_pages` no longer holds it, and check 1's `unbrowse_do` is `called`
+    again. `unbrowse_judge` with verdict `wrong` and no url or what is refused, saying what it needs.
 
 ## Report
 

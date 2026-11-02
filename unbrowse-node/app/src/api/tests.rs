@@ -784,6 +784,164 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
 }
 
+/// The agent that reads an answer judges it, and the node acts on what it says (`unbrowse_judge`): a route judged wrong
+/// for a page is passed over there, and only there, until it is judged right again; its name and default fields become
+/// the agent's. Nothing here reads the answer's words: the site answers an empty list as readily as a full one.
+#[test]
+fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
+    use std::io::{BufRead, Write};
+    let home = store::scratch_home("judged");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    // The site: its search page is HTML its scripts fill in; its API answers a phone search with nothing, a lamp
+    // search with a lamp.
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let (kind, body) = match first.split_whitespace().nth(1).unwrap_or("/") {
+                p if p.starts_with("/api/items") && p.contains("lamp") => ("application/json", r#"{"items":[{"id":1,"name":"desk lamp"}],"total":1}"#.to_string()),
+                p if p.starts_with("/api/items") => ("application/json", r#"{"items":[],"total":0}"#.to_string()),
+                _ => ("text/html", "<html><body><div id=app></div><script src=/app.js></script></body></html>".to_string()),
+            };
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let route: store::Route = serde_json::from_value(json!({
+        "id": "items", "site": "127.0.0.1", "what": "search items", "method": "GET", "path": "/api/items",
+        "root": format!("http://127.0.0.1:{port}/search?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+        "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items?q={{q}}"),
+            "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
+            "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+    }))
+    .unwrap();
+    store::save_route(&route).unwrap();
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+    let run = |tool: &'static str, path: &[(&str, &str)], body: Value| {
+        let (n, h) = (node.clone(), headers.clone());
+        let path: HashMap<String, String> = path.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let body = body.to_string();
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), answer_http(prim(tool), n, h, path, HashMap::new(), body.as_bytes())).await.expect("answered") })
+    };
+    let phones = format!("http://127.0.0.1:{port}/search?q=phone");
+    let lamps = format!("http://127.0.0.1:{port}/search?q=desk%20lamp");
+    let ask = |url: &str| run("unbrowse_do", &[], json!({ "goal": "search items", "url": url, "browser": "never" }));
+
+    // The phone page: the route answers it, with an empty list, and says nothing is wrong.
+    let (status, Json(r)) = ask(&phones);
+    assert_eq!((status, r["how"].clone(), r["result"]["data"]["items"].clone()), (StatusCode::OK, json!("called"), json!([])), "{r}");
+
+    // The agent sees no items where its goal wants some, and says so for that page.
+    let (status, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "url": format!("{phones}#top"), "why": "no items: the page opened on another tab" }));
+    assert_eq!(status, StatusCode::OK, "{j}");
+    crate::apischema::check(&(prim("unbrowse_judge").returns)(), &j, &crate::apischema::types()).unwrap_or_else(|e| panic!("judge answered {j}: {e}"));
+    assert_eq!(j["judged"]["wrong_pages"][0]["page"], json!(format!("http://127.0.0.1:{port}/search?q=phone")), "{j}");
+
+    // That page is no longer answered by the route: it is learned afresh, which here needs the browser.
+    let (status, Json(r)) = ask(&phones);
+    assert_eq!((status, r["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("browser_missing")), "the route was passed over: {r}");
+    // Another page of the same search is still the route's.
+    let (_, Json(r)) = ask(&lamps);
+    assert_eq!((r["how"].clone(), r["result"]["data"]["items"][0]["name"].clone()), (json!("called"), json!("desk lamp")), "{r}");
+
+    // Judged right for the page again, the route answers it again.
+    let (status, Json(_)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "url": phones }));
+    assert_eq!(status, StatusCode::OK);
+    let (_, Json(r)) = ask(&phones);
+    assert_eq!(r["how"], "called", "{r}");
+
+    // A wrong verdict says which page and why, or what the route really does.
+    let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong" }));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "url": phones }));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a wrong page needs why");
+    let (status, _) = run("unbrowse_judge", &[("id", "nope")], json!({ "verdict": "right" }));
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The agent's words for what the answer is, and the fields that are the answer, are the route's from then on: a
+    // goal in the old words no longer finds it, and the fields stay its defaults.
+    let (status, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "what": "search shop items by name", "fields": ["items[].name"] }));
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!((j["route"]["what"].clone(), j["judged"]["fields"].clone()), (json!("search shop items by name"), json!(["items[].name"])), "{j}");
+    let kept = store::load_route("items").unwrap();
+    assert!(kept.judged.named && kept.judged.fields && kept.fields == ["items[].name"]);
+    assert!(routes_for(&store::load_routes(), "search items", &lamps).is_empty(), "the old words no longer find it");
+    assert_eq!(routes_for(&store::load_routes(), "search shop items by name", &lamps).len(), 1);
+    // A route on the network keeps its listing's name.
+    store::update_route("items", |r| r.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: true })).unwrap();
+    let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "what": "something else" }));
+    assert_eq!(status, StatusCode::CONFLICT);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Learning a call again keeps what agents judged of it: the pages it doesn't do, and an agent's name and fields
+/// over the learn's goal and the node's own choice. Without an agent's word, a learn names the route as before.
+#[test]
+fn a_learn_of_the_same_call_keeps_what_agents_judged() {
+    let home = store::scratch_home("judged-relearn");
+    store::use_home(&home);
+    let mut judged = route("same-call", "shop.example", "get shop search suggestions", &["q"]);
+    judged.fields = vec!["items[].name".into()];
+    judged.judged = store::Judged {
+        wrong: vec![store::WrongPage { page: "https://shop.example/search?q=phone".into(), why: "no items".into(), by: "agent".into(), at: 1 }],
+        named: true,
+        fields: true,
+    };
+    store::save_route(&judged).unwrap();
+    let (kept, fresh) = store::keep_learned(route("same-call", "shop.example", "search shop items", &["q"])).unwrap();
+    assert!(fresh);
+    assert_eq!((kept.what.as_str(), kept.fields.clone()), ("get shop search suggestions", vec!["items[].name".to_string()]));
+    assert!(kept.judged.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
+    assert!(kept.judged.wrong_for("https://shop.example/search?q=lamp").is_none());
+    // An unjudged route takes the learn's goal, as before.
+    store::save_route(&route("other-call", "shop.example", "old words", &[])).unwrap();
+    let (kept, _) = store::keep_learned(route("other-call", "shop.example", "new words", &[])).unwrap();
+    assert_eq!(kept.what, "new words");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A verdict names a page by its address, not its spelling: a trailing slash, a fragment, an empty value and the
+/// order of the query don't make another page; a query value does.
+#[test]
+fn a_page_is_named_by_its_address_not_its_spelling() {
+    let k = |u: &str| store::page_key(u).unwrap();
+    assert_eq!(k("https://Shop.example/search/x%20y/?b=2&a=1#top"), k("https://shop.example/search/x y?a=1&b=2&c="));
+    assert_ne!(k("https://shop.example/search/x"), k("https://shop.example/search/x?tab=marketplace"));
+    assert_ne!(k("http://127.0.0.1:8080/search"), k("http://127.0.0.1:9090/search"), "another port is another site");
+    assert_eq!(k("https://shop.example:443/search"), k("https://shop.example/search"), "the scheme's own port is no port");
+    assert!(store::page_key("not a url").is_none());
+}
+
 /// A kept copy of another contributor's route whose steps go over plain HTTP, or to an address inside the owner's
 /// network, is refused before anything is sent, even with Reach private networks on: the site on this machine
 /// hears nothing, no line is written, the copy is let go and its body set aside, and the agent hears which rule.

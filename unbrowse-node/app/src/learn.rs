@@ -1768,6 +1768,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         fetched: None,
         share: None,
         fields: Vec::new(),
+        judged: Default::default(),
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
     })
 }

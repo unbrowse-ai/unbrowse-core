@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from . import _generated as wire
 from ._generated import primitive_request
 from .browser import Browser
-from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, Login, PagesResult, ReportResult, Route, Whoami
+from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, Login, PagesResult, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -451,6 +451,28 @@ class UnbrowseNode:
         args: Dict[str, Any] = {"kind": kind, "summary": summary, "expected": expected, "got": got, **{k: v or None for k, v in given.items()}}
         r: wire.ReportResult = self._primitive("unbrowse_report", args)
         return ReportResult.of(r or {})
+
+    def judge(
+        self,
+        route_id: str,
+        verdict: str,
+        *,
+        url: Optional[str] = None,
+        why: Optional[str] = None,
+        what: Optional[str] = None,
+        fields: Optional[Sequence[str]] = None,
+    ) -> JudgeResult:
+        """Tell the node what you saw in a route's answer, so its next answers are right.
+
+        You read the answer against your goal, and the node keeps what you say. ``verdict="wrong"`` with ``url`` and
+        ``why``: the answer doesn't do that page (an empty list, another thing, the wrong tab); ``do`` for it then
+        passes the route over and learns the page afresh, or opens it for your hands. ``what``: your words for what
+        the answer really is, which the route goes by from then on. ``verdict="right"`` with ``fields``: those paths
+        are the answer, kept as the route's defaults.
+        """
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "url": url or None, "why": why or None, "what": what or None, "fields": list(fields) if fields else None}
+        r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
+        return JudgeResult.of(r or {})
 
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
