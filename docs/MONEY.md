@@ -6,7 +6,7 @@ running a node and an operator running a network. Every gas figure here was meas
 The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean): `LeanSettlement.sol`, the
 stand-in pool `Pool.sol` and the test tokens. Each one's functions, events and invariants are in the
 [contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
-`chain.rs` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
+`chain/` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 

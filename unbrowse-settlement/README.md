@@ -30,7 +30,7 @@ whole system is in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) §8.
 ## 1. The contracts
 
 The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploys them once
-(`unbrowse-node chain deploy`, `chain::deploy_as` in [`unbrowse-node/app/src/chain.rs`](../unbrowse-node/app/src/chain.rs)).
+(`unbrowse-node chain deploy`, `chain::deploy_as` in [`unbrowse-node/app/src/chain/deploy.rs`](../unbrowse-node/app/src/chain/deploy.rs)).
 
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
@@ -820,7 +820,7 @@ The node doesn't compile Solidity. It embeds the forge artifacts of the deployab
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `Domains.json`,
 `UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool) and the
 leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
-it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
+it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
 After changing a contract, rebuild and copy the artifacts:
@@ -847,7 +847,7 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 7. `LeanSettlement`, whose constructor checks that both name it.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
-contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain.rs`). On a live network a node refuses a
+contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`). On a live network a node refuses a
 deployment made from other code: "Settlement on … was deployed from other contracts than this node's; update the node"
 (`chain::usable`). So changing a contract means a new deployment, a new network file, and a release every node takes.
 

@@ -176,7 +176,7 @@ root keys and their own, the same way. Before a root expires, sign the next.
 
 A live network's contracts are deployed once, by hand, by one node's key: `unbrowse-node chain deploy`
 (`chain_deploy` in [`main.rs`](../unbrowse-node/app/src/main.rs), `chain::deploy_shared` and `chain::deploy_as` in
-[`chain.rs`](../unbrowse-node/app/src/chain.rs)). The contracts themselves are in the
+[`chain/`](../unbrowse-node/app/src/chain/)). The contracts themselves are in the
 [contracts reference](../unbrowse-settlement/README.md).
 
 ### Network files

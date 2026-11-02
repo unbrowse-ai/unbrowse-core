@@ -1,0 +1,109 @@
+//! Finding routes other nodes listed on chain (Phase 3), Settlement's EIP-712 domain, and checking an agent key a
+//! payer authorised.
+
+use super::*;
+
+// ---- network route discovery (Phase 3) ----
+
+/// The owner's on-chain address.
+pub fn owner_address(keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
+    Ok(owner_signer(keys)?.address())
+}
+
+/// An entry on the chain with its event-time metadata and current state.
+pub struct ListedEntry {
+    pub entry_id: FixedBytes<32>,
+    pub contributor: Address,
+    pub domain: String,
+    pub description: String,
+    pub fee: f64,
+    pub live: bool,
+}
+
+/// The entries `Listings` credited from `from` to `to`, each with the contributor its latest credit named, in the
+/// order credited (`Credited`). The chain learns of a listing only at its first claim (R2.18), so this is every entry
+/// some claim has shown, never every listing: listings no claim has shown yet are found between nodes (R2.15).
+pub(super) async fn credited(p: &impl Provider, d: &Deployment, from: u64, to: Option<u64>) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
+    use alloy::sol_types::SolEvent;
+    let at = listings_of(p, d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::Credited::SIGNATURE_HASH);
+    let mut out: Vec<(FixedBytes<32>, Address, (u64, u64))> = Vec::new();
+    for l in logs(p, filter, from, to).await? {
+        let Ok(ev) = ListingsDigest::Credited::decode_log(&l.inner) else { continue };
+        out.retain(|(e, _, _)| *e != ev.entryId);
+        out.push((ev.entryId, ev.contributor, (l.block_number.unwrap_or(from), l.log_index.unwrap_or(0))));
+    }
+    Ok(out)
+}
+
+/// Every entry a claim has credited on the chain, with its current state, and its site and description from the
+/// signed listing this node holds for it (its own, or one it read from a peer): the chain keeps no description and
+/// only a hash of the site. No listing event is read: a listing writes nothing to the chain (R2.15), so the index is
+/// the credits and the listings nodes spread, not `listEntry`, which this deployment has none of.
+pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut out = Vec::new();
+    for (id, _, _) in credited(&p, &d, d.block, None).await? {
+        let e = s.entry(id).call().await.map_err(|e| e.to_string())?;
+        if e.contributor == Address::ZERO {
+            continue;
+        }
+        let Some(l) = crate::listing::held_listing(chain, id) else { continue };
+        if l.listing.site.is_empty() {
+            continue; // a skill: no route to search for
+        }
+        let listed = l.listing.terms.price.units().unwrap_or_default();
+        out.push(ListedEntry {
+            entry_id: id,
+            contributor: e.contributor,
+            domain: l.listing.site.to_ascii_lowercase(),
+            description: l.listing.terms.description.clone(),
+            fee: d.usdc_f(e.fee.max(listed)),
+            live: e.live,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads an entry by its raw hash (for network calls where the caller knows the entry id, not the route id).
+pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(Address, EntryView)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: d.usdc_f(e.fee), domain_hash: e.domainHash })))
+}
+
+/// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A
+/// signature made under it holds on no other chain and for no other deployment.
+pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
+    alloy::sol_types::eip712_domain! {
+        name: "Unbrowse Settlement",
+        version: "1",
+        chain_id: d.chain_id,
+        verifying_contract: d.settlement,
+    }
+}
+
+/// Checks that `agent` is authorized by `payer` on the chain, hasn't been revoked and hasn't expired: as the contract
+/// judges a voucher of this epoch, a key whose expiry falls at or before the epoch's start has expired.
+pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Result<(), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let a = s.agentOf(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
+    if a.capPerEpoch == U256::ZERO {
+        return Err("the agent isn't authorized by the payer".into());
+    }
+    if a.revoked {
+        return Err("the agent has been revoked".into());
+    }
+    if a.expiry != 0 {
+        let (epoch, length) = (s.epoch().call().await.map_err(|e| e.to_string())?, s.epochLength().call().await.map_err(|e| e.to_string())?);
+        if a.expiry <= epoch.saturating_mul(length) {
+            return Err("the agent's key has expired".into());
+        }
+    }
+    Ok(())
+}
