@@ -72,26 +72,27 @@ nothing (R6.1).
 ## Bounties
 
 A bounty is a **dibs stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
-("index facebook"). This is the one bounty kind of papers PR lekt9/unbrowse-papers#46 (spec §80 rewritten, not yet
-in staging); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
+("index facebook"). This is the one bounty kind of spec §80 (papers PR lekt9/unbrowse-papers#46, merged); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
 
 - **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
   each keeping its poster (R8.1 to R8.3). There is no reserve or founder pool: the founder posts as any holder (R8.12).
 - **Reporting.** A builder names its live entry against the intent. Nobody judges it (R8.4).
 - **Release.** Only the poster's own passed paid call to that entry releases its stake: a claimed line under the poster's
   voucher, marked passed. Nobody else's calls count (R8.26).
-- **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`, OPEN), less
+- **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`), less
   5% of `x` burned and 5% to the platform, fills the builder's bond first; any excess vests 14 epochs and burns on a fraud
   proven before then (R8.11). The other **50%** goes into the poster's bond, staked on that route in its name: ordinary
   route stake, earning from the route's pool while it checks, and taken back with `unstakeFrom`.
-- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6).
+- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6). The
+  respond window keeps running: a stake with an unanswered report can't be withdrawn until the poster declines it.
 - **A failed route** (its entry goes dark, or the builder is taken down or convicted): the poster's stake still on it
-  moves to the next reported route the poster verifies by use (R8.5). Whether that pays a second builder part is OPEN;
-  the code pays none.
-- **Fraud.** A verified builder's conviction burns none of the poster's dibs stake (R8.30, proposed default).
+  comes back to the bounty and moves on to the next reported route the poster verifies by use (R8.5). That is a release
+  of what remains: the next builder nets 40% of it, 5% burns, 5% to the platform, the rest stays staked on the new
+  route. A 20,000 UNB stake leaves 10,000, then 5,000, 2,500, 1,250.
+- **Fraud.** A verified builder's conviction burns none of the poster's dibs stake (R8.30, owner, 2 November 2026).
 - **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
-- **Respond window** (R8.28, proposed, not adopted): a poster must verify or decline (free, public) each report within a
-  window, or its whole stake burns. The contract has it behind a deploy parameter, off by default.
+- **Respond window** (R8.28, `bounty.respond_window` 30 epochs): a poster must verify or decline (free, public) each
+  report within 30 epochs, or its whole stake burns; anyone may call the burn.
 
 ## Getting started, in the papers
 
