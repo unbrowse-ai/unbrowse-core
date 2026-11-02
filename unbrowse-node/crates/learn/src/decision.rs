@@ -56,7 +56,7 @@ fn is_private_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xFE00) == 0xFC00 // ULA
                 || (v6.segments()[0] == 0xFE80) // link-local
-                || v6.to_ipv4_mapped().map_or(false, |v4| is_private_ip(IpAddr::V4(v4)))
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_ip(IpAddr::V4(v4)))
         }
     }
 }

@@ -248,6 +248,7 @@ pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &
 /// One proven leak, as the court's `Leaked` event names it, or one skill proven to call a website (`SkillCallsSite`,
 /// R6.15 (c)): both take the contributor's entries on the route down (R6.36), so the node takes the body down alike.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // the event as the court emits it; the take-down reads only some of it
 pub struct LeakEvent {
     pub digest: FixedBytes<32>,
     pub entry: FixedBytes<32>,

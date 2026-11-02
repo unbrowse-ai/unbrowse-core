@@ -323,8 +323,6 @@ impl BrowserMint {
     }
 }
 
-fn self_last_cookie(_mint: &BrowserMint, _k: String, _v: String) {}
-
 /// One fresh passive walk of a page: the exchange trace it produced, plus the
 /// session values (cookies, tokens) it minted. What a route heals from when
 /// the site has drifted: the current truth, root to target.

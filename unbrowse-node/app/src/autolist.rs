@@ -242,7 +242,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
                 st.said = true;
                 drop(st);
                 eprintln!("sharing: {} route{} waiting to be listed: {}", ready.len(), if ready.len() == 1 { "" } else { "s" }, said(b));
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
             }
             return Vec::new();
         }
@@ -270,7 +270,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
         }
     }
     if !listed.is_empty() {
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
     }
     listed
 }
@@ -407,7 +407,7 @@ pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> R
         _ => route,
     };
     state().failed.remove(&route.id);
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(route)
 }
 
@@ -424,7 +424,7 @@ pub async fn delist_all(node: &std::sync::Arc<Node>) -> Result<Vec<String>, Stri
             }
         }
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     match failed {
         Some(e) if done.is_empty() => Err(e),
         Some(e) => Err(format!("delisted {} and stopped: {e}", done.len())),

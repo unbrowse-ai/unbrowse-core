@@ -41,7 +41,7 @@ impl Sealer {
         let mut nonce = [0u8; NONCE];
         getrandom::fill(&mut nonce).map_err(|e| SealError::Random(e.to_string()))?;
         let cipher = XChaCha20Poly1305::new((&*self.0).into());
-        let body = cipher.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: about }).map_err(|_| SealError::Open)?;
+        let body = cipher.encrypt(&XNonce::from(nonce), Payload { msg: plain, aad: about }).map_err(|_| SealError::Open)?;
         let mut out = Vec::with_capacity(NONCE + body.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&body);
@@ -50,12 +50,9 @@ impl Sealer {
 
     /// What [`seal`](Self::seal) sealed, if `about` is what it was sealed about and nothing was changed.
     pub fn open(&self, about: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
-        if sealed.len() < NONCE {
-            return Err(SealError::Open);
-        }
-        let (nonce, body) = sealed.split_at(NONCE);
+        let (nonce, body) = sealed.split_first_chunk::<NONCE>().ok_or(SealError::Open)?;
         let cipher = XChaCha20Poly1305::new((&*self.0).into());
-        cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: body, aad: about }).map(Zeroizing::new).map_err(|_| SealError::Open)
+        cipher.decrypt(&XNonce::from(*nonce), Payload { msg: body, aad: about }).map(Zeroizing::new).map_err(|_| SealError::Open)
     }
 }
 

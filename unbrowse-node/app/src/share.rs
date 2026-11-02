@@ -437,7 +437,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
             if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
         )),
     });
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(bytes)
 }
 
@@ -560,7 +560,7 @@ pub async fn trim(node: &Node) -> Vec<String> {
         tx: None,
         note: Some("A route made from one is fetched again, and paid for, the next time an agent asks for it".into()),
     });
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     out
 }
 
@@ -1373,7 +1373,7 @@ mod tests {
         // At no room at all only what is pinned stays, the node's own body however old.
         s.storage_gb = 0.0;
         store::save_settings(&s).unwrap();
-        assert_eq!(trim(&n).await, [mid.clone()]);
+        assert_eq!(trim(&n).await, std::slice::from_ref(&mid));
         assert!(recipe::load_body(&own).is_some() && recipe::load_body(&recent).is_some(), "pinned bodies survive");
         assert!(provides(&net, &recent).await && !provides(&net, &mid).await);
         net.stop().await;
@@ -1404,7 +1404,7 @@ mod tests {
         let mut s = store::load_settings();
         s.storage_gb = gb;
         store::save_settings(&s).unwrap();
-        assert_eq!(trim(&n).await, [b.clone()], "the body served last stays");
+        assert_eq!(trim(&n).await, std::slice::from_ref(&b), "the body served last stays");
         assert!(recipe::load_body(&a).is_some());
         assert_eq!(body_store(&n.chain, now).len(), 1);
     }
@@ -2101,7 +2101,7 @@ mod tests {
                 }
                 vec![]
             });
-            assert_eq!(found, [cid.clone()], "the signed listing names the body a lists");
+            assert_eq!(found, std::slice::from_ref(&cid), "the signed listing names the body a lists");
         }
         let epoch = b.on(|n| async move { chain::current_epoch(&n.chain).await.unwrap() });
         let (a_addr, b_addr) = (a.me(), b.me());

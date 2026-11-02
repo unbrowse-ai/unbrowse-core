@@ -226,7 +226,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     let mut still = Vec::new();
     for id in std::mem::take(&mut duty.open) {
         let r = dm.roundOf(U256::from(id)).call().await.map_err(e)?;
-        let state: u8 = r.state.into();
+        let state: u8 = r.state;
         let k = r.witnesses.iter().position(|w| *w == me);
         let bit = k.map(|k| 1u8 << k).unwrap_or(0);
         let mine = r.by == me || duty.own.contains(&id);
@@ -444,7 +444,7 @@ async fn status_on(chain_: &chain::Chain, domain: String) -> Result<DomainStatus
         None
     } else {
         let r = dm.roundOf(U256::from(id)).call().await.map_err(e)?;
-        let state: u8 = r.state.into();
+        let state: u8 = r.state;
         Some(DomainRound {
             id,
             recheck: r.isRecheck,
@@ -659,7 +659,7 @@ pub(crate) mod tests {
             }
         }
         let r = dm.roundOf(U256::from(id)).call().await.unwrap();
-        assert_eq!(u8::from(r.state), DONE, "settled");
+        assert_eq!(r.state, DONE, "settled");
         assert_eq!(r.named, ALL, "every witness found the site's wallet");
         let st = dm.siteOf("shop.example".into()).call().await.unwrap();
         assert_eq!(st.wallet, site_addr);
