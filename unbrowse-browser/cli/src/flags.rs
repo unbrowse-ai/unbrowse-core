@@ -104,6 +104,7 @@ pub struct Config {
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>,
     pub no_auto_dialog: Option<bool>,
+    pub no_console: Option<bool>,
     pub model: Option<String>,
     pub plugins: Option<Vec<PluginConfig>>,
 }
@@ -188,6 +189,7 @@ impl Config {
             screenshot_format: other.screenshot_format.or(self.screenshot_format),
             idle_timeout: other.idle_timeout.or(self.idle_timeout),
             no_auto_dialog: other.no_auto_dialog.or(self.no_auto_dialog),
+            no_console: other.no_console.or(self.no_console),
             model: other.model.or(self.model),
             plugins: match (self.plugins, other.plugins) {
                 (Some(mut a), Some(b)) => {
@@ -220,6 +222,15 @@ fn read_config_file(path: &Path) -> Option<Config> {
             None
         }
     }
+}
+
+/// Whether console and exception capture is on for this session.
+///
+/// Capture needs the runtime domain, which the page being driven can read;
+/// `--no-console` (or `AGENT_BROWSER_NO_CONSOLE`) leaves it off for sessions
+/// that never report the page's console back.
+pub fn console_capture_enabled() -> bool {
+    !env_var_is_truthy("AGENT_BROWSER_NO_CONSOLE")
 }
 
 /// Check if a boolean environment variable is set to a truthy value.
@@ -419,6 +430,7 @@ pub struct Flags {
     pub idle_timeout: Option<String>, // Canonical milliseconds string for AGENT_BROWSER_IDLE_TIMEOUT_MS
     pub default_timeout: Option<u64>, // AGENT_BROWSER_DEFAULT_TIMEOUT in ms
     pub no_auto_dialog: bool,
+    pub no_console: bool,
     pub model: Option<String>,
     pub plugins: Vec<PluginConfig>,
     pub verbose: bool,
@@ -663,6 +675,8 @@ pub fn parse_flags(args: &[String]) -> Flags {
             .and_then(|s| s.parse::<u64>().ok()),
         no_auto_dialog: env_var_is_truthy("AGENT_BROWSER_NO_AUTO_DIALOG")
             || config.no_auto_dialog.unwrap_or(false),
+        no_console: env_var_is_truthy("AGENT_BROWSER_NO_CONSOLE")
+            || config.no_console.unwrap_or(false),
         model: env::var("AI_GATEWAY_MODEL").ok().or(config.model),
         plugins,
         verbose: false,
@@ -1124,6 +1138,13 @@ pub fn parse_flags(args: &[String]) -> Flags {
                     i += 1;
                 }
             }
+            "--no-console" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.no_console = val;
+                if consumed {
+                    i += 1;
+                }
+            }
             "--model" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.model = Some(s.clone());
@@ -1174,6 +1195,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
         "--content-boundaries",
         "--confirm-interactive",
         "--no-auto-dialog",
+        "--no-console",
         "-v",
         "--verbose",
         "-q",
@@ -2241,6 +2263,37 @@ mod tests {
     fn test_no_auto_dialog_default_false() {
         let flags = parse_flags(&args("open example.com"));
         assert!(!flags.no_auto_dialog);
+    }
+
+    #[test]
+    fn test_parse_no_console_flag() {
+        // Under the env lock: another test in this binary sets the same
+        // variable, and `parse_flags` reads it for the default.
+        let guard = EnvGuard::new(&["AGENT_BROWSER_NO_CONSOLE"]);
+        guard.remove("AGENT_BROWSER_NO_CONSOLE");
+        let flags = parse_flags(&args("open example.com --no-console"));
+        assert!(flags.no_console, "--no-console switches capture off");
+        let default = parse_flags(&args("open example.com"));
+        assert!(!default.no_console, "capture is on unless asked otherwise");
+        drop(guard);
+    }
+
+    #[test]
+    fn test_console_capture_follows_the_environment() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_NO_CONSOLE"]);
+        assert!(console_capture_enabled());
+        guard.set("AGENT_BROWSER_NO_CONSOLE", "1");
+        assert!(!console_capture_enabled());
+    }
+
+    #[test]
+    fn test_clean_args_removes_no_console() {
+        let input: Vec<String> = vec![
+            "open".to_string(),
+            "example.com".to_string(),
+            "--no-console".to_string(),
+        ];
+        assert_eq!(clean_args(&input), vec!["open", "example.com"]);
     }
 
     #[test]
