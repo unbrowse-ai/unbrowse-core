@@ -71,9 +71,27 @@ nothing (R6.1).
 
 ## Bounties
 
-A caller who needs a route nobody has listed posts a bounty in USDC. On delivery it is swapped for UNB and split **90%**
-to the builder (filling its bond first), 5% burned, 5% platform. For the first 12 months the founder posts bounties from
-the rewards reserve, **50,000 UNB** per accepted route (spec §8).
+A bounty is a **dibs stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
+("index facebook"). This is the one bounty kind of papers PR lekt9/unbrowse-papers#46 (spec §80 rewritten, not yet
+in staging); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
+
+- **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
+  each keeping its poster (R8.1 to R8.3). There is no reserve or founder pool: the founder posts as any holder (R8.12).
+- **Reporting.** A builder names its live entry against the intent. Nobody judges it (R8.4).
+- **Release.** Only the poster's own passed paid call to that entry releases its stake: a claimed line under the poster's
+  voucher, marked passed. Nobody else's calls count (R8.26).
+- **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`, OPEN), less
+  5% of `x` burned and 5% to the platform, fills the builder's bond first; any excess vests 14 epochs and burns on a fraud
+  proven before then (R8.11). The other **50%** goes into the poster's bond, staked on that route in its name: ordinary
+  route stake, earning from the route's pool while it checks, and taken back with `unstakeFrom`.
+- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6).
+- **A failed route** (its entry goes dark, or the builder is taken down or convicted): the poster's stake still on it
+  moves to the next reported route the poster verifies by use (R8.5). Whether that pays a second builder part is OPEN;
+  the code pays none.
+- **Fraud.** A verified builder's conviction burns none of the poster's dibs stake (R8.30, proposed default).
+- **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
+- **Respond window** (R8.28, proposed, not adopted): a poster must verify or decline (free, public) each report within a
+  window, or its whole stake burns. The contract has it behind a deploy parameter, off by default.
 
 ## Getting started, in the papers
 
@@ -131,15 +149,17 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 | Epochs | 24 hours counted in blocks, never timestamps (R0.7, R1.28); agent-key expiry in blocks (R1.20) | `block.timestamp / epochLength` (`epoch()`), with `epochLength` 86,400 (`chain.rs` `EPOCH`); expiry in unix seconds |
 | Price | each entry's schedule, possibly by payer (R3.31) | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
 | The pool | the routed default UNB/USDC pool (R9.27) | a stand-in constant-product pool with the 4% fee (`Pool.sol` `FEE_BPS`), fixed at construction: nobody can replace it (R10.3) |
-| Gas for protocol writes | relayed writes reimbursed in USDC from the writer's deposit or payout, gas plus 10% (R1.7, R6.18) | the node pays its own gas (spec §76: no sponsor); there is no relayer margin |
+| Gas for protocol writes | every write paid by its writer; only the `burnBatch` caller is repaid, gas plus `fees.batch_margin` (spec §79) | as specified: the node pays its own gas (spec §76: no sponsor), and `burnBatch` repays its caller at `BATCH_MARGIN_BPS` (10%) |
 
 **Not built yet.**
 
 - Capacity (R6.12): `Bond.capacity` exists as arithmetic, and nothing calls it.
 - The credential-leak proof (R6.15 (b)): only equivocation, two conflicting listings signed by one key, can be proven
   (`FraudCourt`).
-- A moved identity leaving (R6.21), bounties of either kind (§8),
-  pay on fetch (R4.30), skill calls and execute prices (§4.3).
+- A moved identity leaving (R6.21), skill calls and execute prices (§4.3). Pay on fetch (R4.30) and the relayer
+  (R1.7) are retired by spec §79, not missing.
+- Bounties ship in no deployment by default: `Bounties.sol` is built and tested, but the node deploys Settlement
+  without it until the owner decides (R8.11 OPEN). `DeployLean` deploys it with `DIBS_BOUNTIES=true`.
 - DNSSEC domain proofs: escrow is paid to whoever the admin binds a domain to (`bindDomain`, `claimEscrow`).
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
   UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time
