@@ -138,7 +138,10 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    writes is: one a newer node saved is read as no table and never written over).
 2. If none of them counts within 3 s, read the registry's **seeds** and dial them. On ERC-8004 the seeds are every
    identity with a `MetadataSet` event for `unbrowse.peerId` since the network file's `registry_from` block
-   (`Erc8004Registry::seeds`); on a forkless devnet, every node ad in the folder.
+   (`Erc8004Registry::seeds`); on a forkless devnet, every node ad in the folder. The registry's logs are read on from
+   where the last round stopped, 100,000 blocks a step (`seed_ids`): a step the RPC refuses is read again next round, and
+   what was found before it is kept. Every RPC request the RPC turns away for its rate (HTTP 429 or 503, or a rate-limit
+   error) is sent again after a wait, up to ten times (`rpc::client`).
 3. Wait for the table to hold a peer, 3 s at first. Until it does, go back to step 1, doubling the wait to 120 s
    (`JOIN_RETRY`, `JOIN_RETRY_MAX`). The seeds are read again on every round: nodes that boot together each read the
    registry before the others have said where they are, and find them once they have. Nodes that boot together read
