@@ -7,6 +7,20 @@ fn a_picture_is_served_as_what_it_is() {
     assert_eq!(picture_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
 }
 
+/// An entry whose fee couldn't be paid is said to the agent in plain words, apart from the entries that ran and
+/// failed: the reply carries why, and what the owner can do.
+#[test]
+fn a_fee_that_couldnt_be_paid_is_said_to_the_agent() {
+    let failures = vec![
+        json!({ "entry_id": "0x01", "error": "the site answered 500" }),
+        json!({ "entry_id": "0x02", "error": "the balance this agent pays from ($0.00) doesn't cover this call", "payment": true }),
+    ];
+    let u = payment_refused(&failures).expect("said");
+    assert_eq!(u["entry_id"], "0x02");
+    assert!(u["why"].as_str().unwrap().contains("add funds"), "{u}");
+    assert!(payment_refused(&failures[..1]).is_none(), "a failure that isn't about money says nothing of money");
+}
+
 /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
 /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.
 /// whoami says the browser is missing, and a `do` naming a way of using the browser the node doesn't know is
@@ -670,7 +684,7 @@ fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
 #[test]
 fn an_entry_over_the_owners_maximum_is_never_paid() {
     let why = over_max(0.5, 0.05).expect("over the maximum");
-    assert!(why.contains("0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+    assert!(why.contains("costs $0.50") && why.contains("maximum of $0.05"), "{why}");
     assert_eq!(over_max(0.05, 0.05), None, "at the maximum it is paid");
     assert_eq!(over_max(0.01, 0.05), None, "under it too");
     assert_eq!(over_max(0.0, 0.0), None, "at 0 a free entry is still used");
@@ -679,7 +693,7 @@ fn an_entry_over_the_owners_maximum_is_never_paid() {
     let skipped = Skipped { max: 0.05, entries: vec![("0xb".into(), 0.9), ("0xa".into(), 0.5)] };
     let said = skipped.said().unwrap();
     let why = said["why"].as_str().unwrap();
-    assert!(why.contains("2 routes") && why.contains("cheapest costs 0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+    assert!(why.contains("2 routes") && why.contains("cheapest costs $0.50") && why.contains("maximum of $0.05"), "{why}");
     assert_eq!((said["max_fetch_usdc"].as_f64(), said["entries"][1]["entry_id"].as_str()), (Some(0.05), Some("0xa")));
 }
 
@@ -980,7 +994,7 @@ fn each_mcp_client_browses_in_its_own_session() {
         h.insert("mcp-session-id", sid.parse().unwrap());
         h
     };
-    let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
+    let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
     let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
     let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
     assert_ne!(s1, s2, "two clients on one key are two sessions");

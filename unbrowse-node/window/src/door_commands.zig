@@ -7,6 +7,7 @@
 /// answers (exporting a site's cookies, say) never leaves the app from here.
 pub const sent = [_][]const u8{
     "activity",
+    "add_funds",
     "advance_day",
     "agent_create",
     "agent_revoke",
@@ -53,6 +54,7 @@ pub const sent = [_][]const u8{
     "link_wallet",
     "list_route",
     "mark_broken",
+    "money",
     "node_info",
     "owner_nodes",
     "post_bond",

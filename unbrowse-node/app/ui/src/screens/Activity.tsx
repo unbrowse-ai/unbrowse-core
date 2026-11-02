@@ -6,7 +6,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { Activity } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
-import { clock, count, date, short, amount } from "../lib/money";
+import { clock, count, date, short, amount, usd } from "../lib/money";
 
 type View = "all" | "calls" | "money" | "node";
 const views: Record<View, (k: string) => boolean> = {
@@ -21,15 +21,15 @@ const views: Record<View, (k: string) => boolean> = {
 const kindWord: Record<string, string> = {
   call: "Route call",
   approval: "Approval",
-  deposit: "Deposit",
+  deposit: "Balance",
   withdraw: "Withdrawal",
-  bond: "Bond",
+  bond: "Security hold",
   pledge: "Pledge",
-  claim: "Claim",
+  claim: "Usage collected",
   network: "Network route",
   body: "Served a body",
   hands: "Your hands",
-  wallet: "Wallet",
+  wallet: "Account",
   list: "Listing",
   learn: "Learning",
   key: "Agent key",
@@ -46,7 +46,7 @@ const resultStatus = (r: string) => (r === "failed" || r === "declined" ? "fail"
 
 function toCsv(rows: Activity[]) {
   const q = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-  const head = ["time", "who", "site", "what", "kind", "result", "ms", "amount", "currency", "tx", "note"];
+  const head = ["time", "who", "site", "what", "kind", "result", "ms", "amount", "currency", "reference", "note"];
   const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.who, r.site, r.what, r.kind, r.result, r.ms ?? "", r.unb ?? "", r.unb == null ? "" : unitOf(r), r.tx ?? "", r.note ?? ""].map(q).join(","));
   return [head.join(","), ...body].join("\n");
 }
@@ -71,7 +71,7 @@ export function ActivityLog() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Activity</PageHeaderTitle>
-            <PageHeaderDescription>Everything this node did: route calls with how they went, what moved on the chain with its transaction, what it learned. A call that failed is never charged.</PageHeaderDescription>
+            <PageHeaderDescription>Everything this node did: route calls with how they went, money that moved with its reference, what it learned. A call that failed is never charged.</PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
             <Button variant="secondary" onClick={exportCsv} disabled={!rows.length}>Export CSV</Button>
@@ -116,12 +116,12 @@ export function ActivityLog() {
                     <div className="type-label text-text-1">{r.what}</div>
                     <div className="type-label-sm text-text-3">
                       {r.who} on {r.site}
-                      {r.tx && <span className="font-mono"> {short(r.tx)}</span>}
+                      {r.tx && <span className="font-mono" title={`Reference ${r.tx}`}> Ref. {short(r.tx)}</span>}
                     </div>
                     {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
                   </TableCell>
                   <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind] ?? r.kind}</TableCell>
-                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : `${amount(r.unb, { sign: true })} ${unitOf(r)}`}</TableCell>
+                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : unitOf(r) === "UNB" ? `${amount(r.unb, { sign: true })} UNB points` : `${r.unb < 0 ? "-" : "+"}${usd(Math.abs(r.unb))}`}</TableCell>
                   <TableCell className="align-top"><Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status></TableCell>
                   <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : <span className="text-text-3">None</span>}</TableCell>
                 </TableRow>

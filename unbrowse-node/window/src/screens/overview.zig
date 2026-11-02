@@ -67,7 +67,7 @@ pub fn view(a: *App, c: *ui.Context) void {
 fn earned(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const w = a.store.get(.wallet);
-    const p = look.panel(c, "Earned", if (a.chainUp()) "From the chain's claims" else "Waiting for the chain");
+    const p = look.panel(c, "Earned", if (a.chainUp()) "From your routes other agents use" else "Waiting for payments");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c).gap(16);
@@ -76,9 +76,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", fmt.usdcd(fa, e.entries + e.holding, 3), "USDC", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "As contributor", fmt.usdcd(fa, e.entries, 3), "USDC", "", false);
-        look.stat(c, "As the serving node", fmt.usdcd(fa, e.holding, 3), "USDC", "", false);
+        look.stat(c, "", c.print("${s}", .{fmt.usdcd(fa, e.entries + e.holding, 2)}), "", c.print("{s} paid uses, all time", .{fmt.count(fa, e.lines)}), true);
+        look.stat(c, "As contributor", c.print("${s}", .{fmt.usdcd(fa, e.entries, 2)}), "", "", false);
+        look.stat(c, "As the serving node", c.print("${s}", .{fmt.usdcd(fa, e.holding, 2)}), "", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
@@ -158,14 +158,14 @@ fn needs(a: *App, c: *ui.Context) void {
     };
     for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
         sep(c, &first);
-        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} USDC this epoch", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
+        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent is near its daily limit", c.print("${s} of ${s} today", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
         defer it.end();
         it.right();
         if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.wallet);
     };
     if (chain_err) |e| {
         sep(c, &first);
-        const it = look.item(c, "chain", "The local chain didn't start", e);
+        const it = look.item(c, "chain", a.chainDownWord(), e);
         it.right();
         it.end();
     }
@@ -195,43 +195,44 @@ fn notice(a: *App, c: *ui.Context) void {
     if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
 }
 
-/// Step 2 of three (R1.35): signing in, while the owner hasn't. The same button as the wallet's (`wallet.signIn`).
+/// Step 2 of three (R1.35): signing in, while the owner hasn't. The same button as Money's (`wallet.signIn`).
 fn signInStep(a: *App, c: *ui.Context) void {
     const l = a.store.get(.link_status) orelse return;
     if (l.owner != null) return;
-    const p = look.panel(c, "Sign in to the network", if (l.waiting) "Waiting" else "Local");
+    const p = look.panel(c, "Sign in with email or Google", if (l.waiting) "Waiting" else "Local");
     defer p.end();
     look.panelBody(c);
     wallet.signIn(a, c);
 }
 
-/// On a live chain, what the node's own key needs in USDC, which is also the gas there (no sponsor, spec §76): a node
-/// that only earns needs a few cents once, for its identity; one whose agents pay others keeps a deposit too.
+/// Step 3 of three: one amount that starts the node, "Add $X to start" (`money`'s `needed_to_start`). The first top-up
+/// pays its registration and network fees too, so no breakdown is shown. Someone who already holds USDC gets the
+/// node's address behind "Already have USDC?".
 fn startFunds(a: *App, c: *ui.Context) void {
-    const f = a.store.get(.funding) orelse return;
-    const net = f.live orelse return;
-    const send = f.fund_usdc orelse 0;
-    if (f.short == null and send <= 0) return;
-    const p = look.panel(c, "USDC for your node", "Needed");
+    const m = a.store.get(.money) orelse return;
+    const need = std.fmt.parseFloat(f64, m.needed_to_start) catch 0;
+    if (need <= 0 or m.add_funds_url == null) return;
+    const p = look.panel(c, c.print("Add ${s} to start", .{m.needed_to_start}), if (a.devnet()) "Test mode" else "Needed");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    ui.text(c, c.print("Your node pays for what it writes on {s} in USDC, which is also the gas there. If it only earns, it needs about {d:.2} USDC once, to register its identity; listing routes costs nothing.", .{ net, f.identity_usdc orelse 0.05 }), .{ .size = 13.5, .wrap = true });
-    if (send > 0) {
-        ui.text(c, c.print("Your agents pay others from a deposit: send about {d:.2} USDC and the node deposits {d:.2} of it, keeping the rest for gas.", .{ send, f.deposit_floor_usdc }), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
-    }
-    nodeAddress(a, c);
+    look.body(c, "By card, Apple Pay or bank. It pays your node's one-time registration and what your agents spend on other people's routes; network fees are included in each price.");
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    if (look.primary(c, "Add funds", .{ .loading = a.store.isBusy("add") })) a.store.act(.generic, "add", "add_funds", "{}");
+    if (look.ghost(c, "Already have USDC?", .{})) a.money_own = !a.money_own;
+    if (a.money_own) nodeAddress(a, c);
 }
 
-/// The node's own address, the one that signs and pays gas, with its Copy button: what to send gas to.
+/// The node's own address with its Copy button: where to send USDC on Arc.
 fn nodeAddress(a: *App, c: *ui.Context) void {
     const me = if (a.store.get(.identity)) |i| i.address else "";
     if (me.len == 0) return;
     ui.key(c, "funds-address");
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
-    ui.text(c, "This node's address", .{ .size = 12.5, .weight = .medium });
+    ui.text(c, "Send USDC on Arc to", .{ .size = 12.5, .weight = .medium });
     look.mono(c, me, null);
     wallet.copyButton(a, c, "Copy", me, "Copied the node's address");
 }
@@ -247,7 +248,7 @@ fn does(a: *App, c: *ui.Context) void {
     toggleRow(c, "Map while browsing", c.print("{s} sites walked so far", .{fmt.count(fa, @floatFromInt(a.store.list(.sites).len))}), if (s) |x| x.map_while_browsing else true, s != null, a, "map_while_browsing", false);
     look.rule(c);
     {
-        const it = look.item(c, "claim", "Claim earnings", "Every minute, from agents' signed receipts");
+        const it = look.item(c, "claim", "Collect usage", "Automatically, every minute");
         defer it.end();
         it.right();
         ui.text(c, if (a.chainUp()) "On" else "Waiting", .{ .size = 12.5, .color = look.x(c).text2 });

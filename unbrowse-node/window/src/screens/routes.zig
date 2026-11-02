@@ -104,7 +104,7 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     {
         const cell = look.cellBox(c, cols[4]);
         defer cell.end();
-        if (ch != null and ch.?.live) look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
+        if (ch != null and ch.?.live) look.figure(c, c.print("${s}", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
     }
     {
         const cell = look.cellBox(c, cols[5]);
@@ -160,7 +160,7 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
         else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) } //
         else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
         else if (is(r.why, "cap_reached")) .{ .status = .warn, .word = "Waiting", .note = c.print("Today's {d} listings are made; it goes tomorrow", .{@as(u64, @intFromFloat(r.per_day))}) } //
-        else if (is(r.why, "blocked")) .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs gas, or the network or Settlement" } //
+        else if (is(r.why, "blocked")) .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs a few cents for network fees (add funds on Money), or payments aren't open on this network yet" } //
         else if (is(r.why, "failed")) .{ .status = .warn, .word = "Waiting", .note = r.@"error" } //
         else if (is(r.why, "off")) .{ .status = .idle, .word = "Not shared", .note = "Sharing is off in Settings" } //
         else if (is(r.why, "opted_out")) .{ .status = .idle, .word = "Kept off" } //
@@ -195,7 +195,7 @@ fn howRoutesArrive(a: *App, c: *ui.Context) void {
         \\unbrowse_do      goal: search Hacker News stories   inputs: { "q": "tauri" }
         \\unbrowse_browse  for a page that needs clicks or typing
     );
-    look.small(c, c.print("Tools on this node's MCP server at http://127.0.0.1:{d}/mcp, or the same through the unb command and the HTTP API. {s}", .{ a.port(), if (live > 0) "" else "Make an agent key on Wallet to get the setup." }));
+    look.small(c, c.print("Tools on this node's MCP server at http://127.0.0.1:{d}/mcp, or the same through the unb command and the HTTP API. {s}", .{ a.port(), if (live > 0) "" else "Add an agent on Money to get the setup." }));
 }
 
 pub fn dialogs(a: *App, c: *ui.Context) void {
@@ -254,7 +254,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const split = wallet.split;
     const d = kit.dialog(c, "list", &a.dialog_open, .{
         .title = if (live) r.what else c.print("List {s}", .{r.what}),
-        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its body and pay your node's fee for it. It posts no bond up front: your one entry bond fills from claims. It never buys ranking.",
+        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front: your one security hold fills from your earnings. It never buys ranking.",
         .ok = "",
         .cancel = "",
         .width = 500,
@@ -264,10 +264,10 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
         defer row_.end();
         const col = ui.div(c).column().grow().gap(2);
-        look.label(c, if (n > 0) c.print("{s} USDC a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
-        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn {s} USDC each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Wallet; it prices every route you list.");
+        look.label(c, if (n > 0) c.print("${s} a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn ${s} each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Money, under Advanced; it prices every route you list.");
         col.end();
-        if (look.secondary(c, "Change on Wallet", .{})) {
+        if (look.secondary(c, "Change on Money", .{})) {
             a.close();
             a.go(.wallet);
         }
@@ -277,12 +277,12 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer row_.end();
         const w = ui.div(c).column().grow().gap(2);
         look.label(c, "Hold this route for the network");
-        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share; your one bond backs it, and holding locks nothing.", .{split.serving}));
+        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share; your one security hold backs it, and holding locks nothing.", .{split.serving}));
         w.end();
         if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
     }
     if (a.err.len > 0) look.failText(c, a.err.get());
-    look.chip(c, "Local devnet", false);
+    if (a.devnet()) look.chip(c, "Test mode", false);
     {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
         defer f.end();

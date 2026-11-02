@@ -213,11 +213,11 @@ export class UnbrowseOwner extends OwnerCommands {
     days: number;
     /** @deprecated Ignored and not sent: no call waits for the owner. */ approvalUsd?: number;
   }): Promise<NewAgent>;
-  createAgent(name: string, capUnb: number, days: number): Promise<NewAgent>;
-  createAgent(key: string | { name: string; capUsdc?: number; capUnb?: number; days: number }, capUnb?: number, days?: number): Promise<NewAgent> {
-    if (typeof key === "string") return super.createAgent(key, capUnb as number, days as number);
-    // The node's own name for the cap is `cap_unb`; the amount is USDC.
-    return this.command("agent_create", { name: key.name, cap_unb: key.capUsdc ?? key.capUnb, days: key.days });
+  createAgent(name: string, capUsdc: number, days: number): Promise<NewAgent>;
+  createAgent(key: string | { name: string; capUsdc?: number; capUnb?: number; days: number }, capUsdc?: number, days?: number): Promise<NewAgent> {
+    const [name, cap, d] = typeof key === "string" ? [key, capUsdc as number, days as number] : [key.name, key.capUsdc ?? key.capUnb, key.days];
+    // The cap goes under its old name too, the one a node from before the rename reads; the amount is USDC either way.
+    return this.command("agent_create", { name, cap_usdc: cap, cap_unb: cap, days: d });
   }
 
   /** Save a login. `derived` makes its password from the root key and needs none; `stored` keeps the one given. */

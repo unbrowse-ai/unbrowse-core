@@ -150,6 +150,57 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     })
 }
 
+/// What the Money screen reads of the node's own wallet (`crate::money`), cheaply: no event logs. All USDC but the
+/// security hold, which is UNB.
+#[derive(Clone, Debug, Default)]
+pub struct MoneyParts {
+    /// Settlement's USDC at the node's address.
+    pub held: f64,
+    /// Its deposit, all of it, and what agents can still draw on (less a withdrawal it asked for).
+    pub deposit: f64,
+    pub spendable: f64,
+    /// Of what is held, what the node keeps for its own network fees: where USDC is the chain's gas, at least a claim
+    /// batch's gas or the owner's gas reserve; none where gas is apart (`top_up`).
+    pub keep: f64,
+    /// Earnings vesting, and vested and ready to cash out.
+    pub vesting: f64,
+    pub vested: f64,
+    /// UNB in the bond.
+    pub bond_filled: f64,
+}
+
+pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
+    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let spendable = s.spendable(me).call().await.map_err(|e| e.to_string())?;
+    let keep = match chain.network() {
+        Some(net) if gas_is_usdc(net, &d) => {
+            let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+            store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
+        }
+        _ => 0.0,
+    };
+    Ok(MoneyParts {
+        held: d.usdc_f(held),
+        deposit: d.usdc_f(acct.balance),
+        spendable: d.usdc_f(spendable),
+        keep,
+        vesting: d.usdc_f(s.vestingOf(me).call().await.map_err(|e| e.to_string())?),
+        vested: d.usdc_f(s.vestedOf(me).call().await.map_err(|e| e.to_string())?),
+        bond_filled: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.filled),
+    })
+}
+
+/// What this node's agents signed for and not yet seen claimed, in every voucher epoch still claimable at `epoch`:
+/// already spent, though the deposit still shows it until the claim (`unclaimed`).
+pub fn signed_unclaimed(epoch: u64) -> f64 {
+    unclaimed(&dir().join("receipts"), epoch).unwrap_or(0.0)
+}
+
 /// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
 /// entries (Claimed), less what the line's route pool took (`RouteStakes.Pooled`, the log just before the line's
 /// `Claimed`); what it collected from route pools (PoolCollected); and everything claims and collections credited it

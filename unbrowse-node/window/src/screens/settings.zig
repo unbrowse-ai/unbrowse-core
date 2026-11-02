@@ -6,6 +6,7 @@ const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("../look.zig");
 const App = @import("../app.zig").App;
+const wallet = @import("wallet.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     const s = a.store.get(.settings) orelse {
@@ -23,7 +24,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
-        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your bond backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
+        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your security hold backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         if (!a.port_seeded) {
@@ -44,10 +45,49 @@ pub fn view(a: *App, c: *ui.Context) void {
     look.rule(c);
     paying(a, c, s.max_fetch_usdc);
     look.rule(c);
-    earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
+    account(a, c);
+    look.rule(c);
+    security(a, c);
     look.rule(c);
     browser(a, c);
     look.rule(c);
+    mapping(a, c, s);
+    // Advanced: verifying routes, which puts part of the security hold at risk.
+    look.rule(c);
+    {
+        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer r.end();
+        if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
+        look.small(c, "Verifying routes, which puts part of your security hold at risk");
+    }
+    if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
+}
+
+/// Your account: signed in with email or Google in the browser, linked to this node by one signature.
+fn account(a: *App, c: *ui.Context) void {
+    const sec = section(c, "Your account", "Sign in with email or Google in your browser and your account owns this node: earnings cash out to it. This node keeps only the signature that links them.");
+    defer sec.end();
+    const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
+    if (l.owner) |owner| {
+        const r = ui.div(c).row().wFull().gap(8).itemsCenter();
+        defer r.end();
+        look.label(c, "Signed in");
+        look.mono(c, c.print("Account {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+        ui.spacer(c);
+        if (look.secondary(c, "Sign out", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+    } else wallet.signIn(a, c);
+}
+
+/// Security: the node's backup key, folded away until the owner opens it.
+fn security(a: *App, c: *ui.Context) void {
+    const sec = section(c, "Security", "Your node's backup key brings it back on a new computer with everything on it: its balance, earnings and agents. Keep it off this computer.");
+    defer sec.end();
+    if (look.ghost(c, if (a.security_open) "Backup key  ▾" else "Backup key  ›", .{})) a.security_open = !a.security_open;
+    if (a.security_open) wallet.recovery(a, c);
+}
+
+/// Sites the node never learns from.
+fn mapping(a: *App, c: *ui.Context, s: anytype) void {
     const sec = section(c, "Mapping", "Sites your node never learns from: a walk there is refused before the browser opens.");
     defer sec.end();
     {
@@ -120,7 +160,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
         a.max_fetch_field.set(c.print("{d}", .{max}));
         a.max_fetch_seeded = true;
     }
-    const f = kit.field(c, "Most the node pays to fetch one route, USDC", .{ .hint = "The most your node pays to fetch one route; 0 uses only free and your own routes" });
+    const f = kit.field(c, "Most the node pays to fetch one route, $", .{ .hint = "The most your node pays to fetch one route; 0 uses only free and your own routes" });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
@@ -134,7 +174,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
 /// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
 /// only with a budget above 0 the owner types (`earn_from_use`), and 0 turns it off. The risk is said before it is on.
 fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
-    const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your bond on the line.");
+    const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line.");
     defer sec.end();
     if (!a.auto_stake_seeded) {
         a.auto_stake_field.set(c.print("{d}", .{budget}));
@@ -144,10 +184,10 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
         const col = ui.div(c).column().wFull().gap(4);
         defer col.end();
         for (verifying_said) |l| look.small(c, c.print("•  {s}", .{l}));
-        look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most {d:.2} USDC a day on checks.", .{check_budget}));
+        look.small(c, c.print("•  Your agent may also check routes it doesn't use, spending at most ${d:.2} a day on checks.", .{check_budget}));
     }
     look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Your budget: most of the bond to stake, UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
+    const f = kit.field(c, "Your budget: most of the security hold to stake, UNB points", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
@@ -163,13 +203,13 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
 
 /// What verifying does, said plainly (spec §74.3: stake is bond put on a route; verify is the product's word).
 pub const verifying_said = [_][]const u8{
-    "Your node stakes part of your bond on the routes your agents pay for, more on the ones they use most. Stake is bond put on a route.",
+    "Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.",
     "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.",
     "A route your agents stop using drops out; its stake cools for 30 days before it is free again.",
 };
 
 /// What verifying risks, said before it is turned on (the node's `autostake::RISK`).
-pub const autoStakeRisk = "You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. The wallet is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.";
+pub const autoStakeRisk = "You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. Your account is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.";
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {

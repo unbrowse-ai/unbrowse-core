@@ -342,8 +342,9 @@ Every command the node answers has its method, generated from the node's `agent-
 them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
 `passkeyEnrol` also take the object forms shown.
 
-Fees, deposits, caps and earnings are USDC; the bond is UNB. Two field names are older than that and say UNB for a USDC
-amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every line but a `bond` one, which is UNB).
+Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
+amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
+every line but a `bond` one, which is UNB).
 
 | Area | Methods |
 |---|---|
@@ -353,6 +354,7 @@ amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every lin
 | Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
+| Money | `money()`: one balance in dollars (`balance`, `available_to_spend`, `needed_to_start`, each agent's `daily_limit` and `spent_today`, earnings, `add_funds_url`), every sum a decimal string of USDC; `addFunds()` opens the page that adds funds |
 | Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
 | The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |

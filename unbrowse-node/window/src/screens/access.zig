@@ -12,8 +12,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
         const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
-        const pays = if (max > 0) c.print("up to {d} USDC a fetch", .{max}) else "nothing (free routes only)";
-        const h = look.header(c, "Agent access", c.print("Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee itself, {s} (Settings), and each key stays within its cap.", .{pays}));
+        const pays = if (max > 0) c.print("up to ${d} a fetch", .{max}) else "nothing (free routes only)";
+        const h = look.header(c, "Agent access", c.print("Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee from your balance itself, {s} (Settings), and each agent stays within its daily limit.", .{pays}));
         h.end();
     }
     const port = a.port();
@@ -36,10 +36,10 @@ pub fn view(a: *App, c: *ui.Context) void {
         const p = look.panel(c, "Agents that can reach this node", c.print("{d}", .{live.items.len}));
         defer p.end();
         look.panelBody(c);
-        if (live.items.len == 0) look.empty(c, "No agent keys yet. Create one on Wallet; it comes with the setup an agent needs.");
+        if (live.items.len == 0) look.empty(c, "No agents yet. Add one on Money; it comes with the setup an agent needs.");
         for (live.items, 0..) |ag, i| {
             if (i > 0) look.rule(c);
-            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Cap {s} USDC an epoch, key expires {s}", .{ fmt.usdcd(fa, ag.cap_unb, 2), fmt.date(fa, ag.expires) }));
+            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Daily limit ${s}, key expires {s}", .{ fmt.usdcd(fa, ag.cap_usdc, 2), fmt.date(fa, ag.expires) }));
             it.right();
             it.end();
         }

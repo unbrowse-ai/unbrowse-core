@@ -3,7 +3,7 @@ import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type Primit
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -82,6 +82,11 @@ function toRoute(r: W.Route): Route {
 function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   if (!s || !Array.isArray(s.entries)) return null;
   return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
+}
+
+function toRefused(p: W.PaymentRefused | undefined): PaymentRefused | null {
+  if (!p || typeof p !== "object") return null;
+  return { entryId: String(p.entry_id ?? ""), error: str(p.error) ?? "", why: str(p.why) ?? "" };
 }
 
 function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
@@ -273,7 +278,8 @@ export class UnbrowseNode {
    * next `do` with the same goal skips the browser. When the page needs clicks or typing, `how` is `"browse"` and the
    * page is open in the node's browser for you to drive. Before the browser, another contributor's route for the
    * page's site may do it (`how: "network"`): the node pays its fee itself, with nothing to approve, up to the
-   * owner's per-fetch maximum, and `networkSkipped` names any it passed over for costing more. A write that fails is
+   * owner's per-fetch maximum, `networkSkipped` names any it passed over for costing more, and `paymentRefused` one whose
+   * fee this agent's daily limit or balance couldn't cover. A write that fails is
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
@@ -295,13 +301,13 @@ export class UnbrowseNode {
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped) };
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
     if (r.how === "network") {
       const e = r.entry;
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped) };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
   }
 
   /**

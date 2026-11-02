@@ -431,10 +431,10 @@ pub fn start(version: &str, dev: bool) {
     if t.on() {
         if first {
             eprintln!("telemetry: once you sign in, this node sends Unbrowse usage counts: {WHAT}. Before that it sends nothing.");
-            eprintln!("telemetry: once you link your wallet (signing in with Privy), the node's start, link and unlink events also name that wallet: it is your account, in place of an API key.");
+            eprintln!("telemetry: once you sign in, the node's start, link and unlink events also name your account, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
         } else {
-            eprintln!("telemetry: on (usage counts, and your wallet on start/link events once linked; {HOW_TO_STOP})");
+            eprintln!("telemetry: on (usage counts, and your account on start/link events once you sign in; {HOW_TO_STOP})");
         }
         t.record("node_start", None, "ok", None, None);
     } else {

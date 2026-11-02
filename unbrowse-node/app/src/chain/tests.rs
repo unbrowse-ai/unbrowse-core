@@ -327,6 +327,45 @@ async fn usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor() {
     forget_live();
 }
 
+/// The node keeps its own deposit filled even while the owner's wallet grants every one of its keys: a key falls
+/// back to the node's own deposit whenever the wallet's can't cover a call (`owner_nodes::pays_from_wallet`).
+/// `cargo test -p unbrowse-node-app keeps_its_own_deposit -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("own-deposit");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+    let d = file.deployment.unwrap();
+
+    let n = crate::testchain::node("own-deposit");
+    n.chain.start().await.expect("the node on its live chain");
+    let me = owner_address(n.keys.as_ref()).unwrap();
+    // Every key pays from the owner's wallet, as once its grant is taken.
+    let a = crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
+    crate::agents::set_payer(a.index, 0, Some(Address::repeat_byte(0xa1))).unwrap();
+    anvil.fund(me).await;
+    async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+        let p = as_signer(owner_signer(operator)?).await?;
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        Ok(())
+    }
+    send_usdc(&operator, &d, me, 1.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    assert!(crate::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(store::DEPOSIT_FLOOR_USDC));
+    forget_live();
+}
+
 /// On a copy of Arc mainnet, `chain deploy` with UNB and its v4 pool named on the operator's machine puts the
 /// adapter over UNB's real pool and builds Settlement on it, and a buy through the adapter pays its quote to the
 /// unit, through the pool's hook. Every address comes from the environment (`UNBROWSE_ARC_MAINNET_RPC`, `_UNB` and
@@ -429,6 +468,71 @@ async fn a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest()
     // Nothing above the reserve is left to move, even toward a higher floor.
     assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
     forget_live();
+}
+
+/// A new node on a network whose USDC is its gas starts at nothing: Money says how much starts it and where to add
+/// it. Once that lands at its address, the node registers its identity and deposits from it by itself, and Money
+/// shows the balance with nothing more needed. The answer is the `Money` the manifest names.
+/// `cargo test -p unbrowse-node-app an_empty_node_is_told -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_its_balance() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("money-start");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    anvil.with_registry().await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    // Registrations are read from this chain's first block: a fresh Anvil is nowhere near the real one's.
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { registry_from: Some(0), ..network_file(net).unwrap() }).unwrap();
+    let circle = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+    assert!(gas_is_usdc(net, &file.deployment.unwrap()));
+
+    let n = crate::testchain::node("money-start");
+    n.chain.start().await.expect("the node on its live chain");
+    crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap();
+    let me = owner_address(n.keys.as_ref()).unwrap();
+    let types = crate::apischema::types();
+    let said = |m: &crate::money::Money| {
+        let v = serde_json::to_value(m).unwrap();
+        crate::apischema::check(&crate::apischema::r("Money"), &v, &types).unwrap_or_else(|e| panic!("money against its type: {e}"));
+        v
+    };
+
+    // Empty: the registration, the deposit floor and the fees it keeps, in one figure.
+    let empty = said(&crate::money::of(&n).await.unwrap());
+    assert_eq!((empty["payments"].as_str(), empty["balance"].as_str()), (Some("open"), Some("0.00")));
+    let need: f64 = empty["needed_to_start"].as_str().unwrap().parse().unwrap();
+    let floor = store::load_settings().deposit_floor_usdc;
+    assert!(need >= link_identity() + floor + store::GAS_RESERVE_USDC - 1e-9, "registration, deposit and fees: {need}");
+    let url = empty["add_funds_url"].as_str().unwrap();
+    assert!(url.contains(&format!("#node={me:#x}&chain={}&min={}&nonce=", net.chain_id, empty["needed_to_start"].as_str().unwrap())), "{url}");
+    assert_eq!((empty["agents"][0]["daily_limit"].as_str(), empty["agents"][0]["spent_today"].as_str()), (Some("5.00"), Some("0.00")));
+
+    // That much lands at its address (Anvil keeps the native gas apart from the stand-in token: both are given).
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(need))).await.unwrap();
+    mint_stand_in(&anvil.url(), &circle, net.usdc, me, need).await;
+    // The node registers its identity (as it joins the network once it can pay) and deposits, by itself.
+    crate::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
+    assert!(crate::top_up(&n).await, "the top-up deposits");
+    let started = said(&crate::money::of(&n).await.unwrap());
+    assert_eq!(started["needed_to_start"].as_str(), Some("0.00"), "{started}");
+    assert_eq!(started["balance"].as_str().map(|b| b.parse::<f64>().unwrap()), Some(need), "the whole top-up is the balance: {started}");
+    assert_eq!(started["parts"]["deposit"].as_str(), Some("0.50"));
+    assert!(started["available_to_spend"].as_str().unwrap().parse::<f64>().unwrap() >= floor - 1e-9);
+    assert!(crate::erc8004::identity_of(&n.chain, me).await.unwrap().is_some(), "registered");
+    forget_live();
+}
+
+fn link_identity() -> f64 {
+    crate::link::IDENTITY_USDC
 }
 
 /// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.
@@ -876,7 +980,7 @@ fn cap_is_checked_before_the_site_is_called() {
     let (agent, epoch) = (901, 50_000);
     store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &vec![line(0.4, true, true), line(0.4, true, false)]).unwrap();
     let refused = reserve(agent, epoch, 0.4, 0.0, 1.0, 100.0).expect_err("0.8 signed, 0.4 more passes a cap of 1");
-    assert!(refused.contains("cap of 1 USDC"), "{refused}");
+    assert!(refused.contains("daily limit of $1.00"), "{refused}");
     let place = reserve(agent, epoch, 0.2, 0.0, 1.0, 100.0).expect("0.2 fits");
     assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "the place taken counts");
     // The contract paid more than this file shows (lines another device signed): that counts instead.
@@ -1175,7 +1279,7 @@ fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn pays_and_claims_on_a_local_chain() {
-    pays_and_claims(18, "8599").await;
+    pays_and_claims(18).await;
 }
 
 /// The same on a devnet whose test USDC counts in 6 decimals, as Arc's own does, beside UNB's 18: every fee,
@@ -1184,15 +1288,17 @@ async fn pays_and_claims_on_a_local_chain() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc() {
-    pays_and_claims(6, "8598").await;
+    pays_and_claims(6).await;
 }
 
-async fn pays_and_claims(decimals: u8, port: &str) {
+/// On a free port: a fixed one collides with another worktree's chain running the same test.
+async fn pays_and_claims(decimals: u8) {
+    let port = crate::testchain::free_port().to_string();
     let _one = crate::testchain::one_at_a_time().await;
     let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}-{decimals}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::env::set_var("UNBROWSE_HOME", &scratch);
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port.into()), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
     let keys = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&keys).unwrap();
     let chain = Chain::default();

@@ -117,7 +117,7 @@ fn a_local_nodes_agent_key_is_made_without_the_chain() {
     let o = node(&h, &["agent", "new", "drive"], None);
     assert!(o.status.success(), "{}", err(&o));
     assert!(out(&o).contains("export UNBROWSE_AGENT_TOKEN="), "{}", out(&o));
-    assert!(err(&o).contains("signing in grants it on the chain"), "{}", err(&o));
+    assert!(err(&o).contains("once you sign in and add funds it pays for other people's routes too"), "{}", err(&o));
     assert!(!err(&o).contains("authorising it to pay failed"), "it never tried: {}", err(&o));
     assert!(!h.join("devnet/deployment.json").exists() && !h.join("devnet/state.json").exists(), "no devnet was started or deployed");
     let _ = std::fs::remove_dir_all(&h);

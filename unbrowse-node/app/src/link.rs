@@ -88,6 +88,30 @@ pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants:
     format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
 }
 
+/// The page that adds funds to this node (the landing's `/fund`, which mounts Circle's Arc Onramp Kit): the node's
+/// address, the chain the USDC lands on, the smallest top-up that starts the node (`min`, USDC as a decimal) and a
+/// nonce, all in the fragment like the sign-in page's, so none of it reaches a server's log. Card-bought USDC lands at
+/// the node's address and the node's own top-up deposits it, keeping its gas (`crate::top_up`).
+pub fn fund_page(site: &str, node: &str, chain_id: u64, min: &str, nonce: &str) -> String {
+    format!("{site}/fund/#node={}&chain={chain_id}&min={min}&nonce={nonce}", node.to_lowercase())
+}
+
+/// A fresh nonce for a page the node opens.
+pub fn nonce() -> Result<String, String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    Ok(hex::encode(raw))
+}
+
+/// `add_funds`: the page that adds funds (`fund_page`), opened in the owner's browser, at the smallest top-up that
+/// starts the node. Answers the page and whether it opened.
+pub async fn add_funds(node: St<'_>) -> Result<Value, String> {
+    let m = crate::money::of(node).await?;
+    let url = m.add_funds_url.ok_or("payments aren't open on this network yet: there's nothing to add funds to")?;
+    let opened = open(&url).is_ok();
+    Ok(json!({ "url": url, "opened": opened }))
+}
+
 /// The first site whose sign-in page answers; the first site when none does, so the owner sees why in the browser.
 async fn reachable_site() -> String {
     let client = reqwest::Client::new();
@@ -256,9 +280,9 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let fund = needs_funds(node).await.ok().flatten().map(|g| g.chain_id);
     // The relay is the page's own site, so the node waits on the site it opened.
     let site = reachable_site().await;
-    // The node's live agent keys, for the wallet to grant against its own deposit in the same flow (§76.2 item 4).
-    let grants = crate::owner_nodes::page_grants(node, None).await;
-    let url = page_with(&site, &me, &nonce, fund, &grants, false);
+    // No agent grants ride on the sign-in: agents pay from the node's own balance by default. Paying from the owner's
+    // account instead is an Advanced choice, which sends its grants from the same page on its own (`renew`).
+    let url = page_with(&site, &me, &nonce, fund, &[], false);
     *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), ..Waiting::default() };
     let opened = open(&url).is_ok();
     let n = node.clone();

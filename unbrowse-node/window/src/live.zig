@@ -215,7 +215,7 @@ pub const Calls = struct {
                     c.done = true;
                     c.ok = ev.ok orelse false;
                     c.ms = ev.ms orelse 0;
-                    c.paid = ev.paid_unb;
+                    c.paid = ev.paid_usdc;
                     return;
                 }
             }
@@ -232,7 +232,7 @@ pub const Calls = struct {
             c.done = true;
             c.ok = ev.ok orelse false;
             c.ms = ev.ms orelse 0;
-            c.paid = ev.paid_unb;
+            c.paid = ev.paid_usdc;
         }
         cs.items[0] = c;
         cs.len = keep + 1;

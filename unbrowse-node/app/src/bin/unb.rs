@@ -20,23 +20,21 @@
 //!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
 //!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
 //!                                           confusing, other)
-//!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)
+//!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
+//!                                           node made itself), starting the node first if it isn't running
 
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use unbrowse_core::{FileStore, KeyStore, KeychainStore, RootKey};
-
-const KEYCHAIN_SERVICE: &str = if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
     if args.first().map(String::as_str) == Some("connect") {
-        return connect(&base, args.get(1).and_then(|i| i.parse().ok()).unwrap_or(0));
+        return connect(&base, args.get(1).and_then(|i| i.parse().ok()));
     }
     let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
-        eprintln!("set UNBROWSE_AGENT_TOKEN: make an agent key in the Unbrowse app (Wallet, New agent key)");
+        eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
@@ -186,52 +184,47 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
     (words, url, inputs, fields)
 }
 
-/// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
-/// token never passes through a terminal, a clipboard or a chat. The agent must be live on the node: agent 0, the
-/// default, the node makes itself on its first run (`agents::ensure_first`), so connecting needs no key made by hand.
-fn connect(base: &str, index: u32) -> ExitCode {
-    // The node's root key, where the node keeps it: the Keychain, or a dev build's 0600 file (see the node's root_store).
-    let store = |k: KeychainStore| -> Box<dyn KeyStore> {
-        if cfg!(debug_assertions) {
-            let home = std::env::var("HOME").unwrap_or_default();
-            Box::new(FileStore::new(std::path::Path::new(&home).join(".unbrowse/devnet/root.key"), Some(k)))
-        } else {
-            Box::new(k)
+/// Register agent `index` (else the key the node made itself) with Claude Code, its token handed straight to `claude
+/// mcp add` so it never passes through a terminal, a clipboard or a chat. The token comes from `unbrowse-node agent
+/// token`, which reads the root key wherever the node keeps it (the Keychain, or the 0600 file a dev build or a Linux
+/// machine with no keystore uses). A machine where the node has never run gets it started here, and connect waits for
+/// it to make its first key, so `npm i -g unbrowse && unbrowse connect` works on a fresh machine.
+fn connect(base: &str, index: Option<u32>) -> ExitCode {
+    let program = node_program();
+    let probe = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(2)).build().expect("client");
+    let started = !answers(&probe, base);
+    if started {
+        eprintln!("starting the Unbrowse node ({})...", program.display());
+        if let Err(e) = start_node(&program, base) {
+            eprintln!("couldn't start the node: {e}");
+            return ExitCode::FAILURE;
         }
-    };
-    let root = match KeychainStore::new(KEYCHAIN_SERVICE, "root-key").map_err(|e| e.to_string()).and_then(|k| RootKey::load(store(k).as_ref()).map_err(|e| e.to_string())) {
-        Ok(r) => r,
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !answers(&probe, base) {
+        if std::time::Instant::now() > deadline {
+            eprintln!("the node didn't come up at {base}; its log is {}", node_log().display());
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let token = match agent_token(&program, index, started.then_some(deadline)) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("couldn't read this node's root key from the Keychain ({e}). Open the Unbrowse app once first.");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    // A key's token takes the salt the node drew for it, kept beside the key in the node's agents.json: the live key
-    // under this index, if there is one.
-    let home = std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"));
-    let agents: Vec<Value> = match unbrowse_files::AGENTS.read_at(&home.join("agents.json")) {
-        Ok(a) => a.unwrap_or_default(),
-        Err(r) if r.is_newer() => {
-            eprintln!("{}", r.message(&home.join("agents.json")));
-            return ExitCode::FAILURE;
-        }
-        Err(_) => Vec::new(),
-    };
-    let salt = agents
-        .iter()
-        .rev()
-        .find(|a| a["index"].as_u64() == Some(index as u64) && a["revoked"] != true)
-        .and_then(|a| a["salt"].as_str().map(String::from));
-    let token = root.agent(index).api_token_with(salt.as_deref());
     let http = reqwest::blocking::Client::new();
     if let Err(e) = proven(&http, base, &token) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    let which = index.map(|i| format!("agent {i}")).unwrap_or_else(|| "your first agent".into());
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
-        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
+        Ok(v) if v.get("error").is_none() => eprintln!("{which} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
-            eprintln!("agent {index} isn't live on the node. The node makes agent 0 itself the first time it runs; for another agent, or one you revoked, make a key in the Unbrowse app (Wallet, Advanced, New agent key), then run this again.");
+            eprintln!("{which} isn't live on the node. The node makes your first agent itself; for another one, or one you removed, add an agent in the Unbrowse app (Money, Agents), then run this again.");
             return ExitCode::FAILURE;
         }
         Err(e) => {
@@ -250,6 +243,88 @@ fn connect(base: &str, index: u32) -> ExitCode {
             eprintln!("couldn't run claude: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `unbrowse-node`: beside this program (the app bundle and the npm platform package keep them together), else on PATH.
+fn node_program() -> std::path::PathBuf {
+    let name = if cfg!(windows) { "unbrowse-node.exe" } else { "unbrowse-node" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| me.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+/// The node's home, as the node reads it.
+fn node_home() -> std::path::PathBuf {
+    std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"))
+}
+
+/// Where a node started from here writes its output: the same file the window's node writes.
+fn node_log() -> std::path::PathBuf {
+    node_home().join("node.log")
+}
+
+/// Whether anything answers the node's proof route at `base`.
+fn answers(http: &reqwest::blocking::Client, base: &str) -> bool {
+    http.get(format!("{base}/v1/node/proof")).query(&[("challenge", "00".repeat(32))]).send().is_ok()
+}
+
+/// Starts the node with no window, the way the window starts it: detached, so it outlives this command and the
+/// terminal it ran in, its output appended to `node.log`. A `UNBROWSE_NODE` naming another port is the port it takes.
+fn start_node(program: &std::path::Path, base: &str) -> Result<(), String> {
+    let home = node_home();
+    std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let log = node_log();
+    let mut cmd;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "nohup \"$0\" >>\"$1\" 2>&1 </dev/null &"]).arg(program).arg(&log).process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        cmd = std::process::Command::new(program);
+        cmd.stdout(f.try_clone().map_err(|e| e.to_string())?).stderr(f).creation_flags(0x0800_0000);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    if std::env::var_os("UNBROWSE_PORT").is_none() {
+        if let Some(port) = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()) {
+            cmd.env("UNBROWSE_PORT", port.to_string());
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+    if cfg!(unix) {
+        // The shell exits once the node is running in the background.
+        child.wait().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// A live agent key's token, from `unbrowse-node agent token`. A node that has only just started makes its first key
+/// once its root key is open: until `deadline`, a "no key yet" answer (exit 3) is asked again.
+fn agent_token(program: &std::path::Path, index: Option<u32>, deadline: Option<std::time::Instant>) -> Result<String, String> {
+    loop {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(["agent", "token"]);
+        if let Some(i) = index {
+            cmd.arg(i.to_string());
+        }
+        let out = cmd.stdin(std::process::Stdio::null()).output().map_err(|e| format!("couldn't run {}: {e}", program.display()))?;
+        let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !token.is_empty() {
+            return Ok(token);
+        }
+        let waiting = out.status.code() == Some(3) && deadline.is_some_and(|d| std::time::Instant::now() < d);
+        if !waiting {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if said.is_empty() { format!("{} agent token exited {}", program.display(), out.status) } else { said });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 

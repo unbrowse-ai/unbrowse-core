@@ -212,6 +212,7 @@ password is the window's alone.
 | `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
 | `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
 | `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
+| `money` | The balance in dollars, what agents can spend, what starts the node ("Add $X to start"), each agent's daily limit and what it spent today, earnings, and the page that adds funds (`money`) |
 | `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving, verifying and delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
 | `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
@@ -316,6 +317,8 @@ JPEG. An unknown command is refused.
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
 | `unlink` | | Forgets the owner's signature |
+| `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB points). Every sum a decimal string |
+| `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
 | `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
 | `share_route` | `{id, on}` | One route shared or kept off, delisting it if listed |
@@ -331,7 +334,7 @@ JPEG. An unknown command is refused.
 | `call_route` | `{id, inputs?}` | Calls a route as the owner |
 | `activity` | `{limit?}` | The newest activity lines |
 | `agents_list` | | Agent keys |
-| `agent_create` | `{name, cap_unb, days}` | Makes and authorises an agent key; `cap_unb` is the cap in USDC (its old name) |
+| `agent_create` | `{name, cap_usdc, days}` | Makes and authorises an agent key; `cap_usdc` is the most it spends a day, in USDC (`cap_unb`, its old name, is still taken) |
 | `agent_revoke` | `{index}` | Revokes one on the chain |
 | `vault_list` | | Logins, by reference |
 | `vault_add` | `{site, account, kind, password?}` | Adds a login |

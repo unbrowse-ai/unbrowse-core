@@ -300,7 +300,7 @@ const Job = struct {
 test "put and get" {
     var s: Store = .{ .gpa = std.testing.allocator, .net = null };
     defer s.deinit();
-    s.put(.agents_list, "[{\"index\":1,\"name\":\"Claude\",\"address\":\"0xa1c7\",\"cap_unb\":10,\"expires\":300,\"created\":1,\"revoked\":false}]");
+    s.put(.agents_list, "[{\"index\":1,\"name\":\"Claude\",\"address\":\"0xa1c7\",\"cap_usdc\":10,\"expires\":300,\"created\":1,\"revoked\":false}]");
     try std.testing.expectEqual(@as(usize, 1), s.list(.agents_list).len);
     try std.testing.expectEqualStrings("Claude", s.list(.agents_list)[0].name);
     s.actWith(.generic, "revoke", "agent_revoke", .{ .index = 1 });

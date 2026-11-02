@@ -8,7 +8,7 @@ import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus, Wallet as 
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { ago, count, pct, amount } from "../lib/money";
+import { ago, count, pct, usd, usd3 } from "../lib/money";
 
 export function Routes() {
   const routes = useLive<Route[]>("routes");
@@ -90,7 +90,7 @@ export function Routes() {
                       <span className="text-text-3">Never</span>
                     )}
                   </TableCell>
-                  <TableCell className="text-end data">{c?.live ? `${amount(c.fee)} USDC` : <span className="text-text-3">Not listed</span>}</TableCell>
+                  <TableCell className="text-end data">{c?.live ? usd(c.fee) : <span className="text-text-3">Not listed</span>}</TableCell>
                   <TableCell>
                     {broken ? (
                       <Status status="fail">Last call failed</Status>
@@ -185,7 +185,7 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
     case "cap_reached":
       return ["waiting", "Waiting", `Today's ${r.per_day} listings are made; it goes tomorrow`];
     case "blocked":
-      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs a few cents of USDC on Arc to write: see Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
+      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs a few cents for network fees: add funds on Money" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Payments aren't open on this network yet"];
     case "failed":
       return ["warn", "Waiting", `The last try failed, tried again later: ${r.error}`];
     case "off":
@@ -220,7 +220,7 @@ function HowRoutesArrive() {
 unbrowse_do      goal: search Hacker News stories   inputs: { "q": "tauri" }
 unbrowse_browse  for a page that needs clicks or typing`}</pre>
         <p className="type-body-sm text-text-2">
-          Tools on this node's MCP server at http://127.0.0.1:{port}/mcp, or the same through the unb command and the HTTP API. {live ? "" : "Make an agent key on Wallet to get the setup."}
+          Tools on this node's MCP server at http://127.0.0.1:{port}/mcp, or the same through the unb command and the HTTP API. {live ? "" : "Add an agent on Money to get the setup."}
         </p>
       </PanelBody>
     </Panel>
@@ -273,7 +273,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
 
 /**
  * US-008, US-026: list the route for other agents at the node's fee, or delist or hold it. The fee is the node's own,
- * one for every route it lists: it is set on Wallet (`set_pricing`), not per route.
+ * one for every route it lists: it is set on Money, under Advanced (`set_pricing`), not per route.
  */
 function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain | undefined; onClose: () => void }) {
   const wallet = useLive<WalletData>("wallet");
@@ -289,7 +289,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       description={
         live
           ? "Agents pay your node's fee per detail fetch that passes. 55% comes to you, 30% to the site, 5% to the nodes that serve it."
-          : "Listing lets other agents find this route, fetch its body and pay your node's fee for it. It posts no bond up front: your one entry bond fills from claims. It never buys ranking."
+          : "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front: your one security hold fills from your earnings. It never buys ranking."
       }
       footer={
         <>
@@ -314,20 +314,20 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
     >
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${amount(fee, { decimals: 3 })} USDC a fetch, your node's fee` : "Your node has no fee yet"}</span>
+          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch, your node's fee` : "Your node has no fee yet"}</span>
           <span className="type-body-sm text-text-2">
             {fee > 0
-              ? `Every route you list is priced the same${auto ? ", following demand" : ""}. You earn ${amount(fee * 0.55, { decimals: 4 })} USDC each time an agent's fetch passes; a failed call is never charged.`
-              : "Listing sets the suggested starting fee, 0.01 USDC; change it on Wallet, where it prices every route you list."}
+              ? `Every route you list is priced the same${auto ? ", following demand" : ""}. You earn ${usd3(fee * 0.55)} each time an agent's fetch passes; a failed call is never charged.`
+              : "Listing sets the suggested starting fee, $0.01; change it on Money, under Advanced, where it prices every route you list."}
           </span>
         </div>
-        <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "wallet"; }}>Change on Wallet</Button>
+        <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "money"; }}>Change on Money</Button>
       </div>
       {live && (
         <div className="flex items-center justify-between gap-4">
           <div>
             <div className="type-label font-medium text-text-1">Hold this route for the network</div>
-            <div className="type-body-sm text-text-2">Your node keeps the body and serves it, earning the 5% serving share; your one bond backs it, and holding locks nothing.</div>
+            <div className="type-body-sm text-text-2">Your node keeps the body and serves it, earning the 5% serving share; your one security hold backs it, and holding locks nothing.</div>
           </div>
           <Button size="sm" variant="secondary" pending={act.busy === "hold"} onClick={async () => { await act.run("hold", "hold_route", { id: route.id, on: !chain?.held }); onClose(); }}>
             {chain?.held ? "Stop holding" : "Hold it"}

@@ -114,9 +114,9 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     // cover is refused here, and calls running at once can't both take the last room.
     let (spent, cap) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch)
         .await
-        .map_err(|_| (StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into()))?;
+        .map_err(|_| (StatusCode::PAYMENT_REQUIRED, "this agent can't pay for routes yet: the node is still setting up its payments, or needs funds (the owner adds them in the Unbrowse app, under Money)".into()))?;
     if cap <= 0.0 {
-        return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
+        return Err((StatusCode::PAYMENT_REQUIRED, "this agent has no daily limit set, so it pays for nothing: the owner sets one in the Unbrowse app, under Money".into()));
     }
     // The deposit the key draws on: the owner's wallet's once it granted the key (spec §76.1), else the node's own.
     let me = chain::payer_of(node.keys.as_ref(), a.index, epoch).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
