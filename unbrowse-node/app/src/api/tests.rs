@@ -459,7 +459,10 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     // An agent's word on a route (its fields, its name) is never thrown away by a learn either.
     let mut judged = route("judged", "shop.example", "list items", &[]);
     judged.judged.fields = true;
-    let routes = [listed, mine, plain, judged];
+    // Nor a page an agent said it doesn't do: retired, the verdict would go with it and the page learn it back.
+    let mut wrong = route("wrong", "shop.example", "list items", &[]);
+    wrong.judged.wrong.push(store::WrongPage { page: "https://shop.example".into(), why: "empty".into(), by: "agent".into(), at: 1 });
+    let routes = [listed, mine, plain, judged, wrong];
     let new = route("new", "shop.example", "list items", &[]);
     let gone: Vec<_> = superseded(&routes, "list items", "https://shop.example/", &new).iter().map(|r| r.id.clone()).collect();
     assert_eq!(gone, ["plain"]);

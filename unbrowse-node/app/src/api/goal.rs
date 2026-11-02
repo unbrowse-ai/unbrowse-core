@@ -352,10 +352,11 @@ pub(super) fn route_matches_site(route: &store::Route, site: &str) -> bool {
 
 /// The routes a route just learned for `goal` takes the place of: older ones that do the goal for pages it does too.
 /// Never a route with a place on the chain (its entry names it, and peers pay for it), one of the owner's own
-/// (learned from their browsing, acting as them), or one whose name or fields an agent gave (`unbrowse_judge`): an
-/// agent's learn adds to those, it never removes them.
+/// (learned from their browsing, acting as them), or one an agent judged (`unbrowse_judge`: its name, its fields, or a
+/// page it doesn't do, which the next learn of that page must still pass over): an agent's learn adds to those, it
+/// never removes them.
 pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route) -> Vec<&'a store::Route> {
-    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours && !r.judged.named && !r.judged.fields).collect()
+    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours && r.judged.is_empty()).collect()
 }
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
