@@ -86,7 +86,7 @@ contract Domains is ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────── types
 
     /// @notice A domain's wallet. `since` is the epoch it was proven or bound; `inception` the DNSSEC signature's,
-    ///         zero for an HTTP binding; `round` the request round that bound it; `backlog` the escrow it held then,
+    ///         or for an HTTP binding the time it was bound, so only a proof signed after it may name another wallet; `round` the request round that bound it; `backlog` the escrow it held then,
     ///         which an HTTP-proven owner is never paid.
     struct Site {
         address wallet;
@@ -257,8 +257,9 @@ contract Domains is ReentrancyGuard {
     ///         chain, in the form ENS's `verifyRRSet` takes, ending in the TXT record set at `_unbrowse.<domain>`, one
     ///         string of which is `wallet=0x` and the wallet's 40 hex digits. `escrowWait` epochs after a wallet is
     ///         first proven, the escrow so far is released to it and later shares are paid to it as they are claimed.
-    ///         Only a proof signed later than the last one accepted may name another wallet. A proof replaces an HTTP
-    ///         binding whichever wallet it names, and the wait starts from it, backlog and all. The name proven is the
+    ///         Only a proof signed later than the last one accepted may name another wallet, and an HTTP binding counts
+    ///         as signed when it was bound: a proof replaces it, the wait starting from the proof, backlog and all, when
+    ///         it names the bound wallet or was signed after the binding. The name proven is the
     ///         one claimed, exactly: each host under a domain proves its own.
     function claimEscrow(string calldata domain, bytes calldata proof) external {
         bytes memory name = _canon(domain);
@@ -270,6 +271,9 @@ contract Domains is ReentrancyGuard {
             newer = int32(inception - st.inception) > 0; // serial-number order (RFC 1982), as DNSSEC compares times
         }
         if (st.http) {
+            // A binding's inception is the time it was bound: a proof signed before it, naming another wallet, is one
+            // anyone could have kept from DNS, not the domain's word now.
+            if (st.wallet != wallet && !newer) revert StaleProof();
             if (st.wallet != wallet) delete _policies[h];
             st.http = false;
             st.round = 0;
@@ -323,7 +327,7 @@ contract Domains is ReentrancyGuard {
     function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
         Site storage st = _sites[keccak256(_canon(domain))];
         if (st.wallet == address(0)) return (address(0), 0, 0);
-        return (st.wallet, st.since + escrowWait, st.inception);
+        return (st.wallet, st.since + escrowWait, st.http ? 0 : st.inception);
     }
 
     /// @notice How a domain's wallet was proven: by HTTP witnesses (`http`), the request round that bound it, the
@@ -649,7 +653,7 @@ contract Domains is ReentrancyGuard {
         if (st.wallet != address(0) && !st.http) return false;
         if (st.wallet != r.wallet) delete _policies[r.domain];
         uint256 backlog = settlement.escrow(r.domain);
-        _sites[r.domain] = Site(r.wallet, epoch(), 0, true, id, backlog);
+        _sites[r.domain] = Site(r.wallet, epoch(), uint32(block.timestamp), true, id, backlog);
         emit DomainBound(r.domain, r.name, r.wallet, epoch() + escrowWait, backlog);
         return true;
     }

@@ -3415,6 +3415,14 @@ contract LeanSettlementTest is Test {
     }
 
     /// Five witnesses enlisted, and `domain` bound to `wallet` by all five naming it.
+    /// Binds `wallet` by HTTP a day before the test zone's TXT signature, then comes back to the zone's time.
+    function _bindBeforeTheZoneSigned(string memory domain, address wallet) internal {
+        uint256 t = vm.getBlockTimestamp();
+        vm.warp(TestZone.INCEPTION - 1 days);
+        _bind(domain, wallet);
+        vm.warp(t);
+    }
+
     function _bind(string memory domain, address wallet) internal returns (uint256 id, address[5] memory ws) {
         if (dm.poolSize() < 5) _enlist(5);
         id = _request(domain, wallet, claimant);
@@ -3545,8 +3553,9 @@ contract LeanSettlementTest is Test {
         }
     }
 
+    /// A binding counts as signed when it was bound: the test zone's proof, signed after it, replaces it.
     function test_http_aDnssecProofOverridesAnHttpBindingDuringItsWindow() public {
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         dm.claimEscrow(DOMAIN, TestZone.shop());
         (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE);
@@ -3565,7 +3574,7 @@ contract LeanSettlementTest is Test {
     }
 
     function test_http_aDnssecProofOverridesAnHttpBindingAfterItsWindow() public {
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         _warpEpochs(ESCROW_WAIT + 1);
         assertEq(dm.payee(keccak256(bytes(DOMAIN))), siteWallet);
         dm.claimEscrow(DOMAIN, TestZone.shop());
@@ -3593,7 +3602,7 @@ contract LeanSettlementTest is Test {
         bytes32 h = keccak256(bytes(DOMAIN));
         _accrueOn(_id("before"), DOMAIN);
         assertEq(s.escrow(h), usd(3 ether));
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         (,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
         assertEq(backlog, usd(3 ether));
         _accrueOn(_id("in-window"), DOMAIN);
@@ -4000,6 +4009,23 @@ contract LeanSettlementTest is Test {
         _warpEpochs(1);
         (counted,,,) = s.stakes().routePool(ROUTE_A);
         assertEq(counted, 6 ether, "a cent is");
+    }
+
+    // ─────────────────────────────────────────── 2026-11-02 audit, D-1: Domains
+
+    /// D-1: a binding counts as signed when it was bound. A DNSSEC proof anyone could have kept from before it, naming
+    /// another wallet, is stale: the binding stands, and the backlog waits for a proof signed after it.
+    function test_aDnssecProofSignedBeforeTheBindingIsStale() public {
+        _accrueOn(_id("before"), DOMAIN);
+        _bind(DOMAIN, siteWallet); // at the zone's time, after its signature
+        vm.expectRevert(Domains.StaleProof.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w,, uint32 inception) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet, "the binding stands");
+        assertEq(inception, 0, "an HTTP binding shows no DNSSEC inception");
+        (bool http,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
+        assertTrue(http);
+        assertEq(backlog, usd(3 ether));
     }
 }
 
