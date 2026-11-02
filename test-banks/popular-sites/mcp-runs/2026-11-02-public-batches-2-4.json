@@ -1156,9 +1156,9 @@
     "iphone 14 pro"
    ],
    "checks": [],
-   "judgments": 3,
-   "classification": "fail_installed_pass_cold",
-   "note": "the stored route answered with 0 listings (Certified tab); judged; the page went to hands after one judgment. On the installed node the marketplace URL learned the empty page state, then filter metadata; on a cold dev node it learned the search API (POST /ds/search/cf/4.0/search/, 49 listings). A learn retired a route judged wrong for the page, losing the verdict: fixed"
+   "judgments": 4,
+   "classification": "pass_after_judge_and_fix",
+   "note": "the stored route answered with 0 listings (Certified tab); judged; the page went to hands after one judgment. On the installed node the marketplace URL learned the empty page state, then filter metadata; on a cold dev node it learned the search API (POST /ds/search/cf/4.0/search/, 49 listings). A learn retired a route judged wrong for the page, losing the verdict: fixed; on the fixed build, with the page-state route renamed, the marketplace URL learns the search API and answers later searches"
   }
  ]
 }
