@@ -169,6 +169,9 @@ contract Domains is ReentrancyGuard {
     address[] public pool;
     /// @notice A wallet's slot in `pool` plus one; zero while it isn't enlisted.
     mapping(address => uint256) public slotOf;
+    /// @dev The slot a wallet was first given, plus one: a wallet that leaves and comes back takes it again, so cycling
+    ///      `enlist` and `unenlist` never fills the list with dead slots.
+    mapping(address => uint256) private _seat;
     /// @notice The answer deposits this contract holds for a witness, in UNB: its answers still at stake.
     mapping(address => uint256) public locked;
 
@@ -420,9 +423,14 @@ contract Domains is ReentrancyGuard {
     function enlist() external {
         if (slotOf[msg.sender] != 0) revert Answered();
         if (!_bonded(msg.sender)) revert NotEligible();
-        pool.push(msg.sender);
-        slotOf[msg.sender] = pool.length;
-        emit Enlisted(msg.sender, pool.length - 1);
+        uint256 seat = _seat[msg.sender];
+        if (seat == 0) {
+            pool.push(msg.sender);
+            seat = pool.length;
+            _seat[msg.sender] = seat;
+        }
+        slotOf[msg.sender] = seat;
+        emit Enlisted(msg.sender, seat - 1);
     }
 
     /// @notice Takes the caller off the witness list. Answers it already gave stay at stake.

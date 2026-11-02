@@ -4011,7 +4011,7 @@ contract LeanSettlementTest is Test {
         assertEq(counted, 6 ether, "a cent is");
     }
 
-    // ─────────────────────────────────────────── 2026-11-02 audit, D-1: Domains
+    // ─────────────────────────────────────────── 2026-11-02 audit, D-1 and D-2: Domains
 
     /// D-1: a binding counts as signed when it was bound. A DNSSEC proof anyone could have kept from before it, naming
     /// another wallet, is stale: the binding stands, and the backlog waits for a proof signed after it.
@@ -4026,6 +4026,25 @@ contract LeanSettlementTest is Test {
         (bool http,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
         assertTrue(http);
         assertEq(backlog, usd(3 ether));
+    }
+
+    /// D-2: a witness that leaves and comes back takes its old slot, so cycling enlist and unenlist adds no dead slots
+    /// and the draw still finds five witnesses.
+    function test_enlistCyclingReusesTheSlot() public {
+        _enlist(6);
+        uint256 size = dm.poolSize();
+        address w = dm.pool(0);
+        vm.startPrank(w);
+        for (uint256 i; i < 50; ++i) {
+            dm.unenlist();
+            dm.enlist();
+        }
+        vm.stopPrank();
+        assertEq(dm.poolSize(), size, "no slot added");
+        assertEq(dm.slotOf(w), 1, "its first slot");
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("after cycling"));
+        assertTrue(_witnessesOf(id)[4] != address(0), "five drawn");
     }
 }
 
