@@ -113,9 +113,17 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        return Ok(Box::new(FileStore::new(file, Some(keychain))));
+        let migrate = takes_keychain_key(&store::home(), &store::user_home()).then_some(keychain);
+        return Ok(Box::new(FileStore::new(file, migrate)));
     }
     Ok(Box::new(keychain))
+}
+
+/// Whether a file-kept root key starts from the Keychain's: only in the owner's own data folder. The Keychain item is
+/// one per user, not per folder, so a node run in a scratch folder (`UNBROWSE_HOME`) that took it would be the owner's
+/// node under a second folder: one identity, two peer keys. It makes a key of its own instead.
+fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bool {
+    home == user_home.join(".unbrowse")
 }
 
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
@@ -3089,6 +3097,16 @@ async fn stop_asked() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch
+    /// folder makes its own, so it never runs as the owner's node.
+    #[test]
+    fn only_the_owners_folder_takes_the_keychains_key() {
+        let user = std::path::Path::new("/Users/someone");
+        assert!(takes_keychain_key(&user.join(".unbrowse"), user));
+        assert!(!takes_keychain_key(std::path::Path::new("/tmp/scratch-node"), user));
+        assert!(!takes_keychain_key(&user.join(".unbrowse-b"), user));
+    }
 
     #[test]
     fn hosts_only() {
