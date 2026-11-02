@@ -87,6 +87,9 @@ contract FraudCourt {
     }
 
     mapping(bytes32 => Commit) public commits;
+    /// @notice Signatures found valid for their wallet when pinned (`pin`), by `pinKey(wallet, digest, sig)`: evidence
+    ///         that stays the wallet's when a smart account later rotates its key or changes its ERC-1271 logic.
+    mapping(bytes32 => bool) public pinned;
     mapping(bytes32 => Case) public cases;
     /// @notice keccak256(wallet, routeId, version) => the block the wallet marked that version broken in (zero: never).
     mapping(bytes32 => uint64) public brokenAt;
@@ -125,6 +128,9 @@ contract FraudCourt {
     error NotThisEntry();
     error BadTerms();
     error NotThisLeak();
+
+    event Pinned(address indexed wallet, bytes32 indexed digest);
+
 
     constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_) {
         stakes = stakes_;
@@ -198,15 +204,15 @@ contract FraudCourt {
         address w = L.walletOf(a.agentId);
         bytes32 da = L.digest(a);
         bytes32 db = L.digest(b);
-        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
-        if (!signedFor(w, da, sigA, false) || !signedFor(w, db, sigB, false)) {
-            revert BadSignature();
-        }
         bytes32 pair = pairOf(da, db);
         Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
         bool committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
+        if (!_evidence(w, da, sigA, committed ? c.epoch : now_) || !_evidence(w, db, sigB, committed ? c.epoch : now_)) {
+            revert BadSignature();
+        }
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(a.routeId);
@@ -273,11 +279,11 @@ contract FraudCourt {
         LeanSettlement s = stakes.settlement();
         Listings L = s.listings();
         w = L.walletOf(l.agentId);
-        if (!signedFor(w, L.digest(l), sig, false)) revert BadSignature();
         Commit memory c = commits[commitment(key, msg.sender, evidence)];
         committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        if (!_evidence(w, L.digest(l), sig, committed ? c.epoch : now_)) revert BadSignature();
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(l.routeId);
@@ -340,6 +346,40 @@ contract FraudCourt {
         (uint256 cap, uint64 expiry, bool revoked,) = stakes.settlement().agentOf(wallet, k);
         if (cap == 0) return false;
         return !live || (!revoked && (expiry == 0 || expiry > block.timestamp));
+    }
+
+    /// @notice The key `pinned` keeps `sig` over `digest_` for `wallet` under.
+    function pinKey(address wallet, bytes32 digest_, bytes calldata sig) public pure returns (bytes32) {
+        return keccak256(abi.encode(wallet, digest_, keccak256(sig)));
+    }
+
+    /// @notice Records that `sig` over `digest_` speaks for `wallet` now (`signedFor`, live), so it stays evidence
+    ///         against the wallet whatever the wallet's key or code does later (R-3). Anyone may: a reporter that holds
+    ///         a smart account's conflicting listing pins it, after its commitment, before the account can rotate.
+    ///         Listings pins every listing it credits to a wallet with code.
+    function pin(address wallet, bytes32 digest_, bytes calldata sig) external {
+        if (!signedFor(wallet, digest_, sig, true)) revert BadSignature();
+        pinned[pinKey(wallet, digest_, sig)] = true;
+        emit Pinned(wallet, digest_);
+    }
+
+    /// @dev Whether `sig` over `digest_` is evidence against `wallet` in a proof whose commitment (or reveal, if none)
+    ///      was in epoch `at` (R6.15): pinned while it was valid; valid for the wallet now (an EOA's, or ERC-1271); by
+    ///      the wallet's own key, whatever code it has since delegated to (EIP-7702); or by a key the wallet granted,
+    ///      unrevoked and unexpired at `at`. A key revoked before anyone committed to a proof can't frame the wallet
+    ///      with what it signs after (R-7); a fraud signed before the revocation is caught by a commitment made then.
+    function _evidence(address wallet, bytes32 digest_, bytes calldata sig, uint64 at) private view returns (bool) {
+        if (pinned[pinKey(wallet, digest_, sig)] || SignatureChecker.isValidSignatureNow(wallet, digest_, sig)) {
+            return true;
+        }
+        (address k, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest_, sig);
+        if (err != ECDSA.RecoverError.NoError) return false;
+        if (k == wallet) return true;
+        LeanSettlement s = stakes.settlement();
+        (uint256 cap, uint64 expiry,,) = s.agentOf(wallet, k);
+        if (cap == 0) return false;
+        uint64 r = s.revokedAt(wallet, k);
+        return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochLength());
     }
 
     // ─────────────────────────────────────────────────────────────── a skill that calls a website (R6.15 (c))

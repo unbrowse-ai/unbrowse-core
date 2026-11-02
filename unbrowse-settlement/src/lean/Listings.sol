@@ -172,7 +172,10 @@ contract Listings {
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
         // The wallet's own signature, or a key it granted, live now (R2.14, `FraudCourt.signedFor`).
-        if (!settlement.stakes().court().signedFor(wallet, d, x.sig, true)) revert BadSignature();
+        FraudCourt court = settlement.stakes().court();
+        if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
+        // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
+        if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
         _place[id] = Place(at, leaf);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.
