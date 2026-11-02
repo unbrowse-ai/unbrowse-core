@@ -679,10 +679,15 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
 /// the old search's next page. A slot holding one of the caller's values is theirs, never a cursor.
 fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exchange) -> (unbrowse_learn::Exchange, Vec<unbrowse_learn::Loc>) {
     use unbrowse_learn::slots::slots;
+    // A repeat that answered with nothing (a challenge's first load of the page, an interstitial the page replaced at
+    // once) isn't the call, whatever it sent: the copy that answered is.
+    let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
+    let any_answered = answered(picked);
     let repeats: Vec<&unbrowse_learn::Exchange> = trace
         .exchanges
         .iter()
         .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
+        .filter(|e| !any_answered || answered(e))
         .collect();
     let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
     let sends_asked = |e: &unbrowse_learn::Exchange| slots(e).iter().any(|s| asked.contains(&s.value.as_str()));
@@ -758,7 +763,11 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
-        if !c.page && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
+        // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call and its
+        // answer says back what was asked: a search API that passes the page along (`client_url=`) answers the page.
+        let answers_the_ask = unbrowse_learn::identity::on_site(&c.host, &view.site)
+            && e.response_body.as_deref().is_some_and(|b| query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(b, v)) && answer_of(e).len() > 2);
+        if !c.page && !answers_the_ask && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
             out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
             continue;
         }
@@ -2253,6 +2262,35 @@ mod tests {
     /// A call an agent rejected for a page (`unbrowse_judge`) is never the learner's pick for it again: the learner keeps
     /// its next pick instead, whatever the rule scored highest. The rejected call is matched by its route's template,
     /// so another value in its query is the same call.
+    /// The walk that exposed it: a library's search page fills itself from the site's own search API, which passes
+    /// the page's address along (`client_url=`) for its logs. That call answers the search (its records say back the
+    /// query); a third-party call carrying the address with nothing to show is still only reporting the page.
+    #[test]
+    fn the_sites_own_search_that_passes_the_page_along_still_answers_it() {
+        let url = "https://lib.example/search?query=apollo%2011";
+        let hits = serde_json::json!({ "user_query": "apollo 11", "hits": (0..5).map(|i| serde_json::json!({ "title": format!("Apollo 11 film {i}"), "identifier": format!("apollo-{i}") })).collect::<Vec<_>>() }).to_string();
+        let got = picked(url, "search library items", vec![
+            walked("GET", url, "<html><body><app-root></app-root></body></html>", true),
+            walked("GET", "https://ads.example/bid?page=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3Dapollo%252011", r#"{"seatbid":[]}"#, false),
+            walked("GET", "https://lib.example/services/search/page?user_query=apollo+11&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3Dapollo%252011", &hits, false),
+        ]);
+        assert_eq!(got.as_deref(), Ok("GET /services/search/page"));
+    }
+
+    /// A site that challenges a cold browser loads the page twice: the challenge's interstitial (empty, replaced at
+    /// once), then the page. The route is the copy that answered, never the empty first load, even though both sent
+    /// what was asked.
+    #[test]
+    fn a_page_loaded_behind_a_challenge_is_learned_from_the_load_that_answered() {
+        let url = "https://pkg.example/search/?q=requests";
+        let challenge = walked("GET", url, "", true);
+        let page = walked("GET", url, "<html><body><h1>requests</h1><ul><li>requests 2.32</li></ul></body></html>", true);
+        let trace = Trace { exchanges: vec![challenge, page.clone()], inputs: Vec::new() };
+        let (first, cursors) = first_of_repeats(&trace, &page);
+        assert!(first.response_body.as_deref().is_some_and(|b| b.contains("requests 2.32")), "the load that answered");
+        assert!(cursors.is_empty());
+    }
+
     #[test]
     fn a_call_an_agent_rejected_is_passed_over_for_the_next_pick() {
         let url = "https://shop.example/search?q=desk%20lamp";

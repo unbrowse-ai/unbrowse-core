@@ -333,9 +333,11 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
 fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
     use unbrowse_learn::ReplayError as E;
     match e {
+        // What the site said, read: an error page's title and text ("No results for …"), a JSON error's message, so the
+        // agent can tell a search with nothing to show from a broken call.
         E::Failed { step, status, body, .. } if *step == steps => {
-            let body: String = body.chars().filter(|c| !c.is_control() || *c == '\n').take(500).collect();
-            format!("the site answered {status}: {body}")
+            let said = unbrowse_learn::answer::site_said(body);
+            if said.is_empty() { format!("the site answered {status}") } else { format!("the site answered {status}: {said}") }
         }
         E::Failed { step, status, .. } => format!("step {step} of {steps} answered {status}"),
         E::NeedsBrowser { step, .. } => format!("step {step} of {steps} needs a browser: the page computes a value it sends"),
@@ -559,6 +561,17 @@ pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -
 
 #[cfg(test)]
 mod tests {
+    /// A target that answered an error status with a page says what the page says (its title and text), never its
+    /// markup: a search that found nothing is told apart from a broken call by reading it.
+    #[test]
+    fn a_failed_call_says_what_the_sites_page_says() {
+        let page = "<!DOCTYPE html>\n<html id=\"searchTemplate\"><head><title>No results for zqx | Recipes</title><script>var x=1</script></head><body><h1>Sorry, we couldn't find results for zqx</h1></body></html>";
+        let e = unbrowse_learn::ReplayError::Failed { step: 1, url: "https://r.example/search?q=zqx".into(), status: 404, body: page.into() };
+        let said = told(&e, 1);
+        assert!(said.starts_with("the site answered 404: ") && said.contains("No results for zqx") && said.contains("couldn't find results"), "{said}");
+        assert!(!said.contains("<!DOCTYPE") && !said.contains("var x"), "{said}");
+    }
+
     use super::*;
 
     fn route() -> store::Route {
