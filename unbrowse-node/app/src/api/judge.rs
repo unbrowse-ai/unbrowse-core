@@ -39,6 +39,18 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     if fields.len() > MOST_FIELDS {
         return Err((StatusCode::BAD_REQUEST, format!("fields keeps at most {MOST_FIELDS} paths")));
     }
+    // A path the route's answer doesn't have would empty every later answer, and the page would be learned again: it is
+    // refused, by the shape the route's call answered with when it was learned. A route with no recorded shape (a page
+    // read) takes the paths as given.
+    if let Some(shape) = route.graph.steps.last().and_then(|s| s.response_shape.as_ref()).filter(|s| s.is_object() && !fields.iter().any(|f| f == unbrowse_learn::fields::ALL)) {
+        let known = unbrowse_learn::fields::paths(shape);
+        let holds = |f: &str| known.iter().any(|k| k.path == f || [".", "[]", "{}"].iter().any(|m| k.path.starts_with(&format!("{f}{m}"))));
+        let missing: Vec<&str> = fields.iter().map(String::as_str).filter(|f| !holds(f)).collect();
+        if !missing.is_empty() {
+            let some: Vec<&str> = known.iter().take(4).map(|k| k.path.as_str()).collect();
+            return Err((StatusCode::BAD_REQUEST, format!("the route's answer has no {}: give paths as the call's result names them (result.fields.returned and fields.more), such as {}", missing.join(", "), some.join(", "))));
+        }
+    }
     // A route on the network is named by its listing, which peers read: renaming it here would say one thing on this
     // node and another there.
     if !what.is_empty() && (route.listing.is_some() || route.fetched.is_some()) {

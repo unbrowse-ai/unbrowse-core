@@ -166,6 +166,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             let why = route.judged.wrong_for(&url).map(|w| w.why.clone()).unwrap_or_default();
             Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route"))
         }
+        // Or a call an agent renamed to say it does something else: it isn't this goal's answer on any page.
+        Ok((route, _)) if route.judged.named && goal_words(&route.what) != goal_words(&goal) => {
+            Err(format!("loading the page only finds a call an agent said does something else (\"{}\"): drive the page to what you want, and the call your steps send becomes the route", route.what))
+        }
         other => other,
     };
     let mut reply = match learned {
@@ -345,10 +349,11 @@ pub(super) fn route_matches_site(route: &store::Route, site: &str) -> bool {
 }
 
 /// The routes a route just learned for `goal` takes the place of: older ones that do the goal for pages it does too.
-/// Never a route with a place on the chain (its entry names it, and peers pay for it) or one of the owner's own
-/// (learned from their browsing, acting as them): an agent's learn adds to those, it never removes them.
+/// Never a route with a place on the chain (its entry names it, and peers pay for it), one of the owner's own
+/// (learned from their browsing, acting as them), or one whose name or fields an agent gave (`unbrowse_judge`): an
+/// agent's learn adds to those, it never removes them.
 pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route) -> Vec<&'a store::Route> {
-    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours).collect()
+    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours && !r.judged.named && !r.judged.fields).collect()
 }
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
@@ -502,7 +507,7 @@ pub(super) fn fits(route: &store::Route, url: &str) -> bool {
 /// piece and query value the one the call sends wherever it takes no input, and no query key the call never sends. A
 /// value the call fills from the session or an earlier answer is the call's own. None when it isn't that call's
 /// address, or when it would set one input to two values.
-pub(super) fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<HashMap<String, String>> {
+pub(crate) fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<HashMap<String, String>> {
     use unbrowse_learn::{slots::Loc, Class};
     let at = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok()?;
     if at.host_str() != u.host_str() || at.port_or_known_default() != u.port_or_known_default() {
