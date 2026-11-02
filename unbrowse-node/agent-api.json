@@ -920,6 +920,193 @@
       ],
       "additionalProperties": false
     },
+    "DibsDone": {
+      "title": "DibsDone",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "did": {
+          "type": "string",
+          "enum": [
+            "posted",
+            "reported",
+            "released",
+            "declined",
+            "withdraw_requested",
+            "withdrawn"
+          ]
+        },
+        "txs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "did",
+        "txs",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "DibsReport": {
+      "title": "DibsReport",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "respond_by": {
+          "type": "integer"
+        },
+        "counted": {
+          "type": "boolean"
+        },
+        "declined": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "entry",
+        "builder",
+        "at",
+        "respond_by",
+        "counted",
+        "declined"
+      ],
+      "additionalProperties": false
+    },
+    "DibsView": {
+      "title": "DibsView",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "poster": {
+          "type": "string"
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "none",
+            "open",
+            "released",
+            "withdrawn",
+            "burned"
+          ]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "open_on_intent": {
+          "type": "number"
+        },
+        "since": {
+          "type": "integer"
+        },
+        "epoch": {
+          "type": "integer"
+        },
+        "withdraw": {
+          "type": "string",
+          "enum": [
+            "none",
+            "waiting",
+            "blocked",
+            "ready",
+            "closed"
+          ]
+        },
+        "exit_at": {
+          "type": "integer"
+        },
+        "unanswered": {
+          "type": "integer"
+        },
+        "silence_deadline": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "burnable": {
+          "type": "boolean"
+        },
+        "reports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/DibsReport"
+          }
+        },
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "intent",
+        "intent_id",
+        "poster",
+        "mine",
+        "state",
+        "amount",
+        "open_on_intent",
+        "since",
+        "epoch",
+        "withdraw",
+        "exit_at",
+        "unanswered",
+        "silence_deadline",
+        "burnable",
+        "reports",
+        "entry",
+        "route",
+        "builder"
+      ],
+      "additionalProperties": false
+    },
     "DoResult": {
       "title": "DoResult",
       "anyOf": [
@@ -5469,6 +5656,190 @@
       "sdk": {
         "ts": "deposit",
         "py": "deposit"
+      }
+    },
+    {
+      "command": "dibs_decline",
+      "description": "Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "report": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsDecline",
+        "py": "dibs_decline"
+      }
+    },
+    {
+      "command": "dibs_list",
+      "description": "Every dibs stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "mine": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/DibsView"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsList",
+        "py": "dibs_list"
+      }
+    },
+    {
+      "command": "dibs_post",
+      "description": "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "intent": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "intent",
+          "amount"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsPost",
+        "py": "dibs_post"
+      }
+    },
+    {
+      "command": "dibs_report",
+      "description": "Reports a route this node lists (or an entry id of the wallet's) as the answer to a dibs stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "route"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsReport",
+        "py": "dibs_report"
+      }
+    },
+    {
+      "command": "dibs_show",
+      "description": "One dibs stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsView"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsShow",
+        "py": "dibs_show"
+      }
+    },
+    {
+      "command": "dibs_verify",
+      "description": "Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsVerify",
+        "py": "dibs_verify"
+      }
+    },
+    {
+      "command": "dibs_withdraw",
+      "description": "Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DibsDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "dibsWithdraw",
+        "py": "dibs_withdraw"
       }
     },
     {
