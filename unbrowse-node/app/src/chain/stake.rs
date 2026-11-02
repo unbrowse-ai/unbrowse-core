@@ -23,7 +23,27 @@ pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount:
 
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
 pub(crate) async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
-    LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())
+    if let Some(a) = fixed(d.settlement, "stakes") {
+        return Ok(a);
+    }
+    let a = LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())?;
+    keep_fixed(d.settlement, "stakes", a);
+    Ok(a)
+}
+
+/// Addresses a deployment fixed when it was made (its route stakes, their court), by Settlement and name: read once a
+/// run, since nothing changes them, rather than on every pass that needs them.
+static FIXED: std::sync::Mutex<Vec<(Address, &'static str, Address)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn fixed(settlement: Address, name: &'static str) -> Option<Address> {
+    FIXED.locked().iter().find(|(s, n, _)| *s == settlement && *n == name).map(|(_, _, a)| *a)
+}
+
+pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
+    let mut all = FIXED.locked();
+    if !all.iter().any(|(s, n, _)| *s == settlement && *n == name) {
+        all.push((settlement, name, at));
+    }
 }
 
 /// Assigns `amount` UNB of the bond, own and delegated, to any route (R6.24). It counts from the epoch close after

@@ -111,7 +111,7 @@ pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Resul
         return Err("the agent has been revoked".into());
     }
     if a.expiry != 0 {
-        let (epoch, length) = (s.epoch().call().await.map_err(|e| e.to_string())?, s.epochLength().call().await.map_err(|e| e.to_string())?);
+        let (epoch, length) = (current_epoch(chain).await?, s.epochLength().call().await.map_err(|e| e.to_string())?);
         if a.expiry <= epoch.saturating_mul(length) {
             return Err("the agent's key has expired".into());
         }
