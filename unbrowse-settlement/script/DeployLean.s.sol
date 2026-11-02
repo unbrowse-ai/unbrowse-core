@@ -16,8 +16,8 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, to a devnet, such as the node app's local Anvil. The
 ///         deployer owns the test tokens' faucets and receives the platform share; Settlement gives it no other power.
 ///
-///   DIBS_BOUNTIES=true also deploys the dibs bounties (spec §80) just before Settlement, which names them: builder share
-///   50% (`bounty.builder_share`, OPEN) and the respond window off (R8.28, proposed). Unset, there are none: whether
+///   DIBS_BOUNTIES=true also deploys the dibs bounties (spec §80) just before Settlement, which names them, on the adopted
+///   parameters (builder share 50%, respond window 30 epochs; constants in `Bounties`). Unset, there are none: whether
 ///   bounties ship in the first deployment is OPEN (R8.11).
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
@@ -38,8 +38,6 @@ contract DeployLean is Script {
     uint256 constant SEED = 1_000_000e18;
     // A proven domain's escrow is released 14 epochs after its proof (`escrow.wait`, OPEN in the spec).
     uint64 constant ESCROW_WAIT = 14;
-    // The builder's part of a released dibs stake (`bounty.builder_share`, OPEN; 0.5 proposed).
-    uint256 constant BUILDER_SHARE_BPS = 5_000;
     // The IANA root anchors, KSK-2017 (20326) and KSK-2024 (38696), as `chain::ROOT_ANCHORS` has them.
     bytes constant ROOT_ANCHORS = hex"00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"
         hex"00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16";
@@ -73,7 +71,7 @@ contract DeployLean is Script {
             LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + (dibs ? 3 : 2)));
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program);
         Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
-        address bounties = dibs ? address(new Bounties(next, unb, BUILDER_SHARE_BPS, 0)) : address(0);
+        address bounties = dibs ? address(new Bounties(next, unb)) : address(0);
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties

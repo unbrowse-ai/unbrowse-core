@@ -17,7 +17,7 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///         line, which only a claim under a voucher signed by the poster's wallet or a key it granted makes), marked
 ///         passed (R8.26). Anyone may submit that line; nobody else's calls count.
 ///
-///         On release of `x` UNB (R8.9, R8.10, R8.27): the builder's part `⌊β·x⌋` (`builderShareBps`), less 5% of `x`
+///         On release of `x` UNB (R8.9, R8.10, R8.27): the builder's part `⌊β·x⌋` (`BUILDER_SHARE_BPS`, 50%), less 5% of `x`
 ///         burned and 5% of `x` to the platform, fills the builder's bond first; what is left over vests `VEST_EPOCHS`
 ///         here and is burned if the builder is convicted of fraud for something done before it vests (R8.11). The rest,
 ///         `x − ⌊β·x⌋`, goes into the poster's bond and onto the reported entry's route as the poster's ordinary
@@ -26,18 +26,22 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///
 ///         If the released route fails (its entry goes dark or moves to an earlier lister, a leak proof takes it down,
 ///         or its builder is convicted), anyone may `reopen` the stake: the poster's dibs stake still on that route
-///         moves, uncooled, to the next reported entry the poster verifies by use, with no second builder part (R8.5,
-///         OPEN: the default taken here).
+///         comes off it, uncooled, back here as an open dibs stake on the same intent (R8.5). The next route the poster
+///         verifies is a release under R8.9 on what remains: its builder gets `BUILDER_SHARE_BPS` of it, the burn and
+///         the platform 5% each of it out of that part, and the rest stays staked on the new route in the poster's name.
+///
+///         Respond window (R8.28, `bounty.respond_window`): a poster must verify or `decline` (free, public) each report
+///         on its intent made since its stake opened, within `RESPOND_WINDOW` epochs; silence lets anyone `burnSilent`
+///         its whole open stake.
 ///
 ///         A poster may withdraw an open stake: `requestWithdraw`, then `withdraw` the unstake period later
 ///         (`claims.unbond`, Settlement's `unbondEpochs`). A release that falls due inside that window still pays (R8.6).
-///
-///         Respond window (R8.28, PROPOSED, not adopted): when `respondWindow` is non-zero, a poster must verify or
-///         `decline` (free, public) each report on its intent made after it posted, within `respondWindow` epochs;
-///         silence lets anyone `burnSilent` its whole open stake. Off (zero) by default.
+///         The respond window keeps running through it: `withdraw` waits until every report counted against the stake
+///         is declined, so a takeback can't dodge the silence burn.
 /// @dev UNAUDITED. No owner, no admin, no reserve, no founder path, no oracle or price feed, no swap. Escrowed UNB leaves
 ///      only to a poster (`withdraw`), into bonds through Settlement (`dibs`), to the platform and the burn on release,
-///      to a builder on `collect`, or to the burn on `burnSilent` or a convicted builder's `collect`.
+///      to a builder on `collect`, or to the burn on `burnSilent` or a convicted builder's `collect`. It comes back in
+///      from a poster's bond only on `reopen`, through Settlement, from the dibs stake still on a failed route.
 contract Bounties is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -48,6 +52,10 @@ contract Bounties is ReentrancyGuard {
     ///         (`bounty.burn`, `bounty.platform`, R8.9).
     uint256 public constant BURN_BPS = 500;
     uint256 public constant PLATFORM_BPS = 500;
+    /// @notice β, the builder's part of a released stake (`bounty.builder_share`, R8.9), in basis points.
+    uint256 public constant BUILDER_SHARE_BPS = 5_000;
+    /// @notice Epochs a poster has after a report to verify or decline it (`bounty.respond_window`, R8.28).
+    uint64 public constant RESPOND_WINDOW = 30;
     /// @notice A builder's part beyond its bond vests this long (`claims.vest`, R8.11), as a claim does.
     uint64 public constant VEST_EPOCHS = 14;
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
@@ -55,9 +63,8 @@ contract Bounties is ReentrancyGuard {
     enum State {
         None,
         Open, // escrowed here; released, withdrawn or burned
-        Released, // its rest is the poster's route stake on `route`
-        Reopened, // its route failed: the poster's dibs stake on `route` moves to the next route it verifies
-        Withdrawn,
+        Released, // its rest is the poster's route stake on `route`; if the route fails, `reopen` makes it Open again
+        Withdrawn, // returned to the poster (or, on `reopen`, already taken off the route by the poster)
         Burned // silence past the respond window (R8.28)
     }
 
@@ -76,6 +83,9 @@ contract Bounties is ReentrancyGuard {
         uint64 since; // the epoch it was posted or reopened; the poster's calls before it don't count
         uint64 exitAt; // the epoch a requested withdrawal may be made from; zero: none requested
         uint32 frauds; // the builder's convictions when released
+        uint64 firstRid; // reports from this id on, on its intent, count against it (R8.28)
+        uint64 seen; // reports on its intent before `firstRid`
+        uint64 declines; // reports it declined since `firstRid`
         bytes32 intent;
         uint256 amount; // UNB escrowed while open; once released, the stake it put on the route
         bytes32 entry; // the entry that answered, once released
@@ -100,10 +110,6 @@ contract Bounties is ReentrancyGuard {
 
     LeanSettlement public immutable settlement;
     IERC20 public immutable unb;
-    /// @notice β, the builder's part of a released stake, in basis points (`bounty.builder_share`, OPEN; 5,000 proposed).
-    uint256 public immutable builderShareBps;
-    /// @notice The respond window in epochs (`bounty.respond_window`, R8.28, PROPOSED); zero: off.
-    uint64 public immutable respondWindow;
 
     mapping(uint256 => Dibs) private _dibs;
     mapping(uint256 => Report) private _reports;
@@ -115,6 +121,8 @@ contract Bounties is ReentrancyGuard {
     mapping(uint256 => mapping(uint256 => bool)) public declined;
     /// @notice UNB open on each intent: the board clients sort by.
     mapping(bytes32 => uint256) public openOn;
+    /// @notice Reports made on each intent.
+    mapping(bytes32 => uint64) public reportsOn;
     /// @notice UNB this contract holds for others: every open stake and unvested grant.
     uint256 public held;
 
@@ -138,15 +146,13 @@ contract Bounties is ReentrancyGuard {
         uint256 toPlatform,
         uint256 staked
     );
-    event Reopened(uint256 indexed id, Failure why);
-    /// @notice `id`'s dibs stake moved from its failed route to report `rid`'s.
-    event Moved(uint256 indexed id, uint256 indexed rid, bytes32 from, bytes32 to, uint256 amount);
+    /// @notice `id`'s route failed: `amount` of the poster's dibs stake came off it, open again on the bounty (R8.5).
+    event Reopened(uint256 indexed id, Failure why, bytes32 route, uint256 amount);
     event Burned(uint256 indexed id, uint256 indexed rid, uint256 amount);
     /// @notice Grant `gid` was paid out (`burned` false) or burned for a fraud done before it vested.
     event Collected(uint256 indexed gid, address indexed builder, uint256 amount, bool burned);
 
     error BadAmount();
-    error BadParam();
     error NotPoster();
     error NotOpen();
     error NotRequested();
@@ -156,20 +162,15 @@ contract Bounties is ReentrancyGuard {
     error NotPassed();
     error NotPaid();
     error NotFailed();
-    error Off();
     error Answered();
+    error Unanswered();
     error NoGrant();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`bounties`).
     /// @param unb_ The UNB it settles in: the same token as that Settlement's.
-    /// @param builderShareBps_ β in basis points: at least the burn and platform shares together, at most all.
-    /// @param respondWindow_ The respond window in epochs; zero turns it off.
-    constructor(LeanSettlement settlement_, IERC20 unb_, uint256 builderShareBps_, uint64 respondWindow_) {
-        if (builderShareBps_ < BURN_BPS + PLATFORM_BPS || builderShareBps_ > BPS) revert BadParam();
+    constructor(LeanSettlement settlement_, IERC20 unb_) {
         settlement = settlement_;
         unb = unb_;
-        builderShareBps = builderShareBps_;
-        respondWindow = respondWindow_;
         unb_.forceApprove(address(settlement_), type(uint256).max);
     }
 
@@ -192,13 +193,30 @@ contract Bounties is ReentrancyGuard {
         id = nextDibs++;
         Dibs storage d = _dibs[id];
         d.poster = msg.sender;
-        d.state = State.Open;
-        d.since = _epoch();
         d.intent = intent;
-        d.amount = amount;
-        openOn[intent] += amount;
-        held += amount;
+        _open(d, amount);
         emit Posted(id, intent, msg.sender, amount, text);
+    }
+
+    /// @dev Puts `amount` on the books as `d`'s open stake, its respond window counting reports from now on.
+    function _open(Dibs storage d, uint256 amount) private {
+        d.state = State.Open;
+        d.amount = amount;
+        d.since = _epoch();
+        d.exitAt = 0;
+        d.firstRid = uint64(nextReport);
+        d.seen = reportsOn[d.intent];
+        d.declines = 0;
+        openOn[d.intent] += amount;
+        held += amount;
+    }
+
+    /// @notice Reports counted against open stake `id` that its poster has not declined: while any is, it can't be
+    ///         withdrawn, and each burns it whole once its respond window has passed (R8.28).
+    function unanswered(uint256 id) public view returns (uint256) {
+        Dibs storage d = _dibs[id];
+        if (d.state != State.Open) return 0;
+        return reportsOn[d.intent] - d.seen - d.declines;
     }
 
     /// @notice Starts the withdrawal of the caller's open stake `id`, possible the unstake period from now (R8.6).
@@ -209,11 +227,13 @@ contract Bounties is ReentrancyGuard {
         emit WithdrawRequested(id, at);
     }
 
-    /// @notice Returns the caller's open stake `id` in full, once its requested wait is over.
+    /// @notice Returns the caller's open stake `id` in full, once its requested wait is over and it has answered every
+    ///         report counted against it (the respond window runs on through the wait).
     function withdraw(uint256 id) external nonReentrant returns (uint256 amount) {
         Dibs storage d = _mine(id);
         if (d.exitAt == 0) revert NotRequested();
         if (_epoch() < d.exitAt) revert TooEarly();
+        if (unanswered(id) != 0) revert Unanswered();
         d.state = State.Withdrawn;
         amount = d.amount;
         _close(d);
@@ -224,8 +244,10 @@ contract Bounties is ReentrancyGuard {
     /// @notice Declines report `rid` on the caller's open stake `id` (R8.28): free, and recorded publicly.
     function decline(uint256 id, uint256 rid) external {
         Dibs storage d = _mine(id);
-        if (_reports[rid].intent != d.intent) revert NotReported();
+        if (_reports[rid].intent != d.intent || rid < d.firstRid) revert NotReported();
+        if (declined[id][rid]) revert Answered();
         declined[id][rid] = true;
+        d.declines++;
         emit Declined(id, rid);
     }
 
@@ -249,6 +271,7 @@ contract Bounties is ReentrancyGuard {
         (address contributor,,, bool live) = settlement.entry(entryId);
         if (contributor != msg.sender || !live) revert NotBuilder();
         rid = nextReport++;
+        reportsOn[intent]++;
         _reports[rid] = Report(intent, entryId, msg.sender, _epoch());
         emit Reported(rid, intent, entryId, msg.sender);
     }
@@ -257,14 +280,15 @@ contract Bounties is ReentrancyGuard {
 
     /// @notice Releases dibs stake `id` on report `rid` (R8.26): `line` is a passed receipt line paying for report
     ///         `rid`'s entry, from the voucher of the stake's poster's key `agent` for `epoch_`, which Settlement has
-    ///         claimed. Anyone may submit it. An open stake is paid out (R8.9); a reopened one moves its dibs stake to the
-    ///         entry's route (R8.5).
+    ///         claimed. Anyone may submit it. The open stake is paid out (R8.9): on a reopened stake, what remains of it
+    ///         (R8.5).
     function release(uint256 id, uint256 rid, address agent, uint64 epoch_, LeanSettlement.Line calldata line)
         external
         nonReentrant
     {
         Dibs storage d = _dibs[id];
         Report storage r = _reports[rid];
+        if (d.state != State.Open) revert NotOpen();
         if (r.intent != d.intent || r.entry != line.entryId) revert NotReported();
         if (!line.passed) revert NotPassed();
         if (epoch_ < d.since) revert TooEarly();
@@ -274,16 +298,7 @@ contract Bounties is ReentrancyGuard {
         (address builder,,, bool live) = settlement.entry(r.entry);
         if (builder != r.builder || !live) revert NotBuilder();
         bytes32 route = settlement.entryRoute(r.entry);
-        State st = d.state;
-        if (st == State.Open) {
-            _payOut(id, rid, d, builder, route);
-        } else if (st == State.Reopened) {
-            uint256 moved = settlement.dibs(d.poster, 0, d.route, route);
-            emit Moved(id, rid, d.route, route, moved);
-            d.amount = moved;
-        } else {
-            revert NotOpen();
-        }
+        _payOut(id, rid, d, builder, route);
         d.state = State.Released;
         d.exitAt = 0;
         d.entry = r.entry;
@@ -299,7 +314,7 @@ contract Bounties is ReentrancyGuard {
         view
         returns (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked)
     {
-        uint256 part = x * builderShareBps / BPS;
+        uint256 part = x * BUILDER_SHARE_BPS / BPS;
         burned = x * BURN_BPS / BPS;
         toPlatform = x * PLATFORM_BPS / BPS;
         toBuilder = part - burned - toPlatform;
@@ -347,30 +362,37 @@ contract Bounties is ReentrancyGuard {
         return Failure.None;
     }
 
-    /// @notice Reopens released stake `id` because its route failed (`failureOf`). Anyone may. Its dibs stake stays on
-    ///         the failed route, in the poster's bond, until the poster verifies the next reported entry by use; the
-    ///         poster may instead take it off with `unstakeFrom`, as any stake.
-    function reopen(uint256 id) external {
+    /// @notice Reopens released stake `id` because its route failed (`failureOf`). Anyone may. The poster's dibs stake
+    ///         still on the failed route comes off it, out of the poster's bond, back here as an open dibs stake on the
+    ///         same intent (R8.5): the next route the poster verifies is paid from it as any release, and its respond
+    ///         window counts reports from now. What the poster already took off the route with `unstakeFrom` is its own;
+    ///         when nothing is left, the stake is closed as withdrawn.
+    function reopen(uint256 id) external nonReentrant {
         Failure why = failureOf(id);
         if (why == Failure.None) revert NotFailed();
         Dibs storage d = _dibs[id];
-        d.state = State.Reopened;
-        d.since = _epoch();
-        emit Reopened(id, why);
+        uint256 back = settlement.dibs(d.poster, 0, d.route, 0);
+        if (back == 0) {
+            d.state = State.Withdrawn;
+            d.amount = 0;
+        } else {
+            _open(d, back);
+        }
+        emit Reopened(id, why, d.route, back);
     }
 
-    // ─────────────────────────────────────────────────────────────── the respond window (R8.28, proposed)
+    // ─────────────────────────────────────────────────────────────── the respond window (R8.28)
 
-    /// @notice Burns open stake `id` whole when its poster neither verified nor declined report `rid`, made on its
-    ///         intent after it posted, within `respondWindow` epochs. Anyone may; only when the window is on.
+    /// @notice Burns open stake `id` whole when its poster neither verified nor declined report `rid`, counted against
+    ///         it (made on its intent since it opened), within `RESPOND_WINDOW` epochs. Anyone may. A requested
+    ///         withdrawal doesn't stop it.
     function burnSilent(uint256 id, uint256 rid) external nonReentrant {
-        if (respondWindow == 0) revert Off();
         Dibs storage d = _dibs[id];
         Report storage r = _reports[rid];
         if (d.state != State.Open) revert NotOpen();
-        if (r.intent != d.intent || r.at < d.since) revert NotReported();
+        if (r.intent != d.intent || rid < d.firstRid) revert NotReported();
         if (declined[id][rid]) revert Answered();
-        if (_epoch() <= r.at + respondWindow) revert TooEarly();
+        if (_epoch() <= r.at + RESPOND_WINDOW) revert TooEarly();
         uint256 amount = d.amount;
         d.state = State.Burned;
         _close(d);

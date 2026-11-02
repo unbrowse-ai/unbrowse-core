@@ -223,8 +223,8 @@ contract RouteStakes {
 
     /// @notice A dibs stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: assigns `amount`
     ///         of `who`'s bond, which the bounty has just filled, to `to`. Otherwise `from` failed: `who`'s dibs stake
-    ///         still on it moves to `to` at once, uncooled, and `amount` is ignored. `filled` is `who`'s filled bond.
-    ///         Returns the stake put on `to`.
+    ///         still on it comes off at once, uncooled, back to the bounty (`amount` and `to` are ignored). `filled` is
+    ///         `who`'s filled bond. Returns the stake put on `to`, or taken off `from`.
     function dibs(address who, bytes32 from, bytes32 to, uint256 amount, uint256 filled)
         external
         onlySettlement
@@ -240,6 +240,7 @@ contract RouteStakes {
             dibsOn[from][who] = d - amount;
             _book.unstake(from, who, amount, now_, 0);
             _staked(who, from, -int256(amount));
+            return amount;
         }
         _book.stake(to, who, amount, filled + _vaults[who].unb, now_);
         dibsOn[to][who] += amount;

@@ -740,13 +740,23 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice Only `bounties`: fills `who`'s bond with `amount` UNB drawn from them (a builder's part, R8.10, or the
-    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as dibs stake;
-    ///         with `from` set, `who`'s dibs stake on the failed route `from` moves to `to` instead (R8.5). Returns the
-    ///         stake put on `to`.
+    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as dibs stake.
+    ///         With `from` set instead, `from` failed: `who`'s dibs stake still on it comes off, out of its bond, back to
+    ///         the bounties as a dibs stake again (R8.5). Returns the stake put on `to`, or the UNB sent back.
     function dibs(address who, uint256 amount, bytes32 from, bytes32 to) external returns (uint256) {
         if (msg.sender != bounties) revert NotAuthorized();
+        if (from != 0) {
+            uint256 off = stakes.dibs(who, from, 0, 0, 0);
+            _accrue();
+            _foldBase(who);
+            BondState storage b = _bond[who];
+            if (off > b.filled) off = b.filled;
+            b.filled -= off;
+            if (off != 0) unb.safeTransfer(msg.sender, off);
+            return off;
+        }
         if (amount != 0) _fill(who, msg.sender, amount);
-        return to == 0 ? 0 : stakes.dibs(who, from, to, amount, _bond[who].filled);
+        return to == 0 ? 0 : stakes.dibs(who, 0, to, amount, _bond[who].filled);
     }
 
     /// @notice Starts taking bond above the base price out; it waits unbondEpochs (R6.14). Only bond over both the base

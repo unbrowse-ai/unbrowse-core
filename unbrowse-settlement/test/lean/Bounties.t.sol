@@ -63,17 +63,17 @@ abstract contract BountiesBase is Test {
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, address(this));
-        _deploy(5_000, 0);
+        _deploy();
     }
 
     /// Deploys as the node would: the route stakes, the domain proofs and the bounties name the Settlement made after
     /// them.
-    function _deploy(uint256 share, uint64 window) internal {
+    function _deploy() internal {
         SP1MockVerifier ver = new SP1MockVerifier();
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
         st = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM);
         Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH);
-        b = new Bounties(next, unb, share, window);
+        b = new Bounties(next, unb);
         s = new LeanSettlement(
             usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), st, d,
             address(b)
@@ -447,11 +447,10 @@ contract BountiesTest is BountiesBase {
     // ─────────────────────────────────────────── self-dealing (R8.29, `Unb.dibs_self_dealing_loses`)
 
     /// A poster that builds and verifies its own bounty gets back its stake less the burn and platform shares, whatever
-    /// β and x are: it never profits, and loses strictly from 20 UNB-units up (`Unb.dibs_self_dealing_strict`).
-    function testFuzz_selfDealingNeverProfits(uint256 n, uint256 share) public {
+    /// x is: it never profits, and loses strictly from 20 UNB-units up (`Unb.dibs_self_dealing_strict`).
+    function testFuzz_selfDealingNeverProfits(uint256 n) public {
         n = bound(n, 1, 100_000);
-        share = bound(share, 1_000, 10_000);
-        _deploy(share, 0);
+        uint256 share = b.BUILDER_SHARE_BPS();
         uint256 x = n * K;
         _unb(builder, x);
         vm.prank(builder);
@@ -513,7 +512,10 @@ contract BountiesTest is BountiesBase {
 
     // ─────────────────────────────────────────── a failed route (R8.5)
 
-    function test_aFailedRoutesStakeMovesToTheNextRouteThePosterVerifies() public {
+    /// The route fails: the poster's 5,000 left on it comes back to the bounty, open, and the next route it verifies is a
+    /// release of what remains (R8.5): builder2's part is 2,500, 250 burned and 250 to the platform out of it, and 2,500
+    /// stays staked on route B in the poster's name.
+    function test_aFailedRoutesStakeIsReleasedAgainToTheNextRouteThePosterVerifies() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, ENTRY_A);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
@@ -526,24 +528,81 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         assertEq(uint8(b.failureOf(id)), uint8(Bounties.Failure.Dark));
+        uint256 posterBond = _filled(poster);
+        uint256 heldBefore = b.held();
         b.reopen(id);
+        assertEq(_staked(ROUTE_A, poster), 0, "off the failed route");
+        assertEq(st.assigned(poster), 0, "uncooled: nothing left cooling on it");
+        assertEq(_filled(poster), posterBond - 5 * K, "out of the poster's bond");
+        assertEq(b.held(), heldBefore + 5 * K, "back on the bounty");
+        assertEq(b.openOn(intent), 5 * K);
+        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
+        assertEq(b.dibsOf(id).amount, 5 * K);
         uint256 rid2 = _report(builder2, ENTRY_B);
         vm.expectRevert(Bounties.TooEarly.selector);
         _release(id, rid2, early);
 
         Paid memory onB = _pay(poster, POSTER_AGENT, ENTRY_B);
         uint256 bond2 = _filled(builder2); // after its paid call's withholding
-        uint256 held = b.held();
+        uint256 supply = unb.totalSupply();
+        uint256 plat = unb.balanceOf(platform);
         _release(id, rid2, onB);
-        assertEq(_staked(ROUTE_A, poster), 0, "off the failed route");
-        assertEq(_staked(ROUTE_B, poster), 5 * K, "onto the next one, uncooled");
-        assertEq(st.assigned(poster), 5 * K, "nothing left cooling on the old route");
-        assertEq(_filled(builder2), bond2, "no second builder part (R8.5 OPEN; default)");
-        assertEq(b.held(), held);
+        uint256 grant = b.grantOf(2).amount;
+        assertEq(_filled(builder2) - bond2 + grant, 2_000 ether, "the next builder nets 40% of what remained");
+        assertEq(supply - unb.totalSupply(), 250 ether, "5% of it burned");
+        assertEq(unb.balanceOf(platform) - plat, 250 ether, "5% of it to the platform");
+        assertEq(_staked(ROUTE_B, poster), 2_500 ether, "the rest staked on the new route");
+        assertEq(_filled(poster), posterBond - 5 * K + 2_500 ether);
+        assertEq(b.held(), heldBefore + grant, "it holds only what vests");
         Bounties.Dibs memory d = b.dibsOf(id);
         assertEq(d.route, ROUTE_B);
         assertEq(d.builder, builder2);
+        assertEq(d.amount, 2_500 ether);
         assertEq(uint8(d.state), uint8(Bounties.State.Released));
+    }
+
+    /// Sim table 4 (sim/dibs-2026-11-02, builder share 50%): a 20,000 UNB dibs stake released, its route failing and the
+    /// stake moving on, four times. Each row is (stake, builder nets, burned cumulative, left for the poster).
+    function test_rereleasesMatchSimTable4() public {
+        uint256[4][4] memory rows = [
+            [uint256(20_000), 8_000, 1_000, 10_000],
+            [uint256(10_000), 4_000, 1_500, 5_000],
+            [uint256(5_000), 2_000, 1_750, 2_500],
+            [uint256(2_500), 1_000, 1_875, 1_250]
+        ];
+        uint256 id = _post(poster, 20 * K);
+        uint256 supply = unb.totalSupply();
+        uint256 plat = unb.balanceOf(platform);
+        bytes32 failed;
+        for (uint256 i; i < 4; ++i) {
+            // A new builder lists a new route and reports it; the poster verifies it by use.
+            string memory tag = vm.toString(i);
+            address bld = _named(string.concat("builder-row-", tag));
+            bytes32 entry = _id(string.concat("entry-row-", tag));
+            _list(bld, entry, string.concat("row", tag, ".example"));
+            bytes32 route = s.entryRoute(entry);
+            if (i != 0) {
+                // The last route fails and the stake comes back open.
+                Bounties.Dibs memory last = b.dibsOf(id);
+                vm.prank(last.builder);
+                s.delistEntry(last.entry);
+                b.reopen(id);
+                assertEq(b.dibsOf(id).amount, rows[i][0] * 1 ether, "stake");
+                assertEq(_staked(failed, poster), 0);
+            }
+            uint256 rid = _report(bld, entry);
+            Paid memory p = _pay(poster, POSTER_AGENT, entry);
+            uint256 bond0 = _filled(bld);
+            uint256 g0 = b.nextGrant();
+            _release(id, rid, p);
+            uint256 grant = b.nextGrant() == g0 ? 0 : b.grantOf(g0).amount;
+            assertEq(_filled(bld) - bond0 + grant, rows[i][1] * 1 ether, "builder nets");
+            assertEq(supply - unb.totalSupply(), rows[i][2] * 1 ether, "burned (cumulative)");
+            assertEq(unb.balanceOf(platform) - plat, rows[i][2] * 1 ether, "platform (cumulative), as much as burned");
+            assertEq(_staked(route, poster), rows[i][3] * 1 ether, "left for the poster");
+            assertEq(b.dibsOf(id).amount, rows[i][3] * 1 ether);
+            failed = route;
+        }
     }
 
     function test_whatThePosterTookOffIsntMoved() public {
@@ -555,10 +614,45 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         b.reopen(id);
+        assertEq(b.dibsOf(id).amount, 3 * K, "only the dibs stake still on the route comes back");
         uint256 rid2 = _report(builder2, ENTRY_B);
         _release(id, rid2, _pay(poster, POSTER_AGENT, ENTRY_B));
-        assertEq(_staked(ROUTE_B, poster), 3 * K);
-        assertEq(st.assigned(poster), 5 * K, "3,000 on B, 2,000 still cooling off A");
+        assertEq(_staked(ROUTE_B, poster), 1_500 ether, "half of the 3,000 left");
+        assertEq(st.assigned(poster), 3_500 ether, "1,500 on B, 2,000 still cooling off A");
+    }
+
+    function test_aReopenWithNothingLeftClosesTheStake() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, ENTRY_A);
+        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        vm.prank(poster);
+        st.unstakeFrom(ROUTE_A, 5 * K);
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(id);
+        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Withdrawn));
+        assertEq(b.openOn(intent), 0);
+        vm.expectRevert(Bounties.NotFailed.selector);
+        b.reopen(id);
+    }
+
+    /// A reopened stake is a dibs stake again: a report on it the poster leaves unanswered burns what remains (R8.5,
+    /// R8.28).
+    function test_aReopenedStakeBurnsOnSilence() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, ENTRY_A);
+        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        vm.prank(builder);
+        s.delistEntry(ENTRY_A);
+        b.reopen(id);
+        vm.expectRevert(Bounties.NotReported.selector);
+        b.burnSilent(id, rid); // the report it already verified, before the reopen, doesn't count
+        uint256 rid2 = _report(builder2, ENTRY_B);
+        _warp(b.RESPOND_WINDOW() + 1);
+        uint256 supply = unb.totalSupply();
+        b.burnSilent(id, rid2);
+        assertEq(supply - unb.totalSupply(), 5 * K, "what remained, whole");
+        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Burned));
     }
 
     function test_aConvictedOrTakenDownBuilderReopens() public {
@@ -570,7 +664,7 @@ contract BountiesTest is BountiesBase {
         // The forfeit also makes it leave, so its entry reads dark first.
         assertTrue(b.failureOf(id) != Bounties.Failure.None);
         b.reopen(id);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Reopened));
+        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
     }
 
     // ─────────────────────────────────────────── vesting (R8.11)
@@ -684,23 +778,14 @@ contract BountiesTest is BountiesBase {
         assertLt(_filled(poster), before, "burned like any backing");
     }
 
-    // ─────────────────────────────────────────── the respond window (R8.28, proposed)
+    // ─────────────────────────────────────────── the respond window (R8.28)
 
-    function test_silenceBurnIsOffByDefault() public {
-        uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        assertEq(b.respondWindow(), 0);
-        _warp(1_000);
-        vm.expectRevert(Bounties.Off.selector);
-        b.burnSilent(id, rid);
-        assertEq(b.openOn(intent), K);
-    }
-
-    function test_silenceBurnsTheWholeStakeWhenOn() public {
-        _deploy(5_000, 3);
+    function test_silenceBurnsTheWholeStakeAfter30Epochs() public {
+        assertEq(b.RESPOND_WINDOW(), 30, "bounty.respond_window");
         uint256 id = _post(poster, 7 * K);
         uint256 rid = _report(builder, ENTRY_A);
-        _warp(3);
+        assertEq(b.unanswered(id), 1);
+        _warp(30);
         vm.expectRevert(Bounties.TooEarly.selector);
         b.burnSilent(id, rid);
         _warp(1);
@@ -714,7 +799,6 @@ contract BountiesTest is BountiesBase {
     }
 
     function test_declineIsFreePublicAndStopsTheBurn() public {
-        _deploy(5_000, 3);
         uint256 id = _post(poster, 7 * K);
         uint256 rid = _report(builder, ENTRY_A);
         vm.prank(stranger);
@@ -726,15 +810,19 @@ contract BountiesTest is BountiesBase {
         b.decline(id, rid);
         assertTrue(b.declined(id, rid));
         assertEq(b.dibsOf(id).amount, 7 * K, "declining costs nothing");
-        _warp(10);
+        assertEq(b.unanswered(id), 0);
+        vm.prank(poster);
+        vm.expectRevert(Bounties.Answered.selector);
+        b.decline(id, rid);
+        _warp(100);
         vm.expectRevert(Bounties.Answered.selector);
         b.burnSilent(id, rid);
     }
 
     function test_verifyingStopsTheBurn() public {
-        _deploy(5_000, 3);
         uint256 id = _post(poster, 7 * K);
         uint256 rid = _report(builder, ENTRY_A);
+        _warp(30);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
         _warp(10);
         vm.expectRevert(Bounties.NotOpen.selector);
@@ -742,13 +830,68 @@ contract BountiesTest is BountiesBase {
     }
 
     function test_aReportBeforeThePostAsksNothing() public {
-        _deploy(5_000, 3);
         uint256 rid = _report(builder, ENTRY_A);
-        _warp(1);
-        uint256 id = _post(poster, K);
-        _warp(10);
+        uint256 id = _post(poster, K); // same epoch, but after the report
+        assertEq(b.unanswered(id), 0);
+        vm.prank(poster);
+        vm.expectRevert(Bounties.NotReported.selector);
+        b.decline(id, rid);
+        _warp(100);
         vm.expectRevert(Bounties.NotReported.selector);
         b.burnSilent(id, rid);
+    }
+
+    /// Owner decision (option A): the respond window keeps running through a requested withdrawal. A report made
+    /// during the wait blocks the withdrawal until it is declined, and silence past its window burns the stake whole.
+    function test_silenceBurnsAStakeBeingWithdrawn() public {
+        uint256 id = _post(poster, 6 * K);
+        vm.prank(poster);
+        b.requestWithdraw(id);
+        _warp(5);
+        uint256 rid = _report(builder, ENTRY_A);
+        _warp(UNBOND - 5); // the withdrawal is due
+        vm.prank(poster);
+        vm.expectRevert(Bounties.Unanswered.selector);
+        b.withdraw(id);
+        _warp(5);
+        vm.expectRevert(Bounties.TooEarly.selector);
+        b.burnSilent(id, rid);
+        _warp(1);
+        uint256 supply = unb.totalSupply();
+        vm.prank(stranger);
+        b.burnSilent(id, rid);
+        assertEq(supply - unb.totalSupply(), 6 * K, "the takeback didn't dodge it");
+        assertEq(unb.balanceOf(poster), 0);
+        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Burned));
+    }
+
+    function test_aDeclinedReportLetsTheWithdrawalThrough() public {
+        uint256 id = _post(poster, 6 * K);
+        vm.prank(poster);
+        b.requestWithdraw(id);
+        uint256 rid = _report(builder, ENTRY_A);
+        _warp(UNBOND);
+        vm.startPrank(poster);
+        vm.expectRevert(Bounties.Unanswered.selector);
+        b.withdraw(id);
+        b.decline(id, rid);
+        assertEq(b.withdraw(id), 6 * K);
+        vm.stopPrank();
+        assertEq(unb.balanceOf(poster), 6 * K);
+    }
+
+    /// Stacked stakes answer for themselves: one poster's decline doesn't answer for another's.
+    function test_eachStakeAnswersOnItsOwn() public {
+        uint256 a = _post(poster, K);
+        uint256 c = _post(stranger, 2 * K);
+        uint256 rid = _report(builder, ENTRY_A);
+        vm.prank(poster);
+        b.decline(a, rid);
+        _warp(31);
+        vm.expectRevert(Bounties.Answered.selector);
+        b.burnSilent(a, rid);
+        b.burnSilent(c, rid);
+        assertEq(b.openOn(intent), K);
     }
 
     // ─────────────────────────────────────────── wiring
@@ -767,7 +910,7 @@ contract BountiesTest is BountiesBase {
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
         RouteStakes books = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM);
         Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH);
-        Bounties wrong = new Bounties(LeanSettlement(address(0xBEEF)), unb, 5_000, 0);
+        Bounties wrong = new Bounties(LeanSettlement(address(0xBEEF)), unb);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(
             usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), books, d,
@@ -775,13 +918,20 @@ contract BountiesTest is BountiesBase {
         );
     }
 
-    function test_theBuildersShareCoversTheBurnAndPlatform() public {
-        vm.expectRevert(Bounties.BadParam.selector);
-        new Bounties(s, unb, 999, 0);
-        vm.expectRevert(Bounties.BadParam.selector);
-        new Bounties(s, unb, 10_001, 0);
-        assertEq(b.builderShareBps(), 5_000, "50% by default");
-        assertEq(b.UNIT(), 1_000 ether);
+    /// The parameters as `protocol/params.toml` [bounty] and [claims] adopt them (spec §80).
+    function test_theAdoptedParameters() public view {
+        assertEq(b.BUILDER_SHARE_BPS(), 5_000, "bounty.builder_share 0.5");
+        assertEq(b.BURN_BPS(), 500, "bounty.burn 0.05, of the stake");
+        assertEq(b.PLATFORM_BPS(), 500, "bounty.platform 0.05, of the stake");
+        assertEq(b.UNIT(), 1_000 ether, "bounty.minimum 1,000 UNB");
+        assertEq(b.RESPOND_WINDOW(), 30, "bounty.respond_window 30 epochs");
+        assertEq(b.VEST_EPOCHS(), 14, "claims.vest");
+        assertEq(s.unbondEpochs(), 30, "claims.unbond");
+        (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = b.split(20 * K);
+        assertEq(toBuilder, 8 * K, "the builder nets 40%");
+        assertEq(burned, K);
+        assertEq(toPlatform, K);
+        assertEq(staked, 10 * K);
     }
 }
 
@@ -837,8 +987,56 @@ contract BountiesHandler is BountiesBase {
         uint256 id = ids[i % ids.length];
         Bounties.Dibs memory d = b.dibsOf(id);
         if (d.state != Bounties.State.Open || d.exitAt == 0 || s.epoch() < d.exitAt) return;
+        bool owes = b.unanswered(id) != 0;
         vm.prank(d.poster);
+        if (owes) {
+            vm.expectRevert(Bounties.Unanswered.selector);
+            b.withdraw(id);
+            return;
+        }
         ghostOpen -= b.withdraw(id);
+    }
+
+    uint256[] public rids;
+    uint256 public silenceBurns;
+
+    /// A builder reports again; every open stake on the intent now owes an answer.
+    function report(bool onB) external {
+        rids.push(onB ? _report(builder2, ENTRY_B) : _report(builder, ENTRY_A));
+    }
+
+    function decline(uint256 i, uint256 r) external {
+        if (ids.length == 0 || rids.length == 0) return;
+        uint256 id = ids[i % ids.length];
+        uint256 rid = rids[r % rids.length];
+        Bounties.Dibs memory d = b.dibsOf(id);
+        if (d.state != Bounties.State.Open || rid < d.firstRid || b.declined(id, rid)) return;
+        vm.prank(d.poster);
+        b.decline(id, rid);
+    }
+
+    /// Anyone burns a stake left silent past the window; before it, or once answered, it is refused.
+    function burnSilent(uint256 i, uint256 r) external {
+        if (ids.length == 0 || rids.length == 0) return;
+        uint256 id = ids[i % ids.length];
+        uint256 rid = rids[r % rids.length];
+        Bounties.Dibs memory d = b.dibsOf(id);
+        if (d.state != Bounties.State.Open || rid < d.firstRid) return;
+        if (b.declined(id, rid)) {
+            vm.expectRevert(Bounties.Answered.selector);
+            b.burnSilent(id, rid);
+            return;
+        }
+        if (s.epoch() <= b.reportOf(rid).at + 30) {
+            vm.expectRevert(Bounties.TooEarly.selector);
+            b.burnSilent(id, rid);
+            return;
+        }
+        uint256 supply = unb.totalSupply();
+        b.burnSilent(id, rid);
+        require(supply - unb.totalSupply() == d.amount, "burns it whole");
+        ghostOpen -= d.amount;
+        ++silenceBurns;
     }
 
     function warp(uint8 n) external {
@@ -897,13 +1095,16 @@ contract BountiesInvariants is Test {
         h = new BountiesHandler();
         h.init();
         targetContract(address(h));
-        bytes4[] memory sel = new bytes4[](6);
+        bytes4[] memory sel = new bytes4[](9);
         sel[0] = BountiesHandler.post.selector;
         sel[1] = BountiesHandler.requestWithdraw.selector;
         sel[2] = BountiesHandler.withdraw.selector;
         sel[3] = BountiesHandler.warp.selector;
         sel[4] = BountiesHandler.payAndRelease.selector;
         sel[5] = BountiesHandler.collect.selector;
+        sel[6] = BountiesHandler.report.selector;
+        sel[7] = BountiesHandler.decline.selector;
+        sel[8] = BountiesHandler.burnSilent.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
