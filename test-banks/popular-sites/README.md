@@ -35,10 +35,16 @@ does not infer the visitor's location or the site's legal domicile.
 - `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
   separate fresh, replay, and site-specific authenticated route tests. The
   [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records
-  three goal-route passes (including one after retry), one blocked goal, and
-  one site without an observed first-party search. The
-  [Wikipedia retest](mcp-runs/2026-10-28-wikipedia-retest.md) confirms a fixed
-  route with a bound input and distinct answers.
+  two goal-route passes, one blocked goal, and one site without an observed
+  first-party search. Its Merriam-Webster "pass after retry" learned the
+  autocomplete API (`/lapi/v1/mwol-search/autocomplete`), not the dictionary
+  page the goal named, so on re-review it is a fail. The
+  [Wikipedia retest](mcp-runs/2026-10-28-wikipedia-retest.md) confirms a route
+  with a bound input and distinct answers, but `/wiki/{path[1]}` is a title
+  lookup tested with two one-word titles, not a search. The
+  [15-site batches of 2026-11-02](mcp-runs/2026-11-02-public-batches-2-4.md)
+  read every answer against its query, add an unrelated and a no-results value
+  per site, and judge wrong answers with `unbrowse_judge`.
 - `mcp-auth.example.json`: an MCP auth fixture outline using a Vault reference,
   with no password or session material.
 - `mcp-runs/2026-10-28-newlife-wp-auth.md`: a separate, site-specific WordPress
@@ -72,7 +78,7 @@ telemetry hosts, and other non-browsable domains.
 | Homepage | 400 | 400 HTTP reads; 4 local Chrome checks |
 | Navigation | 400 | 218 observed-link HTTP GETs; 2 local Chrome checks |
 | Redirects, errors, challenge recognition | 400 each | 321 HTTP homepage redirects observed; 48 challenge/denial statuses; no dedicated error-route check |
-| Search | 352 | 4 local Chrome checks; 4 initial Unbrowse MCP calls on 2 sites, with one false semantic replay; 5-site MCP batch with 3 goal-route passes, 1 blocked goal, and 1 not tested |
+| Search | 352 | 4 local Chrome checks; 4 initial Unbrowse MCP calls on 2 sites, with one false semantic replay; 5-site MCP batch with 2 goal-route passes, 1 fail on re-review, 1 blocked goal, and 1 not tested; 15-site batch with answer evidence (2026-11-02) |
 | Pagination | 241 | 1 local Chrome check |
 | Login, protected guest route, expiry, MFA, logout | 350 each | 0 live auth checks |
 | Opt-in form submit | 64 | 0 |

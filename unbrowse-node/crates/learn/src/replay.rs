@@ -378,7 +378,7 @@ pub fn replay_ledgered(
     }
     if let Some(expected) = &last.response_shape {
         // Read as the recording was: a page's answer is the data embedded in its HTML.
-        let got = target.json_body().map(|v| shape(&v));
+        let got = target.json_body_like(Some(expected)).map(|v| shape(&v));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }

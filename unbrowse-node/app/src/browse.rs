@@ -462,6 +462,13 @@ pub fn session_of(site: &str) -> String {
 /// `agent-browser` beside the node (an install from before the browser was an add-on), else the one the node
 /// installed (`unbrowse browser install`), else the CLI built beside the engine the node links. Never the PATH's: an
 /// `agent-browser` there may be a build without capture, and browsing through it would teach the node nothing.
+/// The browser program a route's browser step and a fallback mint run: the node's own (`binary`). A step that runs
+/// in the page (a call that needs the page's context, a value only its code computes) shells out to it, so naming
+/// anything else (the in-process engine has no program) fails every such step with "No such file or directory".
+pub(crate) fn step_program() -> Option<String> {
+    binary().ok().map(|p| std::path::absolute(&p).unwrap_or(p).display().to_string())
+}
+
 pub(crate) fn binary() -> Result<PathBuf, String> {
     let name = crate::browsers::program_file();
     let named = std::env::var_os("UNBROWSE_BROWSER").map(PathBuf::from);
@@ -1332,6 +1339,20 @@ pub fn last_site(session: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A walled step (a call the site answers 403) runs in the browser by shelling out to the node's browser program:
+    /// it is named by a file that exists, never by the in-process engine's placeholder, which no machine can run.
+    #[test]
+    fn a_walled_step_runs_a_browser_program_that_exists() {
+        match binary() {
+            Ok(_) => {
+                let program = step_program().expect("a program");
+                assert!(std::path::Path::new(&program).is_file() && std::path::Path::new(&program).is_absolute(), "{program}");
+                assert_ne!(program, "in-process");
+            }
+            Err(_) => assert!(step_program().is_none()),
+        }
+    }
+
     /// The walk that exposed it: a company's reviews, signed out. Clicking the list's Next left the page as it was
     /// (the same address, the same "Viewing 1 - 3 of 52"), and the reply said done; opening page 2's address landed on
     /// the sign-in, naming page 2 to come back to. Both need the owner. A click that changed the page, and a page
