@@ -1135,6 +1135,9 @@
             "network_skipped": {
               "$ref": "#/types/NetworkSkipped"
             },
+            "network_offers": {
+              "$ref": "#/types/NetworkOffers"
+            },
             "payment_refused": {
               "$ref": "#/types/PaymentRefused"
             }
@@ -1201,6 +1204,9 @@
             },
             "network_skipped": {
               "$ref": "#/types/NetworkSkipped"
+            },
+            "network_offers": {
+              "$ref": "#/types/NetworkOffers"
             },
             "payment_refused": {
               "$ref": "#/types/PaymentRefused"
@@ -2563,6 +2569,43 @@
         "fee",
         "listed_as",
         "reputation"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkOffers": {
+      "title": "NetworkOffers",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "what": {
+                "type": "string"
+              },
+              "fee_usdc": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "entry_id",
+              "what",
+              "fee_usdc"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entries",
+        "next"
       ],
       "additionalProperties": false
     },

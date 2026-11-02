@@ -286,6 +286,30 @@ class NetworkSkipped:
 
 
 @dataclass
+class OfferedEntry:
+    entry_id: str
+    what: str
+    fee_usdc: float
+
+
+@dataclass
+class NetworkOffers:
+    """The site's routes other contributors list in other words than the goal's. The node doesn't take one for the goal
+    by guessing: if one does what you asked, ``call(entry_id)`` runs it, paid like any route, its fee only if the call
+    passes."""
+
+    entries: List[OfferedEntry]
+    next: str
+
+    @classmethod
+    def of(cls, d: Optional[wire.NetworkOffers]) -> Optional["NetworkOffers"]:
+        if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
+            return None
+        entries = [OfferedEntry(entry_id=str(e.get("entry_id", "")), what=str(e.get("what") or ""), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
+        return cls(entries=entries, next=d.get("next") if isinstance(d.get("next"), str) else "")
+
+
+@dataclass
 class PaymentRefused:
     """A route other contributors list did the goal, but its fee couldn't be paid: this agent's daily limit, or the
     balance it pays from, didn't cover it. The node went on without it; ``why`` says so, and what the owner can do."""
@@ -377,7 +401,8 @@ class DoResult:
       ``browser(site=...)``; ``page`` is a snapshot of its interactive elements and ``why`` says why loading it wasn't
       enough. The call your steps send becomes the route, and the next ``do`` with this goal calls it.
 
-    ``network_skipped`` names other contributors' routes passed over for costing more than the owner's maximum, and
+    ``network_skipped`` names other contributors' routes passed over for costing more than the owner's maximum,
+    ``network_offers`` the site's routes they list in other words, for you to judge and call by ``entry_id``, and
     ``payment_refused`` one whose fee this agent's daily limit or balance couldn't cover.
     """
 
@@ -391,6 +416,7 @@ class DoResult:
     route_failed: Optional[RouteFailure] = None
     entry: Optional[NetworkEntry] = None
     network_skipped: Optional[NetworkSkipped] = None
+    network_offers: Optional[NetworkOffers] = None
     payment_refused: Optional[PaymentRefused] = None
     explored: bool = False
     """Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do)."""
@@ -401,9 +427,10 @@ class DoResult:
         # A network entry that failed is named by its entry; the public shape has one id for either.
         failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
         skipped = NetworkSkipped.of(d.get("network_skipped"))
+        offers = NetworkOffers.of(d.get("network_offers"))
         refused = PaymentRefused.of(d.get("payment_refused"))
         if d.get("how") == "browse":
-            return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped, payment_refused=refused)
+            return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped, network_offers=offers, payment_refused=refused)
         if d.get("how") == "network":
             e = d.get("entry") or {}
             listed = e.get("listed_as") or {}
@@ -423,6 +450,7 @@ class DoResult:
             picked_by=d.get("picked_by") if isinstance(d.get("picked_by"), str) else None,
             route_failed=failed,
             network_skipped=skipped,
+            network_offers=offers,
             payment_refused=refused,
         )
 
