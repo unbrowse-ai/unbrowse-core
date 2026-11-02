@@ -450,7 +450,7 @@ setting where both exist.
 
 | Variable | What it does |
 |---|---|
-| `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse` |
+| `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse`. A dev build (or a Linux node keeping its key in a file) in any other folder makes a root key of its own; only `~/.unbrowse` takes over the Keychain's |
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
