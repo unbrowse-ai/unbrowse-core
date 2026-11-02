@@ -311,6 +311,38 @@ export type ReportResult = {
   contents: Json;
 };
 
+/** What you saw in a route's answer, for `judge()`: the node keeps it rather than guess it from words. */
+export type Judgment = {
+  /** The route, by the id a `do()` or `call()` result named. */
+  routeId: string;
+  /** `wrong`: its answer doesn't do the page (`url`) or isn't what it's named for (`what`). `right`: it does; keep
+   * `fields` as its defaults, or take back an earlier `wrong` for `url`. */
+  verdict: "right" | "wrong";
+  /** The page you asked for, as you gave it to `do()`. */
+  url?: string;
+  /** What you saw, in a line, for the owner to read. Needed with `wrong` and `url`. */
+  why?: string;
+  /** What the answer really is, in plain words, when the route's name says something else. */
+  what?: string;
+  /** The paths in the answer that are what you asked for: kept as the route's default fields. */
+  fields?: string[];
+};
+
+/** A page a route was judged not to do, and why. */
+export type WrongPage = { page: string; why: string };
+
+/** What the route now holds of what agents judged, and what to do next. */
+export type JudgeResult = {
+  route: Route;
+  /** The pages it was judged not to do: `do()` for one of them passes it over and learns the page afresh. */
+  wrongPages: WrongPage[];
+  /** Whether its name (`route.what`) is an agent's words. */
+  named: boolean;
+  /** The default fields an agent chose, if any. */
+  fields: string[];
+  next: string;
+};
+
 export type Whoami = {
   /** The agent key's name. */
   agent: string;

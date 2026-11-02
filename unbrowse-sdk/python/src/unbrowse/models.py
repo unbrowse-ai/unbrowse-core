@@ -511,6 +511,39 @@ class ReportResult:
 
 
 @dataclass
+class WrongPage:
+    """A page a route was judged not to do, and why."""
+
+    page: str
+    why: str
+
+
+@dataclass
+class JudgeResult:
+    """What the route now holds of what agents judged (``judge``), and what to do next."""
+
+    route: Route
+    wrong_pages: List[WrongPage] = field(default_factory=list)
+    """The pages it was judged not to do: ``do`` for one of them passes it over and learns the page afresh."""
+    named: bool = False
+    """Whether its name (``route.what``) is an agent's words."""
+    fields: List[str] = field(default_factory=list)
+    """The default fields an agent chose, if any."""
+    next: str = ""
+
+    @classmethod
+    def of(cls, d: wire.JudgeResult) -> "JudgeResult":
+        j = d.get("judged") or {}
+        return cls(
+            route=Route.of(d.get("route") or {}),
+            wrong_pages=[WrongPage(page=str(w.get("page", "")), why=str(w.get("why", ""))) for w in j.get("wrong_pages") or []],
+            named=j.get("named") is True,
+            fields=[str(f) for f in j.get("fields") or []],
+            next=str(d.get("next", "")),
+        )
+
+
+@dataclass
 class Whoami:
     agent: str
     """The agent key's name."""

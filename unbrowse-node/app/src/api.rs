@@ -17,9 +17,10 @@
 //!                                        taken from there): {"inputs": {"file": "reel.mp4", "caption": "hi"}}
 //!          GET  /v1/whoami, GET /v1/logins
 //!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
+//!          POST /v1/routes/{id}/judge    {"verdict": "wrong", "url": "…", "why": "no listings: the page opened on another tab"}
 //!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
-//!          unbrowse_call, unbrowse_report
+//!          unbrowse_call, unbrowse_judge, unbrowse_report
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ mod browse;
 mod goal;
 mod pages;
 mod call;
+mod judge;
 mod peers;
 mod mcp;
 mod window;
@@ -49,6 +51,7 @@ use browse::*;
 pub(crate) use goal::*;
 use pages::*;
 pub use call::*;
+use judge::*;
 use peers::*;
 use mcp::*;
 pub use window::*;
@@ -191,7 +194,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second. To ask for many pages, put them all in pages in one call, not one call each: they run side by side and come back together, small.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so; one whose fee couldn't be paid (your daily limit, or the balance you pay from) is said in payment_refused, with what the owner can do. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second. To ask for many pages, put them all in pages in one call, not one call each: they run side by side and come back together, small. Read data against your goal before you use it: you can tell what the node can't. When it isn't what you asked for on this page (an empty list, another thing, suggestions instead of results, a tab you didn't want), say so with unbrowse_judge (verdict wrong, the route's id, the url and why), then ask again: the node passes that route over for the page and learns it afresh, or opens it for your hands. When the route does something else than its name says, give what with your words for it. When you had to add fields to get the answer, unbrowse_judge verdict right with those fields keeps them as the route's defaults.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -279,6 +282,29 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["call"],
         cli: "call",
         run: |node, a, args| Box::pin(async move { do_call_fields(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+    },
+    Primitive {
+        tool: "unbrowse_judge",
+        method: "POST",
+        path: "/v1/routes/{id}/judge",
+        renamed: &[("id", "route_id")],
+        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. Judge what you checked, once per route and page.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "route_id": { "type": "string", "description": "The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id)." },
+                "verdict": { "type": "string", "enum": ["right", "wrong"], "description": "wrong: its answer doesn't do the page (url) or isn't what it's named for (what). right: it does; keep fields as its defaults, or take back a wrong for url." },
+                "url": { "type": "string", "description": "The page you asked for, as you gave it to unbrowse_do." },
+                "why": { "type": "string", "description": "What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url." },
+                "what": { "type": "string", "description": "What the route's answer really is, in plain words, when its name says something else." },
+                "fields": { "type": "array", "items": { "type": "string" }, "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields." }
+            },
+            "required": ["route_id", "verdict"]
+        }),
+        returns: || r("JudgeResult"),
+        sdk: &["judge"],
+        cli: "judge",
+        run: |_, a, args| Box::pin(async move { do_judge(a, &args) }),
     },
     Primitive {
         tool: "unbrowse_verify_candidates",

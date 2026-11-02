@@ -206,7 +206,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
         crate::browsers::apply();
-        let client = if crate::browsers::current().is_some() { client.with_browser("in-process") } else { client };
+        let client = match (crate::browsers::current(), crate::browse::step_program()) {
+            (Some(_), Some(program)) => client.with_browser(&program),
+            (Some(_), None) => client.with_browser("in-process"),
+            _ => client,
+        };
         let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
@@ -238,7 +242,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // with what it renders) name nothing here: they are chosen again.
             let all = unbrowse_learn::fields::paths(&v);
             let held = route.fields.iter().all(|p| all.iter().any(|f| &f.path == p));
-            let defaults = if route.fields.is_empty() || !held {
+            // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
+            // came back without its records then reads as empty, for the agent to judge, never as other fields.
+            let defaults = if !route.judged.fields && (route.fields.is_empty() || !held) {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
                 let d = unbrowse_learn::fields::defaults(&all, &route.what, &asked);
@@ -301,7 +307,7 @@ fn writes(route: &store::Route) -> bool {
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     let _ = store::update_route(&route.id, |now| {
-        if let Some(f) = fields.filter(|_| now.fields.is_empty() || now.fields == route.fields) {
+        if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
         }
         now.stats.calls += 1;

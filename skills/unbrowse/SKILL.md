@@ -47,7 +47,21 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
    site's whole answer. `result.fields.more` lists every other field by its path (`items[].rating`, with its kind and
    a value). Pass the paths you want as `fields` on your next `unbrowse_do` or `unbrowse_call`, or `["*"]` for the
    whole answer. Ask only for what you need: every field costs tokens.
-4. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
+4. **Check the answer against your goal, and say what you saw.** `ok: true` means the site answered, not that it
+   answered your goal. You can tell what the node can't: an empty list where the page shows results, suggestions
+   instead of listings, the wrong tab, another item. When `data` isn't what you asked for on this page,
+   `unbrowse_judge` the route (`route.id`) with verdict `wrong`, the `url` and `why`, then ask `unbrowse_do` again:
+   the node passes that route over for the page and learns it afresh, or opens it for your hands (drive it to what you
+   want, such as the right tab, and the call your steps send becomes the route). When a route does something other
+   than its name, give `what` in your words; when you had to add `fields` to get the answer, judge it `right` with
+   those fields and they become its defaults.
+
+   ```
+   unbrowse_judge  route_id: "<route.id>"  verdict: "wrong"
+                   url: "https://www.carousell.sg/search/iphone%2014%20pro"
+                   why: "no listings: the page opened on the Certified tab"
+   ```
+5. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
 
@@ -171,7 +185,7 @@ if (r.how === "browse") {
 
 ## When something's wrong
 
-Report a problem with Unbrowse itself once, with `unbrowse_report`, then carry on with the task (use the workaround
+A route whose answer is wrong for your page is judged (Work, step 4), not reported. Report a problem with Unbrowse itself once, with `unbrowse_report`, then carry on with the task (use the workaround
 you found, or tell the user what didn't work). Report when:
 
 - a result is for a different thing than you asked: another repo, item, account or page (`wrong_data`);
