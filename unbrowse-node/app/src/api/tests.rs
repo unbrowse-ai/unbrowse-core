@@ -1230,3 +1230,12 @@ fn listings_in_other_words_are_offered_to_the_agent() {
     assert_eq!(o["entries"][0]["what"], "show item price");
     assert!(o["next"].as_str().unwrap().contains("unbrowse_call"), "{o}");
 }
+
+/// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
+/// a payer past its free-failure cap would pay for an exploration that failed, and a write is never explored.
+#[test]
+fn only_a_payer_within_its_free_failures_explores() {
+    assert!(goal::explores(false, true), "a read, within the cap");
+    assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
+    assert!(!goal::explores(true, true), "a write");
+}
