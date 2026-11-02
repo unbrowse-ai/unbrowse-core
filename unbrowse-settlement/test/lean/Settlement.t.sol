@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor, booksFor, LEAK_PROGRAM} from "../utils/Stakes.sol";
+import {stakesFor, booksFor, LEAK_PROGRAM, routes2} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -3216,7 +3216,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         vm.startPrank(d);
         unb.approve(address(st), amount);
-        st.delegate(w, amount);
+        st.delegate(w, amount, routes2(ROUTE_A, ROUTE_B));
         vm.stopPrank();
     }
 
@@ -3926,6 +3926,62 @@ contract LeanSettlementTest is Test {
         vm.prank(submitter);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.forfeit(contributor, 1, address(0), 0);
+    }
+    // ─────────────────────────────────────────── 2026-11-02 audit, R-2: a delegation splits what was earned first
+
+    /// R-2: what a wallet's stake earned before a delegation is split at the vault as it stood, so a delegator that
+    /// arrives just before a split, then leaves, takes none of the backlog the delegators before it backed.
+    function test_aLateDelegatorTakesNoneOfTheBacklog() public {
+        RouteStakes st = s.stakes();
+        (address w, uint256 wpk) = _verifier("jit-victim", 4 ether);
+        address honest = makeAddr("long-term delegator");
+        address atk = makeAddr("jit delegator");
+        _delegate(honest, w, 100 ether);
+        _stakeOn(w, ROUTE_A, 104 ether);
+        _check(w, wpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(1);
+        for (uint256 i; i < 5; ++i) {
+            _lines(ENTRY_A, 1, usd(100 ether));
+            _check(w, wpk, ENTRY_A, usd(1 ether));
+            _warpEpochs(1);
+        }
+        (,, uint256 e) = st.stakeOf(ROUTE_A, w);
+        assertGt(e, 0, "w has a backlog of pool earnings");
+        uint256 honestFair = e * 100 ether / 104 ether;
+
+        _delegate(atk, w, 1000 ether);
+        st.split(ROUTE_A, w);
+        (uint256 sh,,,,) = st.positionOf(w, atk);
+        vm.prank(atk);
+        st.undelegate(w, sh, new bytes32[](0));
+
+        (,, uint256 atkEarned,,) = st.positionOf(w, atk);
+        (,, uint256 honestEarned,,) = st.positionOf(w, honest);
+        assertEq(atkEarned, 0, "the late delegator backed none of it");
+        assertApproxEqRel(honestEarned, honestFair, 0.01e18, "the delegator that backed it keeps its share");
+    }
+
+    /// A delegation must name every route the wallet's counting stake is on, in ascending order, so nothing it earned
+    /// is left unsplit; a list that misses one, or repeats one, is refused.
+    function test_aDelegationThatSkipsAStakedRouteIsRefused() public {
+        RouteStakes st = s.stakes();
+        (address w,) = _verifier("staked on two", 4 ether);
+        address d = makeAddr("delegator");
+        _delegate(makeAddr("first"), w, 100 ether);
+        _stakeOn(w, ROUTE_A, 50 ether);
+        _stakeOn(w, ROUTE_B, 50 ether);
+        unb.faucet(d, 10 ether);
+        vm.startPrank(d);
+        unb.approve(address(st), 10 ether);
+        bytes32[] memory one = new bytes32[](1);
+        one[0] = ROUTE_A;
+        vm.expectRevert(RouteStakes.NotSplit.selector);
+        st.delegate(w, 10 ether, one);
+        bytes32[] memory twice = new bytes32[](2);
+        (twice[0], twice[1]) = (ROUTE_A, ROUTE_A);
+        vm.expectRevert(RouteStakes.NotSplit.selector);
+        st.delegate(w, 10 ether, twice);
+        vm.stopPrank();
     }
 }
 

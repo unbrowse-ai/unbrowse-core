@@ -103,7 +103,7 @@ contract LeakTest is ListingsBase {
         unb.faucet(backer, b);
         vm.startPrank(backer);
         unb.approve(address(st), b);
-        st.delegate(alice, b);
+        st.delegate(alice, b, new bytes32[](0));
         vm.stopPrank();
         vm.prank(alice);
         st.stakeOn(route, 3 ether);

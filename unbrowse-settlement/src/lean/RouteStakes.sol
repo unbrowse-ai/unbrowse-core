@@ -151,6 +151,7 @@ contract RouteStakes {
     error BadCommission();
     error NotCourt();
     error TakenDown();
+    error NotSplit();
 
     /// @notice What leak proofs took down (R6.36), by `takedownKey(leaker, route)`: no line a claim credits to the
     ///         leaker's entries on that route is ever paid again, even after it bonds again and relists. Other
@@ -345,12 +346,26 @@ contract RouteStakes {
     // ─────────────────────────────────────────────────────────────── delegation (R6.30)
 
     /// @notice Delegates `amount` UNB from the caller to `wallet`, a wallet that has posted bond or joined and hasn't
-    ///         left, for shares of its vault. The UNB counts in the wallet's bond, and the wallet may stake it.
-    function delegate(address wallet, uint256 amount) external {
+    ///         left, for shares of its vault. The UNB counts in the wallet's bond, and the wallet may stake it. What the
+    ///         wallet's stake earned before now is split first, at the vault as it stood (R6.30): `routes`, in strictly
+    ///         ascending order, must hold all of its stake that counts, so a delegation made just before a split takes
+    ///         no share of earnings it didn't back.
+    function delegate(address wallet, uint256 amount, bytes32[] calldata routes) external {
         if (amount == 0) revert ZeroAmount();
         (uint256 filled, uint256 base,,,,, bool left) = settlement.bondOf(wallet);
         if (left) revert Left();
         if (filled == 0 && base == 0) revert NotBonded();
+        uint256 covered;
+        bytes32 last;
+        for (uint256 i; i < routes.length; ++i) {
+            bytes32 r = routes[i];
+            if (i != 0 && r <= last) revert NotSplit();
+            last = r;
+            _split(r, wallet);
+            (uint256 on,,) = _book.stakeOf(r, wallet, epoch());
+            covered += on;
+        }
+        if (covered < _live(wallet)) revert NotSplit();
         Vault storage V = _vaults[wallet];
         if (V.unb == 0 && V.shares != 0) _endVault(wallet, V);
         Position storage P = _syncPosition(wallet, msg.sender);
@@ -556,11 +571,12 @@ contract RouteStakes {
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
         (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
-        // The dibs part of what was frozen is spared (R8.30): verifying a builder by use is not backing it.
+        // The dibs part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
+        // on the route as dibs stake, so the bounty can still take it back when the route has failed (R8.5).
         uint256 d = dibsOn[route][wallet];
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
-        dibsOn[route][wallet] -= d;
+        if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
         uint256 del;
         uint64 markedUntil;
         if (burn != 0) {

@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
-import {booksFor} from "../utils/Stakes.sol";
+import {booksFor, ascending} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -736,7 +736,9 @@ contract SettlementHandler is Test {
         unb.faucet(d, amount);
         vm.startPrank(d);
         unb.approve(address(st), amount);
-        st.delegate(w, amount);
+        bytes32[] memory rs = new bytes32[](3);
+        (rs[0], rs[1], rs[2]) = (entries[0], entries[1], entries[2]);
+        st.delegate(w, amount, ascending(rs));
         vm.stopPrank();
         delegations += 1;
     }

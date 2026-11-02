@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {booksFor} from "../utils/Stakes.sol";
+import {booksFor, routes2} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -834,7 +834,7 @@ contract ListingsFraudTest is ListingsBase {
         unb.faucet(d, amount);
         vm.startPrank(d);
         unb.approve(address(st), amount);
-        st.delegate(w, amount);
+        st.delegate(w, amount, routes2(route, ls.routeKeyOf("a1b2c3")));
         vm.stopPrank();
     }
 
