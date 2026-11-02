@@ -26,6 +26,24 @@ pub enum Shape {
 pub struct Field {
     pub word: String,
     pub shape: Shape,
+    /// The goal asks for it as it is now (`live price`, `current price`): a figure of the moment, not one over a span.
+    pub now: bool,
+}
+
+/// The words that ask for a value as it is now.
+const NOW: [&str; 5] = ["live", "current", "latest", "now", "spot"];
+
+/// The words of a key that make a price one of the moment: the last trade, the best bid or ask, the mark.
+pub const TRADED: [&str; 5] = ["last", "close", "bid", "ask", "mark"];
+
+/// The words of a key that make it a figure about a value over a span (`priceMinToday`, `priceChange30day`,
+/// `historyHighPrice`), not the value now.
+const SPAN: [&str; 16] =
+    ["min", "max", "high", "low", "change", "open", "prev", "previous", "avg", "average", "history", "historical", "rate", "ago", "estimated", "prediction"];
+
+/// Whether a key's words make it a figure over a span: a span word, or a word holding a figure (`24h`, `30day`).
+pub fn over_a_span(words: &[String]) -> bool {
+    words.iter().any(|w| SPAN.contains(&w.as_str()) || w.chars().any(|c| c.is_ascii_digit()))
 }
 
 /// How many times a rendered page must show a field before it is a list of them, not a stray one.
@@ -49,9 +67,11 @@ pub fn fields(goal: &str) -> Vec<Field> {
         .map(|at| &goal[at..])
         .unwrap_or(&goal);
     let mut out: Vec<Field> = Vec::new();
+    let now = goal.split(|c: char| !c.is_alphanumeric()).any(|w| NOW.contains(&w));
     for w in tail.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !JOINS.contains(w)) {
         if !out.iter().any(|f| f.word == w) {
-            out.push(Field { word: w.to_string(), shape: shape_of(w) });
+            let shape = shape_of(w);
+            out.push(Field { word: w.to_string(), now: now && shape == Shape::Money, shape });
         }
     }
     out
@@ -320,7 +340,12 @@ impl Read {
     /// price, `"price": "Price"` is the word for one (a page's labels).
     fn carries(&self, f: &Field) -> bool {
         let stem = stem(&f.word);
-        self.keys.iter().any(|(k, amount)| (f.shape != Shape::Money || *amount) && k.iter().any(|w| w.starts_with(stem)))
+        // A price asked for as it is now is a key's of the moment: not a figure over a span, and the last trade, a
+        // bid or an ask is one.
+        self.keys.iter().any(|(k, amount)| {
+            (f.shape != Shape::Money || *amount)
+                && ((k.iter().any(|w| w.starts_with(stem)) && !(f.now && over_a_span(k))) || (f.now && k.iter().any(|w| TRADED.contains(&w.as_str()))))
+        })
             || match f.shape {
                 Shape::Money => self.money,
                 Shape::Link => self.link,

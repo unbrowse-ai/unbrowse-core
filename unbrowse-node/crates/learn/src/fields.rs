@@ -37,7 +37,10 @@ const MOST_DEFAULTS: usize = 16;
 const RECORDS_READ: usize = 24;
 
 /// The most paths read from one answer.
-const MOST_PATHS: usize = 600;
+const MOST_PATHS: usize = 5000;
+
+/// The longest a value that looks like money is, to be an amount: "S$828" is one, "Start trading with $20" mentions one.
+const SHORT_MONEY: usize = 24;
 
 /// A text this long is a body, not a value to scan: a description, an article, a page's text.
 const LONG_TEXT: usize = 160;
@@ -127,7 +130,7 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
         Value::String(s) => {
             let kind = if s.chars().count() > LONG_TEXT {
                 "long text"
-            } else if goal::money(s) {
+            } else if goal::money(s) && s.chars().count() <= SHORT_MONEY {
                 "money"
             } else if goal::link(s) {
                 "link"
@@ -136,10 +139,10 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
             } else {
                 "text"
             };
-            (kind, Some(cut(s, 48)))
+            (kind, Some(cut(s, 24)))
         }
         Value::Array(a) if a.is_empty() => ("empty", None),
-        Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(4).cloned().collect()).to_string(), 48))),
+        Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(3).cloned().collect()).to_string(), 24))),
         Value::Object(_) => ("object", None),
     }
 }
@@ -186,6 +189,11 @@ fn names(path: &str, word: &str) -> bool {
     keys(inside).iter().any(|k| name_words(k).iter().any(|w| singular(w) == want))
 }
 
+/// Whether a field's own key is a price of the moment by its words (`tick.close`, `bestBid`, `last`).
+fn traded(path: &str) -> bool {
+    name_words(leaf(path)).iter().any(|w| goal::TRADED.contains(&w.as_str()))
+}
+
 fn singular(w: &str) -> &str {
     match w.strip_suffix('s') {
         Some(s) if s.chars().count() >= 3 && !s.ends_with('s') => s,
@@ -204,7 +212,8 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     let mut keep: Vec<&str> = Vec::new();
     // The goal's own fields: named by a key, or shown by a look of their own.
     for f in &usable {
-        let by_name = wanted.iter().any(|w| names(&f.path, &w.word));
+        let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+        let by_name = wanted.iter().any(|w| names(&f.path, &w.word) || (w.now && figure && traded(&f.path)));
         let by_look = wanted.iter().any(|w| match w.shape {
             Shape::Money => f.kind == "money",
             Shape::Link => f.kind == "link",
@@ -242,11 +251,42 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
-    // In the answer's order, each once, at most the default count.
+    // Each once, at most the default count, best first: a field the goal names by its own key that holds an amount
+    // (`priceInfo.price`), then one named by the key above it (`priceHistoryInfo.price1MonthAgo`), then a value that
+    // only looks like money (a banner's "from $10"), then the records' names, then the rest the goal names; each in
+    // the answer's order. A page's state names the goal's words in hundreds of labels before it gets to the price.
+    let amount = |f: &Field| f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+    let own = |f: &Field, w: &str| name_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
+    let rank = |f: &Field| -> usize {
+        let money_word = wanted.iter().filter(|w| w.shape == Shape::Money);
+        let looked = wanted.iter().any(|w| match w.shape {
+            Shape::Money => f.kind == "money",
+            Shape::Link => f.kind == "link",
+            Shape::Date => f.kind == "date",
+            Shape::Plain => false,
+        });
+        let mut words = money_word.map(|w| w.word.as_str());
+        // A price asked for as it is now: the key's own figure of the moment first, a figure over a span after.
+        let span = |f: &Field| wanted.iter().any(|w| w.now) && goal::over_a_span(&name_words(leaf(&f.path)));
+        let now = |f: &Field| wanted.iter().any(|w| w.now) && traded(&f.path);
+        if amount(f) && !span(f) && (now(f) || wanted.iter().any(|w| w.shape == Shape::Money && own(f, &w.word))) {
+            0
+        } else if amount(f) && words.any(|w| names(&f.path, w)) {
+            1
+        } else if looked {
+            2
+        } else if NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
+            3
+        } else {
+            4
+        }
+    };
+    let mut ranked: Vec<(usize, usize, &str)> = fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (rank(f), i, f.path.as_str())).collect();
+    ranked.sort();
     let mut out: Vec<String> = Vec::new();
-    for f in fields {
-        if keep.contains(&f.path.as_str()) && !out.contains(&f.path) {
-            out.push(f.path.clone());
+    for (_, _, p) in ranked {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
         }
     }
     out.truncate(MOST_DEFAULTS);
@@ -362,9 +402,51 @@ pub struct Shown {
 }
 
 /// The most left-out fields a reply lists.
-pub const MORE_LISTED: usize = 60;
+pub const MORE_LISTED: usize = 20;
 
 const ADD: &str = "data holds the fields in returned. To get others, call again with fields: the paths you want from more (a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer.";
+
+/// The records of `answer`'s lists that name one of `subject` (at the start of a word, any case), when some do and
+/// some don't: a page for one thing (`/prices/bitcoin`) answered by a list of every thing gets back its own.
+/// Lists that name none of them, or only them, are left as they are.
+pub fn about(answer: &Value, subject: &[String]) -> Value {
+    fn names(v: &Value, subject: &[String]) -> bool {
+        let text = v.to_string().to_lowercase();
+        subject.iter().any(|t| text.match_indices(t.as_str()).any(|(at, _)| at == 0 || !text[..at].chars().next_back().is_some_and(char::is_alphanumeric)))
+    }
+    match answer {
+        Value::Array(items) if items.len() >= 3 && items.iter().all(Value::is_object) => {
+            let kept: Vec<Value> = items.iter().filter(|i| names(i, subject)).cloned().collect();
+            if kept.is_empty() || kept.len() == items.len() {
+                Value::Array(items.iter().map(|i| about(i, subject)).collect())
+            } else {
+                Value::Array(kept)
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|i| about(i, subject)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), about(v, subject))).collect()),
+        _ => answer.clone(),
+    }
+}
+
+/// The most figures a page read's text hands back by default.
+const MOST_FIGURES: usize = 8;
+
+/// The lines of a page's text that are figures with a look of money, each after the line before it (its label).
+fn figures(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if out.len() >= MOST_FIGURES {
+            break;
+        }
+        if goal::money(l) && l.chars().count() <= SHORT_MONEY {
+            let label = if i > 0 && !goal::money(lines[i - 1]) && lines[i - 1].chars().count() <= 60 { format!("{}: ", lines[i - 1]) } else { String::new() };
+            out.push(format!("{label}{l}"));
+        }
+    }
+    out.join("\n")
+}
 
 /// The part of `answer` a call hands back: the whole of it when it is small or `asked_for` holds `*`; else the
 /// route's `defaults` and the fields the caller added in `asked_for`. A path the caller added that the answer
@@ -372,7 +454,9 @@ const ADD: &str = "data holds the fields in returned. To get others, call again 
 pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Value, Shown) {
     let all = paths(answer);
     let small = answer.to_string().len() < WHOLE_UNDER;
-    if small || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
+    // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
+    let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
+    if small || rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
         return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None });
     }
     let mut keep: Vec<String> = defaults.to_vec();
@@ -382,7 +466,15 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
             keep.push(a.to_string());
         }
     }
-    let kept = project(answer, &keep);
+    let mut kept = project(answer, &keep);
+    // A page read keeps its text's figures, each beside the line that names it ("XRP Price: $1.24467"): its state
+    // may round them (a FAQ's "$1.25").
+    if let (Some(text), Value::Object(o)) = (answer.get("text").and_then(Value::as_str).filter(|_| answer.get("title").is_some()), &mut kept) {
+        let figures = figures(text);
+        if !keep.iter().any(|k| k == "text") && !figures.is_empty() {
+            o.insert("text".into(), Value::String(figures));
+        }
+    }
     let covered = |p: &str| keep.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
     let lists: Vec<&str> = keep.iter().map(|k| records_of(k)).collect();
     let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty").collect();
@@ -467,6 +559,17 @@ mod tests {
         // A small answer comes back whole.
         let (kept, s) = shown(&json!({"price": "1"}), &d, &[]);
         assert!(s.whole && kept == json!({"price": "1"}));
+    }
+
+    #[test]
+    fn a_page_for_one_thing_gets_its_own_records() {
+        let all = json!({"result": {"data": [{"symbol": "BTC", "name": "Bitcoin", "price": "1"}, {"symbol": "ETH", "name": "Ethereum", "price": "2"},
+            {"symbol": "WBTC", "name": "Wrapped Bitcoin", "price": "3"}, {"symbol": "DOGE", "name": "Dogecoin", "price": "4"}]}});
+        let got = about(&all, &["bitcoin".into()]);
+        // Bitcoin and Wrapped Bitcoin both name it; Ether and Dogecoin don't.
+        let names: Vec<&str> = got["result"]["data"].as_array().unwrap().iter().map(|r| r["symbol"].as_str().unwrap()).collect();
+        assert_eq!(names, ["BTC", "WBTC"], "{got}");
+        assert_eq!(about(&all, &["solana".into()]), all, "none named: left whole");
     }
 
     #[test]
