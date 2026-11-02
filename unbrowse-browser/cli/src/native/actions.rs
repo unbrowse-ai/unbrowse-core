@@ -4158,9 +4158,13 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
     client
         .send_command_no_params("Page.enable", Some(session_id))
         .await?;
-    client
-        .send_command_no_params("Runtime.enable", Some(session_id))
-        .await?;
+    // Same rule as an attached page: this domain exists for console output a
+    // caller reads, and a session that turned capture off never gets it.
+    if crate::flags::console_capture_enabled() {
+        client
+            .send_command_no_params("Runtime.enable", Some(session_id))
+            .await?;
+    }
     client
         .send_command_no_params("Network.enable", Some(session_id))
         .await?;

@@ -163,9 +163,9 @@ async fn collect_storage_in_target(
     client
         .send_command_no_params("Page.enable", Some(temp_session))
         .await?;
-    client
-        .send_command_no_params("Runtime.enable", Some(temp_session))
-        .await?;
+    // Nothing here reads a runtime event: the loop below watches Fetch and Page
+    // only. The runtime domain is readable from the page itself, so enabling it
+    // would say more about the caller than it would tell us.
 
     // Blank HTML response body, pre-encoded to avoid repeated base64 work per request
     let blank_html_b64 = base64::engine::general_purpose::STANDARD.encode("<html></html>");

@@ -1482,6 +1482,11 @@ fn main() {
     if let Some(ref namespace) = flags.namespace {
         env::set_var("AGENT_BROWSER_NAMESPACE", namespace);
     }
+    // In-process runs read this like every other session setting; a daemon
+    // gets it through its own environment instead.
+    if flags.no_console {
+        env::set_var("AGENT_BROWSER_NO_CONSOLE", "1");
+    }
     let clean = clean_args(&args);
     tls::configure_process(&flags);
 
@@ -1854,6 +1859,7 @@ fn main() {
         default_timeout: flags.default_timeout,
         cdp: flags.cdp.as_deref(),
         no_auto_dialog: flags.no_auto_dialog,
+        no_console: flags.no_console,
         plugins: Some(plugin_registry_json.as_str()),
     };
 
