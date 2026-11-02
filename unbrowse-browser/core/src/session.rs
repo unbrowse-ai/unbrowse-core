@@ -62,6 +62,18 @@ mod tests {
     // session shape and the capture reader.
     use super::*;
 
+    /// A JSON answer past a megabyte (a search API's page of results) is kept whole, so it still parses; a script that
+    /// size is still cut, and a page keeps its own larger allowance.
+    #[test]
+    fn a_large_json_answer_is_kept_whole() {
+        let big = serde_json::json!({ "results": (0..60_000).map(|i| serde_json::json!({ "id": i, "title": format!("item {i}") })).collect::<Vec<_>>() }).to_string();
+        assert!(big.len() > BODY_CAP);
+        let line = response_line("1", &serde_json::json!({ "mimeType": "application/json", "url": "https://x.example/api", "status": 200 }), &big);
+        assert!(serde_json::from_str::<serde_json::Value>(line["body"].as_str().unwrap()).is_ok(), "the answer parses");
+        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &big);
+        assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
+    }
+
     #[test]
     fn a_cookie_rides_only_to_the_host_it_was_set_for() {
         assert!(sent_to(".shop.example", "www.shop.example"));
@@ -1036,11 +1048,20 @@ async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str,
 /// tokens its calls send back, such as a CSRF token) after its markup, megabytes in: cut short, those values have no
 /// traceable source. Other bodies are data or assets and stay smaller.
 const PAGE_BODY_CAP: usize = 4_000_000;
+/// A JSON answer is the data a route hands back, and cut short it parses as nothing: a search API's page of results
+/// runs past a megabyte (Target's listing page answers 1.4 MB). It is kept whole up to this.
+const DATA_BODY_CAP: usize = 16_000_000;
 const BODY_CAP: usize = 1_000_000;
 
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
-    let page = resp.get("mimeType").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with("text/html"));
-    let cap = if page { PAGE_BODY_CAP } else { BODY_CAP };
+    let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+    let cap = if mime.starts_with("text/html") {
+        PAGE_BODY_CAP
+    } else if mime.contains("json") {
+        DATA_BODY_CAP
+    } else {
+        BODY_CAP
+    };
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
