@@ -123,7 +123,7 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 
 | | The papers | The code |
 |---|---|---|
-| A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
+| A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain/claims.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
 | A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | not recorded: a voucher carries only `cumulative` and `receiptsRoot` |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |

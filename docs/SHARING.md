@@ -377,7 +377,7 @@ to the next entry (each demotes it locally for 2 hours) and its evidence decays.
 (`the_default_follows_passed_independent_use`) that takes 22 epochs. The evidence cap (`ranking.evidence_cap`) is left
 unset: with `F` at 0, any cap would freeze the default.
 
-Tests (`rank/reputation.rs`, `api.rs`, `chain.rs`):
+Tests (`rank/reputation.rs`, `api.rs`, `chain/`):
 - `the_default_follows_passed_independent_use`
 - `a_sybil_ring_paying_itself_does_not_move_the_default`
 - `unverified_entries_still_get_explored`
