@@ -65,6 +65,23 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
 | `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
 
+### dibs
+
+Dibs bounties (spec §80, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released only by the poster's
+own passed paid call to a route a builder reports for it. Every command is **running node**: it sends a `dibs_*` owner
+command (§6), and the node signs with its own key, paying the gas; nothing is written by hand. On a network whose
+Settlement names no bounties (`LeanSettlement.bounties()` zero, the default deployment) each says so and sends nothing.
+
+| Command | What it does and prints |
+|---|---|
+| `dibs post <intent…> <amount>` | Stakes `amount` UNB from the node's wallet on the intent (the words before it, `"index facebook"`), approving the bounties first when it must (`dibs_post`). The amount is a whole number of 1,000 UNB (`2000`, `20,000`); anything else is refused here, exit 2, before the node is asked. No fee, no deadline. Prints the stake's id, that each report must be answered within 30 epochs, and the transaction |
+| `dibs report <dibs id> <route>` | Reports a route this node lists (its id, or an entry id `0x…` of the wallet's) as the answer to the stake's intent (`dibs_report`). Refused for a route not listed yet. Prints the report's id |
+| `dibs verify <dibs id>` | Releases the owner's open stake with the owner's own passed paid call to an entry reported for it (`dibs_verify`): the node finds, in its agents' receipts from the epoch the stake opened, a passed line to a reported live entry that its builder has claimed, and submits it. Half goes to the builder (5% of the stake burned and 5% to the platform from that half); the rest stays the owner's stake on the route (`unstake_route` takes it off). Says what is missing when no such call exists yet, or it isn't claimed yet |
+| `dibs decline <dibs id> [report id]` | Declines every report the stake still owes an answer, or the one named (`dibs_decline`): free, public, and it stops that report's silence burn |
+| `dibs withdraw <dibs id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a counted report isn't declined, saying so |
+| `dibs list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`dibs_list`) |
+| `dibs show <dibs id> [--json]` | One stake (`dibs_show`): `--json` prints the `DibsView` record |
+
 ### domain
 
 | Command | What it does and prints |
@@ -226,7 +243,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `auto-stake`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `auto-stake`, `chain`, `dibs`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -401,6 +418,13 @@ JPEG. An unknown command is refused.
 | `agents_spend` | | Each agent's spend this epoch against its cap |
 | `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |
+| `dibs_post` | `{intent, amount}` | Stakes UNB (a whole number of 1,000) on an intent no route answers yet; answers a `DibsDone` with the stake's id |
+| `dibs_report` | `{id, route}` | Reports a route this node lists, or an entry id of the wallet's, for a stake's intent |
+| `dibs_verify` | `{id}` | Releases one of the owner's open stakes with the owner's own claimed, passed paid call to a reported entry |
+| `dibs_decline` | `{id, report?}` | Declines one report, or every report still owed an answer |
+| `dibs_withdraw` | `{id}` | Asks to withdraw an open stake, or takes it back once the 30 epochs have passed and no counted report is undeclined |
+| `dibs_list` | `{mine?}` | Every stake as a `DibsView`: amount, state, reports, `silence_deadline`, `burnable`, `withdraw` (`none`, `waiting`, `blocked`, `ready`, `closed`) and `exit_at` |
+| `dibs_show` | `{id}` | One `DibsView` |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
 | `hands_stop` | | Stops it |

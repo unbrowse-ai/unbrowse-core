@@ -269,6 +269,45 @@ class Deployment(TypedDict):
     code: str
 
 
+class DibsDone(TypedDict):
+    id: int
+    did: Literal["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]
+    txs: List[str]
+    note: str
+
+
+class DibsReport(TypedDict):
+    id: int
+    entry: str
+    builder: str
+    at: int
+    respond_by: int
+    counted: bool
+    declined: bool
+
+
+class DibsView(TypedDict):
+    id: int
+    intent: str
+    intent_id: str
+    poster: str
+    mine: bool
+    state: Literal["none", "open", "released", "withdrawn", "burned"]
+    amount: float
+    open_on_intent: float
+    since: int
+    epoch: int
+    withdraw: Literal["none", "waiting", "blocked", "ready", "closed"]
+    exit_at: int
+    unanswered: int
+    silence_deadline: Optional[int]
+    burnable: bool
+    reports: List[DibsReport]
+    entry: Optional[str]
+    route: Optional[str]
+    builder: Optional[str]
+
+
 class _DoArgsRequired(TypedDict):
     goal: str
     """What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time."""
@@ -1454,6 +1493,13 @@ OWNER_WEB: Dict[str, str] = {
     "delist_all": "sent",
     "delist_route": "sent",
     "deposit": "sent",
+    "dibs_decline": "sent",
+    "dibs_list": "sent",
+    "dibs_post": "sent",
+    "dibs_report": "sent",
+    "dibs_show": "sent",
+    "dibs_verify": "sent",
+    "dibs_withdraw": "sent",
     "domain_prove_http": "sent",
     "domain_status": "sent",
     "download_browser": "sent",
@@ -1647,6 +1693,34 @@ class OwnerCommands:
     def deposit(self, amount: float) -> str:
         """Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction."""
         return self.command("deposit", {"amount": amount})
+
+    def dibs_decline(self, id: int, report: Optional[int] = None) -> DibsDone:
+        """Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn."""
+        return self.command("dibs_decline", _args({"id": id}, report=report))
+
+    def dibs_list(self, mine: Optional[bool] = None) -> List[DibsView]:
+        """Every dibs stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own."""
+        return self.command("dibs_list", _args({}, mine=mine))
+
+    def dibs_post(self, intent: str, amount: float) -> DibsDone:
+        """Stakes UNB from the wallet on an intent no route answers yet ("index facebook"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake."""
+        return self.command("dibs_post", {"intent": intent, "amount": amount})
+
+    def dibs_report(self, id: int, route: str) -> DibsDone:
+        """Reports a route this node lists (or an entry id of the wallet's) as the answer to a dibs stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake."""
+        return self.command("dibs_report", {"id": id, "route": route})
+
+    def dibs_show(self, id: int) -> DibsView:
+        """One dibs stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands."""
+        return self.command("dibs_show", {"id": id})
+
+    def dibs_verify(self, id: int) -> DibsDone:
+        """Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count."""
+        return self.command("dibs_verify", {"id": id})
+
+    def dibs_withdraw(self, id: int) -> DibsDone:
+        """Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays."""
+        return self.command("dibs_withdraw", {"id": id})
 
     def domain_prove_http(self, domain: str, send: Optional[bool] = None) -> DomainProof:
         """A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain."""

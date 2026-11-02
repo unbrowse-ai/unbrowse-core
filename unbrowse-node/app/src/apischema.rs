@@ -376,6 +376,18 @@ pub fn types() -> Map<String, Value> {
         ),
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
         ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
+        (
+            "DibsReport",
+            all(json!({ "id": int(), "entry": s(), "builder": s(), "at": int(), "respond_by": int(), "counted": yes(), "declined": yes() })),
+        ),
+        (
+            "DibsView",
+            all(json!({ "id": int(), "intent": s(), "intent_id": s(), "poster": s(), "mine": yes(), "state": one_of(&["none", "open", "released", "withdrawn", "burned"]),
+                "amount": num(), "open_on_intent": num(), "since": int(), "epoch": int(),
+                "withdraw": one_of(&["none", "waiting", "blocked", "ready", "closed"]), "exit_at": int(), "unanswered": int(),
+                "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("DibsReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
+        ),
+        ("DibsDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
         (
             "EntryStanding",
