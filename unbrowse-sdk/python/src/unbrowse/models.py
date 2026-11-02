@@ -529,6 +529,8 @@ class JudgeResult:
     """Whether its name (``route.what``) is an agent's words."""
     fields: List[str] = field(default_factory=list)
     """The default fields an agent chose, if any."""
+    writes: bool = False
+    """Whether an agent said calling it changes the site, so it is held as a write."""
     next: str = ""
 
     @classmethod
@@ -539,6 +541,7 @@ class JudgeResult:
             wrong_pages=[WrongPage(page=str(w.get("page", "")), why=str(w.get("why", ""))) for w in j.get("wrong_pages") or []],
             named=j.get("named") is True,
             fields=[str(f) for f in j.get("fields") or []],
+            writes=j.get("writes") is True,
             next=str(d.get("next", "")),
         )
 

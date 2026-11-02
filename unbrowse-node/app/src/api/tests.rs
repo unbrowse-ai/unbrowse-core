@@ -921,6 +921,18 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     // isn't learned again because the fields came back empty.
     let (status, Json(r)) = run("unbrowse_do", &[], json!({ "goal": "search shop items by name", "url": phones, "browser": "never" }));
     assert_eq!((status, r["how"].clone(), r["result"]["data"]["items"].clone()), (StatusCode::OK, json!("called"), json!([])), "{r}");
+    // A GET the agent saw change the site is a write from then on, read back as one, and a goal that only reads stops
+    // calling it (R1.25); false takes the mark back.
+    let (status, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "writes": true }));
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!((j["judged"]["writes"].clone(), j["route"]["write"].clone()), (json!(true), json!(true)), "{j}");
+    let kept = store::load_route("items").unwrap();
+    assert!(kept.write && kept.judged.writes, "kept as a write through a read of the record");
+    assert!(crate::recipe::compile(&kept).is_ok_and(|r| r.write), "and listed as one");
+    let (_, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "writes": false }));
+    assert_eq!(j["route"]["write"], json!(false), "{j}");
+    assert!(!store::load_route("items").unwrap().write);
+
     // A route on the network keeps its listing's name.
     store::update_route("items", |r| r.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: true })).unwrap();
     let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "what": "something else" }));
@@ -941,12 +953,14 @@ fn a_learn_of_the_same_call_keeps_what_agents_judged() {
         wrong: vec![store::WrongPage { page: "https://shop.example/search?q=phone".into(), why: "no items".into(), by: "agent".into(), at: 1 }],
         named: true,
         fields: true,
+        writes: true,
     };
     store::save_route(&judged).unwrap();
     let (kept, fresh) = store::keep_learned(route("same-call", "shop.example", "search shop items", &["q"])).unwrap();
     assert!(fresh);
     assert_eq!((kept.what.as_str(), kept.fields.clone()), ("get shop search suggestions", vec!["items[].name".to_string()]));
     assert!(kept.judged.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
+    assert!(store::load_route("same-call").unwrap().write, "and a write an agent saw stays one");
     assert!(kept.judged.wrong_for("https://shop.example/search?q=lamp").is_none());
     // An unjudged route takes the learn's goal, as before.
     store::save_route(&route("other-call", "shop.example", "old words", &[])).unwrap();
@@ -1216,4 +1230,13 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(browse::EVAL_NOTE.contains("never learned") && browse::EVAL_NOTE.contains("click"));
     let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
+}
+
+/// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
+/// a payer past its free-failure cap would pay for an exploration that failed, and a write is never explored.
+#[test]
+fn only_a_payer_within_its_free_failures_explores() {
+    assert!(goal::explores(false, true), "a read, within the cap");
+    assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
+    assert!(!goal::explores(true, true), "a write");
 }

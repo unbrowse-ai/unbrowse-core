@@ -18,9 +18,9 @@ so. The counts below are counted from the rows of the two parts.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (163 rules) | 66 | 42 | 14 | 21 | 20 | 0 |
+| §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
 | §6–§11 (159 rules) | 70 | 11 | 1 | 10 | 65 | 2 |
-| **All 322** | **136** | **53** | **15** | **31** | **85** | **2** |
+| **All 322** | **138** | **51** | **15** | **31** | **85** | **2** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -36,7 +36,8 @@ R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to
 R1.3, R2.4, R2.15, R2.16, R2.18, R3.13, R3.22), fraud proofs (R2.11, R6.6), a node's own routes free to its own agents
 (R3.12, R3.34), and contracts with no admin (R1.10, R10.3). Rules the papers retired in spec §78 (no ratings), §79 (no
 relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against the papers' staging at faa967d it added
-the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built.
+the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
+changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
 
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.

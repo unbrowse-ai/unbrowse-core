@@ -43,6 +43,16 @@ const FINALITY_POLL: Duration = Duration::from_millis(250);
 /// so nothing the node marks done is in a block that can still be dropped.
 pub const SETTLED: alloy::eips::BlockId = alloy::eips::BlockId::Number(BlockNumberOrTag::Finalized);
 
+/// How often a request the RPC turned away for its rate (HTTP 429 or 503, or a JSON-RPC rate-limit error) is sent again,
+/// and the wait before each: a public RPC limits each caller, and a node reading the registry or the chain's logs over
+/// many windows meets that limit in bursts. Without this, one refusal failed the whole read, and the reader went on with
+/// nothing (first contact found no seeds, so the node met no one). A refused request did nothing, so sending it again is
+/// safe, a signed write included: the same raw transaction twice is one transaction.
+const RATE_LIMIT_RETRIES: u32 = 10;
+const RATE_LIMIT_BACKOFF_MS: u64 = 1_000;
+/// The rate the retries are spaced for, in alloy's compute units a second (about 20 a request): ten requests a second.
+const RATE_LIMIT_UNITS_PER_SECOND: u64 = 200;
+
 /// One HTTP client for every provider: the bounds above, and its connections kept for the next request.
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -68,7 +78,7 @@ impl ProviderBuilder {
 
     /// A provider that reads.
     pub fn connect_http(self, url: reqwest::Url) -> impl Provider + Clone {
-        alloy::providers::ProviderBuilder::new().connect_reqwest(CLIENT.clone(), url)
+        alloy::providers::ProviderBuilder::new().connect_client(client(url))
     }
 
     /// A provider that signs as `key`.
@@ -123,8 +133,17 @@ impl Signing {
             .with_simple_nonce_management()
             .fetch_chain_id()
             .wallet(self.0)
-            .connect_reqwest(CLIENT.clone(), url)
+            .connect_client(client(url))
     }
+}
+
+/// The RPC client every provider sends through: `CLIENT`'s bounds, and a request the RPC turned away for its rate sent
+/// again after a wait (`RATE_LIMIT_RETRIES`).
+fn client(url: reqwest::Url) -> alloy::rpc::client::RpcClient {
+    let local = url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
+    alloy::rpc::client::RpcClient::builder()
+        .layer(alloy::transports::layers::RetryBackoffLayer::new(RATE_LIMIT_RETRIES, RATE_LIMIT_BACKOFF_MS, RATE_LIMIT_UNITS_PER_SECOND))
+        .transport(alloy::transports::http::Http::with_client(CLIENT.clone(), url), local)
 }
 
 /// Sends a contract write and waits, a bounded time, for it to be mined and its block to be final (`finalized`): its
@@ -305,9 +324,59 @@ pub fn not_sent(what: &str, said: String) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sync::Locked;
+
+    /// An RPC on loopback that answers each request with the next of `replies` (an HTTP status and a body), and the
+    /// number of requests it took.
+    pub(crate) async fn scripted_rpc(replies: Vec<(u16, String)>) -> (reqwest::Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = taken.clone();
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let Some((status, body)) = replies.next() else { return };
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut got = Vec::new();
+                // The request's headers, then its body by Content-Length.
+                loop {
+                    let n = conn.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = conn.write_all(reply.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            }
+        });
+        (url, taken)
+    }
+
+    /// A public RPC turns a caller away for its rate in bursts; the read waits and asks again rather than failing, so a
+    /// reader that makes many requests (first contact's registry read) isn't left with nothing by one refusal.
+    #[tokio::test]
+    async fn a_request_turned_away_for_the_rpcs_rate_is_sent_again() {
+        let limited = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32005,"message":"rate limit exceeded"}}"#.to_string();
+        let answer = r#"{"jsonrpc":"2.0","id":0,"result":"0x2a"}"#.to_string();
+        let (url, taken) = scripted_rpc(vec![(429, limited.clone()), (200, limited), (200, answer)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert_eq!(p.get_block_number().await.unwrap(), 42);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3, "an HTTP 429 and a JSON-RPC rate-limit error, each sent again");
+    }
 
     /// A batch goes as one transaction to Multicall3From where it runs there, and one write a call where it doesn't: on a
     /// chain without it (a plain devnet), and where its code is but can't run (a devnet forking Arc has its code, not
