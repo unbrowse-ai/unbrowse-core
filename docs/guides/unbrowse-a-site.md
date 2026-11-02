@@ -45,6 +45,12 @@ lands, and a page you only read becomes one when you leave it. Each reply lists 
 page with a goal a route already does names that route (`route_for_goal`). From then on, call the route and stop
 driving the flow.
 
+The node learns from the site's own calls, never from yours: the requests an `eval` script makes (a `fetch` of your
+own) are not learned, and its reply says so; driving the page (`click`, `fill`, `press`) is what teaches a route. A
+step that needs the owner says so instead of reporting done (`browse.rs` `came_to`): a click after which the page has
+the same address and the same text, and a page that landed on a sign-in naming the one asked for to come back to,
+answer `needs_owner: true` with `next: ["ask_owner", …]`.
+
 ## Signing in
 
 - **A login the vault holds.** Fill the field with its reference, `vault:<site>:<account>`; the node types the
