@@ -39,9 +39,11 @@ parameters and set `escrow.wait`, all of them built in `Domains.sol`, and built 
 ## Being fixed
 
 Branch `feat/capability-bounties` (2 November 2026) builds chapter 8 as spec §80 rewrites it (unbrowse-papers PR #43):
-launch sponsorship (`RewardsReserve`) and USDC commitments (`Bounties`), triggered only by passed paid calls Settlement
-already claimed. [Part 2](spec-status/part-2.md#8-bounties) has the new rows R8.26 to R8.36 and marks the retired ones
-n/a. The counts above are from before it and count the old chapter.
+launch sponsorship (`RewardsReserve`) and UNB bounties (`Bounties`), triggered only by passed paid calls Settlement
+already claimed. Bounties follow the owner's settings of 2 November 2026: UNB only, multiples of 1,000 UNB, 90 / 5 / 5,
+no deadline, withdrawable while unreleased, the next builder on the first's failure; §80's volume release is not built.
+[Part 2](spec-status/part-2.md#8-bounties) has the new rows R8.26 to R8.36, marks the retired ones n/a and the changed
+ones **differs**. The counts above are from before it and count the old chapter.
 
 
 Two findings are being fixed on branch `fetched-route-safety`. Their rows will change when it merges.

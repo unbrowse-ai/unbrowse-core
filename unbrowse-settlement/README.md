@@ -42,7 +42,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
 | `RewardsReserve` | [`src/lean/RewardsReserve.sol`](src/lean/RewardsReserve.sol) | launch sponsorship of capabilities in UNB, and the one door passed paid calls come in by for `Bounties` ([§3b](#3b-rewardsreserve-and-bounties-capability-rewards-proposed-unaudited)). **Unaudited, proposed.** | no: `script/DeployLean.s.sol` and the node pass zero |
-| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | USDC commitments to a capability, released to builders by passed paid calls, refunded at their deadline. **Unaudited, proposed.** | by RewardsReserve's own constructor |
+| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | UNB bounties on a capability, in multiples of 1,000 UNB, released by the poster's own passed paid call, held 14 epochs, then paid 90 / 5 / 5; no deadline, withdrawable while unreleased. **Unaudited.** | by RewardsReserve's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
@@ -678,35 +678,58 @@ burn buffer, and pays the wallet the rest. Sponsorship vests 14 epochs (`UnbVest
 stakes (`frauds`, `fraudEpoch`) while it vests forfeits it: anyone may `clawback`, and a withdrawal burns it instead.
 Vested UNB is never clawed back.
 
-**Commitments (R8.1 to R8.12, R8.30, R8.31).** `commit(capId, amount, deadline)` escrows USDC. Positions stack per
-capability in posting order, one per committer and capability (a second commit tops it up). On each recorded call
-(`onCall`, from the reserve only): (a) a call by the committer itself releases all of its position to the builder that
-answered it; (b) any other payer's call is counted volume, its price, or `sponsoredWeightBps` of it when sponsored. The
-oldest open position takes counted volume until it holds `multipleBps` (2.5×) of its amount and is then released; only
-volume beyond that counts toward the next, so one 2.5`C` releases one `C`. A position released by volume is split
-between the builders that answered its counted volume, pro rata (`countedBy`, claimed with `claimShare`). Released USDC
-waits per builder until the builder calls `convert`, which buys UNB through Settlement's pool (at most 0.5% of its USDC,
-at most 1% impact) and splits it 90% vesting to the builder, 5% burned, 5% to the platform. `refund` returns a position
-not released by its deadline to its committer, in full, called by anyone.
+**Bounties (R8.1 to R8.12, R8.30(a), R8.31; the owner's settings of 2 November 2026).** Posted, escrowed and paid in
+UNB; there is no USDC escrow and no swap through the pool.
 
-| Parameter | Proposed value |
+- **Posting.** `commit(capId, amount)` escrows `amount` UNB, a whole number of `UNIT` (1,000 UNB; `BadAmount` otherwise,
+  zero included). One position per poster and capability; a second commit tops it up. Positions from several posters
+  stack, and each is released or withdrawn on its own. `openOn(capId)` is the board's total (R8.35).
+- **No deadline.** A bounty never expires and is never refunded by time.
+- **Release.** The poster's own passed paid call on the capability, recorded by the reserve from a voucher epoch at or
+  after the position opened, releases the whole position to the entry that answered it (`onCall`). Other payers' calls
+  release nothing: §80's volume release (R8.30(b)) is not built (see below). The first builder whose route passes for
+  the poster gets the bounty; a copy of a route is credited to its earliest lister by `Listings` (R2.18), so it takes
+  nothing for answering.
+- **Hold, then the next builder if the first fails.** A release is held `VEST_EPOCHS` (14) epochs. If in that time the
+  builder fails, anyone may `reopen` it and it is open again, for the next builder whose route passes for the poster or
+  for the poster to withdraw. `failureOf` reads failure from the existing records only: the entry is delisted or its
+  contributor left (`Dark`), the entry moved to an earlier lister (`Moved`: the release went to a copy), a leak proof
+  took the route down for its contributor (`TakenDown`), or a fraud proof convicted the contributor after the release
+  (`Convicted`). A failure seen before `collect` reopens it, so a builder collects once the hold ends; a failure after
+  the payout takes nothing back. A poster keeps one open position per capability: one it opened while the first was
+  held is folded into the reopened one (`Merged`).
+- **Payout.** After the hold, with no failure, anyone may `collect`: 90% to the builder, 5% to the platform, the rest
+  (5%, at most 2 wei more) burned (R8.9). Whole thousands split with no dust.
+- **Withdrawal.** The poster, and only the poster, may `requestWithdraw` its open position and `withdraw` it in full
+  `WITHDRAW_WAIT` (3) epochs later. The wait is one epoch longer than the reserve's `REPORT_WINDOW` (2), so any passed
+  call the poster made up to the epoch it asked can still be recorded and release the position first: the poster can't
+  use the route and take its bounty back. Once released, a position can't be withdrawn; a release or a top-up cancels a
+  pending request. A reopened position can be withdrawn again.
+
+| Parameter | Value |
 |---|---|
-| `builderBps`, `payerBps` | 2,000, 1,000 |
-| `capPerCapability`, `capPerDay` | 50,000 UNB, 137,000 UNB an epoch (OPEN, §68.3) |
-| `sponsorFor` | 365 days from `launchAt` |
-| `bountyMultipleBps`, `sponsoredWeightBps` | 25,000 (2.5×), 2,500 (1/4) |
-| `minCommit`, `maxDuration` | deployment's choice (R8.3, OPEN) |
+| `builderBps`, `payerBps` | 2,000, 1,000 (proposed) |
+| `capPerCapability`, `capPerDay` | 50,000 UNB, 137,000 UNB an epoch (proposed; `capPerDay` OPEN, §68.3) |
+| `sponsorFor` | 365 days from `launchAt` (proposed) |
+| `Bounties.UNIT` (`bounty.minimum`) | 1,000 UNB, and every bounty a multiple of it (owner) |
+| `Bounties.BUILDER_BPS`, `PLATFORM_BPS`, burn | 9,000, 500, the rest (owner) |
+| `Bounties.VEST_EPOCHS`, `WITHDRAW_WAIT` | 14, 3 epochs |
+| `bounty.deadline_range`, `bounty.match_daily` | removed: bounties never expire, and nothing matches them |
+| `bounty.builders_after_phase1` | the next builder, on the first's failure |
 
 **The bounds (R8.36).** With Settlement's 55 / 30 / 5 / 5 / 5 split, a call whose builder, server and payer are one
-attacker on a domain it doesn't own returns at most 60% of its price unsponsored, or 90% with 20% + 10% sponsorship.
-Releasing another committer's `C` takes 2.5`C` of counted volume, which costs at least `C`. Both are fuzzed in
-`test/lean/CapabilityRewards.t.sol` (`testFuzz_wash_*`, `testFuzz_stealing*`), and `BountyInvariants` holds that the
-contract's USDC is exactly its open and unclaimed positions plus unconverted releases. **Known open hole (§80.2 item 4,
-for the owner):** on a domain the attacker owns, a fake dollar loses only 10 cents, so releasing `C` costs 0.25`C` and
-pays 0.864`C`. The candidate fix, deducting volume-released commitments from the site's escrow claim, is not built;
-`test_hole_ownSiteRelease_costsLessThanTheCommitmentItReleases` states the bound it would give and is skipped. Other
-choices where §80 is silent: counted volume a position took before passing its deadline unreleased is spent, not carried
-to the next; a top-up counts calls from its epoch on; one call reaches at most 16 positions.
+attacker on a domain it doesn't own returns at most 60% of its price unsponsored, or 90% with 20% + 10% sponsorship
+(`testFuzz_wash_foreignDomain_recoversAtMost90pct`). Only the poster's own pass releases its bounty, so nobody else's
+volume, faked or real, can release it (`testFuzz_bounty_othersCallsNeverRelease`); the own-site commitment hole of
+§80.2 item 4, which came from volume release, does not arise. A poster that pays itself as builder gets back 90% and
+loses 10%. `BountyInvariants` holds that the contract's UNB is exactly its open and released positions, that every UNB
+committed is held, withdrawn or collected, and that the board matches the open positions.
+
+**Where this departs from spec §80, by the owner's settings.** Volume release (R8.30(b)) and its pro-rata split (R8.31,
+§80.1) are not built: they compare USDC volume with a commitment, which in UNB needs a USDC-to-UNB rate that R0.6 and
+R10.17 forbid, and the split contradicts "first builder first". A convicted builder's held bounty reopens for the next
+builder instead of burning (R8.11). A commitment is withdrawable (R8.6 says only its deadline refunds it) and has no
+deadline (R8.3).
 
 ## 4. IUnbPool and UnbPool
 
@@ -852,7 +875,7 @@ forge test --match-path 'test/lean/*' --gas-report
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
-| `CapabilityRewardsTest`, `BountyInvariants` | `test/lean/CapabilityRewards.t.sol` | §3b: the trigger, sponsorship and its caps, window, owner exclusion and escrow repayment, clawback, commitments (both releases, consumed volume, pro-rata split, deadline, refund, conversion), the fuzzed wash bounds, the bounties' solvency, and the skipped own-site hole test |
+| `CapabilityRewardsTest`, `BountyInvariants` | `test/lean/CapabilityRewards.t.sol` | §3b: the trigger, sponsorship and its caps, window, owner exclusion and escrow repayment, clawback; bounties in whole thousands of UNB, release by the poster's own pass, no expiry, the 90 / 5 / 5 split (fuzzed), withdrawal and its race with a release (fuzzed), reopening for the next builder on each failure, the fuzzed wash bound, and the bounties' books |
 | `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
@@ -949,8 +972,8 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - The capability rewards in a deployment: `chain::deploy_as` and `script/DeployLean.s.sol` pass no reserve (zero), and
   the node's embedded artifacts are still the ones from before `LeanSettlement` took one. Also not built for them: a
   genesis allocation or lock of the reserve's UNB, the builders part paid first (§80.1), a relayer that records calls,
-  bounty UNB filling the builder's bond first (R8.10), disclosing the pool fee to committers (R8.8), the board (R8.35,
-  client), and any use of reserve UNB left after the window (§80.2 item 5).
+  bounty UNB filling the builder's bond first (R8.10), the board (R8.35, client), and any use of reserve UNB left after
+  the window (§80.2 item 5).
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76).
 
 ## Licence

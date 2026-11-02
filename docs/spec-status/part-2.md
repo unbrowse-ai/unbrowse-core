@@ -154,24 +154,28 @@ set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rat
 
 Branch `feat/capability-bounties` (2 November 2026) builds chapter 8 as rewritten by spec §80 (unbrowse-papers PR #43,
 R8.26 to R8.36, not yet merged there): `src/lean/RewardsReserve.sol` (launch sponsorship, and the one door recorded calls
-come in by), `src/lean/Bounties.sol` (USDC commitments), `src/lean/UnbVesting.sol`; tests
-`test/lean/CapabilityRewards.t.sol`. Unaudited, every rate a proposed constructor parameter, and not in the node's
-embedded artifacts or `chain::deploy_as` yet. Rows are judged against the §80 text; retired rules say so.
+come in by), `src/lean/Bounties.sol` (UNB bounties), `src/lean/UnbVesting.sol`; tests
+`test/lean/CapabilityRewards.t.sol`. Unaudited, every sponsorship rate a proposed constructor parameter, and not in the
+node's embedded artifacts or `chain::deploy_as` yet. Rows are judged against the §80 text; retired rules say so.
+Bounties follow the owner's settings of 2 November 2026, which change §80 where marked **differs**: posted, escrowed
+and paid in UNB, in multiples of 1,000 UNB (`bounty.minimum`), 90 / 5 / 5, no deadline (`bounty.deadline_range` and
+`bounty.match_daily` removed), withdrawable by the poster while unreleased, and the next builder on the first's
+failure (`bounty.builders_after_phase1`).
 
 | Rule | What it says | Binds | Status | Evidence, and the gap |
 |---|---|---|---|---|
-| R8.1 | An agent MAY commit USDC to a capability, held in escrow in Settlement | contract | **differs** | `Bounties.commit(capId, amount, deadline)`, anyone; the USDC is held by `Bounties`, not Settlement, which has under 1 KiB left under EIP-170 |
-| R8.2 | Commitments on a capability stack, each released or refunded on its own | contract | **built** | Positions queue per capability in posting order; one per committer and capability, a second commit tops it up (later deadline wins, counts from its epoch) |
-| R8.3 | Deadline range and minimum amount, both OPEN | contract | **partly** | `minCommit` and `maxDuration` are constructor parameters; values OPEN |
+| R8.1 | An agent MAY commit USDC to a capability, held in escrow in Settlement | contract | **differs** | Owner: UNB, not USDC. `Bounties.commit(capId, amount)`, anyone; the UNB is held by `Bounties`, not Settlement, which has under 1 KiB left under EIP-170 |
+| R8.2 | Commitments on a capability stack, each released or refunded on its own | contract | **built** | One position per poster and capability, a second commit tops it up; each released or withdrawn on its own (`test_bounty_stacked_eachReleasedOnlyByItsOwnPoster`, `test_bounty_withdraw_eachPosterOnlyItsOwn`) |
+| R8.3 | Deadline range and minimum amount, both OPEN | contract | **differs** | Owner: no deadline; amount a whole number of `Bounties.UNIT` (1,000 UNB), else `BadAmount` (`test_bounty_escrowsUnb_inWholeThousands_only`, `test_bounty_neverExpires`) |
 | R8.4 | Retired by §80 | | **n/a** | |
 | R8.5 | Retired by §80 | | **n/a** | |
-| R8.6 | An unreleased commitment is refunded in full at its deadline | contract | **built** | `Bounties.refund`, anyone, after the deadline, the whole amount; nothing releases a position after its deadline |
+| R8.6 | An unreleased commitment is refunded in full at its deadline; nothing else refunds it | contract | **differs** | Owner: no deadline, and the poster may withdraw an unreleased bounty: `requestWithdraw`, then `withdraw` in full `WITHDRAW_WAIT` (3) epochs later, one more than the reserve's record window, so a call made by the request's epoch releases it first (`testFuzz_bounty_withdrawRace_aCallUpToTheRequestReleasesFirst`). Refused once released |
 | R8.7 | Retired by §80 | | **n/a** | |
-| R8.8 | At release the USDC buys UNB through the pool; the pool fee disclosed | contract | **partly** | `Bounties.convert`, by the builder, through Settlement's pool (≤ 0.5% of its USDC, ≤ 1% impact); the fee isn't disclosed on chain |
-| R8.9 | The UNB splits 90% builder, 5% platform, the rest burned | contract | **built** | `Bounties.convert`: `BUILDER_BPS` 9,000, `BURN_BPS` 500, the rest to `settlement.platform()` |
+| R8.8 | At release the USDC buys UNB through the pool; the pool fee disclosed | contract | **n/a** | Owner: the bounty is UNB already; no swap, no pool fee |
+| R8.9 | The UNB splits 90% builder, 5% platform, the rest burned | contract | **built** | `Bounties.split` and `collect`: builder ⌊90%⌋, platform ⌊5%⌋, the burn the rest (`testFuzz_split_conserves_andBurnsAtLeastFivePct`, `testFuzz_collect_wholeThousands_splitsExactly`) |
 | R8.10 | Bounty UNB fills the builder's bond first | contract | **not built** | Settlement has no way to post bond for another wallet |
-| R8.11 | Bounty and sponsorship UNB vest 14 epochs; a fraud proof forfeits what still vests; vested is never clawed back | contract | **built** | `UnbVesting`: a conviction in `RouteStakes.frauds`/`fraudEpoch` while a bucket vests burns it (`clawback`, or at withdrawal) |
-| R8.12 | A UNB holder commits in USDC like anyone | | **built** | `commit` takes anyone's USDC |
+| R8.11 | Bounty and sponsorship UNB vest 14 epochs; a fraud proof forfeits what still vests; vested is never clawed back | contract | **differs** | Sponsorship: `UnbVesting`, a conviction while a bucket vests burns it. Bounty: held whole 14 epochs (`VEST_EPOCHS`), and a conviction, takedown, delisting or move to an earlier lister in that time reopens it for the next builder instead of burning (owner: "others can join if the first fails"); paid after, never taken back |
+| R8.12 | A UNB holder commits in USDC like anyone | | **differs** | Every bounty is UNB |
 | R8.13 | Launch sponsorship for 12 months from token launch, then no bounty money | contract | **built** | `RewardsReserve.sponsoring()`: `launchAt` to `launchAt + sponsorFor`, both immutable. UNB left after stays in the reserve (§80.2 item 5) |
 | R8.14 | Retired by §80 | | **n/a** | |
 | R8.15 | At most 137,000 UNB an epoch network-wide and 50,000 UNB a capability; a call beyond either is sponsored nothing | contract | **built** | `capPerDay` per Settlement epoch, `capPerCapability` for good. A call that straddles a cap is sponsored up to it |
@@ -182,13 +186,13 @@ embedded artifacts or `chain::deploy_as` yet. Rows are judged against the §80 t
 | R8.27 | Each passed paid call on a new capability pays its builder 20% and payer 10% of the price in UNB, paid when the line is claimed | contract | **differs** | Paid when the claimed line is recorded (`RewardsReserve.record`, anyone, within 2 epochs), not inside the claim: Settlement's code-size room and gas-starvation of a claim hook |
 | R8.28 | The USDC-to-UNB rate, OPEN (needs the constitution) | contract | **partly** | The rate the last `burnBatch` swap realised (`LeanSettlement.lastBurnUsdc`, `lastBurnUnb`); no feed, no live quote, no setter. Marked OPEN in NatSpec |
 | R8.29 | Sponsorship goes to the entry that answered each call | contract | **built** | The line's entry's contributor |
-| R8.30 | Released by the committer's own passed call, or 2.5× counted volume (sponsored 1/4), consumed in posting order | contract | **built** | `Bounties.onCall`; counted volume taken by a position that then lapses unreleased is spent, not carried |
-| R8.31 | (a) to the answering builder; (b) split pro rata by counted volume answered | contract | **built** | `releasedTo` for (a); `countedBy` and `claimShare` for (b) |
+| R8.30 | Released by the committer's own passed call, or 2.5× counted volume (sponsored 1/4), consumed in posting order | contract | **differs** | (a) built: `Bounties.onCall`, the poster's own passed call from the position's epoch on. (b) not built: counted volume is USDC and the bounty UNB, so comparing them needs a USDC-to-UNB rate (R0.6, R10.17); others' calls release nothing (`testFuzz_bounty_othersCallsNeverRelease`) |
+| R8.31 | (a) to the answering builder; (b) split pro rata by counted volume answered | contract | **differs** | (a) built, to the entry that answered; held 14 epochs and reopened for the next builder if it fails (`failureOf`, `reopen`; `test_bounty_firstBuilderDark_reopens_theNextBuilderIsPaid`). (b) not built, with R8.30(b) |
 | R8.32 | No sponsorship when the builder or payer is the site's claimed escrow wallet | contract | **built** | `Domains.walletOf`, added for it |
 | R8.33 | Sponsorship paid on a domain is recorded and deducted from its escrow claim first | contract | **built** | `LeanSettlement.sponsorDebt`, `oweSponsorship`, `payEscrow`; while owed, a proven site's share waits in escrow. The deducted USDC goes to the burn buffer ("returned to the reserve's books as spent" read so) |
 | R8.34 | The proof is the payer-signed voucher and pass mark Settlement already verifies | contract | **built** | `record` requires `spentLine` for the line's key and `passed` |
 | R8.35 | Clients show a board of open commitments | client | **not built** | `Bounties.openOn` gives the figure; no client |
-| R8.36 | Wash bounds (a) to (c) | contract | **built** | Fuzzed: `testFuzz_wash_foreignDomain_recoversAtMost90pct`, `testFuzz_stealingACommitment_costsAtLeastWhatItReleases`. The own-site hole (informative, §80.2 item 4) is open: `test_hole_ownSiteRelease_costsLessThanTheCommitmentItReleases`, skipped |
+| R8.36 | Wash bounds (a) to (c) | contract | **built** | (a), (b): `testFuzz_wash_foreignDomain_recoversAtMost90pct`. (c) holds trivially: only the poster's own pass releases its bounty (`testFuzz_bounty_othersCallsNeverRelease`), so the own-site hole of §80.2 item 4 does not arise |
 
 ## §9. Supply, allocation and distribution
 
