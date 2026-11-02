@@ -706,7 +706,7 @@ fn an_entry_over_the_owners_maximum_is_never_paid() {
     assert_eq!(over_max(0.0, 0.0), None, "at 0 a free entry is still used");
     assert!(over_max(0.000001, 0.0).is_some(), "at 0 nothing that costs anything is");
     assert_eq!(Skipped::default().said(), None, "nothing passed over, nothing said");
-    let skipped = Skipped { max: 0.05, entries: vec![("0xb".into(), 0.9), ("0xa".into(), 0.5)] };
+    let skipped = Skipped { max: 0.05, entries: vec![("0xb".into(), 0.9), ("0xa".into(), 0.5)], ..Default::default() };
     let said = skipped.said().unwrap();
     let why = said["why"].as_str().unwrap();
     assert!(why.contains("2 routes") && why.contains("cheapest costs $0.50") && why.contains("maximum of $0.05"), "{why}");
@@ -1230,6 +1230,19 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(browse::EVAL_NOTE.contains("never learned") && browse::EVAL_NOTE.contains("click"));
     let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
+}
+
+/// A site's listings in other words than the goal's go to the agent to judge, with the id to call one by, rather than
+/// being taken for the goal by a guess or dropped unsaid (R3.2); none is said when there are none.
+#[test]
+fn listings_in_other_words_are_offered_to_the_agent() {
+    let none = goal::Skipped::default();
+    assert!(none.offers().is_none());
+    let s = goal::Skipped { others: vec![("0xab".into(), "show item price".into(), 0.01)], ..Default::default() };
+    let o = s.offers().expect("offered");
+    assert_eq!(o["entries"][0]["entry_id"], "0xab");
+    assert_eq!(o["entries"][0]["what"], "show item price");
+    assert!(o["next"].as_str().unwrap().contains("unbrowse_call"), "{o}");
 }
 
 /// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
