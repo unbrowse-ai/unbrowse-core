@@ -31,11 +31,17 @@ impl Exchange {
     /// embedded state blob (`<script type="application/json">`). One stored
     /// body serves both text-marker extraction and structured reads.
     pub fn json_body(&self) -> Option<serde_json::Value> {
+        self.json_body_like(None)
+    }
+
+    /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
+    /// the route was learned (`embedded_json_like`).
+    pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
         let body = self.response_body.as_deref()?;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
         }
-        let embedded = embedded_json(body)?;
+        let embedded = embedded_json_like(body, like)?;
         serde_json::from_str(&embedded).ok()
     }
 
@@ -150,7 +156,27 @@ impl Exchange {
 /// blob is the page's data; a learned route's response is that JSON, not the
 /// surrounding HTML.
 pub fn embedded_json(body: &str) -> Option<String> {
-    let mut best: Option<String> = None;
+    embedded_json_like(body, None)
+}
+
+/// The page's JSON state blob shaped `like` (the answer a route recorded from this page): the blob that shares the
+/// most top-level keys with it, else the largest. The largest isn't always the state: a search with no results
+/// shrinks its state below a settings blob the page also carries, and that page is the route's answer all the same.
+pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
+    let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
+    if !keys.is_empty() {
+        let shared = |c: &str| serde_json::from_str::<serde_json::Value>(c).ok().and_then(|v| v.as_object().map(|o| keys.iter().filter(|k| o.contains_key(k.as_str())).count())).unwrap_or(0);
+        let best = json_blobs(body).into_iter().map(|c| (shared(c), c.len(), c)).filter(|(n, _, _)| *n > 0).max_by_key(|(n, len, _)| (*n, *len));
+        if let Some((_, _, c)) = best {
+            return Some(c.to_string());
+        }
+    }
+    json_blobs(body).into_iter().max_by_key(|c| c.len()).map(String::from)
+}
+
+/// Each script on the page whose tag says it holds JSON, and that parses, in the page's order.
+fn json_blobs(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
     let mut from = 0;
     while let Some(start) = body[from..].find("<script") {
         let tag_start = from + start;
@@ -161,12 +187,20 @@ pub fn embedded_json(body: &str) -> Option<String> {
         // A state blob's tag says it holds JSON, whatever else it carries (`id="__NEXT_DATA__"` before or after).
         let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
         let candidate = &body[content_start..content_start + rel_end];
-        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() && best.as_deref().is_none_or(|b| candidate.len() > b.len()) {
-            best = Some(candidate.to_string());
+        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+            out.push(candidate);
         }
         from = content_start + rel_end;
     }
-    best
+    out
+}
+
+/// Whether `v` has at least half the top-level keys of `like`: the same kind of answer, as a replay weighs it.
+pub fn shares_top_keys(v: &serde_json::Value, like: &serde_json::Value) -> bool {
+    match (v.as_object(), like.as_object()) {
+        (Some(o), Some(l)) if !l.is_empty() => l.keys().filter(|k| o.contains_key(k.as_str())).count() * 2 >= l.len(),
+        _ => false,
+    }
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -440,7 +474,26 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole};
+    use super::{carries_text, carries_whole, embedded_json, embedded_json_like};
+
+    /// A search with no results shrinks its page's state below another JSON blob the page carries (its settings): the
+    /// page is still read as its state, the blob shaped like the route's recorded answer, never the settings because
+    /// they are bigger. With nothing recorded, the largest blob stands as before.
+    #[test]
+    fn a_page_is_read_as_the_state_its_route_recorded_not_its_biggest_blob() {
+        let blob = |attrs: &str, v: serde_json::Value| format!("<script type=\"application/json\" {attrs}>{v}</script>");
+        let settings = serde_json::json!({ "locale": "en", "featureFlags": (0..200).map(|i| format!("flag_{i}")).collect::<Vec<_>>() });
+        let state = |results: Vec<serde_json::Value>| serde_json::json!({ "payload": { "results": results, "query": "x" }, "title": "Search", "meta": {} });
+        let empty = format!("<html><body>{}{}</body></html>", blob("id=\"env\"", settings.clone()), blob("data-target=\"app\"", state(vec![])));
+        let recorded = serde_json::json!({ "payload": { "results": [{ "name": "string" }], "query": "string" }, "title": "string", "meta": {} });
+        let read: serde_json::Value = serde_json::from_str(&embedded_json_like(&empty, Some(&recorded)).unwrap()).unwrap();
+        assert_eq!(read["payload"]["results"], serde_json::json!([]), "the empty search's state, not the settings: {read}");
+        let largest: serde_json::Value = serde_json::from_str(&embedded_json(&empty).unwrap()).unwrap();
+        assert!(largest.get("featureFlags").is_some(), "with nothing recorded, the largest blob stands");
+        // A recording no blob resembles reads the largest, as before.
+        let other = serde_json::json!({ "unrelated": "string" });
+        assert!(serde_json::from_str::<serde_json::Value>(&embedded_json_like(&empty, Some(&other)).unwrap()).unwrap().get("featureFlags").is_some());
+    }
 
     #[test]
     fn a_value_is_seen_through_every_layer_it_was_escaped_in() {

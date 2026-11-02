@@ -1247,10 +1247,35 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink)
     r
 }
 
+/// The calls agents rejected for `page` (`unbrowse_judge`): the target call of each route judged wrong for the page, and,
+/// for a stated `goal`, of each route an agent renamed to say it does something other than that goal. A learner passes
+/// them over and keeps its next pick, so a page is never learned back into a call an agent said doesn't answer it.
+fn rejected_calls(page: &str, goal: Option<&str>) -> Vec<unbrowse_learn::Step> {
+    let said = goal.map(crate::api::goal_words);
+    store::load_routes()
+        .into_iter()
+        .filter(|r| r.judged.wrong_for(page).is_some() || (r.judged.named && said.as_ref().is_some_and(|w| crate::api::goal_words(&r.what) != *w)))
+        .filter_map(|r| r.graph.steps.last().cloned())
+        .collect()
+}
+
+/// Whether exchange `e` is one of the rejected calls: the same method, at an address the call's own template takes.
+fn is_rejected(rejected: &[unbrowse_learn::Step], e: &Exchange) -> bool {
+    rejected.iter().any(|s| s.method.eq_ignore_ascii_case(&e.method) && crate::api::call_inputs(s, &e.url).is_some())
+}
+
+/// The walk's candidates without the rejected calls.
+fn pass_over(view: &mut WalkView, trace: &Trace, rejected: &[unbrowse_learn::Step]) {
+    view.candidates.retain(|c| trace.exchanges.get(c.index).is_none_or(|e| !is_rejected(rejected, e)));
+}
+
 fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink) -> Result<(Route, &'static str), String> {
-    let view = walk_as(walks, url, id, who, eye)?;
+    let mut view = walk_as(walks, url, id, who, eye)?;
     let guard = walks.0.locked();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
+    // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
+    let rejected = rejected_calls(url, Some(goal));
+    pass_over(&mut view, trace, &rejected);
     let (in_path, inputs_by) = path_inputs(url, goal, trace);
     let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
     let query_values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
@@ -1271,7 +1296,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
     let shown = page_shown(&trace.exchanges, url, &[]);
     let passes = |i: usize| {
-        fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace)).is_none() && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
+        !is_rejected(&rejected, &trace.exchanges[i])
+            && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace)).is_none()
+            && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
     };
     let (index, by, reasons) = match model_pick(trace, &view, goal).filter(|&i| passes(i)) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
@@ -1903,6 +1930,7 @@ fn learn_from_session(
             let opened = url::Url::parse(&page).ok().map(|u| (u.host_str().map(String::from), u.path().trim_end_matches('/').to_string()));
             let is_opened = |e: &Exchange| opened.as_ref().is_some_and(|(h, p)| e.url.host_str().map(String::from) == *h && e.url.path().trim_end_matches('/') == p);
             view.candidates.retain(|c| in_flow(c.index) && (!c.page || is_opened(&trace.exchanges[c.index])));
+            pass_over(&mut view, trace, &rejected_calls(&page, goal));
             if view.candidates.is_empty() {
                 return Ok(Outcome::Nothing("the browsing made no call that answers with data".into()));
             }
@@ -2200,6 +2228,47 @@ mod tests {
         let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    /// A call an agent rejected for a page (`unbrowse_judge`) is never the learner's pick for it again: the learner keeps
+    /// its next pick instead, whatever the rule scored highest. The rejected call is matched by its route's template,
+    /// so another value in its query is the same call.
+    #[test]
+    fn a_call_an_agent_rejected_is_passed_over_for_the_next_pick() {
+        let url = "https://shop.example/search?q=desk%20lamp";
+        let goal = "search shop listings";
+        let records = |kind: &str| {
+            serde_json::json!({ "results": (0..6).map(|i| serde_json::json!({ "id": i, "title": format!("desk lamp {kind} {i}"), "price": format!("${i}.99"),
+                "url": format!("https://shop.example/item/{kind}{i}") })).collect::<Vec<_>>() }).to_string()
+        };
+        let exchanges = vec![
+            walked("GET", url, "<html><body>desk lamp results</body></html>", true),
+            walked("GET", "https://shop.example/api/carousel?q=desk%20lamp", &records("carousel"), false),
+            walked("GET", "https://shop.example/api/search?q=desk%20lamp", &records("listing"), false),
+        ];
+        let trace = Trace { exchanges: exchanges.clone(), inputs: Vec::new() };
+        let first = picked(url, goal, exchanges).expect("a pick");
+        let at = trace.exchanges.iter().position(|e| format!("{} {}", e.method, e.url.path()) == first).unwrap();
+        // The agent rejects that call, as its route's template: a later walk sends another value in its query.
+        let template = format!("{}://{}{}?q={{q}}", trace.exchanges[at].url.scheme(), trace.exchanges[at].url.host_str().unwrap(), trace.exchanges[at].url.path());
+        let rejected: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({ "exchange": at, "method": "GET", "status": 200, "url": template,
+            "needs_browser": false, "response_shape": {}, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "desk lamp" }] }))
+            .unwrap();
+        let site = site_of("shop.example");
+        let mut view = view_of("t", url, &site, &trace, 0);
+        pass_over(&mut view, &trace, std::slice::from_ref(&rejected));
+        assert!(!view.candidates.iter().any(|c| c.index == at), "the rejected call is no candidate");
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let next = rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| i);
+        assert!(next.as_ref().is_ok_and(|i| *i != at), "the next pick is another call: {next:?}");
+        // The same call with another search in its query is still the rejected one.
+        let mut other = trace.exchanges[at].clone();
+        other.url.set_query(Some("q=office%20chair"));
+        assert!(is_rejected(std::slice::from_ref(&rejected), &other));
+        other.method = "POST".into();
+        assert!(!is_rejected(std::slice::from_ref(&rejected), &other), "another method is another call");
     }
 
     /// A settings file names every word somewhere deep inside it, and on/off switches named for them: it holds none of

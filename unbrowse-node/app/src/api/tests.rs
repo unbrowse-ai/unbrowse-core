@@ -446,7 +446,10 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     let mut mine = route("mine", "shop.example", "list items", &[]);
     mine.yours = true;
     let plain = route("plain", "shop.example", "list items", &[]);
-    let routes = [listed, mine, plain];
+    // An agent's word on a route (its fields, its name) is never thrown away by a learn either.
+    let mut judged = route("judged", "shop.example", "list items", &[]);
+    judged.judged.fields = true;
+    let routes = [listed, mine, plain, judged];
     let new = route("new", "shop.example", "list items", &[]);
     let gone: Vec<_> = superseded(&routes, "list items", "https://shop.example/", &new).iter().map(|r| r.id.clone()).collect();
     assert_eq!(gone, ["plain"]);
@@ -887,6 +890,11 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     let (status, _) = run("unbrowse_judge", &[("id", "nope")], json!({ "verdict": "right" }));
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // A path the answer doesn't have is refused, naming the ones it has: kept, it would empty every later answer.
+    let (status, Json(e)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "fields": ["data.items[].name"] }));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("data.items[].name") && e["error"].as_str().unwrap().contains("items[].name"), "{e}");
+    assert!(!store::load_route("items").unwrap().judged.fields, "nothing was kept");
     // The agent's words for what the answer is, and the fields that are the answer, are the route's from then on: a
     // goal in the old words no longer finds it, and the fields stay its defaults.
     let (status, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "what": "search shop items by name", "fields": ["items[].name"] }));
