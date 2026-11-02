@@ -2947,13 +2947,19 @@ fn main() {
                         Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
                     }
                 }
-                loop {
-                    agents::keep_granted(&n).await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
-                        _ = link::SIGNED_IN.notified() => {}
+                sync::keep_running("agents", move || {
+                    let n = n.clone();
+                    async move {
+                        loop {
+                            agents::keep_granted(&n).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
+                                _ = link::SIGNED_IN.notified() => {}
+                            }
+                        }
                     }
-                }
+                })
+                .await;
             }
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
@@ -2962,8 +2968,13 @@ fn main() {
         let n = node.clone();
         tokio::spawn(async move {
             start_chain(&n).await;
-            tokio::spawn(join_peers(n.clone(), port));
-            claim_loop(&n).await;
+            let peers = n.clone();
+            tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
+            sync::keep_running("claims", move || {
+                let n = n.clone();
+                async move { claim_loop(&n).await }
+            })
+            .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);
