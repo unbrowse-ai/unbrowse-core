@@ -949,8 +949,10 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(onRoute, 4 ether);
     }
 
-    /// A fraudster with nothing filled burns nobody else's stake, whoever reports it (§73.5 item 1).
-    function test_fraud_aZeroBondSelfReportBurnsNobody() public {
+    /// A fraudster with almost nothing filled burns at most ten times that of anyone else's stake, whoever reports it
+    /// (§73.5 item 1). A check must pay at least `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through
+    /// always fills its contributor's bond a little; the self-report takes back at most a quarter of that.
+    function test_fraud_aDustBondSelfReportBurnsAtMostTenTimesIt() public {
         address fresh = vm.addr(FRESH_PK);
         Listings.Shown memory f = _postOne(FRESH_PK, CONTENT);
         ls.show(_one(f)); // credited without a line: nothing withheld into a bond
@@ -963,9 +965,10 @@ contract ListingsFraudTest is ListingsBase {
         (address c,,,) = s.entry(_id("sha256:fresh-body"));
         assertEq(c, fresh);
         assertEq(_filled(fresh), 0);
-        // The payer checks the route through the fresh entry with lines too small to withhold anything.
-        _claimN(_id("sha256:fresh-body"), 1, 2);
-        assertEq(_filled(fresh), 0, "still nothing filled");
+        // The payer checks the route through the fresh entry with the smallest line that is a check.
+        _claimN(_id("sha256:fresh-body"), 1, court.MIN_CHECK_CENTS() * 10 ** (usdc.decimals() - 2));
+        uint256 dust = _filled(fresh);
+        assertLt(dust, 0.01 ether, "a dust bond");
         address sybil = makeAddr("fresh's sybil");
         Listings.Listing memory a = _listing(fresh, "sha256:fresh-body");
         Listings.Listing memory b = _listing(fresh, OTHER);
@@ -985,10 +988,9 @@ contract ListingsFraudTest is ListingsBase {
         court.close(pair);
         uint256 supply = unb.totalSupply();
         st.unfreeze(route, k, payer);
-        assertEq(unb.totalSupply(), supply, "nothing burned");
-        assertEq(_filled(payer), 10 ether);
-        assertFalse(st.marked(payer), "nobody marked");
-        assertEq(unb.balanceOf(sybil), 0, "and the sybil earns nothing");
+        assertLe(supply - unb.totalSupply(), 10 * dust, "at most ten times the fraudster's bond burned");
+        assertGe(_filled(payer), 10 ether - 10 * dust);
+        assertLe(unb.balanceOf(sybil), dust / 4, "and the sybil takes back at most a quarter of its own bond");
     }
 
     /// An equivocation spares its backers when the contributor marked the version broken before any commitment, and

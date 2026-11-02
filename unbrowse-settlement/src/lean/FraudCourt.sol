@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -131,6 +132,9 @@ contract FraudCourt {
 
     event Pinned(address indexed wallet, bytes32 indexed digest);
 
+    /// @notice The least a line pays for it to check a route (R6.27): one cent, in USDC's own units, whatever the
+    ///         contributor's terms list, so a staker can't keep its stake counting with checks priced at nothing.
+    uint256 public constant MIN_CHECK_CENTS = 1;
 
     constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_) {
         stakes = stakes_;
@@ -382,6 +386,12 @@ contract FraudCourt {
         return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochLength());
     }
 
+    /// @dev The least a line pays for it to be a check: `MIN_CHECK_CENTS` in USDC's units.
+    function _minCheck(LeanSettlement s) private view returns (uint256) {
+        uint8 d = IERC20Metadata(address(s.usdc())).decimals();
+        return d < 2 ? MIN_CHECK_CENTS : MIN_CHECK_CENTS * 10 ** (d - 2);
+    }
+
     // ─────────────────────────────────────────────────────────────── a skill that calls a website (R6.15 (c))
 
     event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
@@ -456,7 +466,7 @@ contract FraudCourt {
         uint256 price = listedPrice(l.entryId, listing, listingSig, terms);
         // A failed line is never a check (R6.27), nor a skill's line: a skill is no route (R4.10).
         if (
-            contributor == staker || contributor == v.payer || l.amount < price || l.amount == 0 || !l.passed
+            contributor == staker || contributor == v.payer || l.amount < price || l.amount < _minCheck(s) || !l.passed
                 || domainHash == 0
         ) revert NotACheck();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
@@ -490,6 +500,8 @@ contract FraudCourt {
             if (_priced(id, l, shown[i].sig, terms[i]) != 3) continue;
             (bool ok, uint256 price) = _price(terms[i]);
             if (!ok) continue;
+            uint256 least = _minCheck(s);
+            if (price < least) price = least;
             (address c, bytes32 domainHash,,) = s.entry(id);
             if (domainHash == 0) continue; // a skill's entry: its lines check no route (R4.10)
             bytes32 route = s.entryRoute(id);
@@ -497,7 +509,6 @@ contract FraudCourt {
                 address p = vs[j].payer;
                 if (
                     lines[j].entryId == id && lines[j].passed && p != c && lines[j].amount >= price
-                        && lines[j].amount != 0
                 ) {
                     stakes.checkFor(route, p, id, p);
                 }

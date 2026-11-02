@@ -3983,6 +3983,24 @@ contract LeanSettlementTest is Test {
         st.delegate(w, 10 ether, twice);
         vm.stopPrank();
     }
+
+    // ─────────────────────────────────────────── 2026-11-02 audit, R-8: a check costs at least a cent
+
+    /// A listing may price its route at almost nothing, but a line under `MIN_CHECK_CENTS` checks nothing, so a staker
+    /// can't keep its stake counting through an entry it prices at dust; a line of a cent at the same price does.
+    function test_aCheckPricedAtDustChecksNothing() public {
+        (address v, uint256 vpk) = _verifier("dust checker", 6 ether);
+        _stakeOn(v, ROUTE_A, 6 ether);
+        uint256 cent = s.stakes().court().MIN_CHECK_CENTS() * 10 ** (usdc.decimals() - 2);
+        _checkExpecting(v, vpk, ENTRY_A, cent - 1, 1, FraudCourt.NotACheck.selector);
+        _warpEpochs(1);
+        (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
+        assertEq(counted, 0, "a dust line is no check");
+        _checkExpecting(v, vpk, ENTRY_A, cent, 1, bytes4(0));
+        _warpEpochs(1);
+        (counted,,,) = s.stakes().routePool(ROUTE_A);
+        assertEq(counted, 6 ether, "a cent is");
+    }
 }
 
 /// Every test above again, on a USDC of 6 decimals (Arc's own, as an ERC-20) beside UNB's 18.
