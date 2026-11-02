@@ -308,8 +308,8 @@ async fn my_open(bt: &Bounties::BountiesInstance<impl Provider>, id: u64, me: Ad
     Ok(x)
 }
 
-/// Declines report `rid` on the owner's open stake `id`, or every report counted against it not yet declined when
-/// `rid` is none (R8.28): free, and public.
+/// Declines report `rid` on the owner's open stake `id` and every report counted against it before it, or, when `rid`
+/// is none, every report counted against it (R8.28): one transaction however many, free, and public.
 pub async fn dibs_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: Option<u64>) -> Result<DibsDone, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
@@ -318,30 +318,30 @@ pub async fn dibs_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, 
     let b = bounties_of(&p, &d).await?;
     let bt = Bounties::new(b, &p);
     let x = my_open(&bt, id, me).await?;
-    let mut due = Vec::new();
+    let mut counted = Vec::new();
     for (r, ..) in reports_on(&p, b, d.block, x.intent).await? {
-        if r < x.firstRid || rid.is_some_and(|want| want != r) {
-            continue;
+        if r >= x.firstRid {
+            counted.push(r);
         }
+    }
+    let through = match rid {
+        Some(r) if counted.contains(&r) => r,
+        Some(r) => return Err(format!("report {r} isn't counted against dibs stake {id}")),
+        None => *counted.iter().max().ok_or_else(|| format!("dibs stake {id} has no report to decline"))?,
+    };
+    let mut due = Vec::new();
+    for r in counted.into_iter().filter(|r| *r <= through) {
         if !bt.declined(U256::from(id), U256::from(r)).call().await.map_err(|e| e.to_string())? {
             due.push(r);
         }
     }
     if due.is_empty() {
-        return Err(match rid {
-            Some(r) => format!("report {r} isn't an undeclined report counted against dibs stake {id}"),
-            None => format!("dibs stake {id} has no report left to decline"),
-        });
+        return Err(format!("dibs stake {id} has no report left to decline through report {through}"));
     }
-    let mut txs = Vec::new();
-    for r in &due {
-        txs.push(send!(bt.decline(U256::from(id), U256::from(*r)), format!("declining report {r}")));
-    }
-    if let Some(t) = txs.last() {
-        log("Declined reports on a dibs stake", "bond", None, t, None);
-    }
+    let tx = send!(bt.decline(U256::from(id), U256::from(through)), format!("declining reports through {through}"));
+    log("Declined reports on a dibs stake", "bond", None, &tx, None);
     let n = due.len();
-    Ok(DibsDone { id, did: "declined".into(), txs, note: format!("Declined {n} report{}: {due:?}", if n == 1 { "" } else { "s" }) })
+    Ok(DibsDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined {n} report{} through report {through}: {due:?}", if n == 1 { "" } else { "s" }) })
 }
 
 /// Withdraws the owner's open stake `id` in two steps: asked first (`requestWithdraw`), then taken back once the
@@ -420,9 +420,11 @@ fn my_lines(keys: &(dyn KeyStore + Sync), payer: Address, since: u64, decimals: 
     Ok(out)
 }
 
-/// Releases the owner's open stake `id` with its own passed paid call to an entry reported on its intent, once the
-/// entry's builder has claimed it (R8.26): the builder's part pays it, the rest stays the owner's stake on the route.
-pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<DibsDone, String> {
+/// Releases the owner's open stake `id` on report `rid`, the one the owner says answered its intent, with its own
+/// passed paid call to that report's entry, once the entry's builder has claimed it (R8.26): the builder's part pays
+/// it, the rest stays the owner's stake on the route. Only the poster releases, naming the report; a declined report
+/// never releases.
+pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<DibsDone, String> {
     use alloy::sol_types::SolValue;
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
@@ -432,16 +434,17 @@ pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -
     let bt = Bounties::new(b, &p);
     let x = my_open(&bt, id, me).await?;
     let s = LeanSettlement::new(d.settlement, &p);
-    let mut on = Vec::new();
-    for (rid, entry, builder, _) in reports_on(&p, b, d.block, x.intent).await? {
-        let e = s.entry(entry).call().await.map_err(|e| e.to_string())?;
-        if e.contributor == builder && e.live {
-            on.push((rid, entry));
-        }
+    let Some((_, entry, builder, _)) = reports_on(&p, b, d.block, x.intent).await?.into_iter().find(|(r, ..)| *r == rid && *r >= x.firstRid) else {
+        return Err(format!("report {rid} isn't counted against dibs stake {id}: `dibs show {id}` lists its reports"));
+    };
+    if bt.declined(U256::from(id), U256::from(rid)).call().await.map_err(|e| e.to_string())? {
+        return Err(format!("report {rid} is declined: a declined report never releases the stake"));
     }
-    if on.is_empty() {
-        return Err(format!("no live route is reported for dibs stake {id} yet: a builder reports one with `dibs report {id} <route>`"));
+    let e = s.entry(entry).call().await.map_err(|e| e.to_string())?;
+    if e.contributor != builder || !e.live {
+        return Err(format!("report {rid}'s entry {entry:#x} isn't live under its builder"));
     }
+    let on = vec![(rid, entry)];
     let lines = my_lines(keys, me, x.since, d.usdc_decimals)?;
     let candidates = release_candidates(&on, &lines, x.since);
     if candidates.is_empty() {

@@ -228,8 +228,12 @@ pub async fn delegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str,
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
     let units = unb_units(amount);
+    // What the wallet's stake earned before now is split first (R6.30): the delegation names every route it ever staked
+    // on, in ascending order, as the contract takes them, so all of its counting stake is covered.
+    let mut routes = staked_routes(&p, st, d.block, w).await?;
+    routes.sort();
     send!(UNB::new(d.unb, &p).approve(st, units), "approving UNB for the delegation");
-    let tx = send!(RouteStakes::new(st, &p).delegate(w, units), "delegating UNB");
+    let tx = send!(RouteStakes::new(st, &p).delegate(w, units, routes), "delegating UNB");
     log(&format!("Delegated UNB to {wallet}"), "bond", Some(amount), &tx, Some("It counts in that wallet's bond; taking it out waits the unbonding delay".into()));
     Ok(tx)
 }

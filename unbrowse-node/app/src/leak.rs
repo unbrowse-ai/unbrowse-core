@@ -234,15 +234,16 @@ pub async fn pass(node: &Node) {
             update(&|x| x.waiting = Some(PROVE_AND_REPORT.into()));
             continue;
         };
+        // The commitment binds the proof it will reveal, so the proof comes first.
+        let Some(proof) = f.proof.clone() else {
+            start_proving(prover, &f, mock);
+            continue;
+        };
         if f.committed.is_none() {
-            match chain::leak_commit(&node.chain, keys, digest).await {
+            match chain::leak_commit(&node.chain, keys, digest, &proof.public_values, &proof.proof).await {
                 Ok(tx) => update(&|x| x.committed = Some((tx.clone(), epoch))),
                 Err(e) => update(&|x| x.waiting = Some(e.clone())),
             }
-            continue;
-        }
-        if f.proof.is_none() {
-            start_proving(prover, &f, mock);
             continue;
         }
         if f.committed.as_ref().is_some_and(|(_, at)| epoch > *at) {
