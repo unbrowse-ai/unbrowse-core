@@ -86,6 +86,17 @@ pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
     }
 }
 
+/// What `agent` may still be paid for in `epoch` under `payer`'s cap (R1.22): the key's cap for that epoch, less what
+/// claims have already paid of it. The contract pays no line past it.
+pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u64) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let cap = s.termsFor(payer, agent, epoch).call().await.map_err(|e| format!("reading the agent's cap: {e}"))?.capPerEpoch;
+    let paid = s.claimedOf(payer, agent, epoch).call().await.map_err(|e| format!("reading what the agent's epoch has paid: {e}"))?;
+    Ok(cap.saturating_sub(paid))
+}
+
 /// Checks that `agent` is authorized by `payer` on the chain, hasn't been revoked and hasn't expired: as the contract
 /// judges a voucher of this epoch, a key whose expiry falls at or before the epoch's start has expired.
 pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Result<(), String> {
