@@ -41,7 +41,7 @@ const ASKS: &[(&str, &[&str])] = &[
 ];
 
 /// Whether a command runs a script of the agent's in the page: `eval`, and a wait on a script's answer.
-fn runs_script(args: &[String]) -> bool {
+pub fn runs_script(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("eval") => true,
         Some("wait") => args.iter().any(|a| a == "--fn" || a == "-f"),
@@ -1275,6 +1275,56 @@ pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
     url.starts_with("http").then_some(url)
 }
 
+/// What `tab` of `site`'s browser shows: the page's address, and its readable text (the body's), compared by a digest.
+/// None when the browser can't say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub url: String,
+    pub content: u64,
+}
+
+/// What `tab` of `site`'s browser shows now. Asking never starts a browser that isn't running.
+pub fn look(site: &str, tab: &str) -> Option<Look> {
+    use std::hash::{Hash, Hasher};
+    let url = page_url(site, Some(tab))?;
+    let out = run(site, Some(tab), &["get", "text", "body"]).ok().filter(|o| o.status.success())?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    String::from_utf8_lossy(&out.stdout).split_whitespace().for_each(|w| w.hash(&mut h));
+    Some(Look { url, content: h.finish() })
+}
+
+/// What a step came to, read from the walk: what it asked for, against what landed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Came {
+    /// It did something: the page went somewhere or showed something else.
+    Done,
+    /// A click that changed nothing: the same address, the same content. A signed-out page often leaves a control
+    /// for its members that way (a list's next page), with nothing to say why.
+    Unchanged,
+    /// The site sent the page elsewhere instead of the one asked for, naming it to come back to (`answer::detour`):
+    /// a sign-in, a wall.
+    Walled { at: String },
+}
+
+/// What a step of `verb` came to: `asked` is the page it opened (for open, goto and navigate), `before` and `after`
+/// what the tab showed around it. A step that landed on a page naming the one it was on or asked for, to come back
+/// to, was walled; a click after which the tab shows the same address and the same content changed nothing. Anything
+/// the browser couldn't say counts as done, as the browser said.
+pub fn came_to(verb: &str, asked: Option<&str>, before: Option<&Look>, after: Option<&Look>) -> Came {
+    let Some(after) = after else { return Came::Done };
+    let Ok(landed) = url::Url::parse(&after.url) else { return Came::Done };
+    let wanted = asked.map(String::from).or_else(|| before.map(|b| b.url.clone()));
+    if let Some(wanted) = wanted.and_then(|w| url::Url::parse(&w).ok()) {
+        if unbrowse_learn::answer::detour(&wanted, &landed) {
+            return Came::Walled { at: after.url.clone() };
+        }
+    }
+    match before {
+        Some(b) if matches!(verb, "click" | "dblclick") && b == after => Came::Unchanged,
+        _ => Came::Done,
+    }
+}
+
 /// The site `session` browsed last, if any.
 pub fn last_site(session: &str) -> Option<String> {
     LAST.locked().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone())
@@ -1282,6 +1332,37 @@ pub fn last_site(session: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The walk that exposed it: a company's reviews, signed out. Clicking the list's Next left the page as it was
+    /// (the same address, the same "Viewing 1 - 3 of 52"), and the reply said done; opening page 2's address landed on
+    /// the sign-in, naming page 2 to come back to. Both need the owner. A click that changed the page, and a page
+    /// that opened as asked, are done.
+    #[test]
+    fn a_click_that_changes_nothing_says_it_needs_the_owner() {
+        use super::{came_to, Came, Look};
+        let reviews = "https://www.glassdoor.sg/Reviews/Open-Government-Products-Reviews-E2503777.htm?sort.sortType=RD&sort.ascending=false";
+        let on = Look { url: reviews.into(), content: 52 };
+        assert_eq!(came_to("click", None, Some(&on), Some(&on.clone())), Came::Unchanged);
+        assert_eq!(came_to("click", None, Some(&on), Some(&Look { content: 53, ..on.clone() })), Came::Done, "the content changed");
+        assert_eq!(came_to("click", None, Some(&on), Some(&Look { url: format!("{reviews}#reviews"), ..on.clone() })), Came::Done, "the address changed");
+        assert_eq!(came_to("fill", None, Some(&on), Some(&on.clone())), Came::Done, "typing changes no address");
+        assert_eq!(came_to("click", None, None, Some(&on)), Came::Done, "what the browser couldn't say is done, as it said");
+        let page2 = "https://www.glassdoor.sg/Reviews/Open-Government-Products-Reviews-E2503777_P2.htm?sort.sortType=RD&sort.ascending=false";
+        let login = Look { url: "https://www.glassdoor.com/member/profile/login?reason=bot-detection&postLoginUrl=https%3A%2F%2Fwww.glassdoor.sg%2FReviews%2FOpen-Government-Products-Reviews-E2503777_P2.htm%3Fsort.sortType%3DRD%26sort.ascending%3Dfalse".into(), content: 1 };
+        assert_eq!(came_to("open", Some(page2), Some(&on), Some(&login)), Came::Walled { at: login.url.clone() });
+        assert_eq!(came_to("click", None, Some(&Look { url: page2.into(), content: 2 }), Some(&login)), Came::Walled { at: login.url.clone() }, "a click that lands on a wall");
+        assert_eq!(came_to("open", Some(page2), None, Some(&Look { url: page2.into(), content: 3 })), Came::Done);
+    }
+
+    /// The same rule on another site's walk: a registrar's control panel, opened signed out, landed on its sign-in on
+    /// another host of the site, which names the panel by its path alone.
+    #[test]
+    fn a_page_opened_onto_a_sign_in_that_names_it_needs_the_owner() {
+        use super::{came_to, Came, Look};
+        let panel = "https://ap.www.namecheap.com/domains/domaincontrolpanel/example.si/domain";
+        let signin = Look { url: "https://www.namecheap.com/myaccount/login/?ReturnUrl=%2fdomains%2fdomaincontrolpanel%2fexample.si%2fdomain".into(), content: 7 };
+        assert_eq!(came_to("open", Some(panel), None, Some(&signin)), Came::Walled { at: signin.url.clone() });
+    }
+
     /// Each browsing session has its own tab, named so the browser takes it as a label, and every command of the
     /// session names it; a command for no session names none, never one the node was started with.
     #[test]

@@ -224,6 +224,12 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
             keep.push(&f.path);
         }
     }
+    // An answer the goal names nothing in, with a text of its own at its top (a page's text, an article's body), says
+    // what it says there: that text is handed back, cut to fit the reply, with the rest. A page read whose state
+    // didn't hold the page (`page::read`) answers with its text.
+    if keep.is_empty() {
+        keep.extend(usable.iter().filter(|f| f.kind == "long text" && records_of(&f.path).is_empty()).map(|f| f.path.as_str()));
+    }
     // What says back the search: a record's name for it.
     for f in &usable {
         if f.kind != "long text" && f.example.as_deref().is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()))) {

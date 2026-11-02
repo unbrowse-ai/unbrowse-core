@@ -397,12 +397,13 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         let body = run.target.response_body.as_deref().unwrap_or_default();
+        // The route's target is the site's page (its results are rendered into the HTML): answer with the state it
+        // embeds when that holds what the page shows, else with the page read (`page::answer`).
+        if crate::page::is_html(body) && serde_json::from_str::<Value>(body).is_err() {
+            return (Ok(crate::page::answer(body, &run.target.url).0), ledger);
+        }
         if let Some(v) = run.target.json_body() {
             return (Ok(v), ledger);
-        }
-        // The route's target is the site's page (its results are rendered into the HTML): answer with the page read.
-        if crate::page::is_html(body) {
-            return (Ok(crate::page::read(body, &run.target.url)), ledger);
         }
         // A target that serves its data as text (a feed, XML, Markdown, plain text): the text is the answer.
         let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();

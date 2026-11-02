@@ -457,6 +457,10 @@ class BrowseReply:
     """On ``ask_owner``: ``done`` (the owner did it and gave the page back), ``declined`` or ``no_answer``."""
     url: Optional[str] = None
     """On ``ask_owner``: the page's address once the owner gave it back."""
+    needs_owner: bool = False
+    """The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
+    landed on a sign-in instead of the one asked for. ``next`` is the command to send (``["ask_owner", …]``)."""
+    next: Optional[List[str]] = None
 
     @classmethod
     def of(cls, d: wire.BrowseReply) -> "BrowseReply":
@@ -469,6 +473,8 @@ class BrowseReply:
             note=d.get("note") if isinstance(d.get("note"), str) else None,
             owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
             url=d.get("url") if isinstance(d.get("url"), str) else None,
+            needs_owner=d.get("needs_owner") is True,
+            next=[x for x in d.get("next") or [] if isinstance(x, str)] or None,
         )
 
 
