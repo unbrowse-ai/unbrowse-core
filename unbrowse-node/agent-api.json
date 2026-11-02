@@ -2088,12 +2088,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "writes": {
+          "type": "boolean"
         }
       },
       "required": [
         "wrong_pages",
         "named",
-        "fields"
+        "fields",
+        "writes"
       ],
       "additionalProperties": false
     },
@@ -4975,7 +4979,7 @@
     },
     {
       "tool": "unbrowse_judge",
-      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. Judge what you checked, once per route and page.",
+      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page.",
       "method": "POST",
       "path": "/v1/routes/{id}/judge",
       "renamed": [
@@ -4990,7 +4994,8 @@
         "url",
         "verdict",
         "what",
-        "why"
+        "why",
+        "writes"
       ],
       "required": [
         "route_id",
@@ -5033,6 +5038,10 @@
               "type": "string"
             },
             "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields."
+          },
+          "writes": {
+            "type": "boolean",
+            "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."
           }
         },
         "required": [
