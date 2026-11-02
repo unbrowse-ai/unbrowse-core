@@ -507,6 +507,11 @@ impl Book {
     }
 
     /// The newest listing of this node's own of the body `entry` is paid under, once its root is posted.
+    /// Whether this deployment's book holds a listing of `entry`, proven under a root yet or not.
+    pub fn holds(&self, entry: FixedBytes<32>) -> bool {
+        self.listings.iter().any(|k| k.listing.entry() == entry)
+    }
+
     pub fn of_entry(&self, entry: FixedBytes<32>) -> Option<Proven> {
         self.listings.iter().filter(|k| k.listing.entry() == entry).filter_map(|k| self.proven(k)).max_by_key(|p| p.listing.version)
     }
