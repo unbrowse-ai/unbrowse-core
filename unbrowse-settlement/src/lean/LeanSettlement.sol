@@ -136,6 +136,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool left;
         uint32 tenure;
         uint64 atBase; // the epoch since which S_a, own and delegated, has been at least `base`, plus one; zero: below
+        bool counted; // its join counted toward the price, once its bond first reached its base since it joined
         uint256 unbonding;
         uint64 unbondAt;
     }
@@ -914,6 +915,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         BondState storage b = _bond[a];
         if (b.joined && _sOf(a, b) >= b.base) {
             if (b.atBase == 0) b.atBase = epoch() + 1;
+            // A join presses on the price only once its bond is posted (R6.10): a free join moves nothing.
+            if (!b.counted) {
+                b.counted = true;
+                _joinsThisEpoch += 1;
+            }
         } else if (b.atBase != 0) {
             b.atBase = 0;
         }
@@ -947,16 +953,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev Records a wallet's join the first time it lists (R6.10), and again the first time after it left (R6.14): its
-    ///      base price is the join price of this epoch, and the join counts toward the epoch's pressure. A wallet that
-    ///      only calls or holds never joins here.
+    ///      base price is the join price of this epoch, counting itself. The join counts toward the pressure of the
+    ///      epoch its bond first reaches that base (`_track`), so joins that never post a bond cost nothing and move
+    ///      the price for nobody. A wallet that only calls or holds never joins here.
     function _join(address who) private {
         BondState storage b = _bond[who];
         if (b.joined) return;
-        _joinsThisEpoch += 1;
         (uint256 price, uint256 jbar) = _priceNow();
-        uint256 jp = Bond.joinPrice(bondFloor, ALPHA_BPS, price, _joinsThisEpoch, _fraudsThisEpoch, jbar);
+        uint256 jp = Bond.joinPrice(bondFloor, ALPHA_BPS, price, _joinsThisEpoch + 1, _fraudsThisEpoch, jbar);
         b.base = jp;
         b.joined = true;
+        b.counted = false;
         b.left = false;
         b.joinedEpoch = epoch();
         b.baseEpoch = epoch(); // fold from this epoch's close onward (R6.10)
@@ -1366,7 +1373,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // the books as the contributor's own.
             toContributor = amount * CONTRIB_PCT / 100;
             pool = Bond.poolPart(toContributor);
-            if (line.passed) checker = v.payer;
+            // A line that pays nothing, or less than the contributor's fee, is no use of the route: it checks nothing,
+            // renews no stake and counts no payer (`stakes.line`).
+            if (line.passed && amount != 0 && amount >= feeOf[contributor]) checker = v.payer;
         }
         uint256 pooled = stakes.line(_routeOf(e, line.entryId), pool, contributor, checker);
         if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
