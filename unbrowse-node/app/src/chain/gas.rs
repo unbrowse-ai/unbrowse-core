@@ -27,7 +27,7 @@ pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Pr
     match live() {
         Some(l) => {
             // The node's fee estimates go up to twice the gas price, so the balance must cover that.
-            let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+            let price = crate::chain::gas_price(&p).await?;
             let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
             if bal < need {
                 return Err(needs_gas(l.net, me, bal, need));
@@ -60,7 +60,7 @@ where
     let Some(l) = live() else { return Ok(None) };
     let Ok(gas) = call.clone().from(me).estimate_gas().await else { return Ok(None) };
     let p = &call.provider;
-    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let price = crate::chain::gas_price(&p).await?;
     let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
@@ -86,7 +86,7 @@ pub async fn gas_short(keys: &(dyn KeyStore + Sync)) -> Result<Option<GasShort>,
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
-    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let price = crate::chain::gas_price(&p).await?;
     let need = U256::from(price) * U256::from(WRITE_GAS) * U256::from(2u64);
     Ok((have < need).then(|| GasShort { have: gas_f(have), need: gas_f(need), why: needs_gas(l.net, me, have, need), chain_id: l.net.chain_id }))
 }
@@ -142,6 +142,29 @@ pub(super) async fn settlement_logs(
     logs(p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event), from, to).await
 }
 
+/// The chain's gas price, read at most once every `GAS_PRICE_HOLD` on a live chain. Every claim pass, stake pass, gas
+/// check and earnings view asked for it (22 of an idle node's 256 requests in four minutes), and Arc's price, in USDC,
+/// barely moves; a public RPC's rate limit was spent on it. What it prices is an estimate or a threshold (whether a claim
+/// is worth its gas, whether a write is affordable): a write itself is priced when it is sent. A devnet reads it every
+/// time.
+pub async fn gas_price(p: &impl Provider) -> Result<u128, String> {
+    const GAS_PRICE_HOLD: Duration = Duration::from_secs(30);
+    static HELD: std::sync::Mutex<Option<(u128, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let live = live().is_some();
+    if live {
+        if let Some((price, at)) = *HELD.locked() {
+            if at.elapsed() < GAS_PRICE_HOLD {
+                return Ok(price);
+            }
+        }
+    }
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    if live {
+        *HELD.locked() = Some((price, std::time::Instant::now()));
+    }
+    Ok(price)
+}
+
 /// Every log `filter` matches from block `from` to `to` (the head when `None`), read in windows the RPC accepts. A
 /// window refused because the RPC hasn't caught up with the head is retried after a backoff.
 pub(crate) async fn logs(
@@ -190,4 +213,21 @@ pub(crate) fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, not
         tx: Some(tx.into()),
         note,
     });
+}
+
+#[cfg(test)]
+mod gas_price_tests {
+    use super::*;
+
+    /// A devnet's gas price is read every time (its chain is driven by hand); only a live chain holds it.
+    #[tokio::test]
+    async fn a_devnet_reads_the_gas_price_every_time() {
+        assert!(live().is_none(), "tests run on the devnet");
+        let price = |p: u64| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":"{p:#x}"}}"#));
+        let (url, taken) = crate::rpc::tests::scripted_rpc(vec![price(7), price(9)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert_eq!(gas_price(&p).await.unwrap(), 7);
+        assert_eq!(gas_price(&p).await.unwrap(), 9, "not the one read before");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }

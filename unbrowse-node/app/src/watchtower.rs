@@ -21,7 +21,6 @@
 use std::sync::{Arc, Mutex};
 
 use alloy::primitives::U256;
-use alloy::providers::Provider;
 use unbrowse_net::{PeerId, Standing, Towers};
 
 use crate::chain::{self, PaidLine, EPOCH};
@@ -172,7 +171,7 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         return Ok(None);
     }
     if let chain::ClaimWhen::Worth(_) = when {
-        let price = ProviderBuilder::new().connect_http(chain::url()).get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&ProviderBuilder::new().connect_http(chain::url())).await?;
         if !worth(&due, price, |x| d.usdc_f(x)) {
             return Ok(None);
         }
@@ -277,6 +276,7 @@ async fn towers(net: &unbrowse_net::Net) -> Vec<PeerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::providers::Provider;
     use alloy::primitives::{Address, Bytes, FixedBytes};
 
     fn line(payer: u8, epoch: u64, index: u64, cumulative: u64) -> PaidLine {
