@@ -1231,3 +1231,12 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
+
+/// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
+/// a payer past its free-failure cap would pay for an exploration that failed, and a write is never explored.
+#[test]
+fn only_a_payer_within_its_free_failures_explores() {
+    assert!(goal::explores(false, true), "a read, within the cap");
+    assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
+    assert!(!goal::explores(true, true), "a write");
+}
