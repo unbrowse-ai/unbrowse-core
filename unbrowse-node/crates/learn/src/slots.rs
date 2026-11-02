@@ -199,6 +199,12 @@ pub fn slots(ex: &Exchange) -> Vec<Slot> {
     out
 }
 
+/// Whether a value is a flag, true or false: a setting any call may send for its own reasons, so the same flag in two
+/// places of a walk is no sign that one was copied from the other.
+pub fn is_flag(v: &str) -> bool {
+    v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false")
+}
+
 /// Every scalar in a JSON value, with its pointer, as text.
 pub fn json_leaves(value: &Value) -> Vec<(String, String)> {
     fn walk(v: &Value, path: String, out: &mut Vec<(String, String)>) {

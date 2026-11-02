@@ -234,10 +234,14 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
-            let defaults = if route.fields.is_empty() {
+            // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
+            // with what it renders) name nothing here: they are chosen again.
+            let all = unbrowse_learn::fields::paths(&v);
+            let held = route.fields.iter().all(|p| all.iter().any(|f| &f.path == p));
+            let defaults = if route.fields.is_empty() || !held {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
-                let d = unbrowse_learn::fields::defaults(&unbrowse_learn::fields::paths(&v), &route.what, &asked);
+                let d = unbrowse_learn::fields::defaults(&all, &route.what, &asked);
                 if !d.is_empty() && v.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
                     learned_fields = Some(d.clone());
                 }
@@ -297,7 +301,7 @@ fn writes(route: &store::Route) -> bool {
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     let _ = store::update_route(&route.id, |now| {
-        if let Some(f) = fields.filter(|_| now.fields.is_empty()) {
+        if let Some(f) = fields.filter(|_| now.fields.is_empty() || now.fields == route.fields) {
             now.fields = f;
         }
         now.stats.calls += 1;
@@ -721,5 +725,24 @@ mod tests {
         store::delete_route("r1").unwrap();
         record(&r, None, true, 10, None, None);
         assert!(store::load_route("r1").is_none());
+    }
+
+    /// A page route learned while it answered with the page's phrasebook kept that phrasebook's fields as its defaults.
+    /// Now the page answers with what it renders, those fields name nothing in it: a call chooses its fields again from
+    /// the answer it got (the page's text, with the companies found), and keeps them.
+    #[test]
+    fn fields_chosen_from_an_answer_of_another_shape_are_chosen_again() {
+        store::scratch_home("run-refields");
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/learn/tests/fixtures/pages/search-results-signed-out.html")).unwrap();
+        let port = test_site(vec![("/rows", 200, "text/html", page)]);
+        let mut r = read_route("page", &format!("http://127.0.0.1:{port}/rows"));
+        r.what = "find a company's reviews and rating".into();
+        r.fields = vec!["title".into(), "state.i18nBundle.site.header.companyReviews".into()];
+        store::save_route(&r).unwrap();
+        let got = call("page", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        let text = got.data.as_ref().unwrap()["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("Open Government Partnership"), "{:?}", got.data);
+        assert!(store::load_route("page").unwrap().fields.iter().any(|f| f == "text"), "the new fields are kept");
     }
 }

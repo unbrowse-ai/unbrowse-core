@@ -949,6 +949,13 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     // No key, no answer, on either.
     let (status, _) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), HeaderMap::new(), HashMap::new(), HashMap::new(), b""));
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A key the node doesn't know (made before its root key changed) hears how to get one that works.
+    let mut stale = HeaderMap::new();
+    stale.insert("authorization", "Bearer 0xstale".parse().unwrap());
+    let (status, Json(said)) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), stale, HashMap::new(), HashMap::new(), b""));
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let said = said["error"].as_str().unwrap();
+    assert!(said.starts_with("unknown, revoked or expired agent key") && said.contains("unbrowse connect") && said.contains("Agent access"), "{said}");
 }
 
 /// Each MCP client gets its own session at initialize, and its tools run in it: two clients on one key browse in
@@ -1002,4 +1009,14 @@ fn the_agent_api_manifest_is_current() {
     }
     let have = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(have == want, "agent-api.json is behind PRIMITIVES: run UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current, and give unb and both SDKs what it adds");
+}
+
+/// The walk that exposed it: an agent ran its own `fetch` inside the page, and nothing told it the node doesn't learn
+/// that. An eval's reply says its script's own requests are never learned and that driving the page is what teaches a
+/// route, and the browse tool says it before the agent tries.
+#[test]
+fn an_evals_reply_says_its_own_requests_are_never_learned() {
+    assert!(browse::EVAL_NOTE.contains("never learned") && browse::EVAL_NOTE.contains("click"));
+    let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
+    assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
