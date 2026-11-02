@@ -21,6 +21,9 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     let why = text_arg(args, "why").trim().to_string();
     let what = text_arg(args, "what").split_whitespace().collect::<Vec<_>>().join(" ");
     let fields = list_arg(args, "fields");
+    // Whether calling the route changes the site, as the agent saw it (R1.25): true marks it a write, false takes back
+    // an earlier mark. A call the node's own rule counts as a write stays one either way.
+    let writes = args.get("writes").and_then(Value::as_bool);
     let route = store::load_route(&id)
         .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
     let page = match url.is_empty() {
@@ -74,6 +77,10 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
             r.fields = fields.clone();
             r.judged.fields = true;
         }
+        if let Some(w) = writes {
+            r.judged.writes = w;
+            r.write = r.graph.steps.last().is_some_and(store::changes_state) || w;
+        }
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
     .ok_or((StatusCode::NOT_FOUND, "the route was deleted meanwhile".to_string()))?;
@@ -86,6 +93,11 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     }
     if !fields.is_empty() {
         said.push(format!("{} default fields", fields.len()));
+    }
+    match writes {
+        Some(true) => said.push("changes the site: a write from now on".into()),
+        Some(false) => said.push("doesn't change the site".into()),
+        None => {}
     }
     store::log_activity(&store::Activity {
         at: store::now(),
@@ -110,6 +122,7 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
             "wrong_pages": judged.judged.wrong.iter().map(|w| json!({ "page": w.page, "why": w.why })).collect::<Vec<_>>(),
             "named": judged.judged.named,
             "fields": if judged.judged.fields { judged.fields.clone() } else { Vec::new() },
+            "writes": judged.judged.writes,
         },
         "next": next,
     }))

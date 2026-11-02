@@ -270,6 +270,11 @@ pub struct Judged {
     /// `fields` are the paths an agent said are the answer: they stay the defaults, never chosen again by the node.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fields: bool,
+    /// An agent saw that calling the route changes something on the site, whatever its method says (a GET that
+    /// unsubscribes or adds to a cart): the route is a write from then on, held to the write rules and never called for
+    /// a goal that only reads (R1.25).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
 }
 
 impl Judged {
@@ -447,6 +452,8 @@ fn relabel(mut r: Route) -> Route {
     if let Some(last) = r.graph.steps.last() {
         r.write = changes_state(last);
     }
+    // What an agent saw change the site is a write, whatever the rule reads of its request (R1.25).
+    r.write |= r.judged.writes;
     r
 }
 
@@ -505,6 +512,7 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
             route.fields = old.fields;
         }
         route.judged = old.judged;
+        route.write |= route.judged.writes;
     }
     write_route(&route)?;
     Ok((route, true))

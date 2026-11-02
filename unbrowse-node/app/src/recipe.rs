@@ -338,7 +338,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         params,
         session,
         response: target.response_shape.clone(),
-        write: route.graph.steps.iter().any(store::changes_state),
+        write: route.graph.steps.iter().any(store::changes_state) || route.judged.writes,
         browser_assisted: route.graph.steps.iter().any(|s| s.needs_browser),
         steps,
     };
