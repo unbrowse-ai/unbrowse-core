@@ -44,6 +44,7 @@ mod vault;
 mod watchtower;
 mod witness;
 mod sitepolicy;
+mod sync;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -52,6 +53,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
+use crate::sync::{Locked, Shared};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
 /// real identity.
@@ -156,7 +158,7 @@ fn host_name() -> String {
 }
 
 fn identity(node: St) -> Result<IdentityView, String> {
-    node.identity.read().unwrap().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
+    node.identity.reading().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
 }
 
 pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.";
@@ -164,7 +166,7 @@ pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse i
 impl Node {
     /// Whether the root key can be read without a prompt. Everything that signs or checks a token waits for this.
     pub fn unlocked(&self) -> bool {
-        matches!(*self.identity.read().unwrap(), Some(Ok(_)))
+        matches!(*self.identity.reading(), Some(Ok(_)))
     }
 
     /// The key store, once reading it can't stop on a dialog.
@@ -203,7 +205,7 @@ fn sites() -> Vec<SiteView> {
             is_host(&host).then(|| SiteView { walked: modified_secs(&e.path()), host })
         })
         .collect();
-    out.sort_by(|a, b| b.walked.cmp(&a.walked));
+    out.sort_by_key(|s| std::cmp::Reverse(s.walked));
     out
 }
 
@@ -230,7 +232,7 @@ fn sessions() -> Vec<SessionView> {
             Some(SessionView { host, cookies: jar.len(), updated: modified_secs(&e.path()) })
         })
         .collect();
-    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out.sort_by_key(|s| std::cmp::Reverse(s.updated));
     out
 }
 
@@ -289,7 +291,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
         Ok(res) => started.end(res, None),
         Err(_) => started.failed(),
     });
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     r
 }
 
@@ -315,7 +317,7 @@ struct NewAgent {
 async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, node.info.api_port)?;
     if link::signed_in(node).is_none() {
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
         return Ok(NewAgent { agent, setup });
     }
     match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
@@ -325,7 +327,7 @@ async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Re
         }
         Err(e) => eprintln!("authorising {}: {e}", agent.name),
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(NewAgent { agent, setup })
 }
 
@@ -336,7 +338,7 @@ fn agent_set_cap(node: &Arc<Node>, index: u32, cap_usdc: f64) -> Result<agents::
         let n = node.clone();
         rt.spawn(async move { agents::keep_granted(&n).await });
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(a)
 }
 
@@ -367,7 +369,7 @@ async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String>
             });
         }
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(a)
 }
 
@@ -420,7 +422,7 @@ struct RestoreView {
 fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = restore_root(keys, &words)?;
-    *node.identity.write().unwrap() = Some(open_identity(keys));
+    *node.identity.writing() = Some(open_identity(keys));
     Ok(done)
 }
 
@@ -480,7 +482,7 @@ fn export_root(root: &unbrowse_core::RootKey, passphrase: &str) -> Result<Backup
 fn wallet_import(node: St, backup: String, passphrase: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = import_root(keys, &backup, &passphrase)?;
-    *node.identity.write().unwrap() = Some(open_identity(keys));
+    *node.identity.writing() = Some(open_identity(keys));
     Ok(done)
 }
 
@@ -738,8 +740,8 @@ struct ChainStatus {
 }
 
 fn chain_status(node: St) -> ChainStatus {
-    let d = node.chain.deployment.lock().unwrap().clone();
-    let mut error = node.chain_error.lock().unwrap().clone();
+    let d = node.chain.deployment.locked().clone();
+    let mut error = node.chain_error.locked().clone();
     let (network, rpc) = match node.chain.network() {
         Some(net) => {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
@@ -756,20 +758,20 @@ async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
 }
 
 async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> {
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     r
 }
 
 async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::faucet(&node.chain, node.key()?, amount).await).await
+    done(node, chain::faucet(&node.chain, node.key()?, amount).await).await
 }
 
 async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::deposit(&node.chain, node.key()?, amount).await).await
+    done(node, chain::deposit(&node.chain, node.key()?, amount).await).await
 }
 
 async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
+    done(node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
 }
 
 /// The owner's linked wallet, where withdrawals go: earnings never wait at the node's own address.
@@ -778,57 +780,57 @@ fn payout_wallet(node: St) -> Option<alloy::primitives::Address> {
 }
 
 async fn withdraw(node: St<'_>) -> Result<String, String> {
-    done(&node, chain::withdraw_to(&node.chain, node.key()?, payout_wallet(node)).await).await
+    done(node, chain::withdraw_to(&node.chain, node.key()?, payout_wallet(node)).await).await
 }
 
 async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
     let tx = chain::withdraw_vested_to(&node.chain, node.key()?, payout_wallet(node)).await?;
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(tx.unwrap_or_default())
 }
 
 async fn post_bond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::post_bond(&node.chain, node.key()?, amount).await).await
+    done(node, chain::post_bond(&node.chain, node.key()?, amount).await).await
 }
 
 async fn request_unbond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
+    done(node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
 }
 
 async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(&node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
+    done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
 }
 
 async fn unstake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(&node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
+    done(node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
 }
 
 async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
-    done(&node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
+    done(node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
 }
 
 async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
-    done(&node, chain::release_route(&node.chain, node.key()?, &id).await).await
+    done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
 }
 
 async fn delegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
-    done(&node, chain::delegate(&node.chain, node.key()?, &wallet, amount).await).await
+    done(node, chain::delegate(&node.chain, node.key()?, &wallet, amount).await).await
 }
 
 async fn undelegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
-    done(&node, chain::undelegate(&node.chain, node.key()?, &wallet, amount).await).await
+    done(node, chain::undelegate(&node.chain, node.key()?, &wallet, amount).await).await
 }
 
 async fn withdraw_exit(node: St<'_>, wallet: String) -> Result<String, String> {
-    done(&node, chain::withdraw_exit(&node.chain, node.key()?, &wallet).await).await
+    done(node, chain::withdraw_exit(&node.chain, node.key()?, &wallet).await).await
 }
 
 async fn set_commission(node: St<'_>, percent: f64) -> Result<String, String> {
-    done(&node, chain::set_commission(&node.chain, node.key()?, percent).await).await
+    done(node, chain::set_commission(&node.chain, node.key()?, percent).await).await
 }
 
 async fn collect_delegation(node: St<'_>, wallet: String) -> Result<String, String> {
-    done(&node, chain::collect_delegation(&node.chain, node.key()?, &wallet).await).await
+    done(node, chain::collect_delegation(&node.chain, node.key()?, &wallet).await).await
 }
 
 async fn delegation(node: St<'_>, wallet: String) -> Result<chain::Delegation, String> {
@@ -848,7 +850,7 @@ pub(crate) struct Checked {
 /// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
 /// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
 async fn check_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    run_check_with(&node, &id, inputs).await
+    run_check_with(node, &id, inputs).await
 }
 
 async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
@@ -1007,12 +1009,12 @@ fn autostake_skip(id: &str, expected: f64, price: f64) {
 
 /// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
 async fn backing(node: St<'_>) -> Result<autostake::Backing, String> {
-    autostake::backing(&node).await
+    autostake::backing(node).await
 }
 
 async fn fraud_commit(node: St<'_>, proof: chain::ProofListings) -> Result<FraudCommitted, String> {
     let (tx, pair) = chain::fraud_commit(&node.chain, node.key()?, &proof).await?;
-    Ok(FraudCommitted { tx: done(&node, Ok(tx)).await?, pair })
+    Ok(FraudCommitted { tx: done(node, Ok(tx)).await?, pair })
 }
 
 #[derive(Serialize)]
@@ -1022,7 +1024,7 @@ struct FraudCommitted {
 }
 
 async fn fraud_reveal(node: St<'_>, proof: chain::ProofListings) -> Result<String, String> {
-    done(&node, chain::fraud_reveal(&node.chain, node.key()?, &proof).await).await
+    done(node, chain::fraud_reveal(&node.chain, node.key()?, &proof).await).await
 }
 
 async fn register_backers(node: St<'_>, id: String) -> Result<u32, String> {
@@ -1030,11 +1032,11 @@ async fn register_backers(node: St<'_>, id: String) -> Result<u32, String> {
 }
 
 async fn fraud_close(node: St<'_>, pair: String, id: String) -> Result<String, String> {
-    done(&node, chain::fraud_close(&node.chain, node.key()?, &pair, &id).await).await
+    done(node, chain::fraud_close(&node.chain, node.key()?, &pair, &id).await).await
 }
 
 async fn mark_broken(node: St<'_>, id: String, version: u64) -> Result<String, String> {
-    done(&node, chain::mark_broken(&node.chain, node.key()?, &id, version).await).await
+    done(node, chain::mark_broken(&node.chain, node.key()?, &id, version).await).await
 }
 
 #[derive(Serialize)]
@@ -1053,7 +1055,7 @@ async fn vote_reveal(node: St<'_>, pair: String, accidental: bool, salt: String)
 }
 
 async fn unbond(node: St<'_>) -> Result<String, String> {
-    done(&node, chain::unbond(&node.chain, node.key()?).await).await
+    done(node, chain::unbond(&node.chain, node.key()?).await).await
 }
 
 #[derive(Serialize)]
@@ -1076,7 +1078,7 @@ async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
         })?;
     }
     peers::listings_changed().await;
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(LeftNetwork { tx, back_at })
 }
 
@@ -1138,7 +1140,7 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
         }
         None => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(route)
 }
 
@@ -1162,11 +1164,11 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
         p.ceiling = ceiling;
     }
     if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
-        done(&node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+        done(node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
         share::announce_reprice(node);
     }
     store::save_pricing(&p)?;
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(p)
 }
 
@@ -1195,7 +1197,7 @@ async fn reprice(node: &Node) -> Result<(), String> {
         let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
         share::announce_reprice(node);
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
     }
     Ok(())
 }
@@ -1228,7 +1230,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     if let Some(e) = entry {
         share::announce_delist(node, &route.site, e).await;
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(route)
 }
 
@@ -1236,7 +1238,7 @@ async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     let entry = route.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| route.fetched.as_ref().map(|f| f.entry_id.clone())).ok_or("the route has no entry: list it first")?;
     chain::hold_entry(&node.chain, node.key()?, &entry, on).await?;
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(())
 }
 
@@ -1337,14 +1339,14 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
         failed.get_or_insert(e);
     }
     if n > 0 {
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
     }
     failed.map_or(Ok(n), Err)
 }
 
 /// The owner's claim: every line that can be paid goes now, worth its gas or not.
 async fn claim_now(node: St<'_>) -> Result<u32, String> {
-    claim_all(&node, chain::ClaimWhen::Now).await
+    claim_all(node, chain::ClaimWhen::Now).await
 }
 
 async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
@@ -2595,7 +2597,7 @@ async fn start_chain(n: &Arc<Node>) {
     loop {
         match n.chain.start().await {
             Ok(d) => {
-                *n.chain_error.lock().unwrap() = None;
+                *n.chain_error.locked() = None;
                 if let Some(net) = n.chain.network() {
                     let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
                     eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
@@ -2605,7 +2607,7 @@ async fn start_chain(n: &Arc<Node>) {
             }
             Err(e) => {
                 eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
-                *n.chain_error.lock().unwrap() = Some(e);
+                *n.chain_error.locked() = Some(e);
                 n.events.emit("chain", ());
                 tokio::time::sleep(backoff(&mut wait)).await;
             }
@@ -2764,7 +2766,7 @@ pub async fn top_up(n: &Node) -> bool {
     let s = store::load_settings();
     match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
         Ok(Some(_)) => {
-            let _ = n.events.emit("activity", ());
+            n.events.emit("activity", ());
             true
         }
         Ok(None) => false,
@@ -2925,13 +2927,13 @@ fn main() {
         let n = node.clone();
         std::thread::spawn(move || {
             let id = root_store().and_then(|k| open_identity(k.as_ref()));
-            *n.identity.write().unwrap() = Some(id);
+            *n.identity.writing() = Some(id);
             n.events.emit("identity", ());
         });
         // Once the key is readable, the node says it started: signed by that key, and naming its owner if linked.
         let n = node.clone();
         tokio::spawn(async move {
-            while n.identity.read().unwrap().is_none() {
+            while n.identity.reading().is_none() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             if n.unlocked() {
@@ -2945,13 +2947,19 @@ fn main() {
                         Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
                     }
                 }
-                loop {
-                    agents::keep_granted(&n).await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
-                        _ = link::SIGNED_IN.notified() => {}
+                sync::keep_running("agents", move || {
+                    let n = n.clone();
+                    async move {
+                        loop {
+                            agents::keep_granted(&n).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
+                                _ = link::SIGNED_IN.notified() => {}
+                            }
+                        }
                     }
-                }
+                })
+                .await;
             }
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
@@ -2960,8 +2968,13 @@ fn main() {
         let n = node.clone();
         tokio::spawn(async move {
             start_chain(&n).await;
-            tokio::spawn(join_peers(n.clone(), port));
-            claim_loop(&n).await;
+            let peers = n.clone();
+            tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
+            sync::keep_running("claims", move || {
+                let n = n.clone();
+                async move { claim_loop(&n).await }
+            })
+            .await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);

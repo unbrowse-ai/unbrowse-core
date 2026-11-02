@@ -725,7 +725,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| {
             Box::pin(async move {
                 let txs = earnings::collect_all(&node.chain, node.key()?).await?;
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
                 out(txs)
             })
         },
@@ -741,7 +741,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let e = earn_from_use(arg(a, "on")?, arg(a, "budget_unb")?)?;
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
                 out(e)
             })
         },

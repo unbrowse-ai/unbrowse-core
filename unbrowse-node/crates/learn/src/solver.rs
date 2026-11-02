@@ -20,7 +20,7 @@
 //! once the cipher pairs land.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 /// What the solver learned from one challenge build.

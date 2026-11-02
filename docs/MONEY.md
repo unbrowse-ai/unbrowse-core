@@ -6,7 +6,7 @@ running a node and an operator running a network. Every gas figure here was meas
 The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean): `LeanSettlement.sol`, the
 stand-in pool `Pool.sol` and the test tokens. Each one's functions, events and invariants are in the
 [contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
-`chain.rs` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
+`chain/` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -223,7 +223,7 @@ flowchart TB
 
 **A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
 whether or not the node lists it: no voucher, no receipt line, nothing held under the key's cap, and no chain read for
-the fee (`api.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* nodes pay to fetch its body. The only call
+the fee (`api/call.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* nodes pay to fetch its body. The only call
 that pays is a fetch of another contributor's body on a cache miss; a body already kept runs again for free.
 
 **Deposit and vouchers.** The node's key deposits Settlement USDC (`deposit`) and authorises each agent key with a

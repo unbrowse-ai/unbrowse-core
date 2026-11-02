@@ -135,7 +135,9 @@ struct SystemOneResult {
 
 #[derive(Deserialize)]
 struct AnswerJson {
+    /// Never read: the answer must carry it, so one without it doesn't parse.
     #[serde(rename = "type")]
+    #[allow(dead_code)]
     kind: String,
     choice: Option<String>,
     probabilities: Option<HashMap<String, serde_json::Value>>,
@@ -180,7 +182,7 @@ impl TypesafeJudge {
             }
             let res: SystemOneResult = builder.send().ok()?.json().ok()?;
             for (id, a) in res.answers {
-                if let Some(idx) = id.trim_start_matches('p').parse::<usize>().ok() {
+                if let Ok(idx) = id.trim_start_matches('p').parse::<usize>() {
                     scored.push((idx, a.noul.unwrap_or(0.0)));
                 }
             }
@@ -254,7 +256,7 @@ impl TypesafeJudge {
                 .collect();
             if hits.is_empty() { 0.0 } else { hits.iter().sum::<f64>() / hits.len() as f64 }
         };
-        let picked_mean = picked_route.as_ref().map(|r| route_mean(r)).unwrap_or(0.0) as f32;
+        let picked_mean = picked_route.as_ref().map(route_mean).unwrap_or(0.0) as f32;
         let best_other = shortlist
             .iter()
             .map(|c| (c.method.clone(), c.path.clone()))

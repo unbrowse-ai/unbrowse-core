@@ -8,7 +8,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 | Field | Default | What it does | Set by |
 |---|---|---|---|
 | `paused` | `false` | Agents' calls, browsing and asks get HTTP 503, "the node is paused by its owner"; the node lists nothing by itself | Settings, Paused |
-| `map_while_browsing` | `true` | Walks can be kept as routes. Off: browsing teaches nothing, and `unbrowse_do` with no route is refused (`api.rs` `do_goal`) | Settings, Map while browsing |
+| `map_while_browsing` | `true` | Walks can be kept as routes. Off: browsing teaches nothing, and `unbrowse_do` with no route is refused (`api/goal.rs` `do_goal`) | Settings, Map while browsing |
 | `peer_network` | `true` | Advertise the node and find other nodes' routes. Off: from the next start, the node keeps to itself ([NETWORK.md §10](../NETWORK.md#10-opting-out)) | Settings, Join the peer network (web window); `network on\|off` |
 | `light` | `false` | Light mode: on the peer network the node only asks, and seeds no body it fetched ([NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set)) | `network light\|full`, next start |
 | `private_network` | `false` | Let the node's calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused before anything is sent (`crates/learn/src/egress.rs`) | Settings, Reach private networks |

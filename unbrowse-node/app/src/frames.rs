@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use unbrowse_learn::screencast::{Frame, FrameSink};
 use serde::Serialize;
+use crate::sync::Locked;
 
 /// Walks whose last picture is kept.
 const KEPT: usize = 4;
@@ -38,7 +39,7 @@ pub struct Frames(Arc<Mutex<VecDeque<Shot>>>);
 impl Frames {
     /// Keeps `f` as walk `walk`'s latest picture; returns what to tell the window.
     pub fn put(&self, walk: &str, f: Frame) -> FrameNote {
-        let mut shots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shots = self.0.locked();
         let seq = match shots.iter().position(|s| s.walk == walk) {
             Some(i) => {
                 let mut s = shots.remove(i).expect("position is in range");
@@ -59,14 +60,14 @@ impl Frames {
 
     /// Walk `walk`'s latest picture (its JPEG), or the newest walk's when `walk` is empty.
     pub fn get(&self, walk: &str) -> Option<Vec<u8>> {
-        let shots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shots = self.0.locked();
         shots.iter().find(|s| walk.is_empty() || s.walk == walk).map(|s| s.jpeg.clone())
     }
 
     /// Bytes held, for the tests' memory bound.
     #[cfg(test)]
     fn held(&self) -> usize {
-        self.0.lock().unwrap().iter().map(|s| s.jpeg.len()).sum()
+        self.0.locked().iter().map(|s| s.jpeg.len()).sum()
     }
 
     /// A sink for walk `walk`'s pictures: each one is kept and `tell` is told. The thread that takes them ends

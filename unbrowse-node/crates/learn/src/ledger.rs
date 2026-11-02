@@ -154,7 +154,7 @@ impl Ledger {
                 state: MarkState::NotSent,
             })
             .collect();
-        if let Some((n, step)) = graph.steps.iter().enumerate().filter(|(_, step)| writes(step)).next_back() {
+        if let Some((n, step)) = graph.steps.iter().enumerate().rfind(|(_, step)| writes(step)) {
             if !marks.iter().any(|m| m.step == n + 1) {
                 marks.push(CommitMark {
                     step: n + 1,
