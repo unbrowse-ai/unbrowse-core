@@ -219,6 +219,11 @@ fn a_page_finds_its_route_whatever_the_goal_is_called() {
     let routes = vec![news, price, buy];
     let ids = |goal: &str| page_routes(&routes, goal, "https://ex.example/prices/bitcoin").iter().map(|r| r.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids("get live bitcoin price"), ["p"]);
+    // Once an agent names a route, only its words find it: the words it shares with another goal no longer do.
+    let mut named = routes.clone();
+    named[1].what = "get coin price candles for a chart".into();
+    named[1].judged.named = true;
+    assert!(page_routes(&named, "get live bitcoin price", "https://ex.example/prices/bitcoin").is_empty(), "an agent said it's something else");
     assert!(ids("read the order book depth").is_empty());
     assert!(page_routes(&routes, "get live bitcoin price", "https://other.example/prices/bitcoin").is_empty());
     // Its answer must hold what the new goal asks for.
@@ -904,6 +909,10 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     assert!(kept.judged.named && kept.judged.fields && kept.fields == ["items[].name"]);
     assert!(routes_for(&store::load_routes(), "search items", &lamps).is_empty(), "the old words no longer find it");
     assert_eq!(routes_for(&store::load_routes(), "search shop items by name", &lamps).len(), 1);
+    // With the agent's fields, a search with no results is that search's answer, for the agent to judge: the page
+    // isn't learned again because the fields came back empty.
+    let (status, Json(r)) = run("unbrowse_do", &[], json!({ "goal": "search shop items by name", "url": phones, "browser": "never" }));
+    assert_eq!((status, r["how"].clone(), r["result"]["data"]["items"].clone()), (StatusCode::OK, json!("called"), json!([])), "{r}");
     // A route on the network keeps its listing's name.
     store::update_route("items", |r| r.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: true })).unwrap();
     let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "what": "something else" }));
