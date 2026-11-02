@@ -67,7 +67,7 @@ pub(super) async fn epoch_of_block(p: &impl Provider, r: &mut UseRecord, n: u64,
 /// Failure reports and canary sets have no place on the chain yet, so none are read.
 pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputation::History, String> {
     use alloy::sol_types::SolEvent;
-    use crate::rank::reputation::{History, Link, Listed, Use};
+    use crate::rank::reputation::{History, Link, Listed};
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     // The record is taken out while it is read into and put back only once the read is whole: a read that fails
