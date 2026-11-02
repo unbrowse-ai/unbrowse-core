@@ -318,7 +318,7 @@ impl KadGate {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `peer` counts now, which gives it a bucket of its own.

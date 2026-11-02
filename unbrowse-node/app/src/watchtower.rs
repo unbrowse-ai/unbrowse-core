@@ -28,6 +28,7 @@ use crate::chain::{self, PaidLine, EPOCH};
 use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
 use crate::{agents, Node};
+use crate::sync::Locked;
 
 /// The site's watchtower on a live network, `{site}/tower/v1`: the first site the node knows (`link::sites`).
 fn site_tower() -> Option<String> {
@@ -66,7 +67,7 @@ fn handed_path() -> std::path::PathBuf {
 static HELD: Mutex<()> = Mutex::new(());
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    HELD.locked()
 }
 
 /// The lines this node holds for other nodes' payers.

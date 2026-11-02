@@ -30,6 +30,8 @@ use unbrowse_learn::egress::{Egress, Resolver};
 use crate::chain::{self, Deployment, Domains, LeanSettlement};
 use crate::rpc::ProviderBuilder;
 use crate::{store, Node};
+#[cfg(test)]
+use crate::sync::Locked;
 
 /// Where a site serves the wallet its escrow is paid to (R4.15).
 pub const PATH: &str = "/.well-known/unbrowse-escrow";
@@ -83,7 +85,7 @@ pub fn canonical(domain: &str) -> Result<String, String> {
 /// to public addresses only. A test may serve every domain from loopback instead; no build but a test has the switch.
 fn origin(domain: &str) -> (String, Egress) {
     #[cfg(test)]
-    if let Some(o) = tests::ORIGIN.lock().unwrap().clone() {
+    if let Some(o) = tests::ORIGIN.locked().clone() {
         return (o, Egress::Own);
     }
     (format!("https://{domain}"), Egress::Foreign)
@@ -568,7 +570,7 @@ pub(crate) mod tests {
     /// address inside the owner's network (R2.12): those are refused before anything is sent, which is no answer.
     #[tokio::test]
     async fn a_witness_fetches_only_public_hosts_over_https() {
-        assert!(ORIGIN.lock().unwrap().is_none());
+        assert!(ORIGIN.locked().is_none());
         assert_eq!(url_for("shop.example"), "https://shop.example/.well-known/unbrowse-escrow");
         for private in ["localhost", "127.0.0.1", "10.0.0.1", "printer.lan", "[::1]"] {
             assert!(fetch(private).await.is_err(), "{private} is refused");
@@ -618,7 +620,7 @@ pub(crate) mod tests {
         let site = wallet();
         let site_addr = owner_address(&site).unwrap();
         let port = serve(file_for(site_addr));
-        *ORIGIN.lock().unwrap() = Some(format!("http://127.0.0.1:{port}"));
+        *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
 
         // Five witness nodes: each lists a route, fills its bond to its base, and its first pass enlists it.
         let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
@@ -724,7 +726,7 @@ pub(crate) mod tests {
             let b = s.bondOf(a).call().await.unwrap();
             assert_eq!(b.filled + b.unbonding, bond, "witnessing never touches the bond");
         }
-        *ORIGIN.lock().unwrap() = None;
+        *ORIGIN.locked() = None;
     }
 
     /// Binds `domain` on this devnet to a new wallet by five witness nodes, as `witnesses_bind_a_site…` does step by
@@ -740,7 +742,7 @@ pub(crate) mod tests {
         let s = LeanSettlement::new(d.settlement, &read);
         let site = wallet();
         let port = serve(file_for(owner_address(&site).unwrap()));
-        *ORIGIN.lock().unwrap() = Some(format!("http://127.0.0.1:{port}"));
+        *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
         let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
         for (i, w) in ws.iter().enumerate() {
             faucet(chain, w, 2_000_000.0).await.unwrap();
@@ -823,7 +825,7 @@ pub(crate) mod tests {
         assert!(declared("https://data.partner-of-policy.example/v1/items"));
         assert!(!declared("https://data.partner-of-policy.example/v2/items"));
         assert!(!crate::sitepolicy::delisted(site_name), "the owner listed its routes again");
-        *ORIGIN.lock().unwrap() = None;
+        *ORIGIN.locked() = None;
     }
 
 }

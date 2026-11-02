@@ -17,6 +17,7 @@ use alloy::primitives::Address;
 
 use crate::chain::{self, Domains};
 use crate::rpc::ProviderBuilder;
+use crate::sync::Locked;
 
 /// One site's policy as the node read it, and the epoch it read it in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,12 +40,12 @@ fn key(site: &str) -> Option<String> {
 /// The policy last read for `site`, if any was.
 pub fn of(site: &str) -> Option<Policy> {
     let k = key(site)?;
-    READ.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&k).cloned()
+    READ.locked().as_ref()?.get(&k).cloned()
 }
 
 fn keep(site: &str, p: Policy) {
     let Some(k) = key(site) else { return };
-    READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(k, p);
+    READ.locked().get_or_insert_with(HashMap::new).insert(k, p);
 }
 
 /// Whether `site`'s policy is due a read in `epoch`: never read, or read in an earlier epoch.

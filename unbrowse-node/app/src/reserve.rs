@@ -25,6 +25,7 @@ use unbrowse_core::KeyStore;
 
 use crate::listing::{self, Posted};
 use crate::{chain, network, store, Node};
+use crate::sync::Locked;
 
 /// The most leaves one sender's key may send the poster in an interval.
 pub const PER_SENDER: usize = 64;
@@ -101,7 +102,7 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
     if !identity {
         return Err("the reserve's poster takes leaves only from a sender with an ERC-8004 identity".into());
     }
-    let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = BOOK.locked();
     let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
     if b.pending.iter().any(|(l, _, _)| *l == s.leaf) || b.posted.iter().any(|p| p.leaves.contains(&s.leaf)) {
         return Ok(());
@@ -125,7 +126,7 @@ pub fn roots(chain: &chain::Chain, since: u64) -> Vec<Posted> {
 pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<Posted>, String> {
     let d = chain.deployed()?;
     let leaves: Vec<FixedBytes<32>> = {
-        let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = BOOK.locked();
         let b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
         if b.pending.is_empty() || store::now() < b.last.saturating_add(interval()) {
             return Ok(None);
@@ -135,7 +136,7 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     let (root, _) = listing::positional(&leaves);
     let (tx, block) = chain::post_root(chain, keys, root).await?;
     let posted = Posted { root, leaves: leaves.clone(), block, tx };
-    let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = BOOK.locked();
     let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
     b.pending.retain(|(l, _, _)| !leaves.contains(l));
     b.posted.push(posted.clone());
