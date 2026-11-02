@@ -499,34 +499,36 @@ the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `openOf(do
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 23,565 / 34,588; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
-creation code); `Listings` 8,005 / 8,212; `RouteStakes` 24,558 / 48,616 (18 bytes of room under EIP-170); `FraudCourt`
-20,991 / 21,315; `FailureCap` 2,120 / 2,254; `Bounties` 10,603 / 11,391; `V4UnbPool` 9,403 / 10,642.
+`LeanSettlement` 23,855 / 34,892; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
+creation code); `Listings` 8,005 / 8,212; `RouteStakes` 24,516 / 48,574 (60 bytes of room under EIP-170); `FraudCourt`
+20,991 / 21,315; `FailureCap` 2,120 / 2,254; `Bounties` 11,101 / 11,776; `V4UnbPool` 9,403 / 10,642.
 
 ---
 
 ## 2b. Bounties: dibs stakes (spec §80)
 
-As papers PR lekt9/unbrowse-papers#46 has spec §80 (one bounty kind; not yet in staging). UNAUDITED. No owner, admin,
-reserve, founder path, oracle, price feed or swap.
+As spec §80 and chapter 8 (R8.1 to R8.30) have it in lekt9/unbrowse-papers staging (6ab23ea, papers PR #46 merged).
+UNAUDITED. No owner, admin, reserve, founder path, oracle, price feed or swap.
 
-`constructor(settlement, unb, builderShareBps, respondWindow)`, deployed just before the Settlement it names.
-`builderShareBps` is β (`bounty.builder_share`, OPEN; 5,000 in `DeployLean`), at least the 1,000 the burn and platform
-take and at most 10,000. `respondWindow` is the proposed respond window in epochs (R8.28); zero, the default, turns it
-off.
+`constructor(settlement, unb)`, deployed just before the Settlement it names. The adopted parameters are constants:
+`BUILDER_SHARE_BPS` 5,000 (`bounty.builder_share` 0.5), `BURN_BPS` and `PLATFORM_BPS` 500 each (`bounty.burn`,
+`bounty.platform`, of the stake, out of the builder's part, so the builder nets 40%), `UNIT` 1,000 UNB
+(`bounty.minimum`), `RESPOND_WINDOW` 30 epochs (`bounty.respond_window`), `VEST_EPOCHS` 14 (`claims.vest`); the
+withdrawal wait is Settlement's `unbondEpochs` (`claims.unbond`, 30).
 
 | Function | Who | What |
 |---|---|---|
 | `post(text, amount)` | any UNB holder | locks `amount`, a multiple of `UNIT` (1,000 UNB), on intent `keccak256(text)`; no fee, no deadline; stakes stack, one id each (R8.1 to R8.3) |
 | `report(intent, entryId)` | the entry's builder | names its live entry against an intent; nobody checks it (R8.4) |
-| `release(id, rid, agent, epoch, line)` | anyone | `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`). A reopened stake moves instead |
-| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request; a release before then still pays (R8.6) |
-| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted) waits for the poster's next verified report, which moves the poster's dibs stake there uncooled, paying no second builder part (R8.5) |
+| `release(id, rid, agent, epoch, line)` | anyone | `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`) |
+| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request, once every report counted against it is declined (`unanswered`); a release before then still pays (R8.6) |
+| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted): the poster's dibs stake still on that route comes off it uncooled, out of its bond, back to the bounty as an open stake. The next route the poster verifies is a release of what remains, paid as any (R8.5): a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
 | `collect(gid)` | anyone | a vested grant to its builder, or burned when a fraud against it was proven before it vested (R8.11) |
-| `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | respond window only: a free, public decline; or the whole open stake burned when a report made after it was posted got neither a verify nor a decline within the window (R8.28) |
+| `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | a free, public decline (`Declined`); or the whole open stake burned when a report counted against it (made on its intent since it opened) got neither a verify nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28). A requested withdrawal doesn't stop the clock (owner, option A) |
 
 Settlement's hook: `dibs(who, amount, from, to)`, only `bounties`, fills `who`'s bond with `amount` UNB drawn from them
-and, with `to` set, stakes it on `to`; with `from` set it moves `who`'s dibs stake on `from` to `to`. The route stakes
+and, with `to` set, stakes it on `to`; with `from` set it takes `who`'s dibs stake off the failed route `from`, out of
+its bond, and sends that UNB back to the bounties (R8.5). The route stakes
 keep `dibsOn[route][wallet]`, the dibs part of a wallet's stake: `unstakeFrom` takes it off first, and `unfreeze`
 burns none of it when a proof on the route stands (R8.30), so a poster is never burned for the builder it verified.
 Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.dibs_self_dealing_loses`).
@@ -913,8 +915,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   execute line, a site's own price, has no entry kind here yet.
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76),
   and spec §79 retired the relayer and pay on fetch outright.
-- A second builder part when a released dibs stake moves to the next route (R8.5, OPEN): the stake moves, nobody is
-  paid again. The node has no command to post, report or release a dibs stake yet.
+- The node has no command to post, report or release a dibs stake yet.
 
 ## Licence
 

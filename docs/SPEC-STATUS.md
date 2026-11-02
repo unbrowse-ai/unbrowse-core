@@ -18,16 +18,17 @@ auditor read, not a doc that says so.
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
 | §0–§5 (161 rules) | 45 | 44 | 22 | 36 | 14 | 0 |
-| §6–§11 (145 rules) | 42 | 20 | 9 | 20 | 51 | 3 |
-| **All 306** | **87** | **64** | **31** | **56** | **65** | **3** |
+| §6–§11 (145 rules) | 43 | 19 | 9 | 20 | 51 | 3 |
+| **All 306** | **88** | **63** | **31** | **56** | **65** | **3** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
 (`sitepolicy.rs`), moved R3.32 and R4.17 on to built; R4.11 stays partly (no execute line pays the price).
 
-Dibs bounties (branch `feat/dibs-bounties`, 2 November 2026) rewrote §8 against papers PR lekt9/unbrowse-papers#46,
-whose chapter has 30 rules where staging's had 25: 14 built, R8.5 partly (no second builder part, the OPEN item's
-default), 15 retired. No deployment ships them by default (R8.11 OPEN).
+Dibs bounties (branch `feat/dibs-bounties`, 2 November 2026) rewrote §8 against the papers' dibs-stake chapter (papers
+PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rules where staging's had 25: 15 built,
+15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
+builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).
 
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
@@ -36,7 +37,7 @@ Statuses:
 §0's informative note on versioned files and protocols adds no rule, so it isn't counted; it is built (roadmap item 9,
 [part 1 §0](spec-status/part-1.md#0-conventions)).
 
-Annex A has 123 parameters. 43 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
+Annex A has 123 parameters. 44 match the code, 7 match in part, 5 have another value in the code, 47 have nothing in
 the code yet, 18 are launch or owner decisions, and 2 are unknown. Roadmap item 8 added the twelve `domain.*`
 parameters and set `escrow.wait`, all of them built in `Domains.sol`, and built `routes.site_hosts_max`.
 
