@@ -264,6 +264,10 @@ export type BrowseReply = {
   owner: "done" | "declined" | "no_answer" | null;
   /** On `askOwner`: the page's address once the owner gave it back. */
   url: string | null;
+  /** The step didn't do what was asked and the page needs the owner: a click that changed nothing, or a page that
+   * landed on a sign-in instead of the one asked for. `next` is the command to send (`["ask_owner", …]`). */
+  needsOwner: boolean;
+  next: string[] | null;
 };
 
 /** What went wrong, for `report()`. */

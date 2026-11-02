@@ -134,7 +134,7 @@ pub fn types() -> Map<String, Value> {
             "BrowseReply",
             obj(
                 json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
-                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int() }),
+                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "next": list(s()) }),
                 &["site", "output"],
             ),
         ),

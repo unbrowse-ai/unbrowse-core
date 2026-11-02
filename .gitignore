@@ -10,6 +10,9 @@ dist/
 captures/
 *.har
 *.jsonl
+# except the cuts of walks the learner's tests are built from: a few lines each, every cookie, token and session
+# value scrubbed by hand
+!unbrowse-node/app/tests/fixtures/walks/*.jsonl
 
 # local secrets
 .env

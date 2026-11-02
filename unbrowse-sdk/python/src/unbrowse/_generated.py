@@ -117,6 +117,8 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     owner: Literal["done", "declined", "no_answer"]
     url: str
     waited_s: int
+    needs_owner: bool
+    next: List[str]
 
 
 class BrowserFound(TypedDict):

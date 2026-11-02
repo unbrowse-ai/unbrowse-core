@@ -62,6 +62,8 @@ export type BrowseReply = {
   owner?: "done" | "declined" | "no_answer";
   url?: string;
   waited_s?: number;
+  needs_owner?: boolean;
+  next?: string[];
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
 export type BrowserState = "present" | "missing" | "installing";

@@ -870,6 +870,44 @@ fn names_it(text: &str, thing: &str) -> bool {
     text.match_indices(thing).any(|(at, _)| at == 0 || !text[..at].chars().next_back().is_some_and(char::is_alphanumeric))
 }
 
+/// What the walked page `url` showed in `trace`: its own documents as the site served them (on its site, answered
+/// 2xx), and `read`, what the agent read off it.
+fn page_shown<'e>(pages: impl IntoIterator<Item = &'e Exchange>, url: &str, read: &[String]) -> unbrowse_learn::shown::Shown {
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+    let own = |e: &&Exchange| e.is_main_document() && (200..300).contains(&e.status) && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), &site);
+    unbrowse_learn::shown::Shown::of(pages.into_iter().filter(own), read, url)
+}
+
+/// Why a call isn't the page's answer by what the page showed (`unbrowse_learn::shown`), or None when it may be. A
+/// call whose answer says none of what the page showed is no answer to it, however much it answers or however many
+/// of the goal's words its settings happen to hold: a session recorder's config, a sign-in widget's status. And a call
+/// to a host the page's site doesn't own, which the site's policy doesn't declare its own (R2.27 (b)), is the site's
+/// answer only when it says what the page showed, even where the page shows too little to judge others by. A call
+/// that sends what the page was asked for (a search, the coin a price page is for) asks for what the page shows, and
+/// is never held to how its answer writes it; neither is the page's own document.
+fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str, asked: &[String]) -> Option<String> {
+    let host = e.url.host_str().unwrap_or_default();
+    let own = unbrowse_learn::identity::on_site(host, site);
+    if own && e.is_main_document() {
+        return None;
+    }
+    // What the page was asked for, as the caller chose it: not a flag any call may send, nor two letters any address
+    // holds by chance. A call that sends it is asking for what the page shows, however its answer writes it.
+    let sends_asked = asked.iter().filter(|v| v.chars().count() >= 3 && !unbrowse_learn::slots::is_flag(v)).any(|v| {
+        unbrowse_learn::trace::carries_whole(e.url.as_str(), v) || e.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v))
+    });
+    if sends_asked || shown.says(e) {
+        return None;
+    }
+    if shown.judges() {
+        return Some("its answer says none of what the page showed".into());
+    }
+    if !own && !crate::sitepolicy::declares(site, &e.url) {
+        return Some(format!("it goes to {host}, a host the page's site doesn't own or declare, and its answer says none of what the page showed"));
+    }
+    None
+}
+
 /// Why a call's answer doesn't answer `goal` on `page`, or None when it does. Every pick is held to this before it is
 /// kept, whoever made it (the rule, the decision model, the page itself, a browsing): its answer holds every field
 /// the goal asks for that has a look of its own (a price, a link, a day), and names what it is about, the thing the
@@ -950,16 +988,19 @@ fn short_for_a_list(h: &goal::Holding, goal: &str, asked: &[String]) -> bool {
     !wants_one(goal) && asked.is_empty() && h.shaped_asked > 0 && h.records < goal::FEWEST
 }
 
-/// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or a page's
-/// own JSON state when it ships one, else the page as the replay reads it (its text and its links). A page whose
-/// state is a scrap of config answers with that scrap, whatever it renders.
+/// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or for a page
+/// the state it embeds when that holds what the page shows, else the page as the replay reads it (its text and its
+/// links: `page::answer`). A page whose state is a scrap of config answers with what it renders, not with that scrap.
 fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::Holding {
     let body = e.response_body.as_deref().unwrap_or_default();
+    if unbrowse_learn::page::is_html(body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
+        return match unbrowse_learn::page::answer(body, &e.url) {
+            (page, true) => goal::page_holding(&page, fields, asked),
+            (state, false) => goal::holding(&state, fields, asked),
+        };
+    }
     if let Some(v) = e.json_body() {
         return goal::holding(&v, fields, asked);
-    }
-    if unbrowse_learn::page::is_html(body) {
-        return goal::page_holding(&unbrowse_learn::page::read(body, &e.url), fields, asked);
     }
     goal::holding(&serde_json::Value::Null, fields, asked)
 }
@@ -971,12 +1012,17 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::H
 /// nothing of the goal is never kept for it, or it would be called for that goal from then on.
 fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>) -> Result<(usize, Vec<String>), String> {
     let fields = goal::fields(goal);
+    let shown = page_shown(&trace.exchanges, &view.url, &[]);
     let mut held: Vec<(goal::Holding, f64, usize, Vec<String>)> = Vec::new();
     for (score, i, noise, reasons) in scores {
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
-        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) && fails_goal(e, goal, &view.url, query_values, &landed(trace)).is_none() {
+        if h.has_shapes()
+            && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values))
+            && fails_goal(e, goal, &view.url, query_values, &landed(trace)).is_none()
+            && shows_nothing(e, &shown, &view.site, query_values).is_none()
+        {
             held.push((h, score, i, reasons));
         }
     }
@@ -1223,7 +1269,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             .collect(),
     });
     // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
-    let passes = |i: usize| fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace)).is_none();
+    let shown = page_shown(&trace.exchanges, url, &[]);
+    let passes = |i: usize| {
+        fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace)).is_none() && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
+    };
     let (index, by, reasons) = match model_pick(trace, &view, goal).filter(|&i| passes(i)) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => match rule_pick(trace, &view, goal, &query_values, scores) {
@@ -1872,8 +1921,13 @@ fn learn_from_session(
                     .collect(),
             });
             // A page read for a stated goal keeps only a call whose answer answers it (`fails_goal`); with no goal
-            // stated, what was read off the page says which call filled it.
-            let passes = |i: usize| goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none());
+            // stated, what was read off the page says which call filled it. Either way the call's answer says something
+            // the page showed: the page the flow opened, as its document was served, and what the agent read off it
+            // (`shows_nothing`).
+            let shown = page_shown((0..trace.exchanges.len()).filter(|&i| in_flow(i) && is_opened(&trace.exchanges[i])).map(|i| &trace.exchanges[i]), &page, &read);
+            let passes = |i: usize| {
+                goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
+            };
             match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
                 None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
@@ -2043,6 +2097,81 @@ mod tests {
                 Some(i) => println!("PICK {} {}{}  (the page itself)", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path()),
                 None => println!("NONE {e}"),
             },
+        }
+    }
+
+    /// A scrubbed cut of a walk the node recorded (`tests/fixtures/walks`), as a browsing session.
+    fn cut(name: &str) -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walks").join(name)).expect("the cut")
+    }
+
+    /// The walk that exposed it: a company's reviews page opened signed out. Its own document shows the reviews; beside
+    /// it the page's scripts fetched a session recorder's config, a sign-in widget's status and the sign-up modal's
+    /// markup, which names the company and the word reviews in its prompt and is bigger than all of them. None of
+    /// those says anything the page showed; the page itself does.
+    #[test]
+    fn a_call_whose_answer_carries_nothing_the_page_showed_never_wins() {
+        store::scratch_home("shown");
+        let session = browsed_session(&cut("reviews-page-signed-out.jsonl")).unwrap();
+        let out = learn_from_session(&session, "glassdoor.sg", Some("read a company's Glassdoor reviews"), 1793599310.0, 1793599310.0, 1793599312.53, "w", &no_eye, None).unwrap();
+        let Outcome::Route { route, .. } = out else { panic!("the page itself answers") };
+        assert_eq!((route.site.as_str(), route.method.as_str()), ("www.glassdoor.sg", "GET"), "{}", route.path);
+        assert!(route.path.starts_with("/Reviews/"), "the page, not {}", route.path);
+    }
+
+    /// The same walk's search page, read from after its document loaded (the part of the log a later learn reads): the
+    /// page's own calls left are its search suggestions, a session recorder's config on the recorder's host and a
+    /// sign-in widget's status on the widget's. Neither vendor's host is the site's, the site never declared either,
+    /// and neither answer says what the page showed or sends what it was asked for: neither is kept for the page.
+    #[test]
+    fn a_call_to_a_host_the_site_never_declared_is_its_answer_only_when_it_says_what_the_page_showed() {
+        store::scratch_home("vendor");
+        let log: String = cut("search-results-page.jsonl").lines().filter(|l| !l.contains(r#""resourceType": "Document""#)).collect::<Vec<_>>().join("\n");
+        let session = browsed_session(&log).unwrap();
+        // With no goal stated, the biggest answer the rule scores best: the recorder's config, on main.
+        let out = learn_from_session(&session, "glassdoor.sg", None, 1793599267.0, 1793599267.0, 1793599280.09, "w", &no_eye, None).unwrap();
+        let Outcome::Route { route, .. } = out else { panic!("the site's own suggestions answer the page") };
+        assert_eq!(route.site, "www.glassdoor.sg", "a vendor's call was kept for the page: {} {}", route.site, route.path);
+        let out = learn_from_session(&session, "glassdoor.sg", Some("read a company's Glassdoor reviews"), 1793599267.0, 1793599267.0, 1793599280.09, "w", &no_eye, None).unwrap();
+        if let Outcome::Route { route, .. } = out {
+            assert_eq!(route.site, "www.glassdoor.sg", "a vendor's call was kept for the page: {} {}", route.site, route.path);
+        }
+    }
+
+    /// The check against another site's walk: a travel site's front page, with its ad exchange's price floors (a big
+    /// JSON, the biggest answer the page loaded) and a messaging vendor's config, whose categories share a few single
+    /// words with the page's tabs. Neither says what the page showed.
+    #[test]
+    fn an_ad_config_on_another_site_never_wins_either() {
+        store::scratch_home("ads");
+        let session = browsed_session(&cut("front-page-with-ad-config.jsonl")).unwrap();
+        let out = learn_from_session(&session, "tripadvisor.com", None, 1793133661.6, 1793133661.6, 1793135035.8, "w", &no_eye, None).unwrap();
+        if let Outcome::Route { route, .. } = out {
+            assert_eq!(route.site, "www.tripadvisor.com", "a vendor's call was kept for the page: {} {}", route.site, route.path);
+        }
+    }
+
+    /// The learner's pick for each flow of a browsing the node recorded, without a browser: `REPRO_LOG` is a site's
+    /// browse log (`~/.unbrowse/browse/browse_<site>.jsonl`, read only), `REPRO_SITE` its site, `REPRO_GOAL` the goal
+    /// (none when unset). Each stretch between two of the agent's steps is read as a flow, and its pick printed.
+    #[test]
+    #[ignore]
+    fn pick_from_a_recorded_browsing() {
+        let (Ok(log), Ok(site)) = (std::env::var("REPRO_LOG"), std::env::var("REPRO_SITE")) else { return };
+        let goal = std::env::var("REPRO_GOAL").ok();
+        store::scratch_home("repro");
+        let raw = std::fs::read_to_string(log).unwrap();
+        let session = browsed_session(&raw).unwrap();
+        let navs: Vec<f64> = session.actions.iter().filter(|a| a.kind != "read").map(|a| a.t).collect();
+        for w in navs.windows(2) {
+            let (since, until) = (w[0] - 0.5, w[1] - 0.01);
+            let out = learn_from_session(&session, &site, goal.as_deref(), since, since, until, "w", &|e| if let Eye::Scored { candidates, .. } = e { for c in candidates { eprintln!("    {:6.1} {} {} {}{}", c.score, c.method, c.host, c.path, if c.noise { " noise" } else { "" }); } }, None);
+            match out {
+                Ok(Outcome::Route { route, by, .. }) => println!("{since}..{until}: ROUTE by {by}: {} {} {} inputs={:?}", route.method, route.site, route.path, route.inputs.iter().map(|i| &i.name).collect::<Vec<_>>()),
+                Ok(Outcome::Nothing(w)) => println!("{since}..{until}: nothing: {w}"),
+                Ok(Outcome::Unsent(w)) => println!("{since}..{until}: unsent: {w}"),
+                Err(e) => println!("{since}..{until}: err {e}"),
+            }
         }
     }
 
@@ -2236,9 +2365,10 @@ mod tests {
         assert!(picked(url, goal, vec![suggest()]).is_err(), "suggestions alone answer nothing that asks for prices");
     }
 
-    /// A page that ships a JSON state answers its route with that state, not with what it renders: a page whose state
-    /// is a scrap of config is no answer to a priced search, however many prices it shows (the walk of a big store's
-    /// results page, kept and then answering with 369 bytes of handler settings).
+    /// A page is judged by the answer its route gives (`page::answer`): its JSON state when that holds what the page
+    /// shows, else what it renders. A page whose state is a scrap of config (the walk of a big store's results page,
+    /// kept and then answering with 369 bytes of handler settings) answers with the products it renders, and a state
+    /// that holds the page answers with itself, prices or none.
     #[test]
     fn a_page_is_judged_by_the_answer_its_route_gives() {
         let url = "https://www.store.example/s?k=usb+c+cable";
@@ -2246,9 +2376,17 @@ mod tests {
         let items: String = (0..20).map(|i| format!("<div><a href=\"/dp/{i}\">USB C Cable {i}</a><span>S${i}.99</span></div>")).collect();
         let scrap = r#"<script type="application/json">{"handlerParams":{"pageType":"Search","k":"usb c cable"}}</script>"#;
         let page = walked("GET", url, &format!("<html><body>{items}{scrap}</body></html>"), true);
-        assert!(picked(url, goal, vec![page]).is_err());
+        let answer = unbrowse_learn::page::answer(page.response_body.as_deref().unwrap(), &page.url).0;
+        assert!(answer["text"].as_str().is_some_and(|t| t.contains("USB C Cable 7")), "the route answers with what the page renders: {answer}");
+        assert_eq!(picked(url, goal, vec![page]).as_deref(), Ok("GET /s"));
         let rendered = walked("GET", url, &format!("<html><body>{items}</body></html>"), true);
         assert_eq!(picked(url, goal, vec![rendered]).as_deref(), Ok("GET /s"));
+        // A state that holds the page, without its prices, is the answer: it holds no price.
+        let names: Vec<String> = (0..20).map(|i| format!("\"USB C Cable {i}\"")).collect();
+        let state = format!(r#"<script type="application/json">{{"results":[{}]}}</script>"#, names.join(","));
+        let titled: String = (0..20).map(|i| format!("<div><a href=\"/dp/{i}\">USB C Cable {i}</a></div>")).collect();
+        let held = walked("GET", url, &format!("<html><body>{titled}{state}</body></html>"), true);
+        assert!(picked(url, goal, vec![held]).is_err());
     }
 
     /// A page that ships no state and no data call is still the route when it renders what the goal asks for: thirty

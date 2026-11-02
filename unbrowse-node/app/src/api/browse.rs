@@ -53,6 +53,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
     };
     let (who2, eye2, goal2, verb2, session2) = (who.clone(), eye.clone(), goal.clone(), verb.clone(), session.clone());
+    let args_said = args.clone();
     let opened_for = goal.trim().to_string();
     let n = node.clone();
     let out = tokio::task::spawn_blocking(move || {
@@ -77,6 +78,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Ok(keys) = n.key() {
             crate::passkey::on_browse(&on, keys);
         }
+        // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
+        let tab = crate::browse::tab_of(&session);
+        let clicks = matches!(verb2.as_str(), "click" | "dblclick");
+        let before = if clicks { crate::browse::look(&on, &tab) } else { None };
         let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
             (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
             (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
@@ -98,8 +103,18 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
                 crate::browse::note_learned(&on, &session, &r.id);
             }
+        } else if before.is_some() && done.is_ok() {
+            // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
+            crate::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6));
         }
-        done.map(|text| (on, text))
+        let came = match &done {
+            Ok(_) if clicks || leaves => {
+                let after = crate::browse::look(&on, &tab);
+                crate::browse::came_to(&verb2, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
+            }
+            _ => crate::browse::Came::Done,
+        };
+        done.map(|text| (on, text, came))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -107,7 +122,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
     let on = match &out {
-        Ok((on, _)) => Some(on.clone()),
+        Ok((on, _, _)) => Some(on.clone()),
         Err(_) => crate::browse::last_site(&session),
     };
     if let (true, Some(on)) = (leaves && !learning, &on) {
@@ -131,8 +146,14 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             n.events.emit("activity", ());
         });
     }
-    let (on, output) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let (on, output, came) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let mut reply = json!({ "site": on, "output": output });
+    // A step that landed elsewhere than asked, or a click that changed nothing, isn't done: the page needs the owner.
+    if let Some((said, ask)) = needs_owner(&came, &on) {
+        reply["output"] = json!(said);
+        reply["needs_owner"] = json!(true);
+        reply["next"] = json!(["ask_owner", ask]);
+    }
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.
     let routes = store::load_routes();
@@ -155,13 +176,38 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if let Some(r) = for_goal {
         reply["route_for_goal"] = brief(r);
     }
+    let mut notes: Vec<&str> = Vec::new();
     if !learned.is_empty() || for_goal.is_some() {
-        reply["note"] = json!("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
+        notes.push("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
+    }
+    if crate::browse::runs_script(&args_said) {
+        notes.push(EVAL_NOTE);
+    }
+    if !notes.is_empty() {
+        reply["note"] = json!(notes.join(" "));
     }
     if closes {
         crate::browse::forget_learned(&on, &session);
     }
     Ok(reply)
+}
+
+/// What an `eval`'s reply says: the requests the agent's own script makes are never learned, and what is.
+pub(super) const EVAL_NOTE: &str = "The requests your script makes (a fetch or an XHR of your own) are never learned: a call you wrote isn't the site's own. Drive the page instead (click, fill, press, select) and the call the site's page sends becomes a route.";
+
+/// What the reply says, and what to ask the owner, when a step came to something the owner must do (`browse::came_to`).
+fn needs_owner(came: &crate::browse::Came, site: &str) -> Option<(String, String)> {
+    match came {
+        crate::browse::Came::Done => None,
+        crate::browse::Came::Unchanged => Some((
+            "The click changed nothing: the page is at the same address and shows the same as before. A control that does nothing usually needs a sign-in, so this page needs the owner: ask_owner, then take a snapshot and carry on. Don't click it again.".into(),
+            format!("sign in to {site}: the page's controls do nothing signed out"),
+        )),
+        crate::browse::Came::Walled { at } => Some((
+            format!("The site sent the page to {at} instead of the one asked for, naming it to come back to: a sign-in or a check. The page needs the owner: ask_owner, and the page is yours again once they are done."),
+            format!("sign in to {site}: it sent the page to its sign-in"),
+        )),
+    }
 }
 
 /// The browsing session an agent's command belongs to: its key, and the session it runs in (`session`: the MCP
