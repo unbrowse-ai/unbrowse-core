@@ -348,6 +348,7 @@ class _DoResultBrowseRequired(TypedDict):
 class DoResultBrowse(_DoResultBrowseRequired, total=False):
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    network_offers: NetworkOffers
     payment_refused: PaymentRefused
 
 
@@ -361,6 +362,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
+    network_offers: NetworkOffers
     payment_refused: PaymentRefused
 
 
@@ -768,6 +770,17 @@ class NetworkEntry(TypedDict):
 class NetworkEntryListedAs(TypedDict):
     site: str
     what: str
+
+
+class NetworkOffers(TypedDict):
+    entries: List[NetworkOffersEntriesItem]
+    next: str
+
+
+class NetworkOffersEntriesItem(TypedDict):
+    entry_id: str
+    what: str
+    fee_usdc: float
 
 
 class NetworkSkipped(TypedDict):

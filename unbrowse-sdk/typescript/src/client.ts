@@ -3,7 +3,7 @@ import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type Primit
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -82,6 +82,11 @@ function toRoute(r: W.Route): Route {
 function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   if (!s || !Array.isArray(s.entries)) return null;
   return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
+}
+
+function toOffers(o: W.NetworkOffers | undefined): NetworkOffers | null {
+  if (!o || !Array.isArray(o.entries)) return null;
+  return { entries: o.entries.map((e) => ({ entryId: String(e.entry_id), what: str(e.what) ?? "", feeUsdc: Number(e.fee_usdc) })), next: str(o.next) ?? "" };
 }
 
 function toRefused(p: W.PaymentRefused | undefined): PaymentRefused | null {
@@ -301,13 +306,13 @@ export class UnbrowseNode {
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
     if (r.how === "network") {
       const e = r.entry;
       const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
   }
 
   /**
