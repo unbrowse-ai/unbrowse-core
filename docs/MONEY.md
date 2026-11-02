@@ -177,6 +177,23 @@ Every write that reads the bond price first closes the epochs since the last wri
 a quiet network the first write of an epoch pays for that: the forge tests' dearest `postBond` and `requestUnbond` ran
 to about 2.8 million gas after a long quiet spell.
 
+### Dibs bounties
+
+`Bounties.sol` (spec §80 as papers PR lekt9/unbrowse-papers#46 has it). No deployment ships it by default (R8.11 OPEN):
+the node's `chain::deploy` names none, and the node has no command for it yet. Gas from the forge gas report on
+`test/lean/Bounties.t.sol`, not from a chain.
+
+| Action | Call | Gas (forge) | Token | Who |
+|---|---|---:|---|---|
+| Post a dibs stake | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 178,338 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
+| Report an entry | `Bounties.report(intent, entryId)` | 110,977 median | | The entry's own builder |
+| Release on the poster's own passed paid call | `Bounties.release(id, rid, agent, epoch, line)` | up to 452,429 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | Anyone may submit; only the poster's claimed line works |
+| Move a failed route's stake | `Bounties.reopen(id)`, then `release` on the next report | 46,284 median, then `release` | the poster's stake moves, uncooled | Anyone |
+| Collect a vested builder grant | `Bounties.collect(gid)` | up to 73,743 | to the builder, or burned on a fraud before it vested | Anyone, 14 epochs on |
+| Withdraw an unreleased stake | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | | back in full | The poster |
+| Decline a report (respond window on) | `Bounties.decline(id, rid)` | 38,342 | free | The poster |
+| Burn a silent stake (respond window on) | `Bounties.burnSilent(id, rid)` | 36,739 median | the whole stake, burned | Anyone, after the window |
+
 ### The operator's actions
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
@@ -260,7 +277,7 @@ the sender. Each fee splits:
   parts always sum to the fee. A claim adds it to the burn buffer (`burnBuffer`, `BurnBuffered`) and swaps nothing for it. Once an
   epoch anyone may call `burnBatch` (R4.6): it swaps the buffer for UNB through the pool, at most 0.5% of the pool's
   USDC reserve at a time, and burns the UNB (UNB can burn its own; a token that can't is sent to `0x…dEaD`). What the cap leaves waits for a later epoch. The caller is repaid from the buffer for 250,000 gas at the
-  block's base fee, plus the 10% relayer margin (R1.7); on Arc the gas is USDC, so no price enters it. A batch that
+  block's base fee, plus the 10% batch margin (`fees.batch_margin`; there is no relayer, spec §79); on Arc the gas is USDC, so no price enters it. A batch that
   can't swap reverts with the reason, so nothing moves and the epoch's batch is still to run. `BurnBatched` reports
   each batch, and `nextBurnEpoch` is the first epoch the next may run in. No USDC is ever sent to `0x…dEaD`. The node
   runs it from its claim loop when it is due, at a point in the epoch's first half drawn from its address
