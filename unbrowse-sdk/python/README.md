@@ -301,6 +301,18 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
+Dibs bounties (spec §80): `dibs_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
+whole number of 1,000 (`DIBS_UNIT`; anything else raises `BadRequestError` before it is sent, `check_dibs_amount`);
+`dibs_report(id, route)` reports a route this node lists for a stake's intent; `dibs_verify(id)` releases your stake
+with your own claimed, passed paid call to a reported route; `dibs_decline(id, report=None)`; `dibs_withdraw(id)` asks,
+then takes it back 30 epochs on; `dibs_list(mine=None)` and `dibs_show(id)` read amount, reports, `silence_deadline` and
+`withdraw`. The node signs each write with its own key.
+
+```python
+done = owner.dibs_post("index facebook", 2000)  # done["id"]; 1500 raises before anything is sent
+owner.dibs_show(done["id"])["silence_deadline"]
+```
+
 `unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),
 `owner_token()`, `node_port()`, `node_address()`.
 

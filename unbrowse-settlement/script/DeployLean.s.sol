@@ -8,13 +8,17 @@ import {UnbPool} from "../src/lean/Pool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 import {Domains} from "../src/lean/Domains.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
+import {Bounties} from "../src/lean/Bounties.sol";
 import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
 
 /// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, the route
-///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, and the EIP-7702
-///         delegate nodes' keys point at for sponsored writes, to a devnet, such as the node app's local Anvil. The
+///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, to a devnet, such as the node app's local Anvil. The
 ///         deployer owns the test tokens' faucets and receives the platform share; Settlement gives it no other power.
+///
+///   DIBS_BOUNTIES=true also deploys the dibs bounties (spec §80) just before Settlement, which names them, on the adopted
+///   parameters (builder share 50%, respond window 30 epochs; constants in `Bounties`). Unset, there are none: whether
+///   bounties ship in the first deployment is OPEN (R8.11).
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
 ///   names its contributor by wallet, as on a devnet with no registry.
@@ -60,14 +64,17 @@ contract DeployLean is Script {
             require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
             verifier = address(new SP1MockVerifier());
         }
-        // The books and the domain proofs name the deployer's next contract but one, which Settlement must be (its
-        // constructor checks both).
-        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 2));
+        // The books, the domain proofs and any bounties name the contract the deployer makes after them, which Settlement
+        // must be (its constructor checks each).
+        bool dibs = vm.envOr("DIBS_BOUNTIES", false);
+        LeanSettlement next =
+            LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + (dibs ? 3 : 2)));
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program);
         Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
+        address bounties = dibs ? address(new Bounties(next, unb)) : address(0);
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool,
-            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains
+            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
         );
         vm.stopBroadcast();
         console.log("USDC:", address(usdc));
@@ -78,5 +85,6 @@ contract DeployLean is Script {
         console.log("Listings:", address(settlement.listings()));
         console.log("RouteStakes:", address(settlement.stakes()));
         console.log("Domains:", address(settlement.domains()));
+        if (bounties != address(0)) console.log("Bounties:", bounties);
     }
 }

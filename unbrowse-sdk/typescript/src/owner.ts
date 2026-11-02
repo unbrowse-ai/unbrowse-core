@@ -1,5 +1,5 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
-import { OwnerCommands } from "./generated.js";
+import { OwnerCommands, type DibsDone } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
@@ -18,6 +18,19 @@ export type UnbrowseOwnerOptions = {
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 };
+
+/** `bounty.minimum`: a dibs stake is a whole number of this many UNB (spec §80, `Bounties.UNIT`). */
+export const DIBS_UNIT = 1000;
+
+/**
+ * Throws a `BadRequestError` unless `amount` is a whole, positive number of `DIBS_UNIT` UNB (1,000, 2,000, …): the
+ * stake the bounties take. `dibsPost` checks it before anything is sent.
+ */
+export function checkDibsAmount(amount: number): void {
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % DIBS_UNIT !== 0) {
+    throw errorFor(`a dibs stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
+  }
+}
 
 type Listener = (payload: any) => void;
 
@@ -256,6 +269,17 @@ export class UnbrowseOwner extends OwnerCommands {
   passkeyEnrol(site: string, opts?: string | null | { cdp?: string; minutes?: number }, minutes?: number | null): Promise<PasskeyArmed> {
     if (opts !== null && typeof opts === "object") return super.passkeyEnrol(site, opts.cdp ?? null, opts.minutes ?? null);
     return super.passkeyEnrol(site, opts ?? null, minutes ?? null);
+  }
+
+  /**
+   * Stake `amount` UNB from the wallet on `intent`, a route that doesn't exist yet ("index facebook"): a whole number of
+   * 1,000 UNB, no fee, no deadline. Only your own passed paid call to a route a builder reports for it releases it
+   * (`dibsVerify`). Answer each report within 30 epochs (`dibsVerify` or `dibsDecline`), or anyone may burn it. An
+   * amount that isn't whole thousands is refused here, before anything reaches the node.
+   */
+  async dibsPost(intent: string, amount: number): Promise<DibsDone> {
+    checkDibsAmount(amount);
+    return super.dibsPost(intent, amount);
   }
 
   /** Give the page back: `done` says the owner did what an agent asked, which hears it. */

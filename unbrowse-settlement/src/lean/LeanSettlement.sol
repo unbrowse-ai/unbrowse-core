@@ -27,6 +27,11 @@ interface IBurnable {
     function burn(uint256 amount) external;
 }
 
+/// @dev What Settlement asks of the bounties it names: that they name it back.
+interface INamesSettlement {
+    function settlement() external view returns (address);
+}
+
 /// @title Unbrowse Settlement, the lean design (spec §27)
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
@@ -211,9 +216,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The most of the pool's USDC reserve one `burnBatch` swaps, in basis points (R4.6,
     ///         `fees.burn_batch_max_share`, 0.5%). What the cap leaves waits in the buffer for a later epoch.
     uint256 private constant BURN_BATCH_BPS = 50;
-    /// @notice The relayer margin m over the gas a write's sender paid (R1.7, `relay.margin`, 10%). `burnBatch` repays
-    ///         its caller at it: W = g·(1 + m).
-    uint256 private constant RELAY_MARGIN_BPS = 1000;
+    /// @notice The margin m over the gas a `burnBatch` caller is repaid (R4.6, `fees.batch_margin`, 10%): W = g·(1 + m).
+    ///         It is the one repayment of gas left; there is no relayer (spec §79).
+    uint256 private constant BATCH_MARGIN_BPS = 1000;
     /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the
     ///         stand-in pool, the transaction's own 21,000 included. Fixed, so a caller can't raise it by spending more;
     ///         priced at the base fee, which a caller can't set either (R1.7).
@@ -272,6 +277,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         contract (`RouteStakes.failures`), which alone writes to it, in claims. Its `failFree` and
     ///         `chargeableFailures` say whether a payer's failed line is free.
     FailureCap public immutable failures;
+    /// @notice The dibs bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
+    ///         none. Their one power here is `dibs`: filling a wallet's bond with UNB they pay in, and assigning it to a
+    ///         route as dibs stake.
+    address public immutable bounties;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -407,6 +416,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///        other is refused (`WrongStakes`).
     /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
     ///        is refused (`WrongStakes`).
+    /// @param bounties_ The dibs bounties, deployed just before naming this contract, or zero for none; ones naming
+    ///        another are refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -418,7 +429,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         IUnbPool pool_,
         IIdentityRegistry identity_,
         RouteStakes stakes_,
-        Domains domains_
+        Domains domains_,
+        address bounties_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -447,6 +459,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
         failures = stakes_.failures();
+        if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
+        bounties = bounties_;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -712,12 +726,37 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         wallet's alone. Listing needs none up front — the bond also fills from withheld claims (R6.9).
     function postBond(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        _fill(msg.sender, msg.sender, amount);
+    }
+
+    /// @dev Fills `who`'s bond with `amount` UNB drawn from `from`.
+    function _fill(address who, address from, uint256 amount) private {
         _accrue();
-        _foldBase(msg.sender);
-        _bond[msg.sender].filled += amount;
-        _track(msg.sender);
-        unb.safeTransferFrom(msg.sender, address(this), amount);
-        emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
+        _foldBase(who);
+        _bond[who].filled += amount;
+        _track(who);
+        unb.safeTransferFrom(from, address(this), amount);
+        emit BondFilled(who, amount, _bond[who].filled);
+    }
+
+    /// @notice Only `bounties`: fills `who`'s bond with `amount` UNB drawn from them (a builder's part, R8.10, or the
+    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as dibs stake.
+    ///         With `from` set instead, `from` failed: `who`'s dibs stake still on it comes off, out of its bond, back to
+    ///         the bounties as a dibs stake again (R8.5). Returns the stake put on `to`, or the UNB sent back.
+    function dibs(address who, uint256 amount, bytes32 from, bytes32 to) external returns (uint256) {
+        if (msg.sender != bounties) revert NotAuthorized();
+        if (from != 0) {
+            uint256 off = stakes.dibs(who, from, 0, 0, 0);
+            _accrue();
+            _foldBase(who);
+            BondState storage b = _bond[who];
+            if (off > b.filled) off = b.filled;
+            b.filled -= off;
+            if (off != 0) unb.safeTransfer(msg.sender, off);
+            return off;
+        }
+        if (amount != 0) _fill(who, msg.sender, amount);
+        return to == 0 ? 0 : stakes.dibs(who, 0, to, amount, _bond[who].filled);
     }
 
     /// @notice Starts taking bond above the base price out; it waits unbondEpochs (R6.14). Only bond over both the base
@@ -991,8 +1030,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Swaps the burn buffer for UNB through the pool and destroys the UNB (R4.6): burned, when the token can
     ///         burn, else sent to the burn address. Anyone may call it, and it runs at most once an epoch. One swap
     ///         takes at most BURN_BATCH_BPS of the pool's USDC reserve; what that leaves waits for a later epoch. The
-    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the relayer margin
-    ///         (R1.7). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
+    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the batch margin
+    ///         (`fees.batch_margin`). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
     ///         breaks its word) reverts with `Refused(why)`: nothing moves, and the epoch's batch is still to run. A
     ///         buffer no bigger than the repayment is refused (`ZeroAmount`) and waits.
     /// @dev Gas reads as USDC (on Arc the gas is USDC), so no price feed enters the repayment; on a chain whose gas is
@@ -1002,7 +1041,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 e = epoch();
         if (e < nextBurnEpoch) revert TooEarly();
         nextBurnEpoch = e + 1;
-        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + RELAY_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
+        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + BATCH_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
         uint256 buffer = burnBuffer;
         if (reimbursed >= buffer) revert ZeroAmount();
         (usdcIn, unbBurned) = this.poolBuy(buffer - reimbursed, type(uint256).max);
