@@ -20,7 +20,7 @@
 //!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
 //!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
 //!                                           confusing, other)
-//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>]
+//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -135,6 +135,10 @@ fn request(args: &[String]) -> Option<Req> {
                     "--url" => "url",
                     "--why" => "why",
                     "--what" => "what",
+                    "--writes" | "--reads" => {
+                        body.insert("writes".into(), json!(a == "--writes"));
+                        continue;
+                    }
                     "--fields" => {
                         let paths: Vec<String> = rest.next().map(|f| f.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
                         body.insert("fields".into(), json!(paths));

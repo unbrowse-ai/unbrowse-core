@@ -417,7 +417,7 @@ export class UnbrowseNode {
     const given = (v: string | undefined) => (v ? v : undefined);
     const x = await this.primitive(
       "unbrowse_judge",
-      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined },
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
       opts.signal,
     );
     return {
@@ -425,6 +425,7 @@ export class UnbrowseNode {
       wrongPages: (x.judged?.wrong_pages ?? []).map((w) => ({ page: w.page, why: w.why })),
       named: x.judged?.named === true,
       fields: x.judged?.fields ?? [],
+      writes: x.judged?.writes === true,
       next: x.next ?? "",
     };
   }
