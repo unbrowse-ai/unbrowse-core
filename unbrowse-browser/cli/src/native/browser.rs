@@ -965,12 +965,13 @@ impl BrowserManager {
             .await?;
         // Console and exception events are what the caller reads from this
         // connection, and this is the domain that produces them. The page can
-        // read that the domain is on, which is why the engine's walk never
-        // sends this command (guarded in the engine's tests); these sessions
-        // pay that cost because their console output is surfaced.
-        self.client
-            .send_command_no_params("Runtime.enable", Some(session_id))
-            .await?;
+        // read that the domain is on, so sessions that never report the page's
+        // console back (--no-console) do not send it at all.
+        if crate::flags::console_capture_enabled() {
+            self.client
+                .send_command_no_params("Runtime.enable", Some(session_id))
+                .await?;
+        }
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
@@ -1148,9 +1149,11 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Page.enable", None)
             .await?;
-        self.client
-            .send_command_no_params("Runtime.enable", None)
-            .await?;
+        if crate::flags::console_capture_enabled() {
+            self.client
+                .send_command_no_params("Runtime.enable", None)
+                .await?;
+        }
         let _ = self
             .client
             .send_command_no_params("Runtime.runIfWaitingForDebugger", None)
@@ -3718,6 +3721,53 @@ mod tests {
         false,
         true
     );
+
+    /// Connect against a fake browser that fails `Network.enable` — sent last,
+    /// so every command before it was recorded — and hand back what was sent.
+    async fn recorded_commands(capture: bool) -> Vec<Vec<String>> {
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_NO_CONSOLE"]);
+        if capture {
+            guard.remove("AGENT_BROWSER_NO_CONSOLE");
+        } else {
+            guard.set("AGENT_BROWSER_NO_CONSOLE", "1");
+        }
+        let (url, server) = initialization_server("Network.enable", false, 2, false).await;
+        assert!(
+            BrowserManager::connect_cdp_inner(&url, false, None).await.is_err(),
+            "the first connection fails at Network.enable"
+        );
+        let mut manager = tokio::time::timeout(
+            Duration::from_secs(4),
+            BrowserManager::connect_cdp_inner(&url, false, None),
+        )
+        .await
+        .expect("the retry connects in time")
+        .unwrap();
+        manager.close().await.unwrap();
+        let observed = server.await.unwrap();
+        drop(guard);
+        observed
+    }
+
+    #[tokio::test]
+    async fn console_capture_sends_the_runtime_domain_by_default() {
+        for methods in recorded_commands(true).await {
+            assert!(
+                methods.iter().any(|method| method == "Runtime.enable"),
+                "capture is on by default: {methods:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_capture_switched_off_never_sends_the_runtime_domain() {
+        for methods in recorded_commands(false).await {
+            assert!(
+                !methods.iter().any(|method| method == "Runtime.enable"),
+                "--no-console must keep the domain dark: {methods:?}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     fn initialization_process(url: &str) -> (tempfile::TempDir, LaunchOptions) {

@@ -482,6 +482,7 @@ pub struct DaemonOptions<'a> {
     pub default_timeout: Option<u64>,
     pub cdp: Option<&'a str>,
     pub no_auto_dialog: bool,
+    pub no_console: bool,
     pub plugins: Option<&'a str>,
 }
 
@@ -598,6 +599,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if opts.no_auto_dialog {
         cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
     }
+    if opts.no_console {
+        cmd.env("AGENT_BROWSER_NO_CONSOLE", "1");
+    }
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
     }
@@ -611,6 +615,7 @@ fn daemon_config_fingerprint(opts: &DaemonOptions) -> String {
     opts.idle_timeout.hash(&mut hasher);
     opts.default_timeout.hash(&mut hasher);
     opts.no_auto_dialog.hash(&mut hasher);
+    opts.no_console.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -1647,6 +1652,7 @@ mod tests {
             default_timeout: None,
             cdp: None,
             no_auto_dialog,
+            no_console: false,
             plugins: None,
         }
     }
@@ -1658,6 +1664,8 @@ mod tests {
         let idle_changed = test_daemon_options(Some("1000"), false, None);
         let dialog_changed = test_daemon_options(None, true, None);
         let domains_changed = test_daemon_options(None, false, Some(&domains));
+        let mut console_changed = test_daemon_options(None, false, None);
+        console_changed.no_console = true;
 
         assert_ne!(
             daemon_config_fingerprint(&base),
@@ -1666,6 +1674,11 @@ mod tests {
         assert_ne!(
             daemon_config_fingerprint(&base),
             daemon_config_fingerprint(&dialog_changed)
+        );
+        assert_ne!(
+            daemon_config_fingerprint(&base),
+            daemon_config_fingerprint(&console_changed),
+            "capture is a session setting the daemon owns: changing it restarts"
         );
         assert_eq!(
             daemon_config_fingerprint(&base),
