@@ -81,7 +81,7 @@
    ],
    "judgments": 0,
    "classification": "pass_after_retry",
-   "note": "first walk rejected its pick as '200 with nothing'; second ask learned the search page; all four values right, including no results"
+   "note": "first walk rejected its pick as '200 with nothing' (a challenge's empty first load; fixed); second ask learned the search page; all four values right, including no results"
   },
   {
    "batch": "A",
@@ -613,8 +613,8 @@
     }
    ],
    "judgments": 2,
-   "classification": "fail",
-   "note": "learned an A/B-test call, then an empty page shell; both judged; the page renders its results in web components the walk doesn't capture"
+   "classification": "fail_then_pass_after_fix",
+   "note": "learned an A/B-test call, then an empty page shell; its search API passes the page address and was taken for a beacon; fixed, it learns the search API and replays"
   },
   {
    "batch": "B",
@@ -1144,8 +1144,8 @@
     }
    ],
    "judgments": 4,
-   "classification": "fail",
-   "note": "a preexisting store-locator route answered (matched on the site's name); then experiment flags, the page's own state (no products) and a recommendations call that fails; the product search call was never a candidate"
+   "classification": "fail_then_pass_after_fix",
+   "note": "a preexisting store-locator route answered (matched on the site's name); then experiment flags, the page's own state (no products) and a recommendations call that fails; its 1.2 MB search answer was cut at 1 MB in the walk; fixed, it learns the search call on the first ask and replays"
   },
   {
    "batch": "future_target",
@@ -1157,8 +1157,8 @@
    ],
    "checks": [],
    "judgments": 3,
-   "classification": "fail",
-   "note": "the stored route answered the iPhone search with 0 listings (the page opens on its Certified tab); judged; the page went to hands after one judgment; after clicking All, the marketplace URL learned the page state (empty), then filter metadata. On a scratch node the same URL learned the search API (/ds/filter/cf/4.0/search/, 49 listings), which answered every later search. A learn retired a route judged wrong for the page, losing the verdict: fixed"
+   "classification": "fail_installed_pass_cold",
+   "note": "the stored route answered with 0 listings (Certified tab); judged; the page went to hands after one judgment. On the installed node the marketplace URL learned the empty page state, then filter metadata; on a cold dev node it learned the search API (POST /ds/search/cf/4.0/search/, 49 listings). A learn retired a route judged wrong for the page, losing the verdict: fixed"
   }
  ]
 }
