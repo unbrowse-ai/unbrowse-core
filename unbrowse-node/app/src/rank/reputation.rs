@@ -263,6 +263,7 @@ impl Standings {
         self.by_entry.get(&entry).copied()
     }
 
+    #[cfg(test)]
     pub fn route_of(&self, entry: B256) -> Option<&Route> {
         self.by_entry.get(&entry).map(|&(r, _)| &self.routes[r])
     }

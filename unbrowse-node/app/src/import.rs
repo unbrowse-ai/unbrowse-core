@@ -324,7 +324,7 @@ fn netscape(text: &str) -> Vec<Cookie> {
 /// over a parent domain's, a longer path over a shorter), as a browser orders them.
 fn for_host(host: &str, all: Vec<Cookie>, now: f64) -> Vec<Cookie> {
     let mut mine: Vec<Cookie> = all.into_iter().filter(|c| !c.name.is_empty() && c.sent_to(host) && c.expires.is_none_or(|e| e > now)).collect();
-    mine.sort_by(|a, b| (b.domain.len(), b.host_only, b.path.len()).cmp(&(a.domain.len(), a.host_only, a.path.len())));
+    mine.sort_by_key(|c| std::cmp::Reverse((c.domain.len(), c.host_only, c.path.len())));
     mine
 }
 

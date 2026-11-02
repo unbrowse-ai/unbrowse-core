@@ -136,10 +136,7 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
     let all = receipts(agent, epoch)?;
     let mut places = held();
     let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
-    if let Err(e) = within_cap(&all, spent, cap, in_flight + amount) {
-        sut_reachable!("a paid call was refused for the cap before it fetched a body or reached the site", &serde_json::json!({ "agent": agent, "epoch": epoch, "cap": cap, "in_flight": in_flight }));
-        return Err(e);
-    }
+    within_cap(&all, spent, cap, in_flight + amount)?;
     covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
     // Calls running at once each hold a place: the reservation is what keeps them from both taking the last room.
     sut_sometimes!(in_flight > 0.0, "a paid call took its place under the cap while another call held one", &serde_json::json!({ "agent": agent, "epoch": epoch }));

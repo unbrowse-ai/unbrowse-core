@@ -674,6 +674,6 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     })
     .await
     .map_err(|e| e.to_string())?;
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     out
 }

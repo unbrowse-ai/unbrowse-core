@@ -610,7 +610,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
     }
     // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
     if held.len() > cap {
-        held.sort_by(|a, b| a.held_at.cmp(&b.held_at));
+        held.sort_by_key(|a| a.held_at);
         let drop = held.len() - cap;
         let over: Vec<store::HeldRoute> = held.drain(0..drop).collect();
         held.extend(release_all(node, me, over).await);
@@ -839,7 +839,7 @@ mod tests {
         set.hold_routes = true;
         store::save_settings(&set).unwrap();
         let served = |n: Arc<Node>| async move { ServedListings(n).site("shop.example").await.into_iter().map(|l| l.entry_id).collect::<Vec<_>>() };
-        assert_eq!(served(n.clone()).await, [entry.clone()], "a full node serves the route it holds");
+        assert_eq!(served(n.clone()).await, std::slice::from_ref(&entry), "a full node serves the route it holds");
         set.light = true;
         store::save_settings(&set).unwrap();
         assert!(served(n.clone()).await.is_empty(), "a light node doesn't");

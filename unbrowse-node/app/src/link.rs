@@ -54,6 +54,7 @@ fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
 /// The sign-in page for this node and nonce, and with `fund`, the chain on which the node's key can't pay its gas yet:
 /// the page then offers the owner one USDC transfer from their own wallet for it (spec §76). All in the fragment: the
 /// page reads it, and it never reaches a server's log.
+#[cfg(test)]
 pub fn page(site: &str, node: &str, nonce: &str, fund: Option<u64>) -> String {
     page_with(site, node, nonce, fund, &[], false)
 }

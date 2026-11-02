@@ -84,6 +84,7 @@ pub struct Pay {
 /// How an ask ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // `NoAnswer` is the name the window and agents are sent
 pub enum Answer {
     /// The owner did what was asked and gave the page back.
     Done,

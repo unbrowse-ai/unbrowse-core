@@ -1445,6 +1445,10 @@ const signin = (n = 5) => tries(n, async (signal) => {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            // Not left running behind the failed test.
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
             panic!("Chrome didn't open its DevTools");
         }
     }
