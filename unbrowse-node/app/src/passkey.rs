@@ -36,6 +36,7 @@ use unbrowse_learn::identity::site_of;
 use zeroize::Zeroize;
 
 use crate::store::{self, Activity};
+use crate::sync::Locked;
 
 /// What an owner is told when passkeys are off.
 pub const OFF: &str = "passkeys are off: `unbrowse-node passkey on` turns them back on, unless UNBROWSE_PASSKEYS=0 is set, which wins";
@@ -647,7 +648,7 @@ fn now_ms() -> u64 {
 }
 
 fn guard_of(site: &str, at: &str) -> Option<Arc<Guard>> {
-    let mut all = GUARDS.lock().unwrap();
+    let mut all = GUARDS.locked();
     all.retain(|g| g.alive.load(Ordering::SeqCst));
     all.iter().find(|g| g.site == site && g.at == at).cloned()
 }
@@ -657,7 +658,7 @@ fn guard_of(site: &str, at: &str) -> Option<Arc<Guard>> {
 fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
     let g = {
         // Registered before it is up, so two browse commands at once start one guard, not two authenticators.
-        let mut all = GUARDS.lock().unwrap();
+        let mut all = GUARDS.locked();
         all.retain(|g| g.alive.load(Ordering::SeqCst));
         if let Some(g) = all.iter().find(|g| g.site == site && g.at == browser.name()) {
             return Ok(g.clone());
@@ -731,7 +732,7 @@ fn after_sign_in(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBu
 /// Has `g` keep the next passkey its site makes, for `minutes`. A wait already longer stays; one the owner asked for
 /// stays the owner's.
 fn arm(g: &Guard, site: &str, minutes: u64, how: How) -> Armed {
-    let mut armed = g.armed.lock().unwrap();
+    let mut armed = g.armed.locked();
     let mut until = now_ms() + minutes.clamp(1, 30) * 60_000;
     let mut how = how;
     if let Some((was, was_how)) = *armed {
@@ -770,7 +771,7 @@ fn enrol_in(site: &str, browser: &Browser, minutes: u64, keys: &dyn KeyStore, di
     let site = site_arg(site)?;
     allowed_in(&dir, &site)?;
     let g = start(&site, browser, sealer(keys)?, dir.clone())?;
-    *g.armed.lock().unwrap() = None;
+    *g.armed.locked() = None;
     let armed = arm(&g, &site, minutes, How::Manual);
     note(&dir, "You", &site, "Waiting to enrol a passkey", None);
     Ok(armed)
@@ -1177,12 +1178,12 @@ impl Watcher<'_> {
     /// sign-in just now, or the owner's), else refused (it leaves the page on this pass, and the owner is told to
     /// delete it on the site).
     fn new_credential(&mut self, c: &Value, id: &str) {
-        let armed = self.guard.armed.lock().unwrap().filter(|(until, _)| now_ms() < *until).map(|(_, how)| how);
+        let armed = self.guard.armed.locked().filter(|(until, _)| now_ms() < *until).map(|(_, how)| how);
         let secret = Secret::from_cdp(c);
         match (secret, armed) {
             (Some(s), Some(how)) if fits(&s.rp_id, self.site()) && allowed_in(self.dir, self.site()).is_ok() => match keep(self.dir, self.sealer, &s, how) {
                 Ok(p) => {
-                    *self.guard.armed.lock().unwrap() = None;
+                    *self.guard.armed.locked() = None;
                     self.known.insert(p.id.clone(), s.sign_count);
                     self.heard.insert(p.id.clone(), s.sign_count);
                     match how {
@@ -1399,11 +1400,11 @@ const signin = (n = 5) => tries(n, async (signal) => {
                     ("application/json", "{}".to_string())
                 } else if line.starts_with("POST /register") {
                     let v: Value = serde_json::from_str(&body).unwrap_or_default();
-                    keys.lock().unwrap().insert(v["id"].as_str().unwrap_or_default().into(), v["key"].as_str().unwrap_or_default().into());
+                    keys.locked().insert(v["id"].as_str().unwrap_or_default().into(), v["key"].as_str().unwrap_or_default().into());
                     ("application/json", "{}".to_string())
                 } else if let Some(q) = line.strip_prefix("GET /key?id=") {
                     let id = q.split(' ').next().unwrap_or_default();
-                    ("application/json", json!({ "key": keys.lock().unwrap().get(id) }).to_string())
+                    ("application/json", json!({ "key": keys.locked().get(id) }).to_string())
                 } else {
                     ("text/html", DEMO.to_string())
                 };
@@ -1427,7 +1428,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
     impl Chrome {
         /// A test holds one at a time: drop the last before launching the next.
         fn launch(name: &str) -> Chrome {
-            let turn = CHROME_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let turn = CHROME_TURN.locked();
             let path = agent_browser_core::cdp::chrome::find_chrome().expect("the passkey test drives Chrome: install it, or Chrome for Testing with `agent-browser install`");
             let profile = temp(name);
             let child = std::process::Command::new(path)
@@ -1444,6 +1445,10 @@ const signin = (n = 5) => tries(n, async (signal) => {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            // Not left running behind the failed test.
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
             panic!("Chrome didn't open its DevTools");
         }
     }

@@ -134,6 +134,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
         for l in lines.iter() {
             let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
             let idx = l.log_index.unwrap_or(0);
+            #[allow(clippy::map_entry)] // the value is read from the chain between the check and the insert
             if !entries.contains_key(&ev.entryId) {
                 let en = s.entry(ev.entryId).call().await.map_err(e)?;
                 let route = s.entryRoute(ev.entryId).call().await.map_err(e)?;

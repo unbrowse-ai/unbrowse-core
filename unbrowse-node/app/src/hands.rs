@@ -23,6 +23,7 @@ use unbrowse_learn::screencast;
 use crate::api::Events;
 use crate::frames::Frames;
 use crate::store::{self, Activity};
+use crate::sync::Locked;
 
 /// How long an agent's ask waits for the owner by default, and the bounds it may set with `--timeout`.
 pub const ASK_WAIT: u64 = 300;
@@ -83,6 +84,7 @@ pub struct Pay {
 /// How an ask ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // `NoAnswer` is the name the window and agents are sent
 pub enum Answer {
     /// The owner did what was asked and gave the page back.
     Done,
@@ -100,7 +102,7 @@ static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The asks waiting on the owner, oldest first.
 pub fn asks() -> Vec<Ask> {
-    ASKS.lock().unwrap().iter().map(|(a, _)| a.clone()).collect()
+    ASKS.locked().iter().map(|(a, _)| a.clone()).collect()
 }
 
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
@@ -131,13 +133,13 @@ pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Du
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, tab: tab.map(String::from) };
-    ASKS.lock().unwrap().push((a.clone(), tx));
+    ASKS.locked().push((a.clone(), tx));
     // The ask leaves the list however the wait ends: answered, timed out, or dropped because the agent's request went
     // away. Left behind, it would hold the site's page for an agent that is no longer waiting.
     struct Leaves(String);
     impl Drop for Leaves {
         fn drop(&mut self) {
-            ASKS.lock().unwrap().retain(|(a, _)| a.id != self.0);
+            ASKS.locked().retain(|(a, _)| a.id != self.0);
         }
     }
     let _leaves = Leaves(a.id.clone());
@@ -216,7 +218,7 @@ fn which(program: &str) -> bool {
 
 /// Answers every ask waiting on `site`; returns how many there were.
 pub fn answer(site: &str, how: Answer) -> usize {
-    let mut asks = ASKS.lock().unwrap();
+    let mut asks = ASKS.locked();
     let (on, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *asks).into_iter().partition(|(a, _)| a.site == site);
     *asks = rest;
     let n = on.len();
@@ -228,11 +230,10 @@ pub fn answer(site: &str, how: Answer) -> usize {
 
 /// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
 pub fn busy(site: &str) -> Option<String> {
-    if HELD.lock().unwrap().iter().any(|s| s == site) {
+    if HELD.locked().iter().any(|s| s == site) {
         return Some(format!("the owner has {site}'s page in the node's window: wait until they give it back (ask_owner answers when they do)"));
     }
-    ASKS.lock()
-        .unwrap()
+    ASKS.locked()
         .iter()
         .find(|(a, _)| a.site == site)
         .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): ask_owner answers when they give it back", a.agent, a.why))
@@ -240,12 +241,12 @@ pub fn busy(site: &str) -> Option<String> {
 
 /// The tab of `site`'s browser an ask waiting on the owner is about: the asking session's.
 pub fn asking_tab(site: &str) -> Option<String> {
-    ASKS.lock().unwrap().iter().find(|(a, _)| a.site == site).and_then(|(a, _)| a.tab.clone())
+    ASKS.locked().iter().find(|(a, _)| a.site == site).and_then(|(a, _)| a.tab.clone())
 }
 
 /// Whether the owner holds `site`'s page.
 pub fn held(site: &str) -> bool {
-    HELD.lock().unwrap().iter().any(|s| s == site)
+    HELD.locked().iter().any(|s| s == site)
 }
 
 // ---- where a click lands, what a key is ----
@@ -432,7 +433,7 @@ pub fn pick_page(targets: &Value, front: Option<&str>) -> Option<String> {
 }
 
 fn current(site: &str) -> Option<Watch> {
-    WATCH.lock().unwrap().as_ref().filter(|w| w.site == site).cloned()
+    WATCH.locked().as_ref().filter(|w| w.site == site).cloned()
 }
 
 /// Shows `site`'s page to the owner: a live picture, a few a second, until `stop` or another site is watched.
@@ -446,7 +447,7 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     .map_err(|e| e.to_string())?;
     // The picture already shows this site's page: kept, unless another session's tab has come to the front.
     if let Some(w) = current(site).filter(|w| front.as_ref().is_none_or(|f| *f == w.target)) {
-        *w.touched.lock().unwrap() = Instant::now();
+        *w.touched.locked() = Instant::now();
         return Ok(state(site, &w));
     }
     stop();
@@ -494,14 +495,14 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
         touched: Arc::new(Mutex::new(Instant::now())),
         stop: Arc::new(Mutex::new(Some(stop_tx))),
     };
-    *WATCH.lock().unwrap() = Some(w.clone());
+    *WATCH.locked() = Some(w.clone());
     tokio::spawn(pictures(w.clone(), stop_rx, events.clone()));
     Ok(state(site, &w))
 }
 
 fn state(site: &str, w: &Watch) -> Value {
-    let (vw, vh) = *w.viewport.lock().unwrap();
-    json!({ "site": site, "url": *w.url.lock().unwrap(), "walk": walk_of(site), "width": vw, "height": vh, "held": held(site) })
+    let (vw, vh) = *w.viewport.locked();
+    json!({ "site": site, "url": *w.url.locked(), "walk": walk_of(site), "width": vw, "height": vh, "held": held(site) })
 }
 
 /// Why the pictures of a page stopped, for the dev log.
@@ -527,7 +528,7 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
                 if let Some(f) = held_frame.take() {
                     events.emit("hands_frame", FRAMES.put(&walk, f));
                 }
-                let idle = w.touched.lock().unwrap().elapsed() > IDLE;
+                let idle = w.touched.locked().elapsed() > IDLE;
                 if idle && !held(&w.site) && !asks().iter().any(|a| a.site == w.site) {
                     break Stopped::Idle;
                 }
@@ -542,7 +543,7 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
                             }
                             let dim = |k: &str| v.pointer(&format!("/params/metadata/{k}")).and_then(|d| d.as_f64()).unwrap_or(0.0);
                             if dim("deviceWidth") > 0.0 && dim("deviceHeight") > 0.0 {
-                                *w.viewport.lock().unwrap() = (dim("deviceWidth"), dim("deviceHeight"));
+                                *w.viewport.locked() = (dim("deviceWidth"), dim("deviceHeight"));
                             }
                             if let Some(f) = screencast::frame_of(&v) {
                                 held_frame = Some(f);
@@ -550,7 +551,7 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
                         }
                         Some("Page.frameNavigated") if v.pointer("/params/frame/parentId").is_none() => {
                             let url = v.pointer("/params/frame/url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                            *w.url.lock().unwrap() = url.clone();
+                            *w.url.locked() = url.clone();
                             events.emit("hands", json!({ "kind": "page", "site": w.site, "url": url }));
                         }
                         Some("Inspector.detached") => break Stopped::Detached,
@@ -566,7 +567,7 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
     let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Page.stopScreencast", None, Some(&w.session))).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Target.detachFromTarget", Some(json!({ "sessionId": w.session })), None)).await;
     w.client.close().await;
-    let mut cur = WATCH.lock().unwrap();
+    let mut cur = WATCH.locked();
     if cur.as_ref().is_some_and(|c| Arc::ptr_eq(&c.client, &w.client)) {
         *cur = None;
     }
@@ -576,8 +577,8 @@ async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) 
 
 /// Stops the picture. The page stays as it is, and the owner keeps it if they hold it.
 pub fn stop() {
-    if let Some(w) = WATCH.lock().unwrap().take() {
-        if let Some(tx) = w.stop.lock().unwrap().take() {
+    if let Some(w) = WATCH.locked().take() {
+        if let Some(tx) = w.stop.locked().take() {
             let _ = tx.send(());
         }
     }
@@ -593,13 +594,13 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
             current(site).ok_or("the page went away")?
         }
     };
-    *w.touched.lock().unwrap() = Instant::now();
+    *w.touched.locked() = Instant::now();
     // Scrolling only looks; a click or a key takes the page.
     if ev["kind"] != "scroll" {
         take(site, events);
     }
     let at = |w: &Watch| -> Result<(f64, f64), String> {
-        let (vw, vh) = *w.viewport.lock().unwrap();
+        let (vw, vh) = *w.viewport.locked();
         to_page(ev["x"].as_f64().unwrap_or(f64::NAN), ev["y"].as_f64().unwrap_or(f64::NAN), vw, vh)
     };
     let send = |method: &'static str, params: Value| {
@@ -628,8 +629,8 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
             if text.is_empty() || text.len() > TEXT_MOST || text.chars().any(|c| c.is_control()) {
                 return Err("text is up to 4096 printable characters; send keys such as Enter by name".into());
             }
-            let page = w.url.lock().unwrap().clone();
-            RUN.lock().unwrap().push(site, &page, text);
+            let page = w.url.locked().clone();
+            RUN.locked().push(site, &page, text);
             send("Input.insertText", json!({ "text": text })).await?;
         }
         "key" => {
@@ -638,7 +639,7 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
             if ends_typing(name) {
                 end_typing(&w).await;
             } else if name == "Backspace" {
-                RUN.lock().unwrap().backspace();
+                RUN.locked().backspace();
             }
             let mut down = json!({ "type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk });
             if let Some(t) = k.text {
@@ -656,7 +657,7 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
 /// The owner takes `site`'s page. The learner's flow ends here: nothing the agent did before is run together with
 /// what the owner does now.
 fn take(site: &str, events: &Events) {
-    let mut held = HELD.lock().unwrap();
+    let mut held = HELD.locked();
     if held.iter().any(|s| s == site) {
         return;
     }
@@ -683,7 +684,7 @@ fn take(site: &str, events: &Events) {
 /// field holds a secret, it leaves the walk record before anything sends it, and every reply says it as
 /// `[typed by the owner]`.
 async fn end_typing(w: &Watch) {
-    let run = std::mem::take(&mut *RUN.lock().unwrap());
+    let run = std::mem::take(&mut *RUN.locked());
     let field = match w.client.send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS_JS, "returnByValue": true })), Some(&w.session)).await {
         Ok(v) => field_of(&v),
         Err(_) => Field::Unknown,
@@ -694,7 +695,7 @@ async fn end_typing(w: &Watch) {
     if typed.is_empty() && !matches!(field, Field::Secret(_)) {
         return;
     }
-    let page = w.url.lock().unwrap().clone();
+    let page = w.url.locked().clone();
     for secret in secrets_of(&field, &typed) {
         let (site, page) = (w.site.clone(), page.clone());
         let forgot = tokio::task::spawn_blocking(move || {
@@ -735,14 +736,14 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
         end_typing(&w).await;
     }
     let was_held = {
-        let mut held = HELD.lock().unwrap();
+        let mut held = HELD.locked();
         let before = held.len();
         held.retain(|s| s != site);
         before != held.len()
     };
     // Approving a payment leaves the page as the agent had it: the flow it is learning carries on through the
     // checkout. Only a turn in which the owner held the page (and may have typed into it) is cut out of the flow.
-    let paying = ASKS.lock().unwrap().iter().any(|(a, _)| a.site == site && a.pay.is_some());
+    let paying = ASKS.locked().iter().any(|(a, _)| a.site == site && a.pay.is_some());
     if was_held || !paying {
         crate::learn::end_flow(site);
     }
@@ -774,7 +775,7 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
 
 /// The browsers the owner can take over (the sites agents have open), the asks waiting, and the site watched.
 pub async fn list() -> Value {
-    let watching = WATCH.lock().unwrap().as_ref().map(|w| (w.site.clone(), w.url.lock().unwrap().clone()));
+    let watching = WATCH.locked().as_ref().map(|w| (w.site.clone(), w.url.locked().clone()));
     let asks = asks();
     let mut sites = crate::browse::open_sites();
     for a in &asks {
@@ -853,11 +854,11 @@ mod tests {
     async fn an_ask_waits_for_the_owner_and_holds_the_page_meanwhile() {
         let told = Arc::new(Mutex::new(None));
         let t = told.clone();
-        let waiting = tokio::spawn(async move { ask("wait.example", None, "sign in", "agent", Duration::from_secs(30), None, move |a| *t.lock().unwrap() = Some(a.clone())).await });
-        while told.lock().unwrap().is_none() {
+        let waiting = tokio::spawn(async move { ask("wait.example", None, "sign in", "agent", Duration::from_secs(30), None, move |a| *t.locked() = Some(a.clone())).await });
+        while told.locked().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let a = told.lock().unwrap().clone().unwrap();
+        let a = told.locked().clone().unwrap();
         assert_eq!((a.site.as_str(), a.why.as_str()), ("wait.example", "sign in"));
         assert_eq!(a.expires_at - a.asked_at, 30);
         assert!(asks().iter().any(|x| x.id == a.id), "the window lists it");
@@ -1014,5 +1015,18 @@ mod tests {
     fn only_the_hands_pictures_are_served_as_hands() {
         assert_eq!(walk_of("a.example"), "hands:a.example");
         assert!(frame("w-123").is_none(), "a walk's id isn't one of these");
+    }
+
+    /// A panic while the owner's held pages were locked used to poison the lock, so every later question about any
+    /// site's page panicked too, until the node restarted.
+    #[test]
+    fn a_panic_holding_the_pages_never_takes_the_node_down() {
+        let _ = std::thread::spawn(|| {
+            let _held = HELD.lock();
+            panic!("a request panics while it holds the pages");
+        })
+        .join();
+        assert!(!held("never-held.example"));
+        assert!(busy("never-held.example").is_none());
     }
 }

@@ -103,11 +103,11 @@ static CHROMIUM: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None
 
 /// Sets the browser every walk from here on launches; None: the engine's own pick.
 pub fn set_chromium(path: Option<String>) {
-    *CHROMIUM.write().unwrap() = path;
+    *CHROMIUM.write().unwrap_or_else(std::sync::PoisonError::into_inner) = path;
 }
 
 pub fn chromium() -> Option<String> {
-    CHROMIUM.read().unwrap().clone()
+    CHROMIUM.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// The browser the engine launches on its own: the Chrome for Testing it downloaded, else a Chrome installed here.
@@ -322,8 +322,6 @@ impl BrowserMint {
         })
     }
 }
-
-fn self_last_cookie(_mint: &BrowserMint, _k: String, _v: String) {}
 
 /// One fresh passive walk of a page: the exchange trace it produced, plus the
 /// session values (cookies, tokens) it minted. What a route heals from when

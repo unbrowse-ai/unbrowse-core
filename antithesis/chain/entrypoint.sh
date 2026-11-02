@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The chain container: an Anvil that stands in for Arc testnet (its chain id and base fee, nothing forked), set up the
-# way the node's own live-mode test sets one up (chain.rs `a_live_network_runs_on_the_contracts_its_file_records`):
+# way the node's own live-mode test sets one up (chain/tests.rs `a_live_network_runs_on_the_contracts_its_file_records`):
 #
 #   - the stand-in ERC-8004 registry's code at Arc testnet's registry address (testchain.rs `with_registry`);
 #   - a 6-decimal test USDC's code and storage at Arc's USDC address (chain.rs `stand_in_usdc`);

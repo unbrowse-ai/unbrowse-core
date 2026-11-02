@@ -66,7 +66,7 @@ relearning is the network's own redundancy (spec R7.17).
 - Driving the node's browser by hand, with capture on, so the flow becomes a route: `app/src/browse.rs`, which runs the
   engine's own command-line tool, one browser session per site.
 - The order `do` tries things in: the node's own routes, then other contributors' listings for the page's site, then
-  the walk (`app/src/api.rs` `network_goal`, R3.1). The agent API is on `127.0.0.1:7788`
+  the walk (`app/src/api/goal.rs` `network_goal`, R3.1). The agent API is on `127.0.0.1:7788`
   ([CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools)).
 
 **Differs from the papers.**

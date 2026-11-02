@@ -19,7 +19,7 @@ fn step<'a>(g: &'a Graph, method: &str, path_start: &str) -> &'a Step {
         .unwrap_or_else(|| panic!("no step {method} /{path_start} in\n{}", g.describe()))
 }
 
-fn class<'a>(s: &'a Step, loc: Loc) -> &'a Class {
+fn class(s: &Step, loc: Loc) -> &Class {
     &s.fields.iter().find(|f| f.loc == loc).unwrap_or_else(|| panic!("no {loc} in {}", s.url)).class
 }
 

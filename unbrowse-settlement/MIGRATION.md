@@ -23,7 +23,7 @@ The split stays 55/30/5/5/5; only the **currency** of the fee side moves to USDC
 - Burn share (5% USDC): bought and burned in-contract now. Settlement names a UNB/USDC pool behind `IUnbPool`, fixed at construction; each claim call adds its burn share to a burn buffer, and `burnBatch`, once an epoch and callable by anyone, buys UNB with at most 0.5% of the pool's USDC reserve from it and burns it (R4.6); withheld USDC buys the bond's UNB at the claim (R6.8, R6.9). With no pool, no liquidity, too much price impact or a misbehaving pool, the claim is paid in full (with an event) and the burn buffer waits (the batch reverts with the reason). `src/lean/Pool.sol` (`UnbPool`) is the stand-in pool. The contract keeps `split_conserves`.
 - Constructor gains `usdc_`.
 
-**Node (`chain.rs`, economy):** deploy a devnet `USDC` mock (6 decimals, faucet); `deposit`/`claim`/escrow read and move USDC; `faucet` funds USDC for fees and UNB for the bond; `wallet` shows the USDC deposit and earnings and the UNB bond apart. Regenerate `LeanSettlement.json` + add `USDC.json`.
+**Node (`chain/`, economy):** deploy a devnet `USDC` mock (6 decimals, faucet); `deposit`/`claim`/escrow read and move USDC; `faucet` funds USDC for fees and UNB for the bond; `wallet` shows the USDC deposit and earnings and the UNB bond apart. Regenerate `LeanSettlement.json` + add `USDC.json`.
 
 **UI (`window`):** the wallet/overview show USDC for pay (deposit, earned, spendable) and UNB for the bond; the bond alone is a dollar estimate at the pool TWAP (§41.1 "on screen").
 

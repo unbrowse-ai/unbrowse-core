@@ -55,7 +55,7 @@ Already done in the same spirit:
   - A watchtower can only cause a claim to be made. It can't redirect a payment or change a line, because the
     contract checks the signatures and pays the lines' own payees.
 - **Code:**
-  - `chain.rs`: export and import of a stream's signed vouchers and lines.
+  - `chain/`: export and import of a stream's signed vouchers and lines.
   - New `watchtower.rs`: hold, schedule and claim.
   - A new request-response protocol, `/unbrowse/tower/1`.
   - The landing site gets a `/tower/v1` endpoint.
@@ -143,7 +143,7 @@ Already done in the same spirit:
     bond, or a listing.
   - Local state that followed it (receipt marks, `held.json`, autolist and pricing records) is re-checked after a
     reorg.
-- **Code:** `rpc.rs`, `chain.rs` (the claim marks and deposits), `peers.rs` (holds) and `autolist.rs`.
+- **Code:** `rpc.rs`, `chain/` (the claim marks and deposits), `peers.rs` (holds) and `autolist.rs`.
 - **Done when:**
   - On Anvil with a forced reorg, a claim whose block was dropped is claimed again, and isn't marked paid.
   - A finalized write is never re-sent.
@@ -154,7 +154,7 @@ Already done in the same spirit:
   final (`rpc::finalized`, run inside `mined!`), which on Arc is a read or two after the receipt. Reads that decide a
   write already happened (a spent line, a hold) are made at the final block (`rpc::SETTLED`). The devnet's Anvil
   finalizes each block as it makes it, as Arc does. Tests: `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again`
-  (`app/src/chain.rs`, Anvil with a forced reorg) and `arc_blocks_are_final_as_they_are_made` (`app/src/arc.rs`, Arc's
+  (`app/src/chain/`, Anvil with a forced reorg) and `arc_blocks_are_final_as_they_are_made` (`app/src/arc.rs`, Arc's
   RPCs, read only). The note is under R3.24.
 
 ## 5. Delists and reprices spread by gossip
@@ -238,7 +238,7 @@ Already done in the same spirit:
 - **Spec:** §5 rules move from not built to built, with the score formula written into the spec where §5 leaves it
   OPEN.
 - **Status: built** (branch `reputation`). `rank/reputation.rs` (`standings`, `order`, `beats`, `demote`), read from the
-  chain by `chain::reputation_history` up to the finalized block and used by `api.rs` `network_goal` (the pick) and
+  chain by `chain::reputation_history` up to the finalized block and used by `api/goal.rs` `network_goal` (the pick) and
   `merged` (search). A payer is linked to a contributor that reaches it in 2 hops of the payment graph: claimed lines,
   USDC sent between Settlement's wallets, and agent keys. Standing is earned only by paying strangers. Failures count
   only through the `Personhood` hook, which verifies nobody yet. Canaries are checked against the operator's
@@ -247,7 +247,7 @@ Already done in the same spirit:
   [SHARING.md §7](SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses). Tests in `rank/reputation.rs`:
   `the_default_follows_passed_independent_use`, `a_sybil_ring_paying_itself_does_not_move_the_default` and
   `unverified_entries_still_get_explored`, with the Anvil test `the_chain_shows_each_use_key_and_send_reputation_reads`
-  in `chain.rs`.
+  in `chain/`.
 
 ## 8. A second way to prove a domain
 
@@ -281,7 +281,7 @@ Already done in the same spirit:
 - **Code:** `unbrowse-settlement/src/lean/Domains.sol` (new: DNSSEC and HTTP proofs, the answer deposits, the release,
   site policy), `LeanSettlement.sol` (the domain section moved out for room under EIP-170; `payEscrow` for `Domains`
   only), `unbrowse-node/app/src/witness.rs` (the witness duty and `domain prove-http`), `sitepolicy.rs` (the policy
-  the node honours), `api.rs`, `share.rs`, `chain.rs` (the deploy), `commands.rs`, the SDKs and the docs.
+  the node honours), `api.rs`, `share.rs`, `chain/` (the deploy), `commands.rs`, the SDKs and the docs.
 - **Done when:**
   - k honest witnesses let a site claim.
   - k−1 don't.

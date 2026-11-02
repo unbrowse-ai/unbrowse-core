@@ -430,14 +430,14 @@ struct HealGuard(String);
 
 impl HealGuard {
     fn take(root: &str) -> Option<Self> {
-        let mut set = HEALING.lock().unwrap();
+        let mut set = HEALING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set.get_or_insert_with(HashSet::new).insert(root.to_string()).then(|| HealGuard(root.to_string()))
     }
 }
 
 impl Drop for HealGuard {
     fn drop(&mut self) {
-        if let Some(set) = HEALING.lock().unwrap().as_mut() {
+        if let Some(set) = HEALING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
             set.remove(&self.0);
         }
     }
