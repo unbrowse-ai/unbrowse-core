@@ -11,6 +11,7 @@ mod browsers;
 mod build_config;
 mod chain;
 mod commands;
+mod dibs;
 mod erc8004;
 #[cfg(test)]
 mod formats;
@@ -2838,8 +2839,8 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 22] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain",
+const NODE_COMMAND_WORDS: [&str; 23] = [
+    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain", "dibs",
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "--help",
 ];
 
@@ -2886,6 +2887,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("chain") {
         std::process::exit(chain_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("dibs") {
+        std::process::exit(dibs::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("domain") {
         std::process::exit(witness::cli(&args[2..]));
