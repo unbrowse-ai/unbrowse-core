@@ -10,7 +10,7 @@ unbrowse do "<what you want>" --url "<a page that does it>"
 ```
 
 The node's browser walks that page once, keeps the call that answers the goal, works out which of its values are your
-inputs, and saves it as a route (`api.rs` `do_goal`, `learn.rs`). The next ask with the same goal is a call. How the
+inputs, and saves it as a route (`api/goal.rs` `do_goal`, `learn.rs`). The next ask with the same goal is a call. How the
 walk becomes a route: [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever).
 
 Pick a URL that **already shows the thing**: a results page for a query, an item's page for its id. A value in the

@@ -5661,6 +5661,78 @@ async fn e2e_a_part_of_the_targets_own_control_is_not_a_cover() {
     assert_success(&resp);
 }
 
+/// What `fill` and `type` leave in a field reaches a model the page binds to
+/// typing's events, as a person's keys would: the field's model from `input`,
+/// its totals from `keyup` (a Vue/Vuetify form recomputes on key release).
+/// A field that already held text is replaced, not appended to.
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_and_type_reach_a_model_bound_to_typing_events() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r#"
+        <html>
+        <body>
+            <input id="qty" value="1">
+            <input id="price" value="10">
+            <div id="model"></div>
+            <script>
+                const model = { qty: '1', price: '10', total: 10 };
+                const show = () => document.getElementById('model').textContent =
+                    model.qty + '|' + model.price + '|' + model.total;
+                for (const id of ['qty', 'price']) {
+                    const el = document.getElementById(id);
+                    el.addEventListener('input', (e) => { model[id] = e.target.value; show(); });
+                    el.addEventListener('keyup', () => { model.total = Number(model.qty) * Number(model.price); show(); });
+                }
+                show();
+            </script>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "fill", "selector": "#qty", "value": "3" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#model").await, "3|10|30", "fill reaches the model and its totals");
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "type", "selector": "#price", "text": "25", "clear": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#model").await, "3|25|75", "type reaches the model and its totals");
+
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "evaluate", "script": "document.getElementById('qty').value + ',' + document.getElementById('price').value" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "3,25", "the fields hold what the model holds");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // ---------------------------------------------------------------------------
 // Profile cookie persistence across restarts
 // ---------------------------------------------------------------------------

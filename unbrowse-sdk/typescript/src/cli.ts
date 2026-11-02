@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "auto-stake", "browser", "chain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "agent", "auto-stake", "browser", "chain", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
   "vault", "wallet",
 ]);
 

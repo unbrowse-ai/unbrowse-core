@@ -1,6 +1,6 @@
 //! Pictures of a walk: what the browser shows while it walks, for someone
-//! watching. Chrome's own screencast (`Page.startScreencast`) hands over JPEG
-//! frames as the page paints; this keeps a few a second, small, and one more
+//! watching. Chrome's own screencast (`Page.startScreencast`) hands over
+//! frames as the page paints, in [`FORMAT`]; this keeps a few a second, small, and one more
 //! taken when the walk settles, so the last picture is the page as it ended.
 //!
 //! Only pixels leave here: never a URL, a header or a cookie.
@@ -11,7 +11,7 @@ use base64::Engine;
 
 use crate::cdp::client::CdpClient;
 
-/// One picture of the page, as Chrome encoded it.
+/// One picture of the page, as Chrome encoded it ([`FORMAT`]; the field keeps its old name).
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub jpeg: Vec<u8>,
@@ -29,6 +29,18 @@ pub const EVERY_MS: u64 = 300;
 /// The widest picture, in pixels: enough to see a page, small enough to pass around.
 pub const MAX_WIDTH: u32 = 640;
 const QUALITY: u32 = 55;
+
+/// What a picture is encoded as: one the owner's window on this machine can draw. The window on a Mac decodes any
+/// image (ImageIO), so it gets the smaller JPEG; elsewhere it decodes PNG itself and nothing else, so it gets PNG.
+pub const FORMAT: &str = if cfg!(target_os = "macos") { "jpeg" } else { "png" };
+
+/// Chrome's settings for one picture in [`FORMAT`]: a JPEG's quality, nothing for a PNG.
+pub fn encoding(quality: u32) -> serde_json::Value {
+    match FORMAT {
+        "jpeg" => serde_json::json!({ "format": "jpeg", "quality": quality }),
+        f => serde_json::json!({ "format": f }),
+    }
+}
 
 /// A walk's screencast: started on the page's session, fed the session's raw
 /// messages, and ended with one settled picture.
@@ -50,13 +62,13 @@ impl Screencast {
         client
             .send_command(
                 "Page.startScreencast",
-                Some(serde_json::json!({
-                    "format": "jpeg",
-                    "quality": QUALITY,
-                    "maxWidth": MAX_WIDTH,
-                    "maxHeight": MAX_WIDTH,
-                    "everyNthFrame": 1,
-                })),
+                Some({
+                    let mut p = encoding(QUALITY);
+                    p["maxWidth"] = MAX_WIDTH.into();
+                    p["maxHeight"] = MAX_WIDTH.into();
+                    p["everyNthFrame"] = 1.into();
+                    p
+                }),
                 Some(session_id),
             )
             .await
@@ -134,7 +146,8 @@ impl Screencast {
         let _ = tokio::time::timeout(Duration::from_secs(2), client.send_command("Page.stopScreencast", None, Some(session_id))).await;
         // The viewport, scaled to the screencast's width: the poster is the same size as the frames before it.
         let metrics = tokio::time::timeout(Duration::from_secs(2), client.send_command("Page.getLayoutMetrics", None, Some(session_id))).await;
-        let mut params = serde_json::json!({ "format": "jpeg", "quality": QUALITY, "optimizeForSpeed": true });
+        let mut params = encoding(QUALITY);
+        params["optimizeForSpeed"] = true.into();
         if let Ok(Ok(m)) = metrics {
             let dim = |k: &str| m.pointer(&format!("/cssVisualViewport/{k}")).and_then(|v| v.as_f64()).unwrap_or(0.0);
             let (w, h) = (dim("clientWidth"), dim("clientHeight"));
@@ -148,8 +161,8 @@ impl Screencast {
         let Some(jpeg) = v.get("data").and_then(|d| d.as_str()).and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) else {
             return;
         };
-        // A full-size screenshot: its size is read from the JPEG itself.
-        let (width, height) = jpeg_size(&jpeg).unwrap_or((0, 0));
+        // A full-size screenshot: its size is read from the picture itself.
+        let (width, height) = picture_size(&jpeg).unwrap_or((0, 0));
         let _ = self.sink.send(Frame { jpeg, width, height, settled: true });
     }
 }
@@ -163,11 +176,26 @@ pub fn due(last: Option<Instant>, now: Instant) -> bool {
 pub fn frame_of(msg: &serde_json::Value) -> Option<Frame> {
     let data = msg.pointer("/params/data")?.as_str()?;
     let jpeg = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-    let (width, height) = jpeg_size(&jpeg).unwrap_or_else(|| {
+    let (width, height) = picture_size(&jpeg).unwrap_or_else(|| {
         let m = |k: &str| msg.pointer(&format!("/params/metadata/{k}")).and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
         (m("deviceWidth"), m("deviceHeight"))
     });
     Some(Frame { jpeg, width, height, settled: false })
+}
+
+/// A picture's pixel size, read from a PNG's header or a JPEG's first start-of-frame marker.
+pub fn picture_size(b: &[u8]) -> Option<(u32, u32)> {
+    png_size(b).or_else(|| jpeg_size(b))
+}
+
+/// A PNG's pixel size, from its IHDR chunk.
+pub fn png_size(b: &[u8]) -> Option<(u32, u32)> {
+    if b.get(..8)? != b"\x89PNG\r\n\x1a\n" || b.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(b.get(20..24)?.try_into().ok()?);
+    Some((w, h))
 }
 
 /// A JPEG's pixel size, from its first start-of-frame marker.
@@ -220,6 +248,25 @@ mod tests {
         assert_eq!(f.jpeg, jpeg);
         assert!(!f.settled);
         assert_eq!(jpeg_size(b"not a jpeg"), None);
+    }
+
+    /// The window off a Mac draws PNG and nothing else: a picture it is sent must be one, or it shows nothing.
+    #[test]
+    fn a_picture_is_in_a_format_the_window_on_this_machine_draws() {
+        assert_eq!(FORMAT, if cfg!(target_os = "macos") { "jpeg" } else { "png" });
+        assert_eq!(encoding(55)["format"], FORMAT);
+        assert_eq!(encoding(55).get("quality").is_some(), FORMAT == "jpeg", "only a JPEG has a quality");
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&400u32.to_be_bytes());
+        let msg = serde_json::json!({
+            "method": "Page.screencastFrame",
+            "params": { "data": base64::engine::general_purpose::STANDARD.encode(&png), "sessionId": 7,
+                        "metadata": { "deviceWidth": 1280, "deviceHeight": 800 } },
+        });
+        assert_eq!(frame_of(&msg).map(|f| (f.width, f.height)), Some((640, 400)), "a PNG frame's size is its own");
+        assert_eq!(picture_size(&tiny_jpeg(320, 200)), Some((320, 200)));
+        assert_eq!(png_size(b"not a png"), None);
     }
 
     #[test]

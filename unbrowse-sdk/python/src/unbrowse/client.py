@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from . import _generated as wire
 from ._generated import primitive_request
 from .browser import Browser
-from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, Login, ReportResult, Route, Whoami
+from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, Login, PagesResult, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -346,6 +346,46 @@ class UnbrowseNode:
         if fields:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
         return DoResult.of(self._primitive("unbrowse_do", dict(args)))
+
+    def do_pages(
+        self,
+        goal: str,
+        pages: Sequence[Union[str, Mapping[str, Any]]],
+        inputs: Optional[Mapping[str, Value]] = None,
+        *,
+        browser: Optional[str] = None,
+        fields: Optional[Sequence[str]] = None,
+    ) -> PagesResult:
+        """Several pages at once, each done as ``do`` does one url, side by side on the node.
+
+        ``pages`` are urls, or ``{"url": ..., "goal": ..., "inputs": {...}}`` for a page with a goal or inputs of its
+        own (they win over the call's). Within a site its first page goes first, so a route learned there answers the
+        site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
+        time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
+        ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
+        """
+        if browser not in (None, "auto", "if_present", "never"):
+            raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
+        asked: List[Dict[str, Any]] = []
+        for p in pages:
+            if isinstance(p, str):
+                asked.append({"url": p})
+            else:
+                page: Dict[str, Any] = {"url": str(p.get("url", ""))}
+                if p.get("goal"):
+                    page["goal"] = str(p["goal"])
+                if p.get("inputs"):
+                    page["inputs"] = {k: _str(v) for k, v in p["inputs"].items()}
+                asked.append(page)
+        args: Dict[str, Any] = {"goal": goal, "pages": asked, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}, "session": self.session}
+        if browser in ("if_present", "never"):
+            args["browser"] = browser
+        if fields:
+            args["fields"] = list(fields)
+        r = self._primitive("unbrowse_do", args)
+        if (r or {}).get("how") != "pages":
+            raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
+        return PagesResult.of(r)
 
     def call(
         self,

@@ -32,7 +32,7 @@ routes and the node's own.
 unbrowse do "search Rust crates" --url "https://crates.io/search?q=tokio"
 ```
 
-The reply's `how` says what the node did (`api.rs` `do_goal`):
+The reply's `how` says what the node did (`api/goal.rs` `do_goal`):
 
 | `how` | What happened |
 |---|---|

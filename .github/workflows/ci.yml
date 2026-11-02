@@ -127,6 +127,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       # BoringSSL with Chrome's extensions, vendored by the script (vendor/ isn't committed): made once per patch.
       - uses: actions/cache@v6
         id: vendor
@@ -145,6 +147,9 @@ jobs:
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --locked && ./target/debug/agent-browser install
+      # Clippy's defaults, less the lints `[workspace.lints.clippy]` in unbrowse-node/Cargo.toml turns off with its reasons.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds

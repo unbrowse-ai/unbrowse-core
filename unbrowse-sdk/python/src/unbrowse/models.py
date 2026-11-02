@@ -316,6 +316,56 @@ class NetworkEntry:
 
 
 @dataclass
+class PageAnswer:
+    """One page's answer among several (``do_pages``): ``how`` it went (called, learned, network, browse, error), its
+    time, and its ``data``, or why it has none. A page that needs clicks or typing (``browse``) isn't opened: ask
+    ``do`` for it alone."""
+
+    url: str
+    how: str
+    ms: int
+    ok: bool
+    route_id: Optional[str] = None
+    data: Any = None
+    error: Optional[str] = None
+    why: Optional[str] = None
+    route_failed: Optional[RouteFailure] = None
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "PageAnswer":
+        f = d.get("route_failed")
+        failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        return cls(url=d.get("url") or "", how=d.get("how") or "", ms=int(d.get("ms") or 0), ok=d.get("ok") is True, route_id=d.get("route_id"),
+                   data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed)
+
+
+@dataclass
+class PagesResult:
+    """What ``do_pages`` did: each page's answer in the order asked, how many went each way, the run's time, and the
+    other fields each route can hand back (by route id), to add with ``fields`` on the next call."""
+
+    ms: int
+    count: Dict[str, int]
+    pages: List[PageAnswer]
+    fields: Dict[str, List[AnswerField]]
+    pending: List[str] = field(default_factory=list)
+    """Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them."""
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "PagesResult":
+        return cls(
+            ms=int(d.get("ms") or 0),
+            count={k: int(v) for k, v in (d.get("count") or {}).items()},
+            pages=[PageAnswer.of(p) for p in d.get("pages") or []],
+            fields={
+                k: [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in v if isinstance(f, dict)]
+                for k, v in (d.get("fields") or {}).items()
+            },
+            pending=[str(u) for u in d.get("pending") or []],
+        )
+
+
+@dataclass
 class DoResult:
     """What ``do`` did, in ``how``:
 

@@ -138,6 +138,41 @@ export type DoOptions = CallOptions & {
   browser?: BrowserUse;
 };
 
+/** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
+export type PageAsk = string | { url: string; goal?: string; inputs?: Record<string, string | number | boolean> };
+
+export type DoPagesOptions = CallOptions & {
+  /** Values by the routes' input names, for every page; a page's own win over them. */
+  inputs?: Record<string, string | number | boolean>;
+  /** As `DoOptions.browser`. */
+  browser?: BrowserUse;
+};
+
+/** One page's answer among several: how it went, its time, and its data, or why it has none. */
+export type PageAnswer<T = Json> = {
+  url: string;
+  how: "called" | "learned" | "network" | "browse" | "error";
+  ms: number;
+  ok: boolean;
+  routeId: string | null;
+  data: T | null;
+  error: string | null;
+  /** For `browse`: why the page needs clicks or typing. Ask `do` for it alone to open it. */
+  why: string | null;
+  routeFailed: RouteFailure | null;
+};
+
+/** What `doPages` did: each page's answer in the order asked, how many went each way, and the whole run's time. */
+export type PagesResult<T = Json> = {
+  ms: number;
+  count: Record<string, number>;
+  pages: PageAnswer<T>[];
+  /** The other fields each route can hand back (by route id), to add with `fields` on the next call. */
+  fields: Record<string, { path: string; kind: string; example?: string }[]>;
+  /** Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them. */
+  pending: string[];
+};
+
 /** How a call may use the node's browser (`DoOptions.browser`). */
 export type BrowserUse = "auto" | "if_present" | "never";
 

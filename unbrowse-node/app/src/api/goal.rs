@@ -1,0 +1,707 @@
+//! Doing a goal on a page: the route that does it, here or on the network, or one learned from the page, with the
+//! inputs the page's address gives it.
+
+use super::*;
+
+/// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
+/// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
+/// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
+/// never tried again another way: it may have landed.
+pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    let goal = body.goal.trim().to_string();
+    if goal.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
+    }
+    let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let url = body.url.trim().to_string();
+    let routes = store::load_routes();
+    // A route learned on another page holds that page's item: it does this url only where the two differ in what the
+    // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
+    let found: Vec<&store::Route> =
+        reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
+    // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
+    let reworded = found.is_empty() && !url.is_empty() && read_only_goal(&goal);
+    let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
+    // Else a route learned on another page of the same collection (`/prices/bitcoin` for `/prices/ethereum`) that
+    // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
+    // does; bitcoin's own price doesn't).
+    let subject = learn::subject_of(&url, &goal);
+    let sibling = found.is_empty() && !subject.is_empty() && read_only_goal(&goal);
+    let found = if sibling { sibling_routes(&routes, &goal, &url) } else { found };
+    let reworded = reworded || sibling;
+    // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
+    // every one of them.
+    let found = match url.is_empty() && !body.inputs.is_empty() {
+        true => takes_all(found, &body.inputs),
+        false => found,
+    };
+    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
+    if sites.len() > 1 {
+        let sites: Vec<String> = sites.into_iter().collect();
+        return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
+    }
+    // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
+    let mut failed = None;
+    // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
+    let mut tried = Vec::new();
+    // A stored route with no inputs cannot answer a different value in the
+    // requested page's query, even if its HTTP call returns 200. Older walks
+    // could save a redirect destination as a fixed path in this situation.
+    // Each route that may answer, in turn: a read whose route failed tries the goal's next route for the page before
+    // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
+    let tries: Vec<store::Route> =
+        found.iter().filter(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()).collect();
+    for (n, route) in tries.into_iter().enumerate() {
+        if n > 0 && (route.write || !read_only_goal(&goal)) {
+            break;
+        }
+        tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
+        let inputs = inputs_for(&route, &url, body.inputs.clone());
+        let fail = |e: Value| Some(json!({ "route_id": route.id, "error": e }));
+        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
+        // page is walked again.
+        if matches!(&called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"])) {
+            called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+        }
+        let this = match called {
+            // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !url.is_empty() && not_this_page(&r["data"], &subject) => {
+                fail(json!("it answered with another page, so this page is learned"))
+            }
+            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && (!holds_goal(&r["data"], &goal) || (sibling && !learn::data_names(&r["data"], &subject))) => {
+                fail(json!("its answer doesn't hold what this goal asks for, so the page is learned for it"))
+            }
+            // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on
+            // the next) is not this page's answer.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !subject.is_empty() && records(&r["data"]) && !learn::data_names(&r["data"], &subject) => {
+                fail(json!("its answer lists other things, never this page's, so the page is learned"))
+            }
+            // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"]) => {
+                fail(json!("it answered with no values for this page, so the page is learned"))
+            }
+            Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
+                return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
+            }
+            Ok(r) => fail(r["error"].clone()),
+            // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
+            Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
+            // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
+            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
+            Err(e) if n == 0 => return Err(e),
+            Err((_, e)) => fail(json!(e)),
+        };
+        failed = failed.or(this);
+    }
+    if url.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
+    }
+    // Other contributors' routes for the page's site come before the browser (R3.1). The node pays their fee itself,
+    // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
+    let (answered, failures, skipped) = network_goal(node, a, &goal, &url, &body, &tried).await?;
+    if let Some(mut answered) = answered {
+        if let Some(f) = failed {
+            answered["route_failed"] = f;
+        }
+        return Ok(answered);
+    }
+    let unpaid = payment_refused(&failures);
+    if failed.is_none() {
+        failed = failures.into_iter().next().map(|mut f| {
+            f.as_object_mut().map(|o| o.remove("payment"));
+            f
+        });
+    }
+    let skipped = skipped.said();
+    if !store::load_settings().map_while_browsing {
+        let mut why = "no route does that, and the owner has turned learning off".to_string();
+        if let Some(s) = &skipped {
+            why = format!("{why}. {}", s["why"].as_str().unwrap_or_default());
+        }
+        if let Some(u) = &unpaid {
+            why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
+        }
+        return Err((StatusCode::FORBIDDEN, why));
+    }
+    // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
+    // said it, and one the browser can't change ends here.
+    let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
+        learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
+        learn::Plain::Refused(why) => return Err((StatusCode::BAD_GATEWAY, why)),
+        learn::Plain::Page(refusal) => (None, refusal),
+    };
+    let learned = match plain {
+        Some(learned) => learned,
+        None => {
+            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks.
+            ready(node, crate::browsers::Need::Walk, browser).await?;
+            learn_page(node, &a.name, &url, &goal).await
+        }
+    };
+    // A walk that failed says what the site said to a plain request for the page, when it refused it.
+    let learned = learned.map_err(|why| match &refusal {
+        Some(said) => format!("{why}; {said}"),
+        None => why,
+    });
+    // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
+    // is dropped and the page handed to the browser, not reported as a route (#25).
+    let learned = match learned {
+        Ok((route, _)) if route.write && read_only_goal(&goal) => {
+            let _ = store::delete_route(&route.id);
+            Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
+        }
+        other => other,
+    };
+    let mut reply = match learned {
+        Ok((route, by)) => {
+            // A route that does the goal for the pages older ones were learned on too takes their place.
+            for old in superseded(&routes, &goal, &url, &route) {
+                let _ = store::retire_route(&old.id);
+            }
+            let inputs = inputs_for(&route, &url, body.inputs);
+            let r = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await?;
+            json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
+        }
+        // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
+        // here, in the node's browser, and every step it takes is learned from.
+        Err(why) if body.many => json!({ "how": "browse", "why": why,
+            "next": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." }),
+        Err(why) => {
+            ready(node, crate::browsers::Need::Hands, browser).await?;
+            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
+            let site = opened["site"].as_str().unwrap_or_default().to_string();
+            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
+            json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
+                    "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
+        }
+    };
+    if let Some(f) = failed {
+        reply["route_failed"] = f;
+    }
+    if let Some(s) = skipped {
+        reply["network_skipped"] = s;
+    }
+    if let Some(u) = unpaid {
+        reply["payment_refused"] = u;
+    }
+    Ok(reply)
+}
+
+/// What the agent is told when a route other contributors list would have done the goal but its fee couldn't be paid
+/// (the agent's daily limit, or the balance it pays from): the node went on without it, and the owner can fix that.
+pub(super) fn payment_refused(failures: &[Value]) -> Option<Value> {
+    let f = failures.iter().find(|f| f["payment"] == true)?;
+    let said = f["error"].as_str().unwrap_or_default();
+    let why = format!("A route other contributors list does this, but its fee couldn't be paid ({said}), so the node went on without it. The owner can add funds or raise this agent's daily limit in the Unbrowse app, under Money.");
+    Some(json!({ "entry_id": f["entry_id"], "error": said, "why": why }))
+}
+
+/// A sum of USDC as the agent's owner reads it: dollars, to the cent or finer where it has more.
+fn dollars(x: f64) -> String {
+    format!("${}", crate::money::usdc(x))
+}
+
+/// Why an entry at `fee` (USDC a fetch) is never paid for: it costs more than the owner's per-fetch maximum, and the
+/// node never pays more (R3.3). None when it may be paid: at or under the maximum.
+pub(super) fn over_max(fee: f64, max: f64) -> Option<String> {
+    (fee > max + 1e-9).then(|| format!("it costs {} to fetch, over the owner's maximum of {} a fetch, and the node never pays more", dollars(fee), dollars(max)))
+}
+
+/// The entries other contributors list that do the goal but cost more to fetch than the owner's maximum: passed
+/// over as if they weren't offered.
+#[derive(Default)]
+pub(super) struct Skipped {
+    pub(super) max: f64,
+    pub(super) entries: Vec<(String, f64)>,
+}
+
+impl Skipped {
+    /// What the agent is told about them, if there were any: which, at what fee, and what the owner can do.
+    pub(super) fn said(&self) -> Option<Value> {
+        let cheapest = self.entries.iter().map(|(_, fee)| *fee).min_by(f64::total_cmp)?;
+        let n = self.entries.len();
+        let why = format!(
+            "{n} route{} other contributors list for this site do this, but the cheapest costs {} to fetch, over the owner's maximum of {} a fetch: the node never pays more, so it didn't use {}. The owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>).",
+            if n == 1 { "" } else { "s" },
+            dollars(cheapest),
+            dollars(self.max),
+            if n == 1 { "it" } else { "them" },
+        );
+        Some(json!({ "entries": self.entries.iter().map(|(id, fee)| json!({ "entry_id": id, "fee_usdc": fee })).collect::<Vec<_>>(), "max_fetch_usdc": self.max, "why": why }))
+    }
+}
+
+/// Tries the entries other contributors listed for `url`'s site that do `goal`, the route's default first
+/// (`rank::reputation::order`): their listings name the goal's words, as a route of this node's must (`routes_for`), and
+/// are signed and under a posted root. For a goal that only reads, a small share of picks tries an unverified entry
+/// first (R3.4); an entry that ran and failed here goes last for two hours (R5.4). Each is fetched and run here
+/// (`call_entry`), its fee paid by the node with nothing to approve. The first that passes answers; a write that failed
+/// answers as it failed, and no other is tried, since it may have landed. An entry already tried from its cached body
+/// (`tried`) or off the ranking is skipped, and one whose fee is over the owner's per-fetch maximum is passed over as if
+/// it weren't offered (it comes back in `Skipped`). The failures come back so the agent hears what was tried before the
+/// browser.
+pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
+    let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
+        Ok(Some((found, _))) => found,
+        _ => vec![],
+    };
+    // The site's listings this node read before still count while they check against the chain: a contributor's node
+    // may be away while others seed its bodies.
+    for p in node.share.known_on(url) {
+        if !found.iter().any(|v| v.proven.listing.route_id == p.listing.route_id) {
+            if let Ok(v) = crate::listing::verify(&node.chain, &p).await {
+                found.push(v);
+            }
+        }
+    }
+    // Every goal with a page asks here now, with nothing for the agent to say first: a node that knows no listing for
+    // the site goes straight on to its browser, without asking the chain anything.
+    if found.is_empty() {
+        return Ok((None, Vec::new(), Skipped::default()));
+    }
+    let said = goal_words(goal);
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    // The sites' own policies, read at most once an epoch (R4.17): a delisted site's entries and ones under its floor
+    // are never called.
+    let sites: Vec<String> = found.iter().map(|v| v.proven.listing.site.clone()).collect();
+    crate::sitepolicy::refresh_all(&node.chain, sites).await;
+    let candidates: Vec<_> = found
+        .into_iter()
+        .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
+        .filter(|v| {
+            let entry = v.entry();
+            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
+                && node.share.off_until(entry, epoch).is_none()
+                && node.share.refused(&v.proven.listing.content_id).is_none()
+        })
+        .collect();
+    let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
+    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, !writes_goal(goal), rank::reputation::draws(), rank::reputation::demoted);
+    let mut skipped = Skipped { max: store::load_settings().max_fetch(), ..Skipped::default() };
+    let mut failures = Vec::new();
+    for v in pick.order {
+        let id = v.entry();
+        let entry = format!("{id:#x}");
+        if over_max(v.fee, skipped.max).is_some() {
+            skipped.entries.push((entry, v.fee));
+            continue;
+        }
+        if let Some(why) = crate::sitepolicy::refuses(&v.proven.listing.site, v.fee) {
+            failures.push(json!({ "entry_id": entry, "error": why }));
+            continue;
+        }
+        let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
+        match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal), body.fields.clone()).await {
+            Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
+                let reputation = reputation_json(&ranking, &entry);
+                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
+                if pick.explored == Some(id) {
+                    reply["explored"] = json!(true);
+                }
+                return Ok((Some(reply), failures, skipped));
+            }
+            // A use that ran and failed demotes the entry in this node only (R5.4): a failure reaches shared
+            // reputation only from a verified person.
+            Ok(r) => {
+                rank::reputation::demote(id);
+                failures.push(json!({ "entry_id": entry, "error": r["error"] }))
+            }
+            // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
+            // so in plain words (`payment_refused`), not only among the entries tried.
+            Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
+            Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
+        }
+    }
+    Ok((None, failures, skipped))
+}
+
+/// The site whose page taught the route. Its API call may go to a different host (for example, an Algolia endpoint).
+pub(super) fn route_origin_site(route: &store::Route) -> String {
+    url::Url::parse(&route.root)
+        .ok()
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .unwrap_or_else(|| unbrowse_learn::identity::site_of(&route.site))
+}
+
+pub(super) fn route_matches_site(route: &store::Route, site: &str) -> bool {
+    route_origin_site(route) == site || unbrowse_learn::identity::site_of(&route.site) == site
+}
+
+/// The routes a route just learned for `goal` takes the place of: older ones that do the goal for pages it does too.
+/// Never a route with a place on the chain (its entry names it, and peers pay for it) or one of the owner's own
+/// (learned from their browsing, acting as them): an agent's learn adds to those, it never removes them.
+pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route) -> Vec<&'a store::Route> {
+    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours).collect()
+}
+
+/// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
+/// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
+pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let said = goal_words(goal);
+    let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
+    let on = site_of_url(url);
+    routes
+        .iter()
+        // A route made from another contributor's body is said by its call; the goal finds it by its listing's words.
+        .filter(|r| !said.is_empty() && (goal_words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| goal_words(&f.listed_as) == said)))
+        .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
+        .collect()
+}
+
+/// The routes learned on the page `url` names (`fits`), for a read goal worded another way: those whose goal shares
+/// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
+/// most shared first. Writes never answer a read.
+pub(super) fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    let mut found: Vec<(usize, &store::Route)> = routes
+        .iter()
+        .filter(|r| !r.write && r.fetched.is_none() && fits(r, url))
+        .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Routes learned on another page of the collection `url` is in (the same address but its last piece), taking no
+/// input for that piece, for a read whose goal shares a field with theirs.
+pub(super) fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let parent = |u: &url::Url| -> Option<(String, String)> {
+        let path = u.path().trim_end_matches('/');
+        let (head, last) = path.rsplit_once('/')?;
+        (!last.is_empty() && !head.is_empty()).then(|| (u.host_str().unwrap_or_default().to_string(), head.to_string()))
+    };
+    let Some(mine) = parent(&u) else { return Vec::new() };
+    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    routes
+        .iter()
+        .filter(|r| !r.write && r.fetched.is_none() && r.inputs.is_empty())
+        // A route that is its page (the page read whole) is that page's thing, whatever else its text mentions.
+        .filter(|r| r.graph.steps.last().and_then(|s| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).is_none_or(|t| t.path().trim_end_matches('/') != url::Url::parse(&r.root).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()))
+        .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
+        .filter(|r| unbrowse_learn::goal::fields(&r.what).into_iter().any(|f| asked.contains(&f.word)))
+        .collect()
+}
+
+/// Whether a page the route read whole is another page than the one asked for: its title names none of what this page
+/// is about (a route that followed `/prices/ethereum` to `/prices/ether` and reads ether's page for every coin).
+pub(super) fn not_this_page(data: &Value, subject: &[String]) -> bool {
+    let title = data.get("title").and_then(Value::as_str);
+    match title {
+        Some(t) if !subject.is_empty() && data.get("text").is_some() => !learn::data_names(&json!(t), subject),
+        _ => false,
+    }
+}
+
+/// A call's result for a page about one thing (`subject`): its lists cut to the records that name that thing, unless
+/// the caller asked for the whole answer (`*`). A list of every coin, for bitcoin's page, is bitcoin's record.
+pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -> Value {
+    if !subject.is_empty() && !fields.iter().any(|f| f == unbrowse_learn::fields::ALL) {
+        if let Some(data) = r.get("data").filter(|d| !d.is_null()) {
+            r["data"] = unbrowse_learn::fields::about(data, subject);
+        }
+    }
+    r
+}
+
+/// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
+pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
+    let fields = unbrowse_learn::goal::fields(goal);
+    let state = data.get("state").filter(|s| !s.is_null());
+    let page = data.get("text").is_some() && data.get("title").is_some();
+    if page {
+        return unbrowse_learn::goal::page_holding(data, &fields, &[]).has_shapes() || state.is_some_and(|s| unbrowse_learn::goal::holding(s, &fields, &[]).has_shapes());
+    }
+    unbrowse_learn::goal::holding(data, &fields, &[]).has_shapes()
+}
+
+pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Whether `goal` only reads — it asks to see something, not to change it. A read goal must never auto-call or
+/// auto-learn a route that writes (#25): a background write call that merely sits on the page is not the answer to
+/// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
+pub(super) fn read_only_goal(goal: &str) -> bool {
+    const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
+    let words = goal_words(goal);
+    READS.iter().any(|w| words.contains(*w)) && !writes_goal(goal)
+}
+
+/// Whether `goal` asks for a change in its own words ("buy", "post", "cancel"). Another contributor's route that
+/// writes runs, paid for without the owner, only for a goal that asks for a change: a goal that names none, however
+/// it is worded, only reads.
+pub(super) fn writes_goal(goal: &str) -> bool {
+    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+    let words = goal_words(goal);
+    WRITES.iter().any(|w| words.contains(*w))
+}
+
+/// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
+pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Route> {
+    if read_only_goal(goal) {
+        return found.into_iter().filter(|r| !r.write).collect();
+    }
+    found
+}
+
+/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
+/// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
+/// there), the values a url that is one of the route's own calls sets where that call takes inputs, then the agent's
+/// own, which win.
+pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
+    let Ok(u) = url::Url::parse(url) else { return given };
+    let mut inputs: HashMap<String, String> =
+        u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    inputs.extend(path_inputs(route, &u));
+    if let Some(read) = route.graph.steps.iter().rev().find_map(|s| call_inputs(s, &u)) {
+        inputs.extend(read);
+    }
+    inputs.extend(given);
+    inputs
+}
+
+/// Whether `route` does `url`'s page: the page it was learned on, or the address of one of the route's own calls,
+/// differing from it only where the route takes an input. Whatever the hosts: a route learned on one page holds that
+/// page's item wherever its call goes, so a page that differs from it in a value the route doesn't take is another
+/// page, and the route would answer it with the first page's data.
+pub(super) fn fits(route: &store::Route, url: &str) -> bool {
+    let (Ok(u), Ok(root)) = (url::Url::parse(url), url::Url::parse(&route.root)) else { return true };
+    let same_path = |a: &url::Url, b: &url::Url| a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
+    let takes = |k: &str| route.inputs.iter().any(|i| i.name == k);
+    // Every value the url's query sets is the page's own, or one the route takes: a route learned from `?search=planet`
+    // that never bound it answers only planet (#23), and one that never sends `hitsPerPage` can't do a page that asks
+    // for it.
+    let query_fits = u.query_pairs().all(|(k, v)| v.is_empty() || takes(&k) || root.query_pairs().any(|(rk, rv)| rk == k && rv == v));
+    let the_page = u.host_str() == root.host_str()
+        && u.port_or_known_default() == root.port_or_known_default()
+        && query_fits
+        && (same_path(&u, &root) || !path_inputs(route, &u).is_empty());
+    the_page || route.graph.steps.iter().any(|s| call_inputs(s, &u).is_some())
+}
+
+/// The inputs `url` sets when it is the address of `step`, one of the route's own calls: the same host and path, each
+/// piece and query value the one the call sends wherever it takes no input, and no query key the call never sends. A
+/// value the call fills from the session or an earlier answer is the call's own. None when it isn't that call's
+/// address, or when it would set one input to two values.
+pub(super) fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<HashMap<String, String>> {
+    use unbrowse_learn::{slots::Loc, Class};
+    let at = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok()?;
+    if at.host_str() != u.host_str() || at.port_or_known_default() != u.port_or_known_default() {
+        return None;
+    }
+    let class = |loc: &Loc| step.fields.iter().find(|f| &f.loc == loc).map(|f| &f.class);
+    let pieces = |x: &url::Url| -> Vec<String> {
+        let mut v: Vec<String> =
+            x.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+        if v.last().is_some_and(|l| l.is_empty()) {
+            v.pop();
+        }
+        v
+    };
+    let (want, got) = (pieces(&at), pieces(u));
+    if want.len() != got.len() {
+        return None;
+    }
+    let mut read: HashMap<String, String> = HashMap::new();
+    let mut take = |name: &String, v: String| match read.get(name) {
+        Some(was) if *was != v => false,
+        _ => {
+            read.insert(name.clone(), v);
+            true
+        }
+    };
+    for (k, (w, g)) in want.iter().zip(&got).enumerate() {
+        let fits = match class(&Loc::Path(k)) {
+            Some(Class::Input { name, .. }) => take(name, g.clone()),
+            Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => value == g,
+            None => w == g,
+            Some(_) => false,
+        };
+        if !fits {
+            return None;
+        }
+    }
+    for (k, v) in u.query_pairs() {
+        let fits = match class(&Loc::Query(k.to_string())) {
+            Some(Class::Input { name, .. }) => take(name, v.to_string()),
+            Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => *value == v,
+            // A value an answer, the session, the page, the file or each call makes fits whatever it is.
+            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed | Class::Fresh { .. } | Class::File { .. }) => true,
+            None => at.query_pairs().any(|(ak, av)| ak == k && av == v),
+        };
+        if !fits {
+            return None;
+        }
+    }
+    Some(read)
+}
+
+/// The inputs a route's step takes from its path, read from `url`'s path: a step on the url's host whose path has as
+/// many segments, the same as the route's own page wherever the step takes no input. Else, when the route's calls go
+/// to another host, the route's own page read the same way: its pieces that hold an input's value (`page_inputs`).
+pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> {
+    use unbrowse_learn::{slots::Loc, Class};
+    let pieces = |u: &url::Url| -> Vec<String> {
+        u.path_segments()
+            .map(|s| s.filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    };
+    let segments = pieces(url);
+    let root = url::Url::parse(&route.root).ok().filter(|r| r.host_str() == url.host_str()).map(|r| pieces(&r));
+    for step in &route.graph.steps {
+        let Ok(at) = url::Url::parse(&step.url) else { continue };
+        if at.host_str() != url.host_str() {
+            continue;
+        }
+        let shape = pieces(&at);
+        let taken: HashMap<usize, &String> = step
+            .fields
+            .iter()
+            .filter_map(|f| match (&f.loc, &f.class) {
+                (Loc::Path(k), Class::Input { name, .. }) => Some((*k, name)),
+                _ => None,
+            })
+            .collect();
+        // A piece the step fills from elsewhere (an earlier answer) is the one its page had.
+        let fixed = |k: usize, want: &String| match (want.starts_with('{'), &root) {
+            (false, _) => Some(want.clone()),
+            (true, Some(r)) => r.get(k).cloned(),
+            (true, None) => None,
+        };
+        let fits = shape.len() == segments.len()
+            && shape.iter().enumerate().all(|(k, want)| taken.contains_key(&k) || fixed(k, want).is_some_and(|w| w == segments[k]));
+        if !fits {
+            continue;
+        }
+        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), segments[*k].clone())).collect();
+        if !read.is_empty() {
+            return read;
+        }
+    }
+    page_inputs(route, url, &segments)
+}
+
+/// The inputs `url`'s path sets on the route's own page: the same host, as many pieces, and every piece the page's
+/// own wherever the page's piece isn't an input's value. Inputs named for the page's query are its query's, never
+/// its path's. The k-th piece holding a value is the k-th input holding it, so `/firecrawl/firecrawl` reads two.
+pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[String]) -> HashMap<String, String> {
+    let Some(root) = url::Url::parse(&route.root).ok().filter(|r| r.host_str() == url.host_str()) else { return HashMap::new() };
+    let mine: Vec<String> =
+        root.path_segments().map(|s| s.filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    if mine.len() != segments.len() || mine == segments {
+        return HashMap::new();
+    }
+    let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(v))).collect::<Vec<_>>();
+    let mut read: HashMap<String, String> = HashMap::new();
+    for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
+        let before = mine[..k].iter().filter(|p| p.eq_ignore_ascii_case(was)).count();
+        match holding(was).get(before) {
+            Some(i) => match read.get(&i.name) {
+                Some(v) if v != now => return HashMap::new(),
+                _ => {
+                    read.insert(i.name.clone(), now.clone());
+                }
+            },
+            None if was != now => return HashMap::new(),
+            None => {}
+        }
+    }
+    read
+}
+
+/// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
+/// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
+/// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
+pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
+    use unbrowse_learn::{slots::Loc, Class};
+    let takes = |n: &str| route.inputs.iter().any(|i| i.name == n);
+    let sent_as = |key: &str| {
+        route.graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.loc, &f.class) {
+            (Loc::Query(k) | Loc::Form(k), Class::Input { name, .. }) if k == key => Some(name.clone()),
+            (Loc::Json(p) | Loc::Part(_, p), Class::Input { name, .. }) if !p.is_empty() && p.rsplit('/').next() == Some(key) => Some(name.clone()),
+            (Loc::Part(k, p), Class::Input { name, .. }) if p.is_empty() && k == key => Some(name.clone()),
+            _ => None,
+        })
+    };
+    let mut bound: HashMap<String, String> = given.iter().filter(|(k, _)| takes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut ignored = Vec::new();
+    for (k, v) in given.into_iter().filter(|(k, _)| !takes(k)) {
+        match sent_as(&k).filter(|name| !bound.contains_key(name)) {
+            Some(name) => {
+                bound.insert(name, v);
+            }
+            // Kept beside the route's own, where nothing reads it, so a vault login named for no input is still
+            // refused by name.
+            None => {
+                bound.insert(k.clone(), v);
+                ignored.push(k);
+            }
+        }
+    }
+    ignored.sort();
+    (bound, ignored)
+}
+
+/// The routes in `found` that take every input in `given`, by name or by the name one of their calls sends it under;
+/// all of `found` when none does.
+pub(super) fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String, String>) -> Vec<&'a store::Route> {
+    let taking: Vec<&store::Route> = found.iter().copied().filter(|r| bind_inputs(r, given.clone()).1.is_empty()).collect();
+    if taking.is_empty() {
+        found
+    } else {
+        taking
+    }
+}
+
+pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
+    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
+    !has_query_value || !route.inputs.is_empty()
+}
+
+/// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.
+pub(super) async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plain {
+    let (who, url, goal) = (who.to_string(), url.to_string(), goal.to_string());
+    tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
+}
+
+/// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
+pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), String> {
+    let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        let events = n.events.clone();
+        // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
+        let eye = move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        };
+        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
+        if let Ok((route, _)) = &r {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who,
+                site: route.site.clone(),
+                what: format!("Learned {}", route.what),
+                kind: "learn".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: None,
+            });
+        }
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    node.events.emit("activity", ());
+    out
+}

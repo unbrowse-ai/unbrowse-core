@@ -289,7 +289,7 @@ pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
 pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
-// The chain (`app/src/chain.rs`), under the chain's folder (`devnet/` on the devnet).
+// The chain (`app/src/chain/`), under the chain's folder (`devnet/` on the devnet).
 pub const DEVNET_NETWORK: Format = fields("devnet-network", "devnet/network.json");
 pub const DEPLOYMENT: Format = fields("deployment", "<chain>/deployment.json");
 pub const NETWORK: Format = fields("network", "networks/<network>.json");
@@ -299,6 +299,8 @@ pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// backstop claim (spec §76.2 items 5 and 9).
 pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-payers.json");
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
+/// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
+pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
@@ -350,6 +352,7 @@ pub const ALL: &[&Format] = &[
     &OWED,
     &REFUSED_PAYERS,
     &WATCHING,
+    &WITNESS,
     &HANDED,
     &ERC8004,
     &PEER_KEY,

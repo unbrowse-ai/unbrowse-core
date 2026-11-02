@@ -390,7 +390,7 @@ sequenceDiagram
 
 The site never hears from the provider, and nothing the call sends or gets back passes through it. A provider that
 doesn't answer, or serves bytes that don't match, is set aside for that body (§8) and the next is asked. The call path
-is `api.rs` `network_goal`, `call_entry`, `run_route`; the fetch is `share::fetch`.
+is `api/goal.rs` `network_goal`, `api/call.rs` `call_entry`, `run_route`; the fetch is `share::fetch`.
 
 ---
 
@@ -440,7 +440,9 @@ kept under the node's home and survive a restart (§4a).
 ## 9. Being reached: NAT, relays, addresses, the peer port
 
 **A devnet** lives on one machine: its nodes listen on `127.0.0.1` and every address they listen on counts as reachable
-(`announce_listen`), loopback included.
+(`announce_listen`), loopback included. They keep their peer port across restarts as a live node does (below): a peer
+keeps a node's last address until it finds the node silent, and the table hands that address out even after it
+refuses, so a node that came back on a new port would go unfound by every peer it hadn't met again.
 
 **A live chain** (an ERC-8004 registry on a chain that isn't local, `peers::live`): the node listens on every interface,
 IPv4 and IPv6, TCP and QUIC, on one port (`reach::listen_all`).
@@ -547,7 +549,7 @@ and deposit top-up, each bounded, on the peer network or off it. Repricing waits
 
 **Peers.** Registry reads are bounded and retried (§2); first contact re-reads the seeds (§3); listings and body answers
 give their slot back however they end (§5, §6); a search waits 3 s on the network when the node has a route of its own
-to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
+to answer with, 15 s when it has none (`api/search.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
 
 **Peers that go offline** drop out of lookups as §4a describes: at once when they stop cleanly, within an hour when
 they crash, and a lookup never waits on one longer than `connect_timeout`.
@@ -639,11 +641,19 @@ of a delist only at its next read of the chain, up to 10 minutes later (`share::
   `delisted` notice for the entry, and a fee change (`set_pricing`, auto pricing's `reprice`) a `repriced` notice for
   every entry it lists live, one notice a site and at most 32 entries each (`share::announce`). A notice names the
   site, the kind, the entries and the time; gossipsub signs it with the node's key.
-- **What a notice does.** The node reads the chain again, at once, for each entry it names that it keeps or holds, at
-  most once every 2 s an entry (`share::on_change`): a kept copy of a delisted entry is dropped (`still_listed`), a held
-  route of one is released, and a held route still live takes the fee the chain shows. Nothing else changes: the chain
-  stays the truth, so a notice for an entry still live changes nothing, and a node that heard nothing still reads the
-  chain within `LIVE_FOR`.
+- **What a notice does.** The node reads the chain again, at once, for each entry it names that it keeps or holds,
+  unless a read of that entry began after the notice arrived, which answers it already (`share::on_change`). A second
+  notice soon after a first is read again, since the first read may have come before its change. A kept copy of a
+  delisted entry is dropped (`still_listed`), a held route of one is released, and a held route still live takes the
+  fee the chain shows. Nothing else changes: the chain stays the truth, so a notice for an entry still live changes
+  nothing, and a node that heard nothing still reads the chain within `LIVE_FOR`.
+- **A withdrawal the chain can't show.** The chain holds an entry only once a claim has credited it, so a delist of
+  one no claim has shown yet changes nothing there. Its notice then carries the contributor's signed withdrawal
+  (`Change::signed`, `share::announce_delist`, `listing::sign_withdrawal`): the entry, its body's content id and the
+  notice's time, signed by the key that signed the listing, under Settlement's domain. A node that keeps the body and
+  finds no entry on the chain drops its copy only if that signature recovers to the signer of the listing it read for
+  it (`share::withdrawn_by_lister`), and calls naming the entry are refused until a later version is listed (R2.16:
+  republishing restores a withdrawn listing). A notice without one, or with one another key signed, changes nothing.
 - **What is read.** Only a notice signed by its source's key (`ValidationMode::Strict`), for a registrable site, on
   that site's own topic, naming 1 to 32 well-formed entry ids, made within 10 minutes of the reader's clock, whose
   source is within its rate (64, then 1 a second) and counts by admission (§2). A source not judged yet is met and
@@ -674,3 +684,32 @@ peers come from admission and the table, never from what another peer suggests.
 Tests: `crates/net/tests/changes.rs`, and on Anvil the five-node test
 (`share::tests::a_route_body_travels_between_nodes_and_runs_on_the_caller`), where a notice alone leaves a kept copy
 running and the contributor's delist makes the keeper drop its copy within a second.
+
+## 16. Domain witnesses
+
+A node is also a witness for domains that prove themselves by HTTP (R4.15; `app/src/witness.rs`, `Domains.sol`). This
+runs over the chain and plain HTTPS, never the swarm: a witness learns of requests from `Domains.rounds` and
+`roundOf`, not from peers.
+
+- **Who.** A node whose wallet's bond is filled to its base enlists itself (`Domains.enlist`) and stays on the list
+  while the `witness` setting is on (the default); turned off (`unbrowse-node domain witness off`), it takes itself off
+  (`unenlist`). Answers it already gave keep their deposits until they settle or season. Its answer deposits come
+  from the wallet's own UNB, not its bond, so the pass keeps `Domains` allowed to take them (an `approve`, sent only when
+  the allowance is short); a draw passes over a wallet that couldn't post one. Witnessing never touches the bond.
+- **Each pass** (`witness::pass`, in the background loop): it reads the rounds made since its last pass, at most 32, and
+  each open round it is part of. For a round that drew its wallet it fetches the domain's file once, commits to the
+  wallet the file names (or to none) within the first epoch, posting its 5,000 UNB answer deposit, and reveals in the
+  second; once a binding has seasoned (90 epochs) it takes its answer deposit back (`release`). The requester's node draws its round once the seed block is mined and settles
+  it once every answer is in or the reveal epoch is over; any other enlisted node does only once the round has stalled,
+  64 blocks past its seed block or an hour past its reveal epoch, so the witnesses don't race to send one write. Each write is
+  tried as a call first, so a round another node already moved on costs no gas. What it committed to is kept in
+  `<chain>/witness-<wallet>.json` until the round ends; the salt is its own signature over the round, so it needs no
+  keeping.
+- **The fetch.** `https://<domain>/.well-known/unbrowse-escrow`, under the rule a body another contributor listed runs
+  under (`Egress::Foreign`): HTTPS only, a name the public DNS answers for, every address it resolves to public, no
+  redirect followed, a 10 s timeout, at most 4 KiB read. At most 8 files a pass, and one per domain. The file names a
+  wallet by a line `wallet=0x` and 40 hex digits; a file naming two wallets names none, and so does any answer but a
+  2xx. A site that can't be reached, or a fetch refused, is no answer at all: the witness commits nothing, loses
+  nothing and isn't paid.
+- **The owner's side.** `unbrowse-node domain prove-http <domain>` prints the file and checks it is served;
+  `--send` sends the request and puts it among the node's own rounds, which its pass draws and settles like any other.

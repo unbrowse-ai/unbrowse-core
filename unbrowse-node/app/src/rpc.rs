@@ -307,6 +307,7 @@ pub fn not_sent(what: &str, said: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Locked;
 
     /// A batch goes as one transaction to Multicall3From where it runs there, and one write a call where it doesn't: on a
     /// chain without it (a plain devnet), and where its code is but can't run (a devnet forking Arc has its code, not
@@ -465,10 +466,10 @@ mod tests {
             async move { crate::start_chain(&n).await }
         });
         tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(n.chain_error.lock().unwrap().is_some(), "the chain's status says why it isn't up");
+        assert!(n.chain_error.locked().is_some(), "the chain's status says why it isn't up");
         cut.set(true);
         tokio::time::timeout(Duration::from_secs(30), booting).await.expect("the chain starts once its RPC answers").unwrap();
-        assert!(n.chain_error.lock().unwrap().is_none());
+        assert!(n.chain_error.locked().is_none());
         assert_eq!(n.chain.network().map(|net| net.name), Some(crate::arc::ARC_TESTNET.name));
 
         // No Settlement on this chain: the chain said so, and that is asked again rarely.

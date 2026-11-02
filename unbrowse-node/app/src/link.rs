@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{store, St};
+use crate::sync::{Locked, Shared};
 
 /// How long a sign-in in the browser is waited for.
 const WAIT: Duration = Duration::from_secs(15 * 60);
@@ -53,6 +54,7 @@ fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
 /// The sign-in page for this node and nonce, and with `fund`, the chain on which the node's key can't pay its gas yet:
 /// the page then offers the owner one USDC transfer from their own wallet for it (spec §76). All in the fragment: the
 /// page reads it, and it never reaches a server's log.
+#[cfg(test)]
 pub fn page(site: &str, node: &str, nonce: &str, fund: Option<u64>) -> String {
     page_with(site, node, nonce, fund, &[], false)
 }
@@ -184,12 +186,12 @@ pub fn signed_in(node: St) -> Option<Link> {
 static NODE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub fn set_node(address: &str) {
-    *NODE.write().unwrap_or_else(|e| e.into_inner()) = Some(address.to_string());
+    *NODE.writing() = Some(address.to_string());
 }
 
 /// The owner's link, as `signed_in`, for code with no node at hand: none before the node's key is read.
 pub fn signed_in_now() -> Option<Link> {
-    let me = NODE.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let me = NODE.reading().clone()?;
     load(&me)
 }
 
@@ -213,7 +215,7 @@ struct Waiting {
 static WAITING: Mutex<Waiting> = Mutex::new(Waiting { nonce: None, since: None, error: None, wallet: None });
 
 fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+    WAITING.locked()
 }
 
 /// `link_status`: the linked owner, and whether a sign-in is waited on.

@@ -41,7 +41,7 @@ the network does **not** do is re-run every call to prove its answer.
   fields, with its own routes and other nodes' scored as one list (`unbrowse-node/app/src/rank.rs` `scores`,
   `ranked`; `unbrowse_search`).
 - **Scope by site.** `unbrowse_do` with a url asks the peer network for the page's site and tries listings whose
-  description says the goal's words (`api.rs` `network_goal`, `goal_words`).
+  description says the goal's words (`api/goal.rs` `network_goal`, `goal_words`).
 - **The agent's maximum.** A listing over the owner's `max_fetch_usdc` (0.05 USDC by default) is passed over as if it
   weren't offered, and the fee is checked once more on chain before paying (`over_max`;
   [SHARING.md §3](../SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)).
