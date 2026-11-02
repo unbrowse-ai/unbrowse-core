@@ -408,7 +408,7 @@ pays out only through `payEscrow`.
 | `FeeSet(contributor, fee)` | `setFee` |
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always 0 |
 | `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId, releaseAt)` | the hold calls; `releaseAt` is always 0 |
-| `Claimed(payer, agent, entryId, amount, index)` | each line claimed |
+| `Claimed(payer, agent, entryId, amount, index, passed)` | each line claimed; `passed` false for a failed line claimed past its payer's free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2) |
 | `Vesting(who, epoch, amount)`, `VestedWithdrawn(who, amount)` | a share starts vesting; `withdrawVested` |
 | `PoolCollected(wallet, route, amount)` | `collectPool`; the amount then vests (`Vesting`) or is withheld (`BondWithheld`) like any claim |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
