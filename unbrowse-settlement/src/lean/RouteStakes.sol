@@ -59,14 +59,14 @@ contract RouteStakes {
     using SafeERC20 for IERC20;
 
     /// @notice How long a backer whose stake a proof took stays marked, from the vote's end (`fraud.mark_epochs`).
-    uint64 public constant MARK_EPOCHS = 90;
+    uint64 internal constant MARK_EPOCHS = 90;
     /// @notice The most a proof takes from backers in all, as a multiple of the fraudster's own forfeited bond
     ///         (`fraud.backing_cap`).
-    uint256 public constant BACKING_CAP = 10;
+    uint256 internal constant BACKING_CAP = 10;
     /// @notice Distinct payers counted per contributor, as far as the court's juror rule needs (`fraud.juror_payers`).
-    uint256 public constant PAYERS_COUNTED = 10;
+    uint256 internal constant PAYERS_COUNTED = 10;
     /// @notice A check keeps stake counting this many epochs (`route_pool.check_every`).
-    uint64 public constant CHECK_EVERY = RoutePool.CHECK_EVERY;
+    uint64 internal constant CHECK_EVERY = RoutePool.CHECK_EVERY;
 
     LeanSettlement public immutable settlement;
     /// @notice Settlement's epoch length: stake counts from the close of the epoch it was added in.
@@ -163,8 +163,9 @@ contract RouteStakes {
     ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30).
     mapping(bytes32 => mapping(address => uint256)) internal dibsOn;
 
-    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under.
-    function takedownKey(address contributor, bytes32 route) public pure returns (bytes32) {
+    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under:
+    ///         `keccak256(abi.encode(contributor, route))`.
+    function takedownKey(address contributor, bytes32 route) internal pure returns (bytes32) {
         return keccak256(abi.encode(contributor, route));
     }
 
@@ -287,12 +288,6 @@ contract RouteStakes {
     function checkFor(bytes32 route, address staker, bytes32 entry, address payer) external onlyCourt {
         _book.check(route, staker, entry, epoch());
         emit Checked(staker, route, entry, payer);
-    }
-
-    /// @notice What a staker signs (EIP-191) to link payer wallet `payer` to itself for checks.
-    function payerDigest(address staker, address payer) public view returns (bytes32) {
-        bytes32 h = keccak256(abi.encode("unbrowse/check-payer", block.chainid, address(this), staker, payer));
-        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
     }
 
     /// @notice What Settlement pays `who` for `key`, and USDC to burn. A route's key pays `who`'s earnings there and on

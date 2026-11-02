@@ -428,7 +428,7 @@ contract Bounties is ReentrancyGuard, EIP712 {
         if (contributor != d.builder) return Failure.Moved;
         if (!live) return Failure.Dark;
         RouteStakes stakes = settlement.stakes();
-        if (stakes.takenDown(stakes.takedownKey(contributor, d.route))) return Failure.TakenDown;
+        if (stakes.takenDown(keccak256(abi.encode(contributor, d.route)))) return Failure.TakenDown;
         if (stakes.frauds(contributor) > d.frauds) return Failure.Convicted;
         return Failure.None;
     }

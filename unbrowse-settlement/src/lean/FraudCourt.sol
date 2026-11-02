@@ -360,9 +360,16 @@ contract FraudCourt {
 
     // ─────────────────────────────────────────────────────────────── checks from a fresh payer (§73.5 item 5)
 
+    /// @notice What a staker signs (EIP-191) to link payer wallet `payer` to itself for checks. It names the route
+    ///         stakes' address, so the digest is the one it was when RouteStakes held it.
+    function payerDigest(address staker, address payer) public view returns (bytes32) {
+        bytes32 h = keccak256(abi.encode("unbrowse/check-payer", block.chainid, address(stakes), staker, payer));
+        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
+    }
+
     /// @notice A check (R6.29): the payer, the caller, claims its own passed line, which pays the payees exactly as any
     ///         claim does, and the line checks the line's route for `staker`, whose signature over the payer
-    ///         (`stakes.payerDigest`) links the two only now, so the payer may be a fresh wallet (§73.5 item 5). The
+    ///         (`payerDigest`) links the two only now, so the payer may be a fresh wallet (§73.5 item 5). The
     ///         claim carries the entry's signed listing `listing`, its contributor's signature and its terms in full:
     ///         the line counts only if it pays another identity's entry at least the price those terms list
     ///         (`Listings.listedPrice`, §73.5 item 2). This lives here, not in RouteStakes, only for room under EIP-170.
@@ -382,7 +389,7 @@ contract FraudCourt {
         // staker is linked only by the payer, who sends it, carrying the staker's signature (§73.5 item 5).
         if (staker != v.payer) {
             if (msg.sender != v.payer) revert NotThePayer();
-            if (!SignatureChecker.isValidSignatureNow(staker, stakes.payerDigest(staker, v.payer), stakerSig)) {
+            if (!SignatureChecker.isValidSignatureNow(staker, payerDigest(staker, v.payer), stakerSig)) {
                 revert BadSignature();
             }
         }

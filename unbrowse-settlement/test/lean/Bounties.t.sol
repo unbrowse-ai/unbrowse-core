@@ -215,7 +215,7 @@ abstract contract BountiesBase is Test {
             p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + _price(), 0, 0, s.lineLeaf(x.line)
         );
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.payerDigest(p, p));
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.court().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _listing(entryOwner, entry, domain);
         FraudCourt court = st.court();
         vm.prank(p);

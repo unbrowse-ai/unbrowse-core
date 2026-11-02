@@ -172,7 +172,7 @@ contract GrantedKeysTest is ListingsBase {
         court.revealSkill(x.listing, x.sig, body, 1);
         (uint256 filled,,,,,,) = s.bondOf(alice);
         assertEq(filled, 0, "the author's bond is forfeited");
-        assertTrue(st.takenDown(st.takedownKey(alice, route)), "her entries on the route are taken down");
+        assertTrue(st.takenDown(keccak256(abi.encode(alice, route))), "her entries on the route are taken down");
         (uint256 staked,,) = st.stakeOf(route, payer);
         assertEq(staked, 5 ether, "backers are spared");
         assertFalse(st.marked(payer));
@@ -202,7 +202,7 @@ contract GrantedKeysTest is ListingsBase {
         court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
         (uint256 filled,,,,,,) = s.bondOf(alice);
         assertEq(filled, 0, "the wallet's bond is forfeited");
-        assertTrue(st.takenDown(st.takedownKey(alice, ls.routeKeyOf("a1b2c3"))));
+        assertTrue(st.takenDown(keccak256(abi.encode(alice, ls.routeKeyOf("a1b2c3")))));
     }
 
     /// A route, which names its site, is no skill: the proof doesn't reach it.

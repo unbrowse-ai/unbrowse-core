@@ -169,7 +169,7 @@ contract LeakTest is ListingsBase {
     /// nothing, even after the leaker bonds again.
     function test_leak_aTakenDownEntryPaysNoLaterLine() public {
         _prove(reporter);
-        assertTrue(st.takenDown(st.takedownKey(alice, route)), "her entries on the route are taken down");
+        assertTrue(st.takenDown(keccak256(abi.encode(alice, route))), "her entries on the route are taken down");
         (,,, bool live) = s.entry(_id(CONTENT));
         assertFalse(live, "it stops being live");
         (uint256 balance,,) = s.account(payer);

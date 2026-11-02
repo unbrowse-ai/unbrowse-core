@@ -717,7 +717,7 @@ contract SettlementHandler is Test {
         bytes memory terms = _terms();
         (Listings.Listing memory listing, bytes memory lsig) = _listing(i);
         RouteStakes st = s.stakes();
-        bytes memory stakerSig = _signed(uint256(keccak256("inv-verifier")), st.payerDigest(verifier, verifier));
+        bytes memory stakerSig = _signed(uint256(keccak256("inv-verifier")), st.court().payerDigest(verifier, verifier));
         FraudCourt court = st.court();
         vm.prank(verifier);
         court.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);

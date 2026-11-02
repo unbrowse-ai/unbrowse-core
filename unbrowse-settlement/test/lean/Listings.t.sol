@@ -237,7 +237,7 @@ abstract contract ListingsBase is Test {
     {
         Batch memory b = _batch(entryId, amount);
         FraudCourt court_ = s.stakes().court();
-        bytes memory stakerSig = _sig(PAYER_PK, s.stakes().payerDigest(payer, payer));
+        bytes memory stakerSig = _sig(PAYER_PK, s.stakes().court().payerDigest(payer, payer));
         bytes memory lsig = _sig(signerPk, ls.digest(l));
         vm.prank(payer);
         if (err != bytes4(0)) vm.expectRevert(err);
@@ -1277,7 +1277,7 @@ contract ListingsFraudTest is ListingsBase {
         uint64 e = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
-        bytes memory stakerSig = _sig(COPIER_PK, st.payerDigest(copier, fresh));
+        bytes memory stakerSig = _sig(COPIER_PK, st.court().payerDigest(copier, fresh));
         uint256 before = s.vestingOf(alice);
         Listings.Listing memory al = _listing(alice, CONTENT);
         bytes memory alSig = _sig(ALICE_PK, ls.digest(al));
@@ -1295,7 +1295,7 @@ contract ListingsFraudTest is ListingsBase {
         (, bool counts,) = st.stakeOf(route, copier);
         assertTrue(counts);
         // A staker can't check its own entry from a fresh wallet either.
-        bytes memory aliceSig = _sig(ALICE_PK, st.payerDigest(alice, fresh));
+        bytes memory aliceSig = _sig(ALICE_PK, st.court().payerDigest(alice, fresh));
         vm.prank(fresh);
         vm.expectRevert(FraudCourt.NotACheck.selector);
         court.check(v, agentSig, l, new bytes32[](0), alice, aliceSig, al, alSig, TERMS);

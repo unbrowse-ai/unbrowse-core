@@ -2819,7 +2819,7 @@ contract LeanSettlementTest is Test {
         LeanSettlement.Voucher memory v =
             LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, 0, 0, Merkle.root(leaves));
         FraudCourt court = s.stakes().court();
-        (uint8 sv, bytes32 sr, bytes32 sss) = vm.sign(_ownerPk(p), s.stakes().payerDigest(p, p));
+        (uint8 sv, bytes32 sr, bytes32 sss) = vm.sign(_ownerPk(p), s.stakes().court().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _signedListing(entryId, price);
         bytes memory sig = _sign(pk, v);
         bytes32[] memory proof = Merkle.proof(leaves, 0);
