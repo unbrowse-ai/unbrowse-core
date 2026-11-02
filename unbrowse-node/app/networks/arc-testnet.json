@@ -3,7 +3,19 @@
   "network": "arc-testnet",
   "chain_id": 5042002,
   "registry_from": 69700000,
-  "deployment": null,
+  "deployment": {
+    "usdc": "0x3600000000000000000000000000000000000000",
+    "usdc_decimals": 6,
+    "unb": "0x98a75a341ac3a99a404912c86c23ba39b517488e",
+    "pool": "0x547ab27fe8b1da79fb776d2652cb0fc449a81efe",
+    "settlement": "0xa7bf6319e007d8edeeb217453aac611e2f180f19",
+    "dnssec": "0x0b7bc0635c6e857e3f8b34ecf3cacee29aff6f82",
+    "domains": "0x5f23217c887c8d398a438e075854bd28fad8d41f",
+    "escrow_wait": 14,
+    "chain_id": 5042002,
+    "block": 70247067,
+    "code": "0xc16a9c5238360d5757be73a41047646a8bdb7ddd3b3d3f29ee382e8f9df6e424"
+  },
   "existing": {
     "usdc": "0x3600000000000000000000000000000000000000",
     "unb": null,

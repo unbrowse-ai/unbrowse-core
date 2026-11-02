@@ -1,0 +1,1855 @@
+use super::*;
+
+/// What `reputation_history` reads off a real Settlement: each claimed line, paid from its payer's deposit, as a
+/// use, each agent key a wallet authorised, USDC sent between wallets Settlement knows, and an entry's
+/// end when it is delisted; a second read takes only the new blocks and counts no line twice. `cargo test -p
+/// unbrowse-node-app the_chain_shows_each_use_key_and_send_reputation_reads -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
+    use crate::rank::reputation::Link;
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("reputation-anvil");
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    let wallet = || {
+        let k = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&k).unwrap();
+        k
+    };
+    let (contributor, honest, sybil) = (wallet(), wallet(), wallet());
+    faucet(&chain, &contributor, 1_000.0).await.unwrap();
+    set_fee(&chain, &contributor, 0.25, None).await.unwrap();
+    list_entry(&chain, &contributor, "route-rep", "www.shop.example", "Search items").await.unwrap();
+    let c_addr = owner_address(&contributor).unwrap();
+    // The contributor funds one payer with its own USDC: an edge from it to that payer.
+    let s_addr = owner_address(&sybil).unwrap();
+    {
+        let p = as_signer(owner_signer(&contributor).unwrap()).await.unwrap();
+        async {
+            let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).transfer(s_addr, d.usdc_units(50.0)), "funding the payer");
+            Ok::<(), String>(())
+        }
+        .await
+        .unwrap();
+    }
+    faucet(&chain, &honest, 1_000.0).await.unwrap();
+    for k in [&honest, &sybil] {
+        deposit(&chain, k, 20.0).await.unwrap();
+        authorize(&chain, k, 0, 100.0, 0).await.unwrap();
+    }
+    let epoch = current_epoch(&chain).await.unwrap();
+    // One passed line of 0.25 on the entry, signed by the payer's agent and claimed by the payer.
+    let pay = |keys: &unbrowse_core::MemoryStore, index: u64| {
+        let payer = owner_signer(keys).unwrap();
+        let agent = agent_signer(keys, 0).unwrap();
+        let d = d.clone();
+        async move {
+            let line = LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![] };
+            let leaf = line_leaf(&line);
+            let v = LeanSettlement::Voucher { payer: payer.address(), agent: agent.address(), epoch, cumulative: d.fee_units(0.25) * U256::from(index + 1), lines: index + 1, passedLines: index + 1, receiptsRoot: leaf };
+            let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
+            let p = as_signer(payer).await.unwrap();
+            let s = LeanSettlement::new(d.settlement, &p);
+            async {
+                let _ = crate::rpc::mined!(s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
+                Ok::<(), String>(())
+            }
+            .await
+            .unwrap();
+        }
+    };
+    pay(&honest, 0).await;
+    pay(&sybil, 0).await;
+
+    let h = reputation_history(&d).await.unwrap();
+    let h_addr = owner_address(&honest).unwrap();
+    let payers: Vec<Address> = h.uses.iter().map(|u| u.payer).collect();
+    assert_eq!(payers.len(), 2, "two lines paid from deposits: {payers:?}");
+    assert!(payers.contains(&h_addr) && payers.contains(&s_addr));
+    assert!(h.uses.iter().all(|u| u.entry == test_entry("route-rep") && (u.amount - 0.25).abs() < 1e-9 && u.epoch == epoch));
+    assert!(h.uses.iter().any(|u| u.payer == h_addr && u.agent == agent_signer(&honest, 0).unwrap().address()));
+    for k in [&honest, &sybil] {
+        let key = Link::Key { wallet: owner_address(k).unwrap(), agent: agent_signer(k, 0).unwrap().address() };
+        assert!(h.links.contains(&key), "{key:?}");
+    }
+    assert!(h.links.contains(&Link::Sent { from: c_addr, to: s_addr }), "the contributor's USDC reaching a payer: {:?}", h.links);
+    assert!(!h.links.iter().any(|l| matches!(l, Link::Sent { to, .. } | Link::Sent { from: to, .. } if *to == d.settlement)), "Settlement itself is no wallet");
+    assert_eq!(h.entries.len(), 1);
+    let e = &h.entries[0];
+    assert_eq!((e.contributor, e.site.as_str(), e.what.as_str(), e.fee, e.ended_epoch), (c_addr, "shop.example", "Search items", 0.25, None));
+    assert_eq!(h.canary_operator, Some(LeanSettlement::new(d.settlement, &ProviderBuilder::new().connect_http(url())).platform().call().await.unwrap()));
+
+    // The standings from it: the entry is its route's only one, unverified, with no default.
+    let st = standings(d.clone()).await.unwrap();
+    let s = st.of(test_entry("route-rep")).unwrap();
+    assert!(s.unverified && !s.default && s.live);
+
+    // Delisted, it ends; read again, no line is counted twice.
+    delist_entry(&chain, &contributor, test_entry("route-rep"), "Search items").await.unwrap();
+    let again = reputation_history(&d).await.unwrap();
+    assert_eq!(again.uses.len(), 2);
+    assert_eq!(again.entries[0].ended_epoch, Some(current_epoch(&chain).await.unwrap()));
+}
+
+/// On mainnet a deploy refuses to stand up its own UNB, pool or USDC, and takes UNB's pool only from the operator's
+/// machine; the shipped file names neither. Elsewhere nothing changes.
+#[test]
+fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
+    let net = &arc::ARC_MAINNET;
+    let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
+    assert_eq!((shipped.existing.unb, shipped.existing.pool), (None, None), "the shipped file names neither");
+    let arcs = Existing { usdc: Some(net.usdc), ..Default::default() };
+    let e = mainnet_guard(net, &arcs, None, None).unwrap_err();
+    assert!(e.contains("never deploys its own UNB or pool") && e.contains("UNBROWSE_ARC_MAINNET_POOL"), "{e}");
+    let named = Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() };
+    assert!(mainnet_guard(net, &named, None, None).is_ok(), "the pool named on the operator's machine");
+    assert!(mainnet_guard(net, &named, None, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
+    assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None, None).unwrap_err().contains("Arc's own"), "never a test USDC");
+    assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None, None).is_ok(), "the testnet takes stand-ins");
+}
+
+/// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
+/// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
+/// together with an `IUnbPool` or a seed.
+#[test]
+fn a_v4_pool_is_named_by_all_its_variables_or_none() {
+    let net = &arc::ARC_MAINNET;
+    let all: std::collections::HashMap<String, String> = [
+        ("v4_manager", format!("{:#x}", Address::repeat_byte(0x11))),
+        ("v4_hook", format!("{:#x}", Address::repeat_byte(0x22))),
+        ("v4_fee", "0x800000".into()),
+        ("v4_tick_spacing", "200".into()),
+        ("v4_buy_fee_bps", "500".into()),
+        ("v4_lp_fee", "0".into()),
+    ]
+    .into_iter()
+    .map(|(w, v)| (existing_var(net, w), v))
+    .collect();
+    assert!(all.contains_key("UNBROWSE_ARC_MAINNET_V4_MANAGER") && all.contains_key("UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS"));
+    assert_eq!(v4_pool(net, |_| None).unwrap(), None, "none set: no v4 pool");
+    let v = v4_pool(net, |k| all.get(k).cloned()).unwrap().expect("all set");
+    assert_eq!(
+        v,
+        V4Pool { manager: Address::repeat_byte(0x11), hook: Address::repeat_byte(0x22), fee: 0x80_0000, tick_spacing: 200, buy_fee_bps: 500, lp_fee: 0 }
+    );
+    let without = |name: &str| v4_pool(net, |k| if k == name { None } else { all.get(k).cloned() }).unwrap_err();
+    assert!(without("UNBROWSE_ARC_MAINNET_V4_HOOK").contains("set UNBROWSE_ARC_MAINNET_V4_HOOK too"));
+    let with = |name: &str, v: &str| v4_pool(net, |k| if k == name { Some(v.to_string()) } else { all.get(k).cloned() });
+    assert!(with("UNBROWSE_ARC_MAINNET_V4_MANAGER", "nope").unwrap_err().contains("isn't an address"));
+    assert!(with("UNBROWSE_ARC_MAINNET_V4_TICK_SPACING", "0").unwrap_err().contains("at least 1"));
+    assert!(with("UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS", "10000").unwrap_err().contains("from 0 to 9999"), "a cut of everything");
+    assert!(with("UNBROWSE_ARC_MAINNET_V4_LP_FEE", "-1").unwrap_err().contains("isn't a number"));
+
+    // The key orders its currencies by address, whichever is UNB.
+    let (lo, hi) = (Address::repeat_byte(0x05), Address::repeat_byte(0x36));
+    for (usdc, unb) in [(hi, lo), (lo, hi)] {
+        let k = v.key(usdc, unb);
+        assert_eq!((k.currency0, k.currency1), (lo, hi));
+    }
+
+    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None };
+    assert!(mainnet_guard(net, &arcs, Some(&v), None).is_ok(), "the v4 key stands for the pool");
+    assert_eq!(v4_guard(net, &arcs, &v, None).unwrap(), (net.usdc, lo));
+    assert!(v4_guard(net, &Existing { unb: None, ..arcs.clone() }, &v, None).unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"));
+    assert!(v4_guard(net, &Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() }, &v, None).unwrap_err().contains("Settlement swaps through one"));
+    assert!(v4_guard(net, &arcs, &v, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("seeds nothing"));
+    let e = mainnet_guard(net, &Existing { unb: Some(lo), ..Existing { usdc: Some(net.usdc), ..Default::default() } }, None, None).unwrap_err();
+    assert!(e.contains("UNBROWSE_ARC_MAINNET_V4_MANAGER"), "the refusal names the v4 way too: {e}");
+}
+
+#[test]
+fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
+    let day = 86_400;
+    let offsets: Vec<u64> = (1u8..=50).map(|i| burn_offset(Address::from([i; 20]), day)).collect();
+    assert!(offsets.iter().all(|o| *o < day / 2), "every node may run it by midday");
+    let mut distinct = offsets.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert!(distinct.len() > 40, "and different nodes wait different times");
+    assert_eq!(burn_offset(Address::ZERO, 1), 0, "a one-second epoch never waits");
+}
+
+#[test]
+fn a_node_runs_on_its_devnet_unless_told_otherwise() {
+    assert!(matches!(choose(None, "devnet", None), Ok(Mode::Devnet)));
+    assert!(matches!(choose(None, "", None), Ok(Mode::Devnet)), "an empty setting is the default");
+    assert_eq!(store::Settings::default().chain, DEVNET);
+}
+
+#[test]
+fn the_setting_names_a_live_network_and_the_environment_overrides_it() {
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", None) else { panic!("the setting names arc-testnet") };
+    assert_eq!((l.net.chain_id, l.rpc.as_str()), (arc::ARC_TESTNET.chain_id, "https://rpc.testnet.arc.io/"), "its RPC from the table");
+    assert!(matches!(choose(Some("devnet"), "arc-testnet", None), Ok(Mode::Devnet)), "UNBROWSE_CHAIN over the setting");
+    let Ok(Mode::Live(l)) = choose(Some("arc-mainnet"), "devnet", None) else { panic!("UNBROWSE_CHAIN names arc-mainnet") };
+    assert_eq!(l.net.chain_id, arc::ARC_MAINNET.chain_id);
+    assert!(matches!(choose(Some(" "), "devnet", None), Ok(Mode::Devnet)), "an empty variable chooses nothing");
+    let Ok(Mode::Live(l)) = choose(None, "arc-testnet", Some("http://127.0.0.1:9999")) else { panic!("arc-testnet") };
+    assert_eq!(l.rpc.as_str(), "http://127.0.0.1:9999/", "UNBROWSE_RPC moves the RPC");
+    assert!(matches!(choose(None, "devnet", Some("http://127.0.0.1:9999")), Ok(Mode::Devnet)), "and only a live network's");
+    let e = choose(Some("another-chain"), "devnet", None).unwrap_err();
+    assert!(e.contains("devnet, arc-mainnet, arc-testnet"), "{e}");
+    assert!(choose(None, "arc-testnet", Some("not a url")).is_err());
+}
+
+#[test]
+fn a_networks_own_token_can_be_named_on_the_owners_machine_not_in_the_repo() {
+    let net = &arc::ARC_MAINNET;
+    let shipped = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
+    assert_eq!(existing_var(net, "unb"), "UNBROWSE_ARC_MAINNET_UNB");
+    let token = Address::repeat_byte(7);
+    let named = named_by_env(shipped.clone(), net, |k| (k == "UNBROWSE_ARC_MAINNET_UNB").then(|| format!("{token:#x}"))).unwrap();
+    assert_eq!(named.existing.unb, Some(token), "the variable names the UNB");
+    assert_eq!(named.existing.usdc, shipped.existing.usdc, "what it doesn't name stays as the file says");
+    let unset = named_by_env(shipped.clone(), net, |_| None).unwrap();
+    assert_eq!(unset.existing, shipped.existing, "with nothing set the file stands");
+    let typo = named_by_env(shipped, net, |k| (k == "UNBROWSE_ARC_MAINNET_UNB").then(|| "0x12".to_string()));
+    assert!(typo.unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"), "a value that isn't an address is refused, never deployed past");
+}
+
+#[test]
+fn every_network_ships_a_file_for_its_own_chain() {
+    for net in arc::NETWORKS {
+        let f = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
+        assert_eq!((f.network.as_str(), f.chain_id), (net.name, net.chain_id));
+        assert!(f.registry_from.is_some(), "{} names where its registrations start", net.name);
+        // Each network names its own USDC, the one its gas is, so Settlement's fees are in it; no network has its
+        // own UNB or pool yet, so `chain deploy` stands up the test UNB and a pool beside the USDC. An old file
+        // without the place to name them reads as naming none.
+        assert_eq!(f.existing, Existing { usdc: Some(net.usdc), ..Default::default() }, "{} names its own USDC", net.name);
+        assert!(net.file.contains("\"existing\""), "{} shows where to name them", net.name);
+    }
+    let old: NetworkFile = serde_json::from_str(r#"{"network":"arc-testnet","chain_id":5042002,"deployment":null}"#).unwrap();
+    assert_eq!(old.existing, Existing::default());
+}
+
+/// The owner's copy of a network's file is read over the build's; with neither naming a deployment the node runs
+/// without Settlement; a file that doesn't read or names another chain is refused, never read as empty.
+#[test]
+fn the_owners_network_file_is_read_over_the_built_in_one() {
+    let scratch = store::scratch_home("network-file");
+    let net = &arc::ARC_TESTNET;
+    let home = home_network_file(net);
+    let shipped = r#"{"about":"…","network":"arc-testnet","chain_id":5042002,"registry_from":7,"deployment":null}"#;
+    let f = read_network_file(net, &home, shipped).unwrap();
+    assert!(f.deployment.is_none(), "absent: no deployment recorded");
+    assert_eq!(f.registry_from, Some(7));
+
+    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
+    let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
+    store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
+    let f = read_network_file(net, &home, shipped).unwrap();
+    assert_eq!(f.deployment.map(|d| (d.settlement, d.block)), Some((d.settlement, 9)), "the owner's copy wins");
+
+    std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
+    assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
+    let elsewhere = NetworkFile { deployment: Some(Deployment { chain_id: 1, ..d }), ..mine };
+    store::write_json(&home, &unbrowse_files::NETWORK, &elsewhere).unwrap();
+    assert!(read_network_file(net, &home, shipped).unwrap_err().contains("chain 1"), "a deployment made on another chain");
+    std::fs::write(&home, "{").unwrap();
+    assert!(read_network_file(net, &home, shipped).unwrap_err().contains("doesn't read"));
+    let _ = std::fs::remove_dir_all(scratch);
+}
+
+/// On a live network the registry is found by the chain's own ID, whether or not Settlement is there, and the
+/// devnet's clock is never moved.
+#[tokio::test]
+async fn a_live_chain_refuses_what_only_a_devnet_does() {
+    let chain = Chain::default();
+    *chain.live.locked() = Some(Live { net: &arc::ARC_TESTNET, rpc: "http://127.0.0.1:9".parse().unwrap() });
+    *chain.unavailable.locked() = Some("Settlement isn't deployed on arc-testnet yet".into());
+    assert_eq!(chain.chain_id().unwrap(), arc::ARC_TESTNET.chain_id);
+    assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some("arc-testnet"), "no Settlement, still the registry");
+    assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+    assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
+    *chain.deployment.locked() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
+    assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
+}
+
+/// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
+/// moves it into its deposit, up to the floor, once a call, on a live chain only. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
+/// so none of it is held back.
+/// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("top-up");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    // A network file that names no USDC of its own: the deploy stands up a test one, and its gas is apart.
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    // Whoever runs the network deploys it; the faucet's key is theirs, and holds the test USDC's faucet.
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    assert_eq!(d.usdc_decimals, 18);
+
+    let node = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&node).unwrap();
+    let me = owner_address(&node).unwrap();
+    let chain = Chain::default();
+    chain.start().await.expect("the node on its live chain");
+    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "nothing in the wallet, nothing to move");
+
+    // The owner sends 0.25 of gas and 0.5 of Settlement's USDC to the node's address.
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.25))).await.unwrap();
+    // The transfer, as a mint from the test USDC the operator's key owns: the node's wallet ends up holding it.
+    async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+        let p = as_signer(owner_signer(operator)?).await?;
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        Ok(())
+    }
+    send_usdc(&operator, &d, me, 0.5).await.unwrap();
+    let sent = p.get_transaction_count(me).await.unwrap();
+    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the wallet's USDC becomes the deposit");
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5));
+    // One transaction and no approval: Settlement pulled it under the key's EIP-3009 authorisation.
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), sent + 1, "the deposit is one transaction");
+    assert_eq!(USDC::new(d.usdc, &p).allowance(me, d.settlement).call().await.unwrap(), U256::ZERO, "no approval was made");
+    assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::ZERO);
+    // At the floor, more USDC in the wallet stays the owner's.
+    send_usdc(&operator, &d, me, 2.0).await.unwrap();
+    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
+    assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
+    assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
+    assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
+    let native = Deployment { usdc: l.net.usdc, ..d.clone() };
+    assert!(gas_is_usdc(l.net, &native), "the network's own USDC is its gas");
+    forget_live();
+}
+
+/// The node keeps its own deposit filled even while the owner's wallet grants every one of its keys: a key falls
+/// back to the node's own deposit whenever the wallet's can't cover a call (`owner_nodes::pays_from_wallet`).
+/// `cargo test -p unbrowse-node-app keeps_its_own_deposit -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("own-deposit");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+    let d = file.deployment.unwrap();
+
+    let n = crate::testchain::node("own-deposit");
+    n.chain.start().await.expect("the node on its live chain");
+    let me = owner_address(n.keys.as_ref()).unwrap();
+    // Every key pays from the owner's wallet, as once its grant is taken.
+    let a = crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
+    crate::agents::set_payer(a.index, 0, Some(Address::repeat_byte(0xa1))).unwrap();
+    anvil.fund(me).await;
+    async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+        let p = as_signer(owner_signer(operator)?).await?;
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        Ok(())
+    }
+    send_usdc(&operator, &d, me, 1.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    assert!(crate::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(store::DEPOSIT_FLOOR_USDC));
+    forget_live();
+}
+
+/// On a copy of Arc mainnet, `chain deploy` with UNB and its v4 pool named on the operator's machine puts the
+/// adapter over UNB's real pool and builds Settlement on it, and a buy through the adapter pays its quote to the
+/// unit, through the pool's hook. Every address comes from the environment (`UNBROWSE_ARC_MAINNET_RPC`, `_UNB` and
+/// the `_V4_*` variables), never from the repo; the test says so and passes without them. Arc's USDC moves the
+/// native balance through a precompile Anvil lacks, so a 6-decimal stand-in takes its address, holding what the real
+/// one held for the manager. `cargo test -p unbrowse-node-app a_mainnet_deploy_builds -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil and Arc mainnet's RPC to fork"]
+async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
+    let net = &arc::ARC_MAINNET;
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let (Some(rpc), Some(unb), Ok(Some(v4))) = (var("UNBROWSE_ARC_MAINNET_RPC"), var(&existing_var(net, "unb")), v4_pool(net, |k| var(k))) else {
+        eprintln!("skipped: set UNBROWSE_ARC_MAINNET_RPC, {} and the {} variables", existing_var(net, "unb"), existing_var(net, "v4_*"));
+        return;
+    };
+    let unb: Address = unb.parse().unwrap();
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("v4-deploy");
+    let anvil = crate::testchain::Anvil::fork(net.chain_id, &rpc).await;
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let held = USDC::new(net.usdc, &p).balanceOf(v4.manager).call().await.unwrap();
+    let usdc_owner = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+    let minter = ProviderBuilder::new().wallet(usdc_owner.clone()).connect_http(anvil.url().parse().unwrap());
+    assert!(USDC::new(net.usdc, &minter).faucet(v4.manager, held).send().await.unwrap().get_receipt().await.unwrap().status());
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-mainnet") };
+    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed on UNB's v4 pool");
+    let d = file.deployment.unwrap();
+    assert_eq!((d.usdc, d.usdc_decimals, d.unb), (net.usdc, 6, unb), "Arc's USDC and the live UNB");
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.pool().call().await.unwrap(), d.pool, "Settlement swaps through the adapter");
+    let a = V4UnbPool::new(d.pool, &p);
+    assert_eq!((a.usdc().call().await.unwrap(), a.unb().call().await.unwrap(), a.manager().call().await.unwrap()), (net.usdc, unb, v4.manager));
+    assert!(a.reserveUsdc().call().await.unwrap() > U256::ZERO, "the pool has depth at its price");
+    assert_eq!(file.existing, network_file(net).unwrap().existing, "the file keeps only what the build ships: no UNB, no pool");
+
+    // A buy of 1 USDC through the adapter, at its quote, from a payer of its own.
+    let payer = PrivateKeySigner::random();
+    anvil.fund(payer.address()).await;
+    assert!(USDC::new(net.usdc, &minter).faucet(payer.address(), U256::from(1_000_000u64)).send().await.unwrap().get_receipt().await.unwrap().status());
+    let pp = ProviderBuilder::new().wallet(payer.clone()).connect_http(anvil.url().parse().unwrap());
+    let quote = a.quoteUnbOut(U256::from(1_000_000u64)).call().await.unwrap();
+    assert!(quote > U256::ZERO);
+    assert!(USDC::new(net.usdc, &pp).approve(d.pool, U256::from(1_000_000u64)).send().await.unwrap().get_receipt().await.unwrap().status());
+    let bought = V4UnbPool::new(d.pool, &pp).swapUsdcForUnb(U256::from(1_000_000u64), quote, payer.address()).send().await.unwrap().get_receipt().await.unwrap();
+    assert!(bought.status(), "the buy went through the hook");
+    println!("the buy took {} gas", bought.gas_used);
+    let got = UNB::new(unb, &p).balanceOf(payer.address()).call().await.unwrap();
+    assert_eq!(got, quote, "the buy paid its quote to the unit");
+    assert_eq!(USDC::new(net.usdc, &p).balanceOf(payer.address()).call().await.unwrap(), U256::ZERO, "and took exactly the USDC named");
+    println!("1 USDC bought {got} UNB-units through the hook (adapter {:#x} on the fork)", d.pool);
+    forget_live();
+}
+
+/// USDC an owner sends on the network's own USDC, 6 decimals at its fixed address: one native amount, here 0.75,
+/// is the node's gas and its deposit at once. The node moves 0.5 into the deposit and keeps 0.25 for gas. Anvil
+/// keeps the native balance apart from the stand-in token, so 0.75 of each is given, standing in for the one
+/// balance: the token side shows the split, and the native side that the deposit left the gas the reserve.
+/// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("top-up-native");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    let circle = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6));
+    assert!(gas_is_usdc(net, &d));
+
+    let node = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&node).unwrap();
+    let me = owner_address(&node).unwrap();
+    let chain = Chain::default();
+    chain.start().await.expect("the node on its live chain");
+
+    // The owner sends 0.75 USDC, one native amount.
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.75))).await.unwrap();
+    mint_stand_in(&anvil.url(), &circle, net.usdc, me, 0.75).await;
+    assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "0.5 deposited");
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(500_000u64), "0.5 USDC, in 6 decimals");
+    assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(250_000u64), "0.25 kept for gas");
+    let gas = gas_f(p.get_balance(me).await.unwrap());
+    assert!(gas > 0.74 && gas < 0.75, "the approve and the deposit paid their gas from it: {gas}");
+    println!("after the top-up: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
+    // Nothing above the reserve is left to move, even toward a higher floor.
+    assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
+    forget_live();
+}
+
+/// A new node on a network whose USDC is its gas starts at nothing: Money says how much starts it and where to add
+/// it. Once that lands at its address, the node registers its identity and deposits from it by itself, and Money
+/// shows the balance with nothing more needed. The answer is the `Money` the manifest names.
+/// `cargo test -p unbrowse-node-app an_empty_node_is_told -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_its_balance() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("money-start");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    anvil.with_registry().await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    // Registrations are read from this chain's first block: a fresh Anvil is nowhere near the real one's.
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { registry_from: Some(0), ..network_file(net).unwrap() }).unwrap();
+    let circle = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+    assert!(gas_is_usdc(net, &file.deployment.unwrap()));
+
+    let n = crate::testchain::node("money-start");
+    n.chain.start().await.expect("the node on its live chain");
+    crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap();
+    let me = owner_address(n.keys.as_ref()).unwrap();
+    let types = crate::apischema::types();
+    let said = |m: &crate::money::Money| {
+        let v = serde_json::to_value(m).unwrap();
+        crate::apischema::check(&crate::apischema::r("Money"), &v, &types).unwrap_or_else(|e| panic!("money against its type: {e}"));
+        v
+    };
+
+    // Empty: the registration, the deposit floor and the fees it keeps, in one figure.
+    let empty = said(&crate::money::of(&n).await.unwrap());
+    assert_eq!((empty["payments"].as_str(), empty["balance"].as_str()), (Some("open"), Some("0.00")));
+    let need: f64 = empty["needed_to_start"].as_str().unwrap().parse().unwrap();
+    let floor = store::load_settings().deposit_floor_usdc;
+    assert!(need >= link_identity() + floor + store::GAS_RESERVE_USDC - 1e-9, "registration, deposit and fees: {need}");
+    let url = empty["add_funds_url"].as_str().unwrap();
+    assert!(url.contains(&format!("#node={me:#x}&chain={}&min={}&nonce=", net.chain_id, empty["needed_to_start"].as_str().unwrap())), "{url}");
+    assert_eq!((empty["agents"][0]["daily_limit"].as_str(), empty["agents"][0]["spent_today"].as_str()), (Some("5.00"), Some("0.00")));
+
+    // That much lands at its address (Anvil keeps the native gas apart from the stand-in token: both are given).
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(need))).await.unwrap();
+    mint_stand_in(&anvil.url(), &circle, net.usdc, me, need).await;
+    // The node registers its identity (as it joins the network once it can pay) and deposits, by itself.
+    crate::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
+    assert!(crate::top_up(&n).await, "the top-up deposits");
+    let started = said(&crate::money::of(&n).await.unwrap());
+    assert_eq!(started["needed_to_start"].as_str(), Some("0.00"), "{started}");
+    assert_eq!(started["balance"].as_str().map(|b| b.parse::<f64>().unwrap()), Some(need), "the whole top-up is the balance: {started}");
+    assert_eq!(started["parts"]["deposit"].as_str(), Some("0.50"));
+    assert!(started["available_to_spend"].as_str().unwrap().parse::<f64>().unwrap() >= floor - 1e-9);
+    assert!(crate::erc8004::identity_of(&n.chain, me).await.unwrap().is_some(), "registered");
+    forget_live();
+}
+
+fn link_identity() -> f64 {
+    crate::link::IDENTITY_USDC
+}
+
+/// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.
+const ARC_PRICE: u128 = 25_000_000_000;
+
+#[test]
+fn a_line_too_small_to_pay_for_its_claim_waits() {
+    // One 0.01 USDC line: its claim's gas is about what the line pays, far past a tenth of it.
+    assert!(!claim_due(1, 2, 0.01, ARC_PRICE, CLAIM_GAS_SHARE, false));
+    assert!(!claim_due(CLAIM_BATCH - 1, 2, 0.01 * (CLAIM_BATCH - 1) as f64, ARC_PRICE, CLAIM_GAS_SHARE, false), "nor a batch short of full");
+    assert!(!claim_due(0, 0, 0.0, ARC_PRICE, CLAIM_GAS_SHARE, true), "and no lines are never a claim");
+}
+
+#[test]
+fn lines_go_once_they_pay_for_their_gas() {
+    // Lines of 0.05 USDC: a claim of one costs more than a tenth of it; enough of them carry the call's part.
+    let wait = |n: usize| !claim_due(n, 2, 0.05 * n as f64, ARC_PRICE, CLAIM_GAS_SHARE, false);
+    assert!(wait(1));
+    let first = (1..CLAIM_BATCH).find(|&n| !wait(n)).expect("some batch short of full pays for itself");
+    assert!(first > 1 && (first..CLAIM_BATCH).all(|n| !wait(n)), "from {first} lines on, every claim goes");
+    let gas = gas_f(U256::from(ARC_PRICE) * U256::from(CLAIM_GAS.of(first, 2)));
+    assert!(gas <= CLAIM_GAS_SHARE * 0.05 * first as f64, "and its gas is within the share: {gas}");
+    assert!(claim_due(1, 2, 1.0, ARC_PRICE, CLAIM_GAS_SHARE, false), "a dear line goes alone");
+    assert!(!claim_due(10, 20, 0.5, ARC_PRICE, CLAIM_GAS_SHARE, false), "a line goes later when it pays many wallets: each costs the claim gas");
+    assert!(!claim_due(1, 2, 1.0, ARC_PRICE * 100, CLAIM_GAS_SHARE, false), "unless gas is dear too: the price is the chain's");
+}
+
+#[test]
+fn a_closed_stream_goes_however_little_it_pays() {
+    // Its epoch is over, so no more lines join it and waiting can't make it cheaper: it goes before its window.
+    assert!(claim_due(1, 2, 0.0001, ARC_PRICE * 100, CLAIM_GAS_SHARE, true));
+    assert!(claim_due(1, 2, 0.0001, ARC_PRICE, 0.0, true), "whatever share the owner set");
+}
+
+#[test]
+fn a_full_batch_goes_whatever_it_pays() {
+    assert!(claim_due(CLAIM_BATCH, 2, 0.0001, ARC_PRICE, CLAIM_GAS_SHARE, false));
+    assert!(claim_due(CLAIM_BATCH * 3, 2, 0.0001, ARC_PRICE, 0.0, false));
+}
+
+#[test]
+fn a_short_balance_sends_a_smaller_batch() {
+    let two = |_: usize| 2;
+    let pays_for = |lines: usize| U256::from(ARC_PRICE) * U256::from(2u64) * U256::from(CLAIM_GAS.of(lines, 2));
+    assert_eq!(claim_fits(pays_for(CLAIM_BATCH) * U256::from(5u64), ARC_PRICE, two), CLAIM_BATCH, "never past a full batch");
+    assert_eq!(claim_fits(pays_for(7), ARC_PRICE, two), 7);
+    assert_eq!(claim_fits(pays_for(7) - U256::from(1u64), ARC_PRICE, two), 6);
+    assert_eq!(claim_fits(pays_for(1), ARC_PRICE, two), 1, "down to one line");
+    assert_eq!(claim_fits(pays_for(1) - U256::from(1u64), ARC_PRICE, two), 0, "and none it can't pay for");
+    assert_eq!(claim_fits(claim_reserve(ARC_PRICE), ARC_PRICE, two), CLAIM_BATCH, "the gas a deposit keeps pays a full batch");
+    assert!(claim_fits(pays_for(7), ARC_PRICE, |n| 2 * n) < 7, "fewer when each line pays wallets of its own");
+}
+
+#[test]
+fn a_batch_counts_each_wallet_it_pays_once() {
+    let (a, b) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
+    let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders };
+    let server = Address::repeat_byte(9);
+    assert_eq!(earners(&[line(a, vec![]), line(a, vec![])]), 1, "the payer's own lines pay their contributor");
+    assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
+}
+
+/// Each payee claims its own lines (R3.22): the payer's claim waits for them through half the last epoch of the
+/// window, and then claims what they left, with half an epoch still to go.
+#[test]
+fn a_payers_claim_waits_for_its_payees_through_half_its_last_epoch() {
+    let e = 20_000;
+    let window_ends = (e + 1 + 1) * EPOCH;
+    assert!(!backstop_due(e, e * EPOCH + 1), "not in its own epoch, when its payees claim");
+    assert!(!backstop_due(e, (e + 1) * EPOCH), "nor as it closes");
+    assert!(backstop_due(e, (e + 1) * EPOCH + BACKSTOP_WAIT), "half way through the last epoch of its window");
+    assert!(window_ends - ((e + 1) * EPOCH + BACKSTOP_WAIT) >= EPOCH / 2, "with half an epoch left to claim it");
+}
+
+#[test]
+fn a_claim_gas_share_is_a_number_zero_or_more() {
+    assert_eq!(store::check_claim_gas_share(0.25), Ok(0.25));
+    assert_eq!(store::check_claim_gas_share(0.0), Ok(0.0));
+    assert!(store::check_claim_gas_share(-0.1).is_err() && store::check_claim_gas_share(f64::NAN).is_err());
+    let hand_edited = store::Settings { claim_gas_share: f64::INFINITY, ..Default::default() };
+    assert_eq!(hand_edited.claim_gas_share(), CLAIM_GAS_SHARE, "one the node can't read is the default");
+    let old: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[]}"#).unwrap();
+    assert_eq!(old.claim_gas_share, CLAIM_GAS_SHARE, "a settings file from before it reads the default");
+}
+
+#[test]
+fn a_signer_without_gas_is_told_where_to_get_it() {
+    let who = Address::repeat_byte(0xab);
+    let m = needs_gas(&arc::ARC_TESTNET, who, U256::ZERO, gas_units(0.05));
+    assert!(m.contains(&format!("{who:#x}")) && m.contains("arc-testnet USDC") && m.contains("https://faucet.circle.com"), "{m}");
+    assert!(m.contains("about 0.05"), "{m}");
+    let m = needs_gas(&arc::ARC_MAINNET, who, U256::ZERO, gas_units(0.05));
+    assert!(m.contains(&format!("send USDC (its gas) to {who:#x} on arc-mainnet")) && !m.contains("faucet"), "{m}");
+}
+
+async fn answering(p: &impl Provider) {
+    for _ in 0..100 {
+        if p.get_chain_id().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("Anvil didn't start");
+}
+
+/// The live path end to end, with a local Anvil standing in for Arc testnet (its chain ID, nothing forked, no
+/// network): a node starts with no Settlement recorded and runs without it; an owner with no gas is told where to
+/// get it and nothing is sent; the owner deploys on the network's own USDC, which writes the owner's network file;
+/// a restarted node reads it, pays its own gas, and settles in that USDC's 6 decimals; and an RPC that is another
+/// chain is refused.
+///
+/// Arc's USDC is its gas: the ERC-20 at `arc::Network::usdc` reads and moves the native balance, in 6 decimals
+/// where the native level has 18. Anvil has no such token, so a 6-decimal test USDC is put at that address
+/// (`stand_in_usdc`) and the native balance stays its own. The test stands in for the one balance by giving the
+/// owner as much of each, and by checking each side in its own decimals: the token's amounts in 6, the gas in 18.
+/// What it can't show: that a deposit or a claim lowers the gas (on Arc it does, here only the token moves), and
+/// that gas spent lowers the token balance; the deposit's gas reserve is checked against the native balance alone.
+/// `cargo test -p unbrowse-node-app a_live_network -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_live_network_runs_on_the_contracts_its_file_records() {
+    let scratch = std::env::temp_dir().join(format!("unbrowse-live-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::env::set_var("UNBROWSE_HOME", &scratch);
+    let (port, other_port) = ("8594", "8595");
+    let net = &arc::ARC_TESTNET;
+    let mut stand_in = Command::new(anvil_bin())
+        .args(["--host", "127.0.0.1", "--port", port, "--silent", "--chain-id", &net.chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+        .args(["--slots-in-an-epoch", "0"])
+        .spawn()
+        .unwrap();
+    let mut other_chain = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", other_port, "--silent"]).spawn().unwrap();
+    let rpc = format!("http://127.0.0.1:{port}");
+    let probe = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+    answering(&probe).await;
+    answering(&ProviderBuilder::new().connect_http(format!("http://127.0.0.1:{other_port}").parse().unwrap())).await;
+    // The network's own USDC, at its fixed address, in its 6 decimals; the test is its faucet.
+    assert_eq!(network_file(net).unwrap().existing.usdc, Some(net.usdc), "the built-in file names it");
+    let circle = stand_in_usdc(&rpc, net.usdc, 6).await;
+    std::env::set_var("UNBROWSE_CHAIN", net.name);
+    std::env::set_var("UNBROWSE_RPC", &rpc);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let owner = owner_address(&keys).unwrap();
+
+    // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used.
+    let chain = Chain::default();
+    assert!(chain.start().await.expect("the node starts on arc-testnet").is_none());
+    assert!(chain.anvil.locked().is_none(), "no Anvil started");
+    assert_eq!(url().as_str(), format!("{rpc}/"), "every provider uses the network's RPC");
+    assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+    assert_eq!(deposit(&chain, &keys, 1.0).await.unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+    assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some(net.name));
+    assert_eq!(chain.registry_from().unwrap(), network_file(net).unwrap().registry_from.unwrap());
+    // A chain that only says it is Arc testnet has no registry there: nothing is registered or sent.
+    let e = crate::erc8004::ensure(&chain, &keys, "a node").await.unwrap_err();
+    assert!(e.contains("no ERC-8004 registry"), "{e}");
+
+    // Gas is the owner's own: with none, the deployment is refused before anything is sent, and no cheat pays it.
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let seed = PoolSeed { usdc: 1_000.0, unb: 1_000.0 };
+    let e = deploy_shared(&l, &keys, Some(seed)).await.unwrap_err();
+    assert!(e.contains(&format!("{owner:#x}")) && e.contains("faucet"), "{e}");
+    assert_eq!(probe.get_balance(owner).await.unwrap(), U256::ZERO);
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), 0);
+
+    // With gas, a pool beside the network's own USDC is never seeded with an amount nobody set, nor with USDC the
+    // owner doesn't hold: both are refused before anything is sent.
+    let funded = gas_units(10_000.0);
+    let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, funded)).await.unwrap();
+    let e = deploy_shared(&l, &keys, None).await.unwrap_err();
+    assert!(e.contains("say how much USDC and UNB"), "{e}");
+    let e = deploy_shared(&l, &keys, Some(seed)).await.unwrap_err();
+    assert!(e.contains("holds 0 USDC and the pool's seed is 1000"), "{e}");
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), 0, "nothing sent");
+
+    // The owner gets USDC from the network's faucet, as much as it has gas, and deploys: Settlement on the
+    // network's own USDC, the test UNB, and a pool seeded from the owner's USDC and minted UNB.
+    mint_stand_in(&rpc, &circle, net.usdc, owner, 10_000.0).await;
+    let (path, file) = deploy_shared(&l, &keys, Some(seed)).await.expect("the owner deploys");
+    assert_eq!(path, scratch.join("networks").join("arc-testnet.json"));
+    let d = file.deployment.clone().unwrap();
+    assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
+    assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6), "the network's own USDC, its decimals recorded");
+    println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, gas_f(funded - probe.get_balance(owner).await.unwrap()));
+    assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
+    assert!(deploy_shared(&l, &keys, Some(seed)).await.unwrap_err().contains("already deployed"), "never a second Settlement");
+    assert!(chain.deployed().is_err(), "a running node takes the deployment at its next start");
+    let usdc = USDC::new(net.usdc, &probe);
+    assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the seed came from the owner's USDC");
+
+    // Restarted, the node reads it. Writes pay their own gas; the owner deployed UNB, so its faucet is theirs, and
+    // the network's own USDC is never minted.
+    drop(chain);
+    let chain = Chain::default();
+    assert_eq!(chain.start().await.unwrap().map(|d| (d.settlement, d.usdc_decimals)), Some((d.settlement, 6)));
+    faucet(&chain, &keys, 300_000.0).await.unwrap();
+    assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the faucet minted UNB alone");
+    deposit(&chain, &keys, 1_000.0).await.unwrap();
+    post_bond(&chain, &keys, BOND_OPEN as f64).await.unwrap();
+    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    // A listing is signed under the owner's ERC-8004 identity (spec §76.1), registered the first time: the stand-in
+    // registry goes where Arc testnet's is, as on Arc, and the owner pays its gas.
+    let registry: Bytes = include_str!("../../tests/fixtures/erc8004/Erc8004StandIn.runtime.hex").trim().parse().unwrap();
+    let _: serde_json::Value = probe.raw_request("anvil_setCode".into(), (net.identity, registry)).await.unwrap();
+    list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+    let w = wallet(&chain, &keys).await.unwrap();
+    assert_eq!((w.chain_id, w.deposit, w.bond_filled, w.held), (net.chain_id, 1_000.0, BOND_OPEN as f64, 8_000.0));
+    let s = LeanSettlement::new(d.settlement, &probe);
+    assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
+    assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
+    assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5);
+    assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
+
+    // A deposit never takes the gas the node keeps: the token here is the gas on Arc, so it is checked against
+    // the gas the owner has left.
+    let all_the_gas = gas_f(probe.get_balance(owner).await.unwrap());
+    let e = deposit(&chain, &keys, all_the_gas).await.unwrap_err();
+    assert!(e.contains("which is its gas too") && e.contains("it can deposit at most"), "{e}");
+
+    // An agent key's cap, the receipt line it signs and the claim are all in the USDC's 6 decimals.
+    authorize(&chain, &keys, 0, 10.0, 0).await.unwrap();
+    assert_eq!(s.agentOf(owner, agent_signer(&keys, 0).unwrap().address()).call().await.unwrap().capPerEpoch, U256::from(10_000_000u64));
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line is claimed");
+    let paid = s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap();
+    assert_eq!(paid, U256::from(500_000u64), "the fee's units, exactly");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, 999.5);
+
+    // Gas for a claim of three lines, not of all ten waiting: the node sends batches no bigger than its gas pays
+    // for, sized again from what is left after each, rather than one it can't pay for or none.
+    let price = probe.get_gas_price().await.unwrap();
+    let few = U256::from(price) * U256::from(2u64) * U256::from(CLAIM_GAS.of(3, 1));
+    let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, few)).await.unwrap();
+    for _ in 0..10 {
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
+    }
+    let open = || receipts(0, epoch).unwrap().iter().filter(|r| r.passed && !r.claimed).count();
+    let sent = probe.get_transaction_count(owner).await.unwrap();
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("smaller batches are claimed");
+    let (paid_lines, txs) = (10 - open(), (probe.get_transaction_count(owner).await.unwrap() - sent) as usize);
+    assert!(paid_lines > 0, "the gas pays for some");
+    assert!(txs >= paid_lines.div_ceil(3) && txs > 1, "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
+    let paid = d.usdc_f(s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap());
+    assert!((paid - 0.5 * (1 + paid_lines) as f64).abs() < 1e-9, "what was claimed was paid: {paid}");
+    // With gas for no line, the owner is told where to get it and nothing is sent.
+    add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
+    let left = open();
+    let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, U256::from(price))).await.unwrap();
+    let sent = probe.get_transaction_count(owner).await.unwrap();
+    let e = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap_err();
+    assert!(e.contains("for gas") && e.contains("faucet"), "{e}");
+    assert_eq!((open(), probe.get_transaction_count(owner).await.unwrap()), (left, sent), "nothing sent");
+    let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, funded)).await.unwrap();
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("with gas, the rest");
+    assert_eq!(open(), 0);
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, 994.0, "every line paid, once");
+
+    // Another owner: UNB's faucet isn't theirs, and with no gas a write is refused and nothing pays it.
+    let other = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&other).unwrap();
+    let them = owner_address(&other).unwrap();
+    assert!(faucet(&chain, &other, 1.0).await.unwrap_err().contains("minted only by"));
+    let e = deposit(&chain, &other, 1.0).await.unwrap_err();
+    assert!(e.contains(&format!("{them:#x}")) && e.contains("arc-testnet USDC"), "{e}");
+    assert_eq!(probe.get_balance(them).await.unwrap(), U256::ZERO, "no cheat paid its gas");
+
+    // The deploy stood up a pool of the network's USDC and the test UNB, seeded as the owner said, and Settlement
+    // swaps through it.
+    assert_eq!(s.pool().call().await.unwrap(), d.pool);
+    let pool = UnbPool::new(d.pool, &probe);
+    assert_eq!((pool.usdc().call().await.unwrap(), pool.unb().call().await.unwrap()), (d.usdc, d.unb));
+    assert_eq!(pool.reserveUsdc().call().await.unwrap(), usdc_units(1_000.0, 6), "seeded with 1,000 USDC; a claim never swaps to burn");
+    assert_eq!(pool.reserveUnb().call().await.unwrap(), unb_units(1_000.0), "and 1,000 UNB");
+    assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
+
+    // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
+    // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade
+    // is refused before anything is sent.
+    let mut named = network_file(net).unwrap();
+    named.deployment = None;
+    named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
+    store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
+    let sent = probe.get_transaction_count(owner).await.unwrap();
+    let e = deploy_shared(&l, &keys, None).await.unwrap_err();
+    assert!(e.contains("its pool trades"), "{e}");
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent, "nothing sent");
+    named.existing = Existing { pool: Some(d.pool), ..Default::default() };
+    store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
+    let (_, on_pool) = deploy_shared(&l, &keys, None).await.expect("Settlement on the named pool");
+    let d2 = on_pool.deployment.unwrap();
+    assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
+    assert_ne!(d2.settlement, d.settlement);
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 3, "only the leak verifier, the route stakes and Settlement were deployed");
+    assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
+
+    // An RPC that answers as another chain is never taken for the network.
+    std::env::set_var("UNBROWSE_RPC", format!("http://127.0.0.1:{other_port}"));
+    let e = Chain::default().start().await.unwrap_err();
+    assert!(e.contains("is chain 31337, not arc-testnet"), "{e}");
+
+    for c in [&mut stand_in, &mut other_chain] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    std::env::remove_var("UNBROWSE_CHAIN");
+    std::env::remove_var("UNBROWSE_RPC");
+    set_live(None);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A node on Arc testnet itself, read only: the RPC answers as Arc testnet, the registry is there, and the node
+/// starts whether or not the built-in file records Settlement yet. Nothing is signed or sent. Needs the network:
+/// `cargo test -p unbrowse-node-app a_node_starts_on_arc_testnet -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the network"]
+async fn a_node_starts_on_arc_testnet() {
+    let scratch = std::env::temp_dir().join(format!("unbrowse-arc-testnet-test-{}", std::process::id()));
+    std::env::set_var("UNBROWSE_HOME", &scratch);
+    std::env::set_var("UNBROWSE_CHAIN", "arc-testnet");
+    std::env::remove_var("UNBROWSE_RPC");
+    let chain = Chain::default();
+    let d = chain.start().await.expect("Arc testnet answers as itself");
+    match network_file(&arc::ARC_TESTNET).unwrap().deployment {
+        Some(f) => assert_eq!(d.map(|d| d.settlement), Some(f.settlement)),
+        None => assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet"),
+    }
+    let net = crate::erc8004::registry_of(&chain).expect("the registry, by chain ID");
+    let p = ProviderBuilder::new().connect_http(url());
+    assert!(!p.get_code_at(net.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
+    assert!(chain.registry_from().unwrap() <= p.get_block_number().await.unwrap());
+    std::env::remove_var("UNBROWSE_CHAIN");
+    set_live(None);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn a_devnet_mark_is_named_by_its_secret_alone() {
+    let (a, x) = mark_of(&[1; 32]);
+    assert_eq!((a, x), mark_of(&[1; 32]));
+    let (b, y) = mark_of(&[2; 32]);
+    assert!(a != b && x != y);
+    assert!(x > U256::ZERO);
+}
+
+#[test]
+fn a_single_leaf_is_its_own_root() {
+    let a = keccak256(b"a");
+    let (root, proofs) = merkle(&[a]);
+    assert_eq!(root, a);
+    assert!(proofs[0].is_empty());
+}
+
+#[test]
+fn proofs_verify_against_the_root() {
+    let leaves: Vec<_> = (0..5u8).map(|i| keccak256([i])).collect();
+    let (root, proofs) = merkle(&leaves);
+    for (leaf, proof) in leaves.iter().zip(&proofs) {
+        let mut h = *leaf;
+        for p in proof {
+            h = if h <= *p { keccak256([h.as_slice(), p.as_slice()].concat()) } else { keccak256([p.as_slice(), h.as_slice()].concat()) };
+        }
+        assert_eq!(h, root);
+    }
+}
+
+#[test]
+fn a_log_read_longer_than_the_cap_pages() {
+    assert_eq!(log_windows(5, 5), vec![(5, 5)]);
+    assert_eq!(log_windows(0, 9_999), vec![(0, 9_999)]);
+    assert_eq!(log_windows(0, 25_000), vec![(0, 9_999), (10_000, 19_999), (20_000, 25_000)]);
+    assert!(log_windows(10, 9).is_empty(), "nothing to read before the start");
+    for (a, b) in log_windows(123, 1_000_000) {
+        assert!(b - a < LOG_WINDOW, "window {a}..={b} is wider than the RPC allows");
+    }
+    assert_eq!(log_windows(u64::MAX - 3, u64::MAX), vec![(u64::MAX - 3, u64::MAX)], "the last block ends the read");
+}
+
+/// Every agent's passed, unclaimed lines in epochs still claimable count against the deposit; failed, claimed
+/// and lapsed lines don't.
+#[test]
+fn a_line_is_never_signed_past_the_payers_deposit() {
+    let folder = std::env::temp_dir().join(format!("unbrowse-covers-test-{}", std::process::id()));
+    let line = |amount: f64, passed: bool, claimed: bool| Receipt {
+        index: 0,
+        route_id: "r".into(),
+        amount,
+        passed,
+        claimed,
+        at: 0,
+        entry: None,
+        holders: None,
+    };
+    store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
+    store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
+    store::write_json(&folder.join("1-8.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // its window has closed
+    let none = std::collections::BTreeMap::new();
+    assert_eq!(unclaimed(&folder, 10), Ok(7.0));
+    assert!(covered_by(&folder, 10, 3.0, 10.0, &none).is_ok());
+    assert!(covered_by(&folder, 10, 3.5, 10.0, &none).is_err(), "7 already signed for, 3.5 more is past a deposit of 10");
+    assert!(covered_by(&folder.join("none"), 10, 3.5, 3.5, &none).is_ok());
+    // A call in flight holds its place against the deposit too, in any agent's stream still claimable.
+    let places = std::collections::BTreeMap::from([((2, 10), 1.0), ((0, 3), 50.0)]);
+    assert!(covered_by(&folder, 10, 2.5, 10.0, &places).is_err(), "7 signed and 1 held: 2.5 more is past 10");
+    assert!(covered_by(&folder, 10, 2.0, 10.0, &places).is_ok(), "a place in a closed window holds nothing");
+    // A receipt file that doesn't read is an error, never nothing signed.
+    std::fs::write(folder.join("3-10.json"), "not json").unwrap();
+    assert!(unclaimed(&folder, 10).is_err());
+    assert!(covered_by(&folder, 10, 0.1, 1_000.0, &none).is_err());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
+    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]) }
+}
+
+/// A receipt file written while lines carried a trial-credit flag still reads, and makes the line it always made:
+/// every line it wrote was a paid one. So does a line a peer sends with the flag.
+#[test]
+fn a_receipt_or_line_that_names_credit_still_reads() {
+    let old: Vec<Receipt> = serde_json::from_value(serde_json::json!([{ "index": 2, "route_id": "r", "amount": 0.01, "passed": true,
+        "claimed": false, "at": 7, "holders": [], "credit": false }])).unwrap();
+    assert_eq!((old[0].index, old[0].amount, old[0].passed), (2, 0.01, true));
+    let l = line_of(&old[0], 6);
+    assert_eq!((l.index, l.amount, l.holders.len()), (U256::from(2), U256::from(10_000u64), 0));
+    let run = Running {
+        voucher: LeanSettlement::Voucher { payer: Address::ZERO, agent: Address::ZERO, epoch: 1, cumulative: l.amount, lines: 1, passedLines: 1, receiptsRoot: line_leaf(&l) },
+        sig: Bytes::new(),
+        lines: vec![l],
+        proofs: vec![vec![]],
+    };
+    let mut sent = serde_json::to_value(PaidLine::of(&run, 0).unwrap()).unwrap();
+    sent.as_object_mut().unwrap().insert("credit".into(), serde_json::json!(false));
+    let read: PaidLine = serde_json::from_value(sent).unwrap();
+    assert_eq!(line_leaf(&read.line()), line_leaf(&line_of(&old[0], 6)));
+}
+
+/// The cap counts every passed line signed for the epoch, claimed or not, and every place a call in flight holds,
+/// so a call the key's cap can't cover is refused before it fetches a body or reaches the site. Here the claim loop
+/// has marked one line claimed while the contract's count read earlier still says 0: that line still counts.
+#[test]
+fn cap_is_checked_before_the_site_is_called() {
+    let _home = store::scratch_home("cap-before-site");
+    let (agent, epoch) = (901, 50_000);
+    store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &vec![line(0.4, true, true), line(0.4, true, false)]).unwrap();
+    let refused = reserve(agent, epoch, 0.4, 0.0, 1.0, 100.0).expect_err("0.8 signed, 0.4 more passes a cap of 1");
+    assert!(refused.contains("daily limit of $1.00"), "{refused}");
+    let place = reserve(agent, epoch, 0.2, 0.0, 1.0, 100.0).expect("0.2 fits");
+    assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "the place taken counts");
+    // The contract paid more than this file shows (lines another device signed): that counts instead.
+    assert!(reserve(agent + 1, epoch, 0.4, 0.7, 1.0, 100.0).is_err());
+    drop(place);
+    assert!(reserve(agent, epoch, 0.2, 0.0, 1.0, 100.0).is_ok(), "a call that ended without a line gave its place back");
+}
+
+/// Calls checked at once can't both take the last room under the cap: of ten calls of 0.3 against a cap of 1.0,
+/// three get a place and the others are refused, and the lines they write sum to no more than the cap.
+#[test]
+fn no_passed_line_past_the_cap() {
+    let home = store::scratch_home("no-line-past-cap");
+    let (agent, epoch) = (902, 60_000);
+    let places: Vec<_> = (0..10)
+        .map(|_| {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                store::use_home(&home);
+                reserve(agent, epoch, 0.3, 0.0, 1.0, 100.0).ok().map(|p| p.network_line(test_entry("route-a"), None, true).unwrap())
+            })
+        })
+        .collect();
+    let written: Vec<Receipt> = places.into_iter().filter_map(|t| t.join().unwrap()).collect();
+    assert_eq!(written.len(), 3);
+    let lines = receipts(agent, epoch).unwrap();
+    assert!((lines.iter().map(|r| r.amount).sum::<f64>() - 0.9).abs() < 1e-9);
+    let mut indexes: Vec<u64> = lines.iter().map(|r| r.index).collect();
+    indexes.sort();
+    assert_eq!(indexes, [0, 1, 2], "indexes stay dense and unique");
+    // A failed use writes its line at its fee: past the free-failure cap it is charged (R4.22), so it keeps its room.
+    let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(test_entry("route-a"), None, false).unwrap();
+    assert!(!failed.passed && (failed.amount - 0.1).abs() < 1e-9);
+    assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "1.0 signed, a failure included: nothing more fits");
+}
+
+/// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too, so
+/// a failure past the free-failure cap can be charged (R4.22).
+#[test]
+fn a_voucher_counts_its_lines_and_covers_its_failures() {
+    let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![] };
+    let lines = [l(0, 10, true), l(1, 5, false), l(2, 7, true), l(3, 3, false)];
+    let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::repeat_byte(3));
+    assert_eq!((v.lines, v.passedLines), (4, 2));
+    assert_eq!(v.cumulative, U256::from(25u64), "the total is every line's, failed ones included");
+    let none = voucher_over(Address::ZERO, Address::ZERO, 9, &[], FixedBytes::ZERO);
+    assert_eq!((none.lines, none.passedLines, none.cumulative), (0, 0, U256::ZERO));
+}
+
+/// The node signs the digest the contract checks: the EIP-712 hash of the voucher type with its counts, computed
+/// here by hand from the contract's type string.
+#[test]
+fn the_voucher_digest_is_the_contracts() {
+    use alloy::sol_types::SolValue;
+    let d = Deployment { settlement: Address::repeat_byte(9), chain_id: 5042, ..Default::default() };
+    let v = LeanSettlement::Voucher {
+        payer: Address::repeat_byte(1),
+        agent: Address::repeat_byte(2),
+        epoch: 20_717,
+        cumulative: U256::from(22u64),
+        lines: 3,
+        passedLines: 2,
+        receiptsRoot: FixedBytes::repeat_byte(4),
+    };
+    let typehash = keccak256(b"Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)");
+    let strukt = keccak256((typehash, v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot).abi_encode_params());
+    let dom = keccak256(
+        (
+            keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            keccak256(b"Unbrowse Settlement"),
+            keccak256(b"1"),
+            U256::from(d.chain_id),
+            d.settlement,
+        )
+            .abi_encode_params(),
+    );
+    assert_eq!(voucher_digest(&d, &v), keccak256([&b"\x19\x01"[..], dom.as_slice(), strukt.as_slice()].concat()));
+    let mut fewer = v.clone();
+    fewer.passedLines = 3;
+    assert_ne!(voucher_digest(&d, &fewer), voucher_digest(&d, &v), "the counts are signed");
+}
+
+/// A claim sends every passed line and only as many failed ones as the chain says are past the payer's cap,
+/// oldest first; the rest are free and never sent.
+#[test]
+fn a_claim_sends_only_the_failures_past_the_cap() {
+    let r = |index: u64, passed: bool| Receipt { index, ..line(0.1, passed, false) };
+    let all = [r(0, true), r(1, false), r(2, true), r(3, false), r(4, false)];
+    let picked = |n: usize| chargeable(&all, n).iter().map(|r| r.index).collect::<Vec<_>>();
+    assert_eq!(picked(0), [0, 2], "within the cap no failure goes");
+    assert_eq!(picked(1), [0, 1, 2]);
+    assert_eq!(picked(2), [0, 1, 2, 3]);
+    assert_eq!(picked(9), [0, 1, 2, 3, 4]);
+}
+
+/// Every entry is a body's (`Listings.entryIdOf`), never a route's: two routes listing one body are one entry, and
+/// the key a route is staked on is another namespace.
+#[test]
+fn an_entry_is_its_bodys() {
+    let id = content_entry_id("sha256:ab");
+    assert_eq!(id, keccak256(b"unbrowse/content/sha256:ab"));
+    assert_ne!(id, entry_id("sha256:ab"), "a route key is another namespace");
+}
+
+/// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
+#[test]
+fn the_escrow_wait_is_the_deploys_choice() {
+    assert_eq!(escrow_wait(Some(3)).unwrap(), 3);
+    if std::env::var_os("UNBROWSE_ESCROW_WAIT").is_none() {
+        assert_eq!(escrow_wait(None).unwrap(), ESCROW_WAIT);
+    }
+}
+
+/// A line is filed under the voucher epoch its place was taken in, the one its cap was read for, never under an
+/// epoch the call guessed after the fact (epoch 0 when the chain didn't answer).
+#[test]
+fn passed_lines_are_filed_under_their_real_epoch() {
+    let _home = store::scratch_home("line-epoch");
+    let (agent, epoch) = (903, 70_000);
+    let place = reserve(agent, epoch, 0.5, 0.0, 10.0, 100.0).unwrap();
+    place.network_line(test_entry("route-a"), None, true).unwrap();
+    assert_eq!(receipts(agent, epoch).unwrap().len(), 1);
+    assert!(!receipts_path(agent, 0).exists(), "nothing under epoch 0");
+}
+
+/// A receipt file that is there and doesn't read stops paid calls for that agent: no place is taken, no line is
+/// written, and the file is never written over with a shorter ledger.
+#[test]
+fn receipt_ledger_never_shrinks() {
+    let _home = store::scratch_home("ledger-never-shrinks");
+    let (agent, epoch) = (904, 80_000);
+    let path = receipts_path(agent, epoch);
+    store::write_json(&path, &unbrowse_files::RECEIPTS, &vec![line(1.0, true, false), line(1.0, true, false), line(1.0, true, false)]).unwrap();
+    let kept = std::fs::read(&path).unwrap();
+    let mut torn = kept.clone();
+    torn.truncate(kept.len() / 2);
+    std::fs::write(&path, &torn).unwrap();
+    assert!(receipts(agent, epoch).is_err(), "a file that doesn't read is an error, not an empty ledger");
+    assert!(reserve(agent, epoch, 1.0, 0.0, 10.0, 100.0).is_err());
+    assert!(add_receipt(agent, epoch, "route-a", 1.0, true, 0.0, 10.0, 100.0).is_err());
+    assert!(add_receipt(agent, epoch, "route-a", 1.0, false, 0.0, 10.0, 100.0).is_err(), "a failed line isn't written over it either");
+    assert_eq!(std::fs::read(&path).unwrap(), torn, "nothing wrote over the file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, &kept).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(&path).is_err();
+        if unreadable {
+            assert!(add_receipt(agent, epoch, "route-a", 1.0, true, 0.0, 10.0, 100.0).is_err(), "an unreadable file is an error too");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(receipts(agent, epoch).unwrap().len(), 3, "the three signed lines are all still there");
+    }
+}
+
+/// Each token's sums come back as the units they went in as: USDC in its deployment's decimals (Arc's 6, a
+/// devnet's 18), UNB and the native gas in 18.
+#[test]
+fn amounts_carry_their_tokens_decimals() {
+    let e = |d: u64| U256::from(10u64).pow(U256::from(d));
+    for d in [6u8, 18] {
+        assert_eq!(usdc_f(usdc_units(1234.567891, d), d), 1234.567891, "{d} decimals");
+        assert_eq!(usdc_units(1.0, d), e(u64::from(d)));
+        // Written as a decimal, never multiplied as a float: 0.29 is 0.29, not a unit under it.
+        assert_eq!(usdc_units(0.29, d), U256::from(29u64) * e(u64::from(d) - 2));
+        assert_eq!(usdc_units(0.0, d), U256::ZERO);
+        assert_eq!((usdc_units(-1.0, d), usdc_units(f64::NAN, d)), (U256::ZERO, U256::ZERO), "nothing that isn't a sum");
+    }
+    assert_eq!(usdc_units(1.0, 6), U256::from(1_000_000u64));
+    assert_eq!(usdc_f(U256::from(631_026_622u64), 6), 631.026622);
+    assert_eq!((unb_units(1.0), gas_units(1.0)), (e(18), e(18)));
+    assert_eq!(unb_f(e(18) * U256::from(250_000u64)), 250_000.0);
+    assert_eq!(gas_f(U256::from(25u64) * e(9) * U256::from(2_000_000u64)), 0.05, "a write's reserve at 25 gwei");
+    assert_eq!(whole(U256::from(7u64), 0), 7.0);
+}
+
+/// A sum finer than a USDC's smallest unit never rounds in the payer's favour past what the owner set: a fee
+/// rounds up, so its contributor is paid at least it, and a deposit or a key's cap rounds down, so no more is
+/// moved or allowed than the owner said. A fee read back from the chain turns into its own units again.
+#[test]
+fn a_sum_finer_than_a_unit_rounds_against_the_payer_never_past_the_setting() {
+    assert_eq!(usdc_fee_units(0.0000015, 6), U256::from(2u64), "a fee rounds up");
+    assert_eq!(usdc_units(0.0000015, 6), U256::from(1u64), "a cap or a deposit rounds down");
+    assert_eq!(usdc_fee_units(0.0000001, 6), U256::from(1u64), "a fee above zero is never free");
+    assert_eq!(usdc_fee_units(0.01, 6), U256::from(10_000u64), "a whole number of units stays as it is");
+    for units in [1u64, 10_000, 123_456, 50_000_000, 1_000_000_000_007] {
+        let u = U256::from(units);
+        assert_eq!(usdc_fee_units(usdc_f(u, 6), 6), u, "{units}");
+        assert_eq!(usdc_units(usdc_f(u, 6), 6), u, "{units}");
+    }
+}
+
+/// A receipt file an 18-decimal devnet kept before decimals were recorded makes the same lines and voucher total
+/// it always did: its amounts were whole USDC as the chain said them, never finer than a millionth, and an 18-
+/// decimal deployment turns them into the units the node used to send.
+#[test]
+fn an_old_receipt_on_an_18_decimal_devnet_makes_the_same_lines() {
+    let old_units = |x: f64| U256::from((x * 1e6).round() as u128) * U256::from(1_000_000_000_000u64);
+    let old: Vec<Receipt> = serde_json::from_str(
+        r#"[{"index":0,"route_id":"r","amount":0.5,"passed":true,"claimed":true,"at":1},
+            {"index":1,"route_id":"r","amount":0.0,"passed":false,"claimed":false,"at":2},
+            {"index":2,"route_id":"r","amount":0.29,"passed":true,"claimed":false,"at":3},
+            {"index":3,"route_id":"r","amount":0.000123,"passed":true,"claimed":false,"at":4}]"#,
+    )
+    .unwrap();
+    let old_deployment: Deployment = serde_json::from_str(
+        r#"{"usdc":"0x0000000000000000000000000000000000000003","unb":"0x0000000000000000000000000000000000000001","settlement":"0x0000000000000000000000000000000000000002","chain_id":31337,"block":1}"#,
+    )
+    .unwrap();
+    assert_eq!(old_deployment.usdc_decimals, 18, "a deployment that recorded none was an 18-decimal test USDC");
+    for r in &old {
+        assert_eq!(line_of(r, old_deployment.usdc_decimals).amount, old_units(r.amount), "line {}", r.index);
+    }
+    let total = old.iter().filter(|r| r.passed).fold(U256::ZERO, |t, r| t + line_of(r, 18).amount);
+    assert_eq!(total, old_units(0.5 + 0.29 + 0.000123), "the voucher's total, as it was");
+    // The same file on a 6-decimal deployment: the same fees, in its units.
+    assert_eq!(line_of(&old[2], 6).amount, U256::from(290_000u64));
+    assert_eq!(line_of(&old[3], 6).amount, U256::from(123u64));
+}
+
+/// A new devnet forks Arc testnet: the chain is Arc testnet's, the real ERC-8004 IdentityRegistry and USDC are at
+/// their real addresses, and the contracts are deployed by the devnet's own key, never one of Anvil's public
+/// accounts. Needs the network:
+/// `cargo test -p unbrowse-node-app a_new_devnet_forks_arc -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the network"]
+async fn a_new_devnet_forks_arc_testnet() {
+    let scratch = std::env::temp_dir().join(format!("unbrowse-fork-test-{}", std::process::id()));
+    std::env::set_var("UNBROWSE_HOME", &scratch);
+    std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    let p = ProviderBuilder::new().connect_http(url());
+    assert_eq!(d.chain_id, arc::ARC_TESTNET.chain_id);
+    assert!(!p.get_code_at(arc::ARC_TESTNET.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
+    assert!(!p.get_code_at(arc::ARC_TESTNET.usdc).await.unwrap().is_empty(), "the real USDC");
+    let me = deployer().unwrap().address();
+    assert_ne!(me, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266".parse::<Address>().unwrap(), "not Anvil's account #0");
+    assert!(!p.get_code_at(d.settlement).await.unwrap().is_empty(), "Settlement deployed on the fork");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an
+/// agent, two paid fetches and a failed one, a claim that splits on chain, then a withdrawal across epochs.
+/// `cargo test -p unbrowse-node-app chain -- --ignored --nocapture`
+/// A chain the node didn't start, already on the devnet's port, is never taken for its devnet; its own devnet,
+/// left running, is. `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app devnet -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
+    let scratch = std::env::temp_dir().join(format!("unbrowse-devnet-mark-test-{}", std::process::id()));
+    std::env::set_var("UNBROWSE_HOME", &scratch);
+    std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
+    let mut other = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", "8597", "--silent"]).spawn().unwrap();
+    let probe = ProviderBuilder::new().connect_http(url());
+    for _ in 0..100 {
+        if probe.get_chain_id().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let refused = Chain::default().start().await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(refused.is_err(), "a listener without the devnet's mark");
+    for _ in 0..50 {
+        if probe.get_chain_id().await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let own = Chain::default();
+    own.start().await.expect("the node's own devnet");
+    // A second node on the same devnet finds it running and knows it by its mark.
+    Chain::default().start().await.expect("the devnet, found running");
+    drop(own);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+/// The verifier checks a staked route once its stake would lapse within the coming epoch, and a route whose pool
+/// didn't repay a check's price half as often (R6.27, §73.1 item 3).
+#[test]
+fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
+    let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
+    assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: check");
+    assert!(!check_due(&st(14), 10, 0.05, 0.01), "three epochs left: wait");
+    assert!(check_due(&st(14), 13, 0.05, 0.01), "lapsing at the next close, and the next window's take repays it: check");
+    assert!(!check_due(&st(14), 13, 0.005, 0.01), "the take doesn't repay a check: let it lapse");
+    assert!(!check_due(&st(14), 16, 0.0, 0.01), "lapsed on a quiet route: stays lapsed");
+    assert!(check_due(&st(14), 16, 0.02, 0.01), "lapsed, and the pool would repay a check: check");
+    assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pays_and_claims_on_a_local_chain() {
+    pays_and_claims(18).await;
+}
+
+/// The same on a devnet whose test USDC counts in 6 decimals, as Arc's own does, beside UNB's 18: every fee,
+/// line, voucher, cap and claim in its units. `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app
+/// pays_and_claims -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc() {
+    pays_and_claims(6).await;
+}
+
+/// On a free port: a fixed one collides with another worktree's chain running the same test.
+async fn pays_and_claims(decimals: u8) {
+    let port = crate::testchain::free_port().to_string();
+    let _one = crate::testchain::one_at_a_time().await;
+    let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}-{decimals}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::env::set_var("UNBROWSE_HOME", &scratch);
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", port), ("UNBROWSE_DEVNET_USDC_DECIMALS", decimals.to_string())]);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    println!("deployed UNB {:#x} Settlement {:#x}, USDC of {} decimals", d.unb, d.settlement, d.usdc_decimals);
+    assert_eq!(d.usdc_decimals, decimals);
+    {
+        let p = ProviderBuilder::new().connect_http(url());
+        assert_eq!(USDC::new(d.usdc, &p).decimals().call().await.unwrap(), decimals, "the test USDC counts as the deployment says");
+        assert_eq!(UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap(), d.usdc_units(POOL_SEED as f64), "the pool's USDC, in its units");
+        assert_eq!(UnbPool::new(d.pool, &p).reserveUnb().call().await.unwrap(), unb_units(POOL_SEED as f64));
+    }
+
+    // Enough UNB to fill the entry bond so claims aren't withheld; USDC for the deposit.
+    faucet(&chain, &keys, 300_000.0).await.unwrap();
+    deposit(&chain, &keys, 20_000.0).await.unwrap();
+    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
+    assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
+    // Listing joined the node at the opening price; fill the bond to its target so earnings vest in full.
+    let target = wallet(&chain, &keys).await.unwrap().bond_target;
+    assert_eq!(target, BOND_OPEN as f64, "the node joins at the opening price on a fresh devnet");
+    post_bond(&chain, &keys, target).await.unwrap();
+    hold(&chain, &keys, "route-a", true).await.unwrap();
+    let w = wallet(&chain, &keys).await.unwrap();
+    println!("held {} deposit {} bond_filled {} target {}", w.held, w.deposit, w.bond_filled, w.bond_target);
+    assert_eq!(w.deposit, 20_000.0);
+    assert_eq!(w.bond_filled, BOND_OPEN as f64, "bond filled to target");
+
+    authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+
+    // The node hashes vouchers, lines and spent keys exactly as the contract does, so it can sign, prove and check
+    // claims without asking the chain.
+    {
+        let p = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &p);
+        let me = owner_address(&keys).unwrap();
+        let agent = agent_signer(&keys, 0).unwrap().address();
+        let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), lines: 3, passedLines: 2, receiptsRoot: keccak256(b"receipts") };
+        assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
+        for holders in [vec![], vec![me], vec![me, agent]] {
+            let l = LeanSettlement::Line { index: U256::from(3), entryId: test_entry("route-a"), amount: d.fee_units(0.5), passed: true, holders };
+            assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
+        }
+    }
+    // Lines paying route-a's entry, its body served by no node they name. The node never writes these for its own
+    // agents' calls of its own route (those are free); the contract pays any line whose entry the payer lists as it
+    // pays another's, which is what the split below checks.
+    add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+    add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0, 20_000.0).unwrap();
+    add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+    assert!(receipts(0, epoch).unwrap().iter().all(|r| r.entry == Some(test_entry("route-a")) && r.holders == Some(vec![])), "each line names its entry and its holders as it is written");
+    assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
+    assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 USDC is already signed for");
+    let tx = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("something to claim");
+    println!("claimed in {tx}");
+    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "nothing left to claim");
+
+    let w = wallet(&chain, &keys).await.unwrap();
+    println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
+    // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and nothing is staked on
+    // the route, so it earns the whole contributor share, 0.55 USDC (with stake counting there, 30% of it would go
+    // to the route's pool) —
+    // but earnings vest (§33), so they sit in the contract, not the wallet. The lines name no server, so the
+    // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. The bond is full, so nothing is withheld; its UNB is
+    // apart from the USDC balance, which is just faucet − deposit.
+    assert!((w.deposit - 19_999.0).abs() < 1e-9);
+    assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
+    assert!((w.vesting - 0.55).abs() < 1e-9, "the contributor's share vesting, never the payer's own serving share: {}", w.vesting);
+    assert_eq!(w.vested, 0.0, "nothing vested yet");
+    assert_eq!(w.earned.lines, 2);
+    assert!(w.earned.holding.abs() < 1e-9, "no serving share for lines that name no server: {}", w.earned.holding);
+    assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
+    // The burn share waits in Settlement's burn buffer (R4.6): 5% of the 1.0 claimed, and the 5% serving share no
+    // server was named for, so 0.1 USDC. The pool the devnet was deployed with is untouched until `burnBatch`.
+    {
+        let p = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &p);
+        assert_eq!(s.pool().call().await.unwrap(), d.pool);
+        assert_eq!(d.usdc_f(s.burnBuffer().call().await.unwrap()), 0.1, "the burn share is in the buffer");
+        let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
+        assert_eq!(reserve, d.usdc_units(POOL_SEED as f64), "and no claim swapped to burn");
+        // The node runs this epoch's burn batch: the buffer, less the caller's repayment, buys UNB through the pool
+        // and burns it, and the batch can't run again until the next epoch.
+        let unb = UNB::new(d.unb, &p);
+        let supply = unb.totalSupply().call().await.unwrap();
+        assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_some(), "the batch is due");
+        assert!(unb.totalSupply().call().await.unwrap() < supply, "the UNB it bought was burned");
+        let swapped = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap() - reserve;
+        let left = s.burnBuffer().call().await.unwrap();
+        assert!(swapped > U256::ZERO && swapped + left <= d.usdc_units(0.1), "the buffer paid the swap and the repayment");
+        assert_eq!(s.nextBurnEpoch().call().await.unwrap(), U256::from(epoch + 1));
+        assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "once an epoch");
+    }
+
+    // A use of another node's entry, whose body that node served, is paid from this node's deposit, to that node,
+    // under this agent's running voucher: the serving node checks the line and claims it.
+    let server = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&server).unwrap();
+    let s_addr = owner_address(&server).unwrap();
+    faucet(&chain, &server, 300_000.0).await.unwrap();
+    set_fee(&chain, &server, 0.25, None).await.unwrap();
+    list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
+    post_bond(&chain, &server, wallet(&chain, &server).await.unwrap().bond_target).await.unwrap();
+    hold(&chain, &server, "route-r", true).await.unwrap();
+    let s_held = wallet(&chain, &server).await.unwrap().held;
+    let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
+
+    let line = add_network_receipt(0, epoch, test_entry("route-r"), Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
+    let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
+    let paid = PaidLine::of(&run, line.index as usize).unwrap();
+    let mut raised = paid.clone();
+    raised.amount = d.fee_units(2.5);
+    assert!(crate::network::accept_receipt(&chain, &server, &raised).await.is_err(), "a line whose amount was changed");
+    let others = PaidLine::of(&run, 0).unwrap();
+    assert!(crate::network::accept_receipt(&chain, &server, &others).await.is_err(), "a line for another node's entry");
+    assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a body the node never served");
+    let body = format!("sha256:{}", "ab".repeat(32));
+    let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), test_entry("route-r"), &body, d.fee_units(0.25), epoch).unwrap();
+    crate::network::served(owner_address(&keys).unwrap(), &fetch, epoch);
+    assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "another node served that body");
+    crate::network::served(s_addr, &fetch, epoch);
+    crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
+    crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
+    claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the served call is claimed");
+    assert!(claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().is_none(), "a line is kept once and claimed once");
+
+    let s_after = wallet(&chain, &server).await.unwrap();
+    // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node, vest (§33) rather than
+    // land in the wallet; 30% escrow, 5% platform, 5% burned.
+    assert!((s_after.held - s_held).abs() < 1e-9, "earnings vest, not in the wallet: {} then {}", s_held, s_after.held);
+    assert!((s_after.vesting - 0.15).abs() < 1e-9, "server's contributor + serving shares vesting: {}", s_after.vesting);
+    assert!((s_after.earned.holding - 0.0125).abs() < 1e-9, "the serving share, read back: {}", s_after.earned.holding);
+    assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
+
+    // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
+    assert!(withdraw_vested_to(&chain, &server, None).await.unwrap().is_none(), "nothing vested yet");
+    for _ in 0..14 {
+        advance_day(&chain).await.unwrap();
+    }
+    let before = wallet(&chain, &server).await.unwrap();
+    assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
+    assert_eq!(before.vesting, 0.0, "none left vesting");
+    withdraw_vested_to(&chain, &server, None).await.unwrap().expect("vested earnings to withdraw");
+    let drawn = wallet(&chain, &server).await.unwrap();
+    assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
+    assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
+    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
+    assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
+
+    request_withdraw(&chain, &keys, 999.0).await.unwrap();
+    assert!(withdraw_to(&chain, &keys, None).await.is_err(), "not before two epochs");
+    advance_day(&chain).await.unwrap();
+    advance_day(&chain).await.unwrap();
+    withdraw_to(&chain, &keys, None).await.unwrap();
+    let w = wallet(&chain, &keys).await.unwrap();
+    assert!((w.deposit - (19_000.0 - 0.25)).abs() < 1e-9, "999 withdrawn after the served call's 0.25");
+    let board = board(&chain).await.unwrap();
+    println!("board: {} contributor(s), top {} lines {:.2} USDC", board.len(), board[0].lines, board[0].earned);
+
+    // One unpayable line never blocks the rest. Three lines of 4 under a cap of 10 (one slipped past the cap, as
+    // lines another device signed would): the contract refuses the three together, so the claim pays the two that
+    // fit, tells the third, and keeps it unclaimed.
+    let now = current_epoch(&chain).await.unwrap();
+    let written = |agent: u32, n: usize, amount: f64| {
+        let lines: Vec<Receipt> = (0..n)
+            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None })
+            .collect();
+        store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
+    };
+    authorize(&chain, &keys, 1, 10.0, 0).await.unwrap();
+    written(1, 3, 4.0);
+    claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().expect("the lines that fit are paid");
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let me = owner_address(&keys).unwrap();
+    let claimed_of = |agent: Address| s.claimedOf(me, agent, now);
+    assert_eq!(d.usdc_f(claimed_of(agent_signer(&keys, 1).unwrap().address()).call().await.unwrap()), 8.0);
+    let left: Vec<bool> = receipts(1, now).unwrap().iter().map(|r| r.claimed).collect();
+    assert_eq!(left, [true, true, false], "the line past the cap waits, told, and blocks nothing");
+    assert!(claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().is_none(), "and isn't sent again");
+
+    // A backlog longer than one batch is paid in several transactions, every line of it.
+    authorize(&chain, &keys, 2, 1_000.0, 0).await.unwrap();
+    written(2, CLAIM_BATCH * 2 + 10, 0.01);
+    claim(&chain, &keys, 2, now, ClaimWhen::Now).await.unwrap().expect("the backlog is paid");
+    assert!(receipts(2, now).unwrap().iter().all(|r| r.claimed), "every line of the backlog is claimed");
+    let paid = d.usdc_f(claimed_of(agent_signer(&keys, 2).unwrap().address()).call().await.unwrap());
+    assert!((paid - 0.01 * (CLAIM_BATCH * 2 + 10) as f64).abs() < 1e-9, "{paid}");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A devnet of the test's own, forking nothing, and a payer on it: a deposit, a fee of `fee`, one listed route and
+/// `agents` agent keys. Its home, chain and keys; the guards stay held while the test runs.
+async fn payer_on_a_devnet(name: &str, fee: f64, agents: u32) -> (PathBuf, crate::testchain::Env, Chain, unbrowse_core::MemoryStore) {
+    let home = crate::testchain::home(name);
+    let env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let chain = Chain::default();
+    chain.start().await.expect("chain").expect("the devnet's contracts");
+    faucet(&chain, &keys, 10_000.0).await.unwrap();
+    deposit(&chain, &keys, 1_000.0).await.unwrap();
+    set_fee(&chain, &keys, fee, None).await.unwrap();
+    list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+    for a in 0..agents {
+        authorize(&chain, &keys, a, 100.0, 0).await.unwrap();
+    }
+    (home, env, chain, keys)
+}
+
+/// A deposit's EIP-3009 authorisation is timed by the chain's clock, which USDC judges it by: once `advance_day`
+/// has moved a devnet's clock past this machine's, a deposit still goes in. `cargo test -p unbrowse-node-app
+/// a_deposit_goes_in -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_deposit_goes_in_after_the_devnet_clock_moves_on() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("deposit-clock", 0.01, 1).await;
+    let before = wallet(&chain, &keys).await.unwrap().deposit;
+    advance_day(&chain).await.unwrap();
+    advance_day(&chain).await.unwrap();
+    assert!(chain_time(&chain).await.unwrap() > store::now() + DEPOSIT_AUTH_SECS, "the devnet's clock is past this machine's");
+    deposit(&chain, &keys, 5.0).await.expect("valid by the chain's clock");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The node claims a failed line only past its payer's free-failure cap, read from the chain's `FailureCap`
+/// (R4.20 to R4.22): a fresh payer fails free 5 times, and the 6th is charged as a passed line. The free ones are
+/// never sent and stay unclaimed. `cargo test -p unbrowse-node-app only_failures_past_the_cap -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("free-failures", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let me = owner_address(&keys).unwrap();
+    let a = agent_signer(&keys, 0).unwrap().address();
+    let epoch = current_epoch(&chain).await.unwrap();
+    let claimed_on_chain = || async { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) };
+    let settled = || receipts(0, epoch).unwrap().iter().filter(|r| r.claimed).map(|r| r.index).collect::<Vec<_>>();
+    for passed in [true, false, false, false, false, false, false, true] {
+        add_receipt(0, epoch, "route-a", 0.01, passed, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    // 8 lines, 6 failed: max(8, 20) · 25% = 5 are free, so one failed line is charged, the oldest.
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    assert!((claimed_on_chain().await - 0.03).abs() < 1e-9, "two passed lines and one failed past the cap");
+    assert_eq!(settled(), [0, 1, 7]);
+    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the free failures are never sent");
+    // A 7th failure is past the cap too.
+    add_receipt(0, epoch, "route-a", 0.01, false, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    assert!((claimed_on_chain().await - 0.04).abs() < 1e-9);
+    assert_eq!(settled(), [0, 1, 2, 7]);
+    let cap = s.failures().call().await.unwrap();
+    let left = FailureCap::new(cap, &p).chargeableFailures(me, a, epoch, 9, 2).call().await.unwrap();
+    assert!(left.is_zero(), "nothing more to charge");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
+/// once worth sending.
+async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {
+    let now = current_epoch(chain).await.unwrap();
+    for e in [now.saturating_sub(1), now] {
+        claim(chain, keys, agent, e, ClaimWhen::Worth(CLAIM_GAS_SHARE)).await.unwrap();
+    }
+}
+
+/// Lines each paying far less than their claim's gas (as 0.01 USDC lines do at Arc's gas price; the devnet's gas
+/// is cheaper, so the lines are priced from its own) wait while their epoch runs and go together on the loop's
+/// first pass after it, a whole epoch before their window closes: over several days, every line is paid on chain
+/// and none is left past its window. The owner's claim sends what the loop waits on, and a line dear enough to pay
+/// for its own claim goes at once. `cargo test -p unbrowse-node-app claims_wait -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn claims_wait_until_worth_it_and_no_line_outlives_its_window() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("claims-wait", 0.01, 3).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let me = owner_address(&keys).unwrap();
+    // A claim of one line, at the gas price now: the chain's price only falls while the lines wait, since a block
+    // is made only when something is sent.
+    let one = gas_f(U256::from(p.get_gas_price().await.unwrap()) * U256::from(CLAIM_GAS.of(1, 1)));
+    let (small, dear) = (one / 20.0, one * 50.0);
+    let (d, s) = (&d, &s);
+    let claimed_on_chain = |agent: u32, e: u64| {
+        let a = agent_signer(&keys, agent).unwrap().address();
+        async move { d.usdc_f(s.claimedOf(me, a, e).call().await.unwrap()) }
+    };
+    let paid = |got: f64, want: f64| (got - want).abs() <= want * 1e-6;
+    let open = |agent: u32, e: u64| receipts(agent, e).unwrap().iter().filter(|r| r.passed && !r.claimed).count();
+    // The chain's clock moved to just past the backstop of a stream of epoch `e`.
+    let past_the_backstop = |e: u64| {
+        let p = ProviderBuilder::new().connect_http(url());
+        async move {
+            let at = (e + 1) * EPOCH + BACKSTOP_WAIT + 1;
+            let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
+            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        }
+    };
+
+    let start = current_epoch(&chain).await.unwrap();
+    let days = 4u64;
+    for day in 0..days {
+        let now = current_epoch(&chain).await.unwrap();
+        assert_eq!(now, start + day);
+        // A light day: a fetch now and then, a pass of the loop after each.
+        for _ in 0..3 {
+            add_receipt(0, now, "route-a", small, true, 0.0, 100.0, 1_000.0).unwrap();
+            loop_pass(&chain, &keys, 0).await;
+        }
+        assert_eq!(open(0, now), 3, "day {day}: lines too small to pay for their claim wait");
+        assert_eq!(claimed_on_chain(0, now).await, 0.0);
+        // The payer's claim is the backstop (R3.22): it waits for the payees through half the window's last epoch,
+        // then claims what they left, with half an epoch to go.
+        past_the_backstop(now).await;
+        loop_pass(&chain, &keys, 0).await;
+        assert_eq!(open(0, now), 0, "day {day}: the day's lines went on the first pass past their backstop");
+        assert!(paid(claimed_on_chain(0, now).await, 3.0 * small), "and were paid on chain");
+    }
+    loop_pass(&chain, &keys, 0).await;
+    for e in start..start + days {
+        assert_eq!(open(0, e), 0, "epoch {e}: no line left");
+        assert!(paid(claimed_on_chain(0, e).await, 3.0 * small), "epoch {e}: every line paid inside its window");
+    }
+
+    // The owner's claim overrides the wait.
+    let now = current_epoch(&chain).await.unwrap();
+    add_receipt(1, now, "route-a", small, true, 0.0, 100.0, 1_000.0).unwrap();
+    assert!(claim(&chain, &keys, 1, now, ClaimWhen::Worth(CLAIM_GAS_SHARE)).await.unwrap().is_none(), "the loop waits");
+    claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().expect("the owner's claim goes now");
+    assert_eq!(open(1, now), 0);
+    assert!(paid(claimed_on_chain(1, now).await, small));
+
+    // A line that pays well past its claim's gas is its payees' to claim first: the payer's loop leaves it until the
+    // backstop, then sends it.
+    add_receipt(2, now, "route-a", dear, true, 0.0, 100.0, 1_000.0).unwrap();
+    loop_pass(&chain, &keys, 2).await;
+    assert_eq!(open(2, now), 1, "a dear line waits for its payees too");
+    past_the_backstop(now).await;
+    loop_pass(&chain, &keys, 2).await;
+    assert_eq!(open(2, now), 0, "and goes at the backstop");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A chain whose blocks become final two blocks after they are made (Anvil with one slot an epoch), and a task
+/// that makes a block every 100ms while `mining` is set: blocks are made only when the test lets them, so a block
+/// is held short of final for as long as the test needs.
+fn mined_while(mining: std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let p = ProviderBuilder::new().connect_http(url());
+        loop {
+            if mining.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = p.raw_request::<_, serde_json::Value>("evm_mine".into(), ()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// Finality before a claim counts, on a chain whose blocks become final two blocks after they are made. A claim
+/// whose block a reorg drops before it is final fails rather than counting: its lines aren't marked claimed, the
+/// chain paid nothing, and the next pass claims them again. A claim spent on the chain in a block that isn't final
+/// yet, sent by anyone, isn't marked by a pass either, nor sent again; once a reorg drops it, it is claimed again.
+/// A claim whose block is final is never sent again. `cargo test -p unbrowse-node-app reorg -- --ignored
+/// --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("reorg");
+    let _env = crate::testchain::Env::set(&[
+        ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
+        ("UNBROWSE_DEVNET_FORK", "none".into()),
+        ("UNBROWSE_DEVNET_EPOCH_SLOTS", "1".into()),
+    ]);
+    let mining = std::sync::Arc::new(AtomicBool::new(true));
+    let miner = mined_while(mining.clone());
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    faucet(&chain, &keys, 10_000.0).await.unwrap();
+    deposit(&chain, &keys, 1_000.0).await.unwrap();
+    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+    authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+    authorize(&chain, &keys, 1, 100.0, 0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&keys).unwrap();
+    let s = LeanSettlement::new(d.settlement, &p);
+    let epoch = current_epoch(&chain).await.unwrap();
+    let paid = |agent: u32| {
+        let (d, s, a) = (&d, &s, agent_signer(&keys, agent).unwrap().address());
+        async move { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) }
+    };
+    let marked = |agent: u32| receipts(agent, epoch).unwrap().iter().filter(|r| r.claimed).count();
+    // The chain makes no block of its own until `mining` is set again; the claim's write makes one.
+    let hold = || async {
+        mining.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        p.get_block_number().await.unwrap()
+    };
+    let made_after = |before: u64| {
+        let p = &p;
+        async move {
+            for _ in 0..600 {
+                let now = p.get_block_number().await.unwrap();
+                if now > before {
+                    return now;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("no block made after {before}");
+        }
+    };
+    let reorg = || async {
+        let _: serde_json::Value = p.raw_request("anvil_reorg".into(), (1u64, Vec::<serde_json::Value>::new())).await.unwrap();
+    };
+
+    // The node's own claim is mined, and a reorg drops its block before it is final.
+    for _ in 0..2 {
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    let before = hold().await;
+    let (claimed, ()) = tokio::join!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now), async {
+        let at = made_after(before).await;
+        let block = p.get_block_by_number(at.into()).await.unwrap().unwrap();
+        assert_eq!(block.transactions.len(), 1, "the claim's block");
+        // The node has its receipt by now (a local RPC is polled every 250ms) and waits for the block to be final,
+        // which it can't be while no block follows it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number < at, "and not final");
+        reorg().await;
+        mining.store(true, Ordering::SeqCst);
+    });
+    let err = claimed.expect_err("a claim whose block was dropped doesn't count");
+    assert!(err.contains("reorg"), "{err}");
+    assert_eq!(marked(0), 0, "its lines aren't marked claimed");
+    assert_eq!(paid(0).await, 0.0, "and the chain paid nothing");
+    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed again");
+    assert_eq!(marked(0), 2);
+    assert_eq!(paid(0).await, 1.0);
+
+    // Lines spent by a claim whose block isn't final yet, sent past the node: a pass neither marks them nor sends
+    // them again; once a reorg drops that block, the next pass claims them.
+    for _ in 0..2 {
+        add_receipt(1, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+    }
+    let run = running_voucher(&chain, &keys, 1, epoch).await.unwrap().unwrap();
+    let signer = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+    let mine = LeanSettlement::new(d.settlement, &signer);
+    let batch = mine.claimBatch(
+        run.lines.iter().map(|_| run.voucher.clone()).collect(),
+        run.lines.iter().map(|_| run.sig.clone()).collect(),
+        run.lines.clone(),
+        run.proofs.clone(),
+    );
+    hold().await;
+    assert!(batch.send().await.unwrap().get_receipt().await.unwrap().status(), "mined, not final");
+    assert_eq!(paid(1).await, 1.0, "spent on the chain's head");
+    let nonce = p.get_transaction_count(me).await.unwrap();
+    assert!(claim(&chain, &keys, 1, epoch, ClaimWhen::Now).await.unwrap().is_none(), "nothing sent");
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce);
+    assert_eq!(marked(1), 0, "and nothing marked while its block may still be dropped");
+    reorg().await;
+    mining.store(true, Ordering::SeqCst);
+    assert_eq!(paid(1).await, 0.0, "the reorg dropped it");
+    claim(&chain, &keys, 1, epoch, ClaimWhen::Now).await.unwrap().expect("claimed again");
+    assert_eq!((marked(1), paid(1).await), (2, 1.0));
+
+    // A final claim is never sent again, however many blocks follow it.
+    let nonce = p.get_transaction_count(me).await.unwrap();
+    for agent in [0, 1] {
+        assert!(claim(&chain, &keys, agent, epoch, ClaimWhen::Now).await.unwrap().is_none());
+    }
+    let _: serde_json::Value = p.raw_request("anvil_mine".into(), ("0x10",)).await.unwrap();
+    for agent in [0, 1] {
+        assert!(claim(&chain, &keys, agent, epoch, ClaimWhen::Now).await.unwrap().is_none());
+    }
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce, "no claim sent again");
+    assert_eq!((paid(0).await, paid(1).await), (1.0, 1.0));
+    miner.abort();
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What claims take in gas, read from the receipts of claims the node sends, against `CLAIM_GAS`, which the node
+/// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for an entry whose contributor's bond
+/// is short, so every swap a claim makes is made, each naming a server other than the payer; then lines paying ten
+/// contributors, each short of its bond. No claim takes more than the model says, and the model is never far
+/// above what one took. An earner's very first claim, which writes its storage fresh, is shown apart: the model
+/// leaves it out, and the write's own estimate guards it. `cargo test -p unbrowse-node-app claim_gas -- --ignored
+/// --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn claim_gas_is_a_call_plus_its_lines() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("claim-gas", 0.01, 1).await;
+    let mut entries = Vec::new();
+    for i in 0..10 {
+        let c = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&c).unwrap();
+        set_fee(&chain, &c, 0.01, None).await.unwrap();
+        list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
+        assert!(wallet(&chain, &c).await.unwrap().bond_filled < BOND_OPEN as f64, "the contributor's bond is short");
+        entries.push(test_entry(&format!("route-c{i}")));
+    }
+    let server = Address::repeat_byte(0x5e);
+    let p = ProviderBuilder::new().connect_http(url());
+    let epoch = current_epoch(&chain).await.unwrap();
+    let claimed = |lines: Vec<FixedBytes<32>>| {
+        let (chain, keys, p) = (&chain, &keys, &p);
+        async move {
+            for e in &lines {
+                add_network_receipt(0, epoch, *e, Some(server), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+            }
+            let tx = claim(chain, keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+            p.get_transaction_receipt(tx.parse().unwrap()).await.unwrap().expect("its receipt").gas_used
+        }
+    };
+    let first = claimed(vec![entries[0]]).await;
+    println!("the first claim ever for its contributor and server, 1 line: {first} gas");
+    let mut shapes: Vec<(usize, usize, u64)> = Vec::new();
+    for n in [1usize, 2, 5, 10, 20, 40] {
+        shapes.push((n, 2, claimed(vec![entries[0]; n]).await));
+    }
+    claimed(entries[1..].to_vec()).await; // each of the other contributors' first claim
+    shapes.push((10, 11, claimed(entries.clone()).await));
+    // Every shape is printed before any is judged, so a model that drifts shows all it is off by at once.
+    for &(n, earners, used) in &shapes {
+        let model = CLAIM_GAS.of(n, earners);
+        println!("{n:>2} line(s) paying {earners:>2} wallets: {used:>9} gas; the model says {model:>9} ({:.2}x)", model as f64 / used as f64);
+    }
+    for (n, earners, used) in shapes {
+        let model = CLAIM_GAS.of(n, earners);
+        assert!(used <= model, "{n} lines took {used} gas, past the model's {model}");
+        assert!((model as f64) < used as f64 * 1.15, "the model is far above what {n} lines took: {model} for {used}");
+    }
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}

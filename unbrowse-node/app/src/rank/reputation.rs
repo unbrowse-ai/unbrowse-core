@@ -43,6 +43,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{keccak256, Address, B256};
+use crate::sync::Locked;
 
 /// The ranking function's version (R5.20): two clients on the same version, reading the same chain, pick the same
 /// default.
@@ -262,6 +263,7 @@ impl Standings {
         self.by_entry.get(&entry).copied()
     }
 
+    #[cfg(test)]
     pub fn route_of(&self, entry: B256) -> Option<&Route> {
         self.by_entry.get(&entry).map(|&(r, _)| &self.routes[r])
     }
@@ -697,7 +699,7 @@ pub fn demote(entry: B256) {
 }
 
 fn demote_at(entry: B256, at: Instant) {
-    let mut d = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = DEMOTED.locked();
     d.retain(|(e, when)| *e != entry && at.saturating_duration_since(*when) < LOCAL_DEMOTION);
     d.push((entry, at));
 }
@@ -707,7 +709,7 @@ pub fn demoted(entry: B256) -> bool {
 }
 
 fn demoted_at(entry: B256, now: Instant) -> bool {
-    DEMOTED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(e, when)| *e == entry && now.saturating_duration_since(*when) < LOCAL_DEMOTION)
+    DEMOTED.locked().iter().any(|(e, when)| *e == entry && now.saturating_duration_since(*when) < LOCAL_DEMOTION)
 }
 
 /// Test only: a history in which `entries` of one route are listed in order at epoch 1, and forty payers with records

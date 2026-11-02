@@ -83,7 +83,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty-three tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
+Thirty-five tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
 real keystore, or its real learned routes. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -104,18 +104,18 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 
 | Test | Where | Needs | Port |
 |---|---|---|---|
-| `claim_gas_is_a_call_plus_its_lines` | `app/src/chain.rs` | Anvil | free |
-| `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain.rs` | Anvil | free |
-| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
-| `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
-| `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
-| `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
-| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
-| `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain.rs` | Anvil | free |
-| `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain.rs` | two Anvils | 8594, 8595 |
-| `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
-| `a_new_devnet_forks_arc_testnet` | `app/src/chain.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
-| `a_node_starts_on_arc_testnet` | `app/src/chain.rs` | Arc testnet's RPC, read only | |
+| `claim_gas_is_a_call_plus_its_lines` | `app/src/chain/tests.rs` | Anvil | free |
+| `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain/tests.rs` | Anvil | free |
+| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain/tests.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
+| `pays_and_claims_on_a_local_chain` | `app/src/chain/tests.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
+| `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain/tests.rs` | the same | 8598 |
+| `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain/tests.rs` | Anvil | free |
+| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain/tests.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
+| `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain/tests.rs` | Anvil | free |
+| `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain/tests.rs` | two Anvils | 8594, 8595 |
+| `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain/tests.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
+| `a_new_devnet_forks_arc_testnet` | `app/src/chain/tests.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
+| `a_node_starts_on_arc_testnet` | `app/src/chain/tests.rs` | Arc testnet's RPC, read only | |
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `signing_in_takes_a_local_node_onto_the_network` | `app/src/link.rs` | Anvil | free |
@@ -131,6 +131,8 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
+| `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
+| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/witness.rs` | the same: a domain bound by five witness nodes on Anvil, its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -167,31 +169,58 @@ The suites, the invariants and the 6-decimal runs are described in the
 
 ```sh
 cd unbrowse-settlement
-forge test                                    # every suite: 312 tests
-forge test --match-path 'test/lean/*'         # the lean contracts the node uses: 263
+forge test                                    # every suite: 542 tests (2 skipped without an Arc RPC)
+forge test --match-path 'test/lean/*'         # the lean contracts the node uses
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
+forge test --match-test http                  # the HTTP domain proofs (R4.15), in both decimals
+forge test --match-path test/lean/DomainsInvariants.t.sol
 ```
 
 | Suite | Tests |
 |---|---:|
-| `test/lean/Settlement.t.sol:LeanSettlementTest` | 98 |
-| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 98 |
-| `test/lean/Bond.t.sol:BondTest` | 29 |
+| `test/lean/Settlement.t.sol:LeanSettlementTest` | 172 |
+| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 172 |
+| `test/lean/Bond.t.sol:BondTest` | 27 |
 | `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
+| `test/lean/Granted.t.sol:GrantedKeysTest` | 7 |
+| `test/lean/Leak.t.sol:LeakTest`, `LeakGroth16.t.sol:LeakGroth16Test` | 11, 3 |
+| `test/lean/Listings.t.sol` (`ListingsTest`, `ListingsFraudTest`, `ListingsVoteTest`, `ListingsErc8004Test`) | 20, 17, 6, 4 |
+| `test/lean/ListingsInvariants.t.sol:ListingsInvariants` | 2 invariants |
 | `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
 | `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
-| `test/lean/Invariants.t.sol:SettlementInvariants` | 7 invariants |
-| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 7 invariants |
+| `test/lean/RoutePool.t.sol:RoutePoolTest` | 18 |
+| `test/lean/V4UnbPool.t.sol` (`V4UnbPoolTest`, `V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) | 5, 13, 4 (the fork ones run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
+| `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
+| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
+| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
 | `test/Settlement.t.sol:SettlementTest` (the Phase 1 contract) | 47 |
 | `test/EpochGate.t.sol:EpochGateTest` (the Phase 1 contract) | 2 |
 
-All passed on 30 October 2026 (forge 1.8.5, 855 s). The invariant suites are most of that, about 13 minutes each: 512
+All 540 tests forge ran passed on 2 November 2026 on branch `domain-proof`, and the 2 v4 fork tests skipped with no Arc RPC named (forge 1.8.5, 1,537 s; `--list` counts
+inherited tests again, so its rows add up to more). The invariant suites are most of that: 512
 runs of 256,000 calls (`[fuzz] runs = 512` in `foundry.toml`; with no `[invariant]` section, forge's depth of 500
 applies), every invariant with no reverts. `forge test` needs no network: no test forks.
 
 **The 6-decimal suites** inherit every test of the 18-decimal one and override `_usdcDecimals()` to return 6, as Arc's
 USDC counts as an ERC-20.
+
+**Domain proofs (R4.15).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_http_*` and
+`testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
+don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
+their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
+binding that seasons returns its deposits and may change hands after; a witness that left, or hasn't its answer deposit
+at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
+backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
+block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
+a hash that is gone burns the deposit). `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
+that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
+still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
+`a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
+and the ignored Anvil test above. The site policy the node honours (R4.17) has `sitepolicy.rs`
+`a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
+and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
+ignored Anvil test `the_node_honours_a_sites_policy_from_the_chain`.
 
 **The gas scripts** start their own Anvil, deploy the node's embedded artifacts, and print each receipt's `gasUsed`.
 The contracts reference §9 says what each measures, and [MONEY.md](MONEY.md) §8 how the figures are used.

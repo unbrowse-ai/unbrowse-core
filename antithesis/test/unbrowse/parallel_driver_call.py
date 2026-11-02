@@ -72,7 +72,7 @@ def one(name, agent, kind, entries):
             sometimes(any(getattr(r, "remote", False) for r in routes), "a caller's search finds the contributor's listing", {"node": name})
             status, reply = 200, {"search": len(routes)}
         elif kind in ("read_goal", "write_goal"):
-            # A goal is matched to a listing by its words (api.rs `goal_words`): "look up items" finds the route listed
+            # A goal is matched to a listing by its words (api/goal.rs `goal_words`): "look up items" finds the route listed
             # with read words that writes, which a read goal must be refused.
             goal = random_choice(["search items", "look up items"]) if kind == "read_goal" else "add an item to the cart"
             status, reply = N.agent_post(name, token, "/v1/do", {"goal": goal, "url": f"{N.SITE}/?q=lamps", "inputs": {"q": q}})

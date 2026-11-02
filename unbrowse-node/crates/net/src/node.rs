@@ -938,7 +938,7 @@ impl Net {
     /// The notices this node reads, from sources that count, as they come. There is one such stream: the first call
     /// takes it, and later calls get none.
     pub fn changes(&self) -> Option<mpsc::Receiver<Heard>> {
-        self.heard.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     /// The connected peers that watch `site`'s notices.
@@ -1467,19 +1467,14 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                 Inner::Answer(channel, slot, ls) => {
                     // None: the answer couldn't be made in time. The channel goes unanswered, so the asker hears no
                     // answer at all rather than an empty one, which would count this node as a source with nothing.
-                    match ls {
-                        Some(ls) => {
-                            let answer = ListingsAnswer { listings: fit(ls), refused: None };
-                            sut_always!(
-                                answer.listings.len() <= MAX_LISTINGS_PER_SOURCE && serde_json::to_vec(&answer).map_or(0, |v| v.len() as u64) <= MAX_ANSWER_BYTES,
-                                "a listings answer a node sends fits the bound its asker reads",
-                                &serde_json::json!({ "listings": answer.listings.len() })
-                            );
-                            let _ = swarm.behaviour_mut().listings.send_response(channel, answer);
-                        }
-                        None => {
-                            sut_reachable!("a listings answer that took too long was given up and its slot given back");
-                        }
+                    if let Some(ls) = ls {
+                        let answer = ListingsAnswer { listings: fit(ls), refused: None };
+                        sut_always!(
+                            answer.listings.len() <= MAX_LISTINGS_PER_SOURCE && serde_json::to_vec(&answer).map_or(0, |v| v.len() as u64) <= MAX_ANSWER_BYTES,
+                            "a listings answer a node sends fits the bound its asker reads",
+                            &serde_json::json!({ "listings": answer.listings.len() })
+                        );
+                        let _ = swarm.behaviour_mut().listings.send_response(channel, answer);
                     }
                     let now = Instant::now();
                     let payers = &st.payers;

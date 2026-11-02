@@ -6,8 +6,8 @@ paths, and for owners who want to know what leaves their machine. How the bytes 
 [NETWORK.md](NETWORK.md); what listing and fetching cost, and where a fee goes, is in [MONEY.md](MONEY.md).
 
 The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (signed listings and roots),
-`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api.rs` (`network_goal`,
-`call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
+`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api/goal.rs` (`network_goal`,
+`api/call.rs` `call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
 `delist_route`). The protocol is §2, §3, §5 and §7 in the papers (R2.1 to R2.28, R3.1 to R3.12, R5.1 to R5.22, R7.1 to
 R7.20).
 
@@ -122,7 +122,7 @@ answers seekers only with listings whose entries the chain shows live ([NETWORK.
 
 **Finding.** `unbrowse_search` asks the network for a query that names a site, and ranks other nodes' listings with the
 node's own routes. `unbrowse_do` with a url tries other contributors' listings for the page's site before the browser
-(R3.1, `api.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
+(R3.1, `api/goal.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
 A listing is a candidate when its description says the same words as the goal (any order, any case, `goal_words`), it
 wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried in the order §7 gives: the
 route's default first.
@@ -133,7 +133,7 @@ Settings). A listing over it is passed over as if it weren't offered: search mar
 in `network_skipped`, and `call_entry` checks the fee the chain holds now once more before paying (`over_max`, R3.3).
 At 0 the node uses only free routes and its own. A maximum the node can't read (a hand-edited file) pays for nothing.
 
-**Paying and fetching** (`api.rs` `call_entry`, `share::fetch`):
+**Paying and fetching** (`api/call.rs` `call_entry`, `share::fetch`):
 
 1. Read the entry from the chain: live, its contributor, its fee.
 2. Take the fee's place under the agent key's cap per epoch and the payer's deposit (`chain::reserve`),
@@ -275,10 +275,26 @@ every node that kept the body, not only those that fetch it afresh (`share::stil
   (`share::announce`), and every node that keeps a copy watches that topic and reads the chain again at once when a
   notice names one of its entries (`share::on_change`): the copy is dropped within seconds. A reprice is told the same
   way, and a node holding the route takes the new fee. The notice only makes the node read the chain; the chain decides
-  ([NETWORK.md §15](NETWORK.md#15-change-notices)).
+  ([NETWORK.md §15](NETWORK.md#15-change-notices)). For an entry no claim has put on the chain yet, which the chain
+  can't show delisted, the notice carries the delist signed by the key that signed the listing, and a node that kept
+  the body drops it on that signature alone (R2.16).
 
 A delisted entry's listing stops spreading at once: seekers are answered from the chain as it is
 (`peers::listings_changed`).
+
+A site delists its own routes two ways: a robots group naming `Unbrowse` (R4.32), which needs no proof, or its site
+policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC or bound by HTTP witnesses
+(R4.15). The chain stores the policy, its fee floor and the hosts it declares (an HTTP-bound owner declares hosts and
+sets an execute price only once its binding has stood 90 epochs). The node honours it (`app/src/sitepolicy.rs`),
+reading each site's policy from `Domains.policyOf` at most once an epoch, for the sites its routes call (the
+background pass) and those whose entries it is about to pick (`network_goal`, a fetch by entry id):
+
+- **The floor.** An entry priced under it is refused before anything is paid: a pick tells the agent why, with the
+  floor, among the entries it tried; a fetch by entry id answers 403 with it; a search marks the entry `site_policy`.
+- **The delisting.** A delisted site's entries leave the live set (R3.36): they are not called, a search marks them
+  `site_policy`, and the owner's list of routes on the network leaves the site out.
+- **The hosts.** A host the policy lists, exactly, under the path prefix it gives, is the site's own (R2.27 (b)): a
+  body another contributor listed may send this node's session values there (`share::bound`).
 
 ---
 
@@ -361,7 +377,7 @@ to the next entry (each demotes it locally for 2 hours) and its evidence decays.
 (`the_default_follows_passed_independent_use`) that takes 22 epochs. The evidence cap (`ranking.evidence_cap`) is left
 unset: with `F` at 0, any cap would freeze the default.
 
-Tests (`rank/reputation.rs`, `api.rs`, `chain.rs`):
+Tests (`rank/reputation.rs`, `api.rs`, `chain/`):
 - `the_default_follows_passed_independent_use`
 - `a_sybil_ring_paying_itself_does_not_move_the_default`
 - `unverified_entries_still_get_explored`

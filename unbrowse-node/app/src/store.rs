@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use unbrowse_learn::{Class, Graph};
+use crate::sync::Locked;
 
 /// `~/.unbrowse`, or `UNBROWSE_HOME` when set (tests use a scratch folder so they never touch the owner's data).
 pub fn home() -> PathBuf {
@@ -92,7 +93,7 @@ pub fn read_json_opt<T: DeserializeOwned>(path: &Path, format: &Format) -> Optio
 /// Tells the owner, once a run, that a file a newer node wrote was left unread.
 fn refused(path: &Path, r: &unbrowse_files::Refusal) {
     static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut told = TOLD.locked();
     if !told.iter().any(|p| p == path) {
         told.push(path.to_path_buf());
         eprintln!("{}", r.message(path));
@@ -363,7 +364,7 @@ pub fn load_routes() -> Vec<Route> {
         .filter_map(|e| read_json_opt(&e.path(), &unbrowse_files::ROUTE))
         .map(relabel)
         .collect();
-    out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
+    out.sort_by_key(|r: &Route| std::cmp::Reverse(r.learned_at));
     out
 }
 
@@ -393,7 +394,7 @@ fn relabel(mut r: Route) -> Route {
 static ROUTES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn routes_held() -> std::sync::MutexGuard<'static, ()> {
-    ROUTES.lock().unwrap_or_else(|e| e.into_inner())
+    ROUTES.locked()
 }
 
 fn write_route(route: &Route) -> Result<(), String> {
@@ -654,6 +655,11 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
+    /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
+    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. On unless the
+    /// owner turns it off (`unbrowse-node domain witness off`); off, it leaves the list.
+    #[serde(default = "on")]
+    pub witness: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -832,6 +838,7 @@ impl Default for Settings {
             check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
+            witness: true,
         }
     }
 }

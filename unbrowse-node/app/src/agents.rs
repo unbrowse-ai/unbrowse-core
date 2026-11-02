@@ -449,9 +449,9 @@ mod tests {
 
         // The chain current: nothing to write but the renewal, which the chain then lacks.
         let current = |a: &Agent| Some(Some((a.cap_usdc, a.expires)));
-        assert!(to_grant(&[theirs.clone()], &current, now).is_empty(), "the owner's key is current");
+        assert!(to_grant(std::slice::from_ref(&theirs), &current, now).is_empty(), "the owner's key is current");
         let lower = |a: &Agent| Some(Some((a.cap_usdc / 2.0, a.expires)));
-        assert_eq!(to_grant(&[theirs.clone()], &lower, now).len(), 1, "a lower cap on the chain is raised");
+        assert_eq!(to_grant(std::slice::from_ref(&theirs), &lower, now).len(), 1, "a lower cap on the chain is raised");
 
         // A chain that couldn't be read writes nothing, and never takes an unknown grant for a different one.
         let unread = |_: &Agent| None;
@@ -468,10 +468,10 @@ mod tests {
         let day = 86_400;
         let old = Agent { index: 0, name: FIRST.into(), address: String::new(), cap_usdc: 100.0, expires: now + 20 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
         let chain = |_: &Agent| Some(Some((100.0, now + 20 * day)));
-        assert!(to_grant(&[old.clone()], &chain, now).is_empty(), "before its renewal an older key keeps its cap and works");
+        assert!(to_grant(std::slice::from_ref(&old), &chain, now).is_empty(), "before its renewal an older key keeps its cap and works");
         let due = Agent { expires: now + day, ..old.clone() };
         let chain = |_: &Agent| Some(Some((100.0, now + day)));
-        let out = to_grant(&[due.clone()], &chain, now);
+        let out = to_grant(std::slice::from_ref(&due), &chain, now);
         assert_eq!(out.iter().map(|(a, w)| (a.cap_usdc, a.expires, *w)).collect::<Vec<_>>(), [(AUTO_CAP_USDC, now + AUTO_DAYS * day, true)], "renewed at the new default, and written");
         let raised = Agent { cap_usdc: 50.0, cap_set: true, ..due };
         let out = to_grant(&[raised], &chain, now);

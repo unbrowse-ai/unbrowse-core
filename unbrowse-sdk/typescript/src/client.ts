@@ -3,7 +3,7 @@ import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type Primit
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -298,6 +298,8 @@ export class UnbrowseNode {
       { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
       opts.signal,
     );
+    // One url asked is never answered as several pages.
+    if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);
     if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
     if (r.how === "network") {
@@ -306,6 +308,39 @@ export class UnbrowseNode {
       return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
     return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), paymentRefused: toRefused(r.payment_refused) };
+  }
+
+  /**
+   * Several pages at once, each done as `do` does one url, side by side on the node. Within a site its first page goes
+   * first, so a route learned there answers the site's other pages (another coin's, item's or user's) in one call
+   * each. Each answer is cut to how it went, its time and its data; a page that needs clicks or typing says so
+   * (`how: "browse"`) and isn't opened: ask `do` for it alone. At most 100 pages.
+   */
+  async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
+    const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
+    const r = await this.primitive(
+      "unbrowse_do",
+      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
+      opts.signal,
+    );
+    if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
+    return {
+      ms: r.ms,
+      count: r.count,
+      pages: r.pages.map((p) => ({
+        url: p.url,
+        how: p.how,
+        ms: p.ms,
+        ok: p.ok,
+        routeId: p.route_id ?? null,
+        data: (p.data ?? null) as T | null,
+        error: p.error ?? null,
+        why: p.why ?? null,
+        routeFailed: toFailure(p.route_failed),
+      })),
+      fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
+      pending: r.pending ?? [],
+    };
   }
 
   /**

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::store;
+use crate::sync::Locked;
 
 /// A browser the node can drive.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -288,7 +289,7 @@ static DOWNLOAD: Mutex<Download> = Mutex::new(Download { running: false, error: 
 
 pub fn view() -> View {
     let (downloading, download_error) = {
-        let d = DOWNLOAD.lock().unwrap();
+        let d = DOWNLOAD.locked();
         (d.running, d.error.clone())
     };
     View {
@@ -307,7 +308,7 @@ pub fn view() -> View {
 /// it ends. A fetch already running is left to finish.
 pub fn download(node: Arc<crate::Node>) {
     {
-        let mut d = DOWNLOAD.lock().unwrap();
+        let mut d = DOWNLOAD.locked();
         if d.running {
             return;
         }
@@ -320,7 +321,7 @@ pub fn download(node: Arc<crate::Node>) {
             Ok(did) => did.iter().for_each(|l| eprintln!("browser: {l}")),
             Err(e) => eprintln!("browser: fetching the browser failed: {e}"),
         }
-        *DOWNLOAD.lock().unwrap() = Download { running: false, error: result.err() };
+        *DOWNLOAD.locked() = Download { running: false, error: result.err() };
         apply();
         node.events.emit("browser", ());
     });
@@ -505,7 +506,7 @@ pub fn lacking(need: Need) -> Vec<&'static str> {
 /// The browser as agents see it: `installing` while the node fetches it, else `present` when it can browse by hand
 /// (and so walk), else `missing`.
 pub fn state() -> &'static str {
-    if DOWNLOAD.lock().unwrap().running {
+    if DOWNLOAD.locked().running {
         "installing"
     } else if lacking(Need::Hands).is_empty() {
         "present"
@@ -566,7 +567,7 @@ impl Missing {
     pub fn now(need: Need) -> Missing {
         let lacking = lacking(need);
         let (running, error) = {
-            let d = DOWNLOAD.lock().unwrap();
+            let d = DOWNLOAD.locked();
             (d.running, d.error.clone())
         };
         let what = match (lacking.contains(&"program"), lacking.contains(&"chromium")) {
@@ -640,7 +641,7 @@ pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missi
     {
         download(node.clone());
         let since = std::time::Instant::now();
-        while DOWNLOAD.lock().unwrap().running && since.elapsed() < FETCH_WAIT {
+        while DOWNLOAD.locked().running && since.elapsed() < FETCH_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         apply();
