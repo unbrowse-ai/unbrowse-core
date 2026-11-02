@@ -6,15 +6,15 @@
   "deployment": {
     "usdc": "0x3600000000000000000000000000000000000000",
     "usdc_decimals": 6,
-    "unb": "0xd451c04a1e12d62111e4fb17cb61e5c9a30cce8b",
-    "pool": "0x0193bc3726ce016338038edd5a967fe86ac891b1",
-    "settlement": "0xdc28382cdb86008d1a1747af5551eeb6f520764d",
-    "dnssec": "0xa6779f418787ada991bd4b78bbc95c8be0becd22",
-    "domains": "0x1c3af32a7e623ec7bab74ea663ab1ee4792b347b",
+    "unb": "0x6c5e668c33854ca3728ea4501801218dd0f0d42d",
+    "pool": "0x794d3feead44af1aa9359b7588083eb8c6258c7a",
+    "settlement": "0x430bd901dac1c77b7f4c63132ed85e0d319393a9",
+    "dnssec": "0x44ee5d2ae78a770aae50536877c74edfd4c3d673",
+    "domains": "0xb384a121f86ef2f7fdf2df1187a30a4e77b24310",
     "escrow_wait": 14,
     "chain_id": 5042002,
-    "block": 70383462,
-    "code": "0xaed0d8afed28e99283c456619be031ca588f4f532466fb084b756c2d173a2e43"
+    "block": 70393649,
+    "code": "0x941586726a46e4fbc4f2ab3c9da8374fabaac1b6140a095f2606792ae94cbe14"
   },
   "existing": {
     "usdc": "0x3600000000000000000000000000000000000000",
