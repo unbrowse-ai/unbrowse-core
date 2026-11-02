@@ -673,6 +673,22 @@ contract ListingsTest is ListingsBase {
         uint64 y = s.rootBlock(b.root);
         return x < y || (x == y && a.index < b.index);
     }
+
+    /// D-3 (2026-11-02 audit): a squatter that pre-posted a root over a guessed body can't take the entry from its
+    /// credited builder once the credit is final, through `correctCredit` or `show`.
+    function test_aFinalCreditCantBeTakenByAnEarlierRoot() public {
+        Listings.Shown memory squat = _postOne(COPIER_PK, CONTENT); // a guessed body, never served
+        vm.roll(block.number + 1);
+        Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        _claimWith(_one(real), id, 10 ether);
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(squat);
+        ls.show(_one(squat));
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the builder keeps its entry");
+    }
 }
 
 /// The same, on a chain with an ERC-8004 registry: a listing names its contributor by `agentId`, and its signer must be

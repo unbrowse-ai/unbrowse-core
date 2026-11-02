@@ -76,7 +76,13 @@ contract Listings {
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
+        uint64 creditedAt; // the epoch a listing first credited the content
     }
+
+    /// @notice Epochs after a listing first credits a content during which an earlier listing of it may still take the
+    ///         credit (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once
+    ///         its builder is established and earning on it.
+    uint64 public constant CREDIT_FINAL_EPOCHS = 7;
 
     mapping(bytes32 => Place) private _place;
 
@@ -115,8 +121,9 @@ contract Listings {
     }
 
     /// @notice Moves a content's credit to an earlier listing of it (R2.18): one in a root posted at a lower block, or
-    ///         at a lower index in the same block. Later claims pay its contributor; claims already made stay paid.
-    ///         Anyone may call it. Reverts unless the content is credited and the listing shown is earlier.
+    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's first credit. Later
+    ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
+    ///         is credited, the listing shown is earlier and the credit isn't final yet.
     function correctCredit(Shown calldata shown) external {
         _offer(shown, true);
     }
@@ -161,7 +168,10 @@ contract Listings {
         // Where the credited listing sits; a block of zero is none, or an entry listEntry made, which any listing
         // shown outranks.
         Place memory now_ = _place[id];
-        bool earlier = now_.rootBlock == 0 || at < now_.rootBlock || (at == now_.rootBlock && leaf < now_.leaf);
+        uint64 e = settlement.epoch();
+        bool earlier = now_.rootBlock == 0
+            || ((at < now_.rootBlock || (at == now_.rootBlock && leaf < now_.leaf))
+                && e <= now_.creditedAt + CREDIT_FINAL_EPOCHS);
         if (!earlier) {
             if (correcting) revert NotEarlier();
             return;
@@ -176,7 +186,7 @@ contract Listings {
         if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
         // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
         if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
-        _place[id] = Place(at, leaf);
+        _place[id] = Place(at, leaf, now_.rootBlock == 0 ? e : now_.creditedAt);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.
         bytes32 domainHash =
