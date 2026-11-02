@@ -20,6 +20,9 @@
 //!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
 //!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
 //!                                           confusing, other)
+//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>]
+//!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
+//!                                           learns it afresh), what it really is, or which fields are the answer
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
 //!                                           node made itself), starting the node first if it isn't running
 
@@ -40,7 +43,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -123,6 +126,26 @@ fn request(args: &[String]) -> Option<Req> {
             body.insert("kind".into(), json!(args[1]));
             body.insert("summary".into(), json!(summary.join(" ")));
             Req::Post("/v1/report".into(), Value::Object(body))
+        }
+        Some("judge") if args.len() >= 3 => {
+            let mut body = serde_json::Map::new();
+            let mut rest = args[3..].iter();
+            while let Some(a) = rest.next() {
+                let field = match a.as_str() {
+                    "--url" => "url",
+                    "--why" => "why",
+                    "--what" => "what",
+                    "--fields" => {
+                        let paths: Vec<String> = rest.next().map(|f| f.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+                        body.insert("fields".into(), json!(paths));
+                        continue;
+                    }
+                    _ => return None,
+                };
+                body.insert(field.into(), json!(rest.next().cloned().unwrap_or_default()));
+            }
+            body.insert("verdict".into(), json!(args[2]));
+            Req::Post(format!("/v1/routes/{}/judge", args[1]), Value::Object(body))
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs, fields) = parts(&args[2..]);
@@ -363,6 +386,19 @@ mod tests {
         let Some(Req::Post(path, body)) = request(&args) else { panic!("a report is a POST") };
         assert_eq!(path, "/v1/report");
         assert_eq!(body, json!({ "kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1" }));
+    }
+
+    #[test]
+    fn a_judgment_names_its_route_verdict_page_and_fields() {
+        let args: Vec<String> = ["judge", "r1", "wrong", "--url", "https://shop.example/search/x", "--why", "no listings", "--fields", "items[].title, items[].price"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Some(Req::Post(path, body)) = request(&args) else { panic!("a judgment is a POST") };
+        assert_eq!(path, "/v1/routes/r1/judge");
+        assert_eq!(body, json!({ "verdict": "wrong", "url": "https://shop.example/search/x", "why": "no listings", "fields": ["items[].title", "items[].price"] }));
+        // A flag unb doesn't know sends nothing, so a typo never becomes a verdict.
+        assert!(request(&["judge", "r1", "wrong", "--wat", "x"].map(String::from)).is_none());
     }
 
     #[test]

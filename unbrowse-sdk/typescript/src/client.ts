@@ -3,7 +3,7 @@ import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type Primit
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -403,6 +403,29 @@ export class UnbrowseNode {
       fingerprint: x.fingerprint ?? "",
       scrubbed: x.scrubbed ?? {},
       contents: (x.contents ?? null) as Json,
+    };
+  }
+
+  /**
+   * Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your
+   * goal, and the node keeps what you say. `wrong` with `url` and `why`: the answer doesn't do that page (an empty
+   * list, another thing, the wrong tab); `do()` for it then passes the route over and learns the page afresh, or opens
+   * it for your hands. `what`: your words for what the answer really is, which the route goes by from then on.
+   * `right` with `fields`: those paths are the answer, kept as the route's defaults.
+   */
+  async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
+    const given = (v: string | undefined) => (v ? v : undefined);
+    const x = await this.primitive(
+      "unbrowse_judge",
+      { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined },
+      opts.signal,
+    );
+    return {
+      route: toRoute(x.route),
+      wrongPages: (x.judged?.wrong_pages ?? []).map((w) => ({ page: w.page, why: w.why })),
+      named: x.judged?.named === true,
+      fields: x.judged?.fields ?? [],
+      next: x.next ?? "",
     };
   }
 

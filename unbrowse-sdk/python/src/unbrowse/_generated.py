@@ -562,6 +562,36 @@ class ImportSessionResult(TypedDict):
     cookies: int
 
 
+class _JudgeArgsRequired(TypedDict):
+    route_id: str
+    """The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id)."""
+    verdict: Literal["right", "wrong"]
+    """wrong: its answer doesn't do the page (url) or isn't what it's named for (what). right: it does; keep fields as its defaults, or take back a wrong for url."""
+
+
+class JudgeArgs(_JudgeArgsRequired, total=False):
+    url: str
+    """The page you asked for, as you gave it to unbrowse_do."""
+    why: str
+    """What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url."""
+    what: str
+    """What the route's answer really is, in plain words, when its name says something else."""
+    fields: List[str]
+    """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
+
+
+class JudgeResult(TypedDict):
+    route: Route
+    judged: Judged
+    next: str
+
+
+class Judged(TypedDict):
+    wrong_pages: List[WrongPage]
+    named: bool
+    fields: List[str]
+
+
 class _KeptRouteRequired(TypedDict):
     id: str
     site: str
@@ -1325,6 +1355,11 @@ class Whoami(_WhoamiRequired, total=False):
     browser_fetch: bool
 
 
+class WrongPage(TypedDict):
+    page: str
+    why: str
+
+
 BrowserState = Literal["present", "missing", "installing"]
 
 
@@ -1361,6 +1396,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "route_id", "url", "verdict", "what", "why"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},

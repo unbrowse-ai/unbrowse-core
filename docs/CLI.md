@@ -248,6 +248,7 @@ exits 1 when the reply has an `error`.
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
+| `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>]` | `POST /v1/routes/{id}/judge` |
 | `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
 | `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
 
@@ -261,7 +262,7 @@ goes in by reference: `fill <ref> vault:<site>:<account>`, `vault:code:<site>:<a
 `vault:new:<site>:<account>` for a fresh derived password, `vault:card:<label>:<field>` for a card.
 
 The same surface is a library: `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package for TypeScript and Python
-has `do`, `call`, `search`, `browser()`, `logins`, `cards`, `whoami` and `report`, reads the same two variables, and is tested
+has `do`, `call`, `search`, `browser()`, `logins`, `cards`, `whoami`, `judge` and `report`, reads the same two variables, and is tested
 against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/README.md)).
 
 ---
@@ -284,6 +285,7 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
 | `GET /v1/verify` | `unbrowse_verify_candidates` | `verify-candidates` | With Earn from routes I use on: listed routes ranked by expected pool take per UNB over the next window, less one check, each with its entries |
 | `POST /v1/verify` `{route, entry, amount}` | `unbrowse_verify` | `verify` | Stakes `amount` UNB of the owner's bond on a route and checks it through the entry the agent picks, within the budget and the check budget an epoch; 0 takes it off |
+| `POST /v1/routes/{id}/judge` `{verdict, url?, why?, what?, fields?}` | `unbrowse_judge` | `judge` | What the agent saw in a route's answer, kept on the route (`judged`): `wrong` with `url` and `why` sets it aside for that page, so `do` learns the page afresh or opens it for hands (and a learn that finds the same call opens it); `what` renames it, except a route listed on the network; `fields` become its default fields, never chosen again by the node; `right` with `url` takes back a wrong. A learn of the same call keeps all of it. Each judgment is in the owner's activity |
 | `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
