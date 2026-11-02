@@ -30,6 +30,14 @@ PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rule
 15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
 builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).
 
+The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
+poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
+cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
+R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first),
+R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs) and
+R4.14 (an HTTP binding's inception is its bind time). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
+the papers by a separate run; R2.18's finality is a spec change still to be written.
+
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
 - **unknown** marks the three rules whose answer lies outside this repo.
