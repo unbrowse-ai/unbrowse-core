@@ -307,7 +307,7 @@ sequenceDiagram
 
 Providers that fail or serve mismatched bytes are set aside for that body on a doubling schedule. libp2p carries it
 (Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Holding a route on chain (`holdRoute`) isn't needed to be paid
-for serving it: since #60 a line pays the server it names (`share.rs`, `api.rs` `bill`).
+for serving it: since #60 a line pays the server it names (`share.rs`, `api/call.rs` `bill`).
 
 The whole network, its protocols, their bounds and timeouts, NAT, light mode and what a node does when the chain or a
 peer stops answering: [NETWORK.md](NETWORK.md).

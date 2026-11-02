@@ -16,6 +16,7 @@ use alloy::providers::Provider;
 
 use crate::rpc::ProviderBuilder;
 use crate::{arc, chain, store, Node};
+use crate::sync::Locked;
 
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -231,6 +232,6 @@ pub fn node(name: &str) -> Arc<Node> {
 /// ERC-8004 one, and its first block 0.
 pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     std::env::set_var("UNBROWSE_DEVNET_PORT", anvil_port.to_string());
-    *node.chain.deployment.lock().unwrap() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
+    *node.chain.deployment.locked() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
 

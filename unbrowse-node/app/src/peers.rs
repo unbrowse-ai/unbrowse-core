@@ -18,6 +18,7 @@ use unbrowse_net::{Claim, Config, Identity, Keypair, Listing, Listings, Multiadd
 
 use crate::erc8004::{self, Erc8004Registry};
 use crate::{chain, listing, network, store, Node};
+use crate::sync::Locked;
 
 /// Which of the owner's nodes this is. A devnet identity runs one.
 const INDEX: u32 = 0;
@@ -114,7 +115,7 @@ static OWN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 const MAX_SIGNED_BYTES: usize = 7 * 1024;
 
 fn own_cached(me: Address) -> Option<(std::time::Instant, Vec<Listing>)> {
-    OWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(&me).cloned()
+    OWN.locked().get_or_insert_with(Default::default).get(&me).cloned()
 }
 
 impl ServedListings {
@@ -158,7 +159,7 @@ impl ServedListings {
     async fn refresh(&self, me: Address) {
         let changes = OWN_CHANGES.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(read) = self.read().await {
-            let mut all = OWN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = OWN.locked();
             if OWN_CHANGES.load(std::sync::atomic::Ordering::SeqCst) == changes {
                 all.get_or_insert_with(Default::default).insert(me, (std::time::Instant::now(), read));
             }
@@ -492,7 +493,7 @@ pub async fn leave(node: &Node) {
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
 pub async fn listings_changed() {
     OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *OWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *OWN.locked() = None;
 }
 
 /// Announces a site the node has just listed a route for, and watches it: the node's own notices for it go out on
@@ -534,14 +535,14 @@ pub async fn hold_tick(node: &Arc<Node>) {
     let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
     let mut held = store::load_held();
     let mut changed = false;
-    if !RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&me) {
+    if !RECONCILED.locked().contains(&me) {
         match reconcile(node, me, &mut held).await {
             Ok(c) => {
                 if c {
                     sut_reachable!("a node's held routes were reconciled with the holds the chain shows");
                 }
                 changed |= c;
-                RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).insert(me);
+                RECONCILED.locked().insert(me);
             }
             Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
         }
@@ -609,7 +610,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
     }
     // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
     if held.len() > cap {
-        held.sort_by(|a, b| a.held_at.cmp(&b.held_at));
+        held.sort_by_key(|a| a.held_at);
         let drop = held.len() - cap;
         let over: Vec<store::HeldRoute> = held.drain(0..drop).collect();
         held.extend(release_all(node, me, over).await);
@@ -838,7 +839,7 @@ mod tests {
         set.hold_routes = true;
         store::save_settings(&set).unwrap();
         let served = |n: Arc<Node>| async move { ServedListings(n).site("shop.example").await.into_iter().map(|l| l.entry_id).collect::<Vec<_>>() };
-        assert_eq!(served(n.clone()).await, [entry.clone()], "a full node serves the route it holds");
+        assert_eq!(served(n.clone()).await, std::slice::from_ref(&entry), "a full node serves the route it holds");
         set.light = true;
         store::save_settings(&set).unwrap();
         assert!(served(n.clone()).await.is_empty(), "a light node doesn't");

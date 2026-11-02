@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::{self, Route, Settings, ShareMode};
 use crate::{chain, recipe, Node};
+use crate::sync::Locked;
 
 /// In `used` mode, a route that passed on this many different days has earned a listing.
 pub const DAYS_EARNED: u32 = 3;
@@ -190,7 +191,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { blocked: None, said: false, failed: std::collections::BTreeMap::new() });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    STATE.locked()
 }
 
 /// What keeps the node from listing now, if anything: asked before any write, so a node that can't pay sends nothing.
@@ -241,7 +242,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
                 st.said = true;
                 drop(st);
                 eprintln!("sharing: {} route{} waiting to be listed: {}", ready.len(), if ready.len() == 1 { "" } else { "s" }, said(b));
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
             }
             return Vec::new();
         }
@@ -269,7 +270,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
         }
     }
     if !listed.is_empty() {
-        let _ = node.events.emit("activity", ());
+        node.events.emit("activity", ());
     }
     listed
 }
@@ -406,7 +407,7 @@ pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> R
         _ => route,
     };
     state().failed.remove(&route.id);
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(route)
 }
 
@@ -423,7 +424,7 @@ pub async fn delist_all(node: &std::sync::Arc<Node>) -> Result<Vec<String>, Stri
             }
         }
     }
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     match failed {
         Some(e) if done.is_empty() => Err(e),
         Some(e) => Err(format!("delisted {} and stopped: {e}", done.len())),
@@ -658,7 +659,7 @@ mod tests {
         assert!(matches!(v.routes[0].standing, Waiting::Blocked { reason: Blocked::NoSettlement { .. } }));
         assert!(store::load_route("r").unwrap().listing.is_none());
         assert!(!home.join("autolist.json").exists(), "nothing was counted against the day");
-        *STATE.lock().unwrap() = State::default();
+        *STATE.locked() = State::default();
     }
 
     /// The node lists by itself on a local chain: the route most used first, a pass at a time, and no more than the
@@ -697,6 +698,6 @@ mod tests {
         assert!(!store::load_route("heavy").unwrap().listing.unwrap().live);
         assert_eq!(delist_all(&node).await.unwrap().len(), 2);
         assert!(plan(&store::load_routes(), &store::load_settings(), SIGNED_IN).0 == ["light"], "only the one never listed waits");
-        *STATE.lock().unwrap() = State::default();
+        *STATE.locked() = State::default();
     }
 }

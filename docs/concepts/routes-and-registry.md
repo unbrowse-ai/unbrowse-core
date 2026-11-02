@@ -58,7 +58,7 @@ never to broken.
   the ERC-8004 identity, root posted, entry live). [SHARING.md §2](../SHARING.md#2-signed-listings-under-posted-roots).
 - Finding by site, from two identities: `crates/net` (`Net::find`) and `peers.rs`;
   [NETWORK.md §4 and §5](../NETWORK.md#4-site-keys-and-provider-records).
-- Paying, fetching, checking, keeping and running a body: `api.rs` `call_entry`, `share::fetch`, `recipe::verify_body`,
+- Paying, fetching, checking, keeping and running a body: `api/call.rs` `call_entry`, `share::fetch`, `recipe::verify_body`,
   `share::keep`. [SHARING.md §3](../SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 - Sharing by itself: `autolist.rs`, in `used` mode by default (a route that ran on 3 days or 5 times), `all` or `off`.
   [SHARING.md §4](../SHARING.md#4-automatic-sharing).

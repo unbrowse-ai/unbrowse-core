@@ -19,6 +19,7 @@ use unbrowse_learn::walk::trace_from_walk;
 
 use crate::rank;
 use crate::store::{self, Activity, Route};
+use crate::sync::Locked;
 
 /// A walk the owner is choosing from.
 pub struct Walk {
@@ -269,7 +270,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         tx: None,
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
-    walks.0.lock().unwrap().insert(id.clone(), Walk { url: url.to_string(), trace });
+    walks.0.locked().insert(id.clone(), Walk { url: url.to_string(), trace });
     Ok(view)
 }
 
@@ -563,7 +564,7 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
 }
 
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str) -> Result<Route, String> {
-    let guard = walks.0.lock().unwrap();
+    let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
@@ -983,7 +984,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // for that thing by itself; a list that only mentions it, or a part of it, answers something else.
     // The thing the page names: what it was asked for, and the last piece of its own address (`/price/bitcoin`).
     let mut subject: Vec<String> = query_values.to_vec();
-    if let Some(last) = url::Url::parse(&view.url).ok().and_then(|u| u.path_segments().and_then(|s| s.filter(|p| !p.is_empty()).last().map(String::from))) {
+    if let Some(last) = url::Url::parse(&view.url).ok().and_then(|u| u.path_segments().and_then(|mut s| s.rfind(|p| !p.is_empty()).map(String::from))) {
         subject.push(last);
     }
     let one = wants_one(goal) && !subject.is_empty();
@@ -1202,7 +1203,7 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink)
 
 fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink) -> Result<(Route, &'static str), String> {
     let view = walk_as(walks, url, id, who, eye)?;
-    let guard = walks.0.lock().unwrap();
+    let guard = walks.0.locked();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
     let (in_path, inputs_by) = path_inputs(url, goal, trace);
     let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
@@ -2082,7 +2083,7 @@ mod tests {
             .map(|(i, n)| serde_json::json!({"name": n, "symbol": format!("C{i}"), "price": format!("{}.50", 100 * (i + 1))})).collect();
         let got = picked("https://ex.example/prices/bitcoin", goal, vec![
             walked("GET", "https://ex.example/prices/bitcoin", "<html><body>Bitcoin</body></html>", true),
-            walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!(config).to_string().repeat(1), false),
+            walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!(config).to_string().clone(), false),
             walked("GET", "https://api.ex.example/markets/all/assets", &serde_json::json!({"result": {"data": assets}}).to_string(), false),
         ]);
         assert_eq!(got.as_deref(), Ok("GET /markets/all/assets"));
@@ -2785,7 +2786,7 @@ mod tests {
         )
         .unwrap();
         let seen = Mutex::new(Vec::new());
-        let eye = |e: Eye| seen.lock().unwrap().push(e);
+        let eye = |e: Eye| seen.locked().push(e);
         follow(&log, "w", "a.example", page_address("https://a.example/search?q=secret").as_deref(), &AtomicBool::new(true), &eye);
         let seen = seen.into_inner().unwrap();
         assert_eq!(seen.len(), 3, "the browser's internals are skipped and the half-written line waits");

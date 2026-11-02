@@ -458,6 +458,7 @@ pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Locked;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
@@ -482,7 +483,7 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 if let Some(body) = read_request(stream) {
-                    kept.lock().unwrap().push(body);
+                    kept.locked().push(body);
                 }
             }
         });
@@ -527,7 +528,7 @@ mod tests {
 
     fn wait_for(got: &Arc<Mutex<Vec<Value>>>, n: usize) {
         let until = Instant::now() + Duration::from_secs(5);
-        while got.lock().unwrap().len() < n && Instant::now() < until {
+        while got.locked().len() < n && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -629,13 +630,13 @@ mod tests {
             off.tool_call("unbrowse_do", Duration::from_millis(5), &Ok(json!({ "ok": true })));
         }
         std::thread::sleep(Duration::from_millis(300));
-        assert!(got.lock().unwrap().is_empty(), "nothing reached the worker");
+        assert!(got.locked().is_empty(), "nothing reached the worker");
 
         // The same worker does hear from a node that's on, so the silence above is the choice's.
         let on = Telemetry::new(true, ID, "1.4.2", fast(url));
         on.tool_call("unbrowse_call", Duration::from_millis(5), &Ok(json!({ "ok": false, "data": { "secret": "x" } })));
         wait_for(&got, 1);
-        let got = got.lock().unwrap();
+        let got = got.locked();
         let events = got[0]["events"].as_array().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(check(&events[0]), Ok(()));

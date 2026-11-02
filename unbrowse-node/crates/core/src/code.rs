@@ -92,7 +92,7 @@ fn base32(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     if clean.is_empty() {
         return None;
     }
-    while clean.len() % 8 != 0 {
+    while !clean.len().is_multiple_of(8) {
         clean.push('=');
     }
     let bytes = data_encoding::BASE32.decode(clean.as_bytes()).ok()?;

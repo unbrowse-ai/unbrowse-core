@@ -289,7 +289,7 @@ pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
 pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
-// The chain (`app/src/chain.rs`), under the chain's folder (`devnet/` on the devnet).
+// The chain (`app/src/chain/`), under the chain's folder (`devnet/` on the devnet).
 pub const DEVNET_NETWORK: Format = fields("devnet-network", "devnet/network.json");
 pub const DEPLOYMENT: Format = fields("deployment", "<chain>/deployment.json");
 pub const NETWORK: Format = fields("network", "networks/<network>.json");

@@ -132,11 +132,11 @@ pub struct MemoryStore {
 
 impl KeyStore for MemoryStore {
     fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-        Ok(self.secret.lock().unwrap().clone())
+        Ok(self.secret.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
     }
 
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
-        *self.secret.lock().unwrap() = Some(Zeroizing::new(secret.to_vec()));
+        *self.secret.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Zeroizing::new(secret.to_vec()));
         Ok(())
     }
 }

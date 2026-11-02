@@ -30,6 +30,7 @@ use unbrowse_learn::Class;
 use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Providers, Registry, Standing};
 
 use crate::{chain, listing, network, peers, recipe, store, Node};
+use crate::sync::Locked;
 
 /// What one node keeps in memory about other nodes' bodies.
 #[derive(Default)]
@@ -72,13 +73,13 @@ impl Share {
 
     /// Keeps a listing this node checked, the newest version of each entry (its body's, `SignedListing::entry`).
     pub fn saw(&self, p: &listing::Proven) {
-        let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.listings.locked();
         let id = p.listing.entry();
         if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
             all.insert(id, p.clone());
         }
         // Republishing restores a withdrawn listing (R2.16).
-        let mut withdrawn = self.withdrawn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut withdrawn = self.withdrawn.locked();
         if withdrawn.get(&id).is_some_and(|v| *v < p.listing.version) {
             withdrawn.remove(&id);
         }
@@ -86,17 +87,17 @@ impl Share {
 
     /// Whether the contributor withdrew `entry`'s listing, as the version this node read last.
     pub fn withdrawn(&self, entry: FixedBytes<32>) -> bool {
-        self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&entry)
+        self.withdrawn.locked().contains_key(&entry)
     }
 
     fn withdraw(&self, entry: FixedBytes<32>, version: u64) {
-        self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, version);
+        self.withdrawn.locked().insert(entry, version);
     }
 
     /// The listings this node checked for the site `page` is on.
     pub fn known_on(&self, page: &str) -> Vec<listing::Proven> {
         let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
-        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.listings.locked();
         all.values()
             .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !self.withdrawn(p.listing.entry()))
             .cloned()
@@ -105,59 +106,59 @@ impl Share {
 
     /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
     pub(crate) fn entry_on(&self, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
-        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.listings.locked();
         all.iter().find(|(_, p)| chain::route_key(&p.listing.route_id).ok() == Some(key)).map(|(e, _)| *e)
     }
 
     pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
-        self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned()
+        self.listings.locked().get(&entry).cloned()
     }
 
     /// The epoch an entry that served nothing comes back in, while it is off the ranking.
     pub fn off_until(&self, entry: FixedBytes<32>, epoch: u64) -> Option<u64> {
-        self.dark.lock().unwrap_or_else(|e| e.into_inner()).off_until(entry, epoch)
+        self.dark.locked().off_until(entry, epoch)
     }
 
     fn served_nothing(&self, entry: FixedBytes<32>, epoch: u64) {
-        self.dark.lock().unwrap_or_else(|e| e.into_inner()).served_nothing(entry, epoch)
+        self.dark.locked().served_nothing(entry, epoch)
     }
 
     fn served(&self, entry: FixedBytes<32>) {
-        self.dark.lock().unwrap_or_else(|e| e.into_inner()).served(entry)
+        self.dark.locked().served(entry)
     }
 
     fn providers(&self) -> std::sync::MutexGuard<'_, Providers> {
-        self.providers.lock().unwrap_or_else(|e| e.into_inner())
+        self.providers.locked()
     }
 
     /// The chain showed `entry` live at `at`.
     pub(crate) fn saw_live(&self, entry: FixedBytes<32>, at: Instant) {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, at);
+        self.live.locked().insert(entry, at);
     }
 
     /// Whether the chain showed `entry` live within `LIVE_FOR` of `now`.
     pub(crate) fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
+        self.live.locked().get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
     }
 
     /// Why the body `content_id` names is set aside, if it is.
     pub fn refused(&self, content_id: &str) -> Option<String> {
-        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(content_id).cloned()
+        self.refused.locked().get(content_id).cloned()
     }
 
     /// Sets aside the body `content_id` names: it goes where a route this node didn't learn itself may not.
     pub fn set_aside(&self, content_id: &str, why: &str) {
-        self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert(content_id.to_string(), why.to_string());
+        self.refused.locked().insert(content_id.to_string(), why.to_string());
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry);
+        self.live.locked().remove(&entry);
     }
 
     /// Moves every answer the chain gave back by `by`, as if that long had passed since.
     #[cfg(test)]
     fn age_live(&self, by: Duration) {
-        for at in self.live.lock().unwrap().values_mut() {
+        for at in self.live.locked().values_mut() {
             *at = at.checked_sub(by).unwrap_or(*at);
         }
     }
@@ -436,7 +437,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
             if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
         )),
     });
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     Ok(bytes)
 }
 
@@ -559,7 +560,7 @@ pub async fn trim(node: &Node) -> Vec<String> {
         tx: None,
         note: Some("A route made from one is fetched again, and paid for, the next time an agent asks for it".into()),
     });
-    let _ = node.events.emit("activity", ());
+    node.events.emit("activity", ());
     out
 }
 
@@ -878,7 +879,7 @@ pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
             // A read of the entry that began after this notice arrived saw the chain as it was after the change the
             // notice tells of, so it answers this notice too. One that began before it, however recent, didn't: a
             // second notice soon after a first is a second change, and is read again.
-            let mut rechecked = node.share.rechecked.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rechecked = node.share.rechecked.locked();
             if rechecked.get(&entry).is_some_and(|began| *began > arrived) {
                 continue;
             }
@@ -986,12 +987,12 @@ static OWN_IN_THIS_TEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn run_as_own_in_tests(content_id: &str) {
-    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).push(content_id.to_string());
+    OWN_IN_THIS_TEST.locked().push(content_id.to_string());
 }
 
 #[cfg(test)]
 fn run_as_own_in_this_test(content_id: &str) -> bool {
-    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == content_id)
+    OWN_IN_THIS_TEST.locked().iter().any(|c| c == content_id)
 }
 
 #[cfg(not(test))]
@@ -1034,6 +1035,7 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Shared;
 
     /// A change is told once a site, every page of a site under its registrable name, each entry once, in notices that
     /// fit the bound the network reads within.
@@ -1244,7 +1246,7 @@ mod tests {
     /// A node of a test with a deployment to keep its book under, and no chain or network.
     fn store_node() -> Arc<Node> {
         let n = crate::testchain::node("store");
-        *n.chain.deployment.lock().unwrap() = Some(chain::Deployment::default());
+        *n.chain.deployment.locked() = Some(chain::Deployment::default());
         n
     }
 
@@ -1371,7 +1373,7 @@ mod tests {
         // At no room at all only what is pinned stays, the node's own body however old.
         s.storage_gb = 0.0;
         store::save_settings(&s).unwrap();
-        assert_eq!(trim(&n).await, [mid.clone()]);
+        assert_eq!(trim(&n).await, std::slice::from_ref(&mid));
         assert!(recipe::load_body(&own).is_some() && recipe::load_body(&recent).is_some(), "pinned bodies survive");
         assert!(provides(&net, &recent).await && !provides(&net, &mid).await);
         net.stop().await;
@@ -1402,7 +1404,7 @@ mod tests {
         let mut s = store::load_settings();
         s.storage_gb = gb;
         store::save_settings(&s).unwrap();
-        assert_eq!(trim(&n).await, [b.clone()], "the body served last stays");
+        assert_eq!(trim(&n).await, std::slice::from_ref(&b), "the body served last stays");
         assert!(recipe::load_body(&a).is_some());
         assert_eq!(body_store(&n.chain, now).len(), 1);
     }
@@ -1498,7 +1500,7 @@ mod tests {
         let (n, agent) = listed("kept", &["route-items", "route-orders"]).await;
         let read = kept(shop.port, "route-items", false);
         let write = kept(shop.port, "route-orders", true);
-        let seen = || shop.seen.lock().unwrap().len();
+        let seen = || shop.seen.locked().len();
 
         for id in ["route-items", "route-orders"] {
             let r = call_kept(&n, &agent, id).await.expect("runs from the kept copy");
@@ -1590,7 +1592,7 @@ mod tests {
         let _through = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", cut.port.to_string())]);
         kept(shop.port, "route-items", false);
         let write = kept(shop.port, "route-orders", true);
-        let seen = || shop.seen.lock().unwrap().len();
+        let seen = || shop.seen.locked().len();
         call_kept(&n, &agent, "route-items").await.expect("the read runs");
         call_kept(&n, &agent, "route-orders").await.expect("the write runs, checked");
         assert_eq!(seen(), 2);
@@ -1788,7 +1790,7 @@ mod tests {
                             }
                         }
                     }
-                    seen.lock().unwrap().push((first.trim().to_string(), cookie));
+                    seen.locked().push((first.trim().to_string(), cookie));
                     let body = r#"{"items":[{"id":1,"name":"desk lamp"}]}"#;
                     let mut out = stream;
                     let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -1947,7 +1949,7 @@ mod tests {
                 crate::testchain::sign_in(&n);
                 // A node the window opens on is one that has run before: its key wasn't made this run.
                 let me = crate::identity(&n).unwrap().address;
-                *n.identity.write().unwrap() = Some(Ok(crate::IdentityView { address: me, created: false }));
+                *n.identity.writing() = Some(Ok(crate::IdentityView { address: me, created: false }));
                 tokio::spawn(async move { crate::api::serve(n, door, "owner".into()).await });
             });
             let secs = std::env::var("UNBROWSE_HOLD_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
@@ -1989,7 +1991,7 @@ mod tests {
             let r = crate::api::do_call(&n, &agent, "route-items".into(), inputs).await.expect("the own route runs");
             assert_eq!((r["ok"].clone(), r["paid_usdc"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{r}");
         }
-        assert_eq!(shop.seen.lock().unwrap().len(), 2);
+        assert_eq!(shop.seen.locked().len(), 2);
         assert!(chain::receipts(agent.index, epoch).unwrap().is_empty(), "no line");
         assert!(chain::running_voucher(&n.chain, keys, agent.index, epoch).await.unwrap().is_none(), "no voucher");
         assert_eq!(chain::agent_spend(&n.chain, keys, agent.index, epoch).await.unwrap().0, 0.0, "nothing spent");
@@ -2099,7 +2101,7 @@ mod tests {
                 }
                 vec![]
             });
-            assert_eq!(found, [cid.clone()], "the signed listing names the body a lists");
+            assert_eq!(found, std::slice::from_ref(&cid), "the signed listing names the body a lists");
         }
         let epoch = b.on(|n| async move { chain::current_epoch(&n.chain).await.unwrap() });
         let (a_addr, b_addr) = (a.me(), b.me());
@@ -2116,7 +2118,7 @@ mod tests {
         // At 0 the node pays for no fetch at all.
         b.settings(|s| s.max_fetch_usdc = 0.0);
         assert_eq!(b.calls(&agent_b, &entry).expect_err("b pays nothing").0, axum::http::StatusCode::PAYMENT_REQUIRED);
-        assert!(b.receipts(epoch).is_empty() && shop.seen.lock().unwrap().is_empty(), "nothing was paid and nothing reached the shop");
+        assert!(b.receipts(epoch).is_empty() && shop.seen.locked().is_empty(), "nothing was paid and nothing reached the shop");
 
         // b's owner raises the maximum to a's fee: at it the node pays, with nothing asked of the owner. b's agent asks
         // for the shop's search: b pays for the body, fetches it from a, checks it and runs it itself.
@@ -2138,7 +2140,7 @@ mod tests {
         let kept = std::fs::read(b.home.join("bodies").join(format!("sha256-{}.json", cid.trim_start_matches("sha256:")))).ok();
         assert_eq!(kept.as_deref(), Some(body.as_slice()), "b keeps the body it checked");
         {
-            let seen = shop.seen.lock().unwrap();
+            let seen = shop.seen.locked();
             assert_eq!(seen.len(), 1, "one call reached the shop: {seen:?}");
             assert!(seen[0].0.starts_with("GET /api/items?q=desk"), "{seen:?}");
             assert_eq!(seen[0].1, "sid=b-session", "the shop heard b, under b's own session");
@@ -2161,7 +2163,7 @@ mod tests {
         let r = b.calls(&agent_b, &entry).expect("b's third call");
         assert_eq!((r["ok"].clone(), r["network"]["cached"].clone(), r["paid_unb"].clone()), (serde_json::json!(true), serde_json::json!(true), serde_json::Value::Null));
         assert_eq!(b.receipts(epoch).len(), 1, "no new line");
-        assert_eq!(shop.seen.lock().unwrap().len(), 3);
+        assert_eq!(shop.seen.locked().len(), 3);
 
         // a goes away. b paid for the body and seeds it; d fetches it from b and runs it under d's session.
         // d's agent asks with unbrowse_do too: the listing it read before still checks against the chain.
@@ -2183,7 +2185,7 @@ mod tests {
                 assert!(lines.iter().any(|l| l.passed && l.entry == Some(entry)), "a kept body with no passed line");
             }
         }
-        assert_eq!(shop.seen.lock().unwrap().last().unwrap().1, "sid=d-session");
+        assert_eq!(shop.seen.locked().last().unwrap().1, "sid=d-session");
         // d is in light mode: it keeps the body and serves it to nobody.
         let held_by_d = {
             let cid = cid.clone();
@@ -2231,7 +2233,7 @@ mod tests {
         // charged (R4.21), and it pays no one either way.
         assert!(!lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
         assert!(!c.home.join("bodies").exists() || std::fs::read_dir(c.home.join("bodies")).unwrap().next().is_none(), "the changed body is never kept");
-        assert_eq!(shop.seen.lock().unwrap().len(), 4, "nothing reached the shop");
+        assert_eq!(shop.seen.locked().len(), 4, "nothing reached the shop");
         // The entry served nothing this epoch, so c skips it now.
         let again = c.calls(&agent_c, &entry).expect_err("off the ranking");
         assert_eq!(again.0, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", again.1);
@@ -2264,7 +2266,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(3));
         let r = d.calls(&agent_d, &entry).expect("the chain still lists it");
         assert_eq!((r["ok"].clone(), r["network"]["cached"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{r}");
-        assert_eq!(shop.seen.lock().unwrap().len(), 5);
+        assert_eq!(shop.seen.locked().len(), 5);
 
         // a's owner delists the route, and a's node says so on the site's topic. d kept a copy, and the chain showed
         // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
@@ -2289,7 +2291,7 @@ mod tests {
         let (status, why) = d.calls(&agent_d, &entry).expect_err("delisted");
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{why}");
         assert!(why.contains("delisted"), "{why}");
-        assert_eq!(shop.seen.lock().unwrap().len(), 5, "nothing reached the shop");
+        assert_eq!(shop.seen.locked().len(), 5, "nothing reached the shop");
         let gone = {
             let entry = entry.clone();
             d.on(move |_| async move { cached(&entry).is_none() })

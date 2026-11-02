@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{store, telemetry, Node};
+use crate::sync::Locked;
 
 /// Where reports go, unless `UNBROWSE_REPORTS_URL` says otherwise.
 pub const ENDPOINT: &str = "https://telemetry.unbrowse.ai/v1/reports";
@@ -1259,7 +1260,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
         return 0;
     }
     let queued: Vec<Queued> = {
-        let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = FILES.locked();
         store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE)
     };
     let (mut done, mut sent) = (Vec::new(), 0);
@@ -1272,7 +1273,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
         match send(cfg, &q.report).await {
             Outcome::Sent { issue, .. } => {
                 sent += 1;
-                let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+                let _g = FILES.locked();
                 let mut s = load_state(now);
                 s.sent.insert(fp.clone(), Sent { day: day_of(now), issue });
                 let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
@@ -1283,7 +1284,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
         }
     }
     // Read again: what was queued while this ran stays.
-    let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = FILES.locked();
     let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| !done.contains(&fingerprint(&e.report)));
     let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
@@ -1315,7 +1316,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
         return out;
     }
     {
-        let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = FILES.locked();
         let mut s = load_state(now);
         if let Some(seen) = s.sent.get(&fp).filter(|v| v.day == day_of(now)) {
             out["report"] = json!("already_sent");
@@ -1337,7 +1338,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
     }
     match send(cfg, &report).await {
         Outcome::Sent { issue, new, reports } => {
-            let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = FILES.locked();
             let mut s = load_state(now);
             s.sent.insert(fp, Sent { day: day_of(now), issue: issue.clone() });
             let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
@@ -1351,13 +1352,13 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
             }
         }
         Outcome::Later(why) => {
-            let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = FILES.locked();
             enqueue(&report, now);
             out["report"] = json!("queued");
             out["why"] = json!(format!("{why}; the node keeps it and sends it later"));
         }
         Outcome::Refused(why) => {
-            let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = FILES.locked();
             let mut s = load_state(now);
             s.sent.remove(&fp);
             let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
@@ -1431,7 +1432,7 @@ static FAILED: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
 /// Notes a route's failed call by its variant and status alone.
 pub fn note_failure(route_id: &str, variant: &str) {
     let now = store::now();
-    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failed = FAILED.locked();
     let map = failed.get_or_insert_with(HashMap::new);
     map.retain(|_, (at, _)| now.saturating_sub(*at) <= LAST_CALL_S);
     map.insert(route_id.to_string(), (now, variant.to_string()));
@@ -1439,7 +1440,7 @@ pub fn note_failure(route_id: &str, variant: &str) {
 
 fn failure_of(route_id: Option<&str>) -> String {
     let now = store::now();
-    let failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = FAILED.locked();
     route_id
         .and_then(|id| failed.as_ref()?.get(id).filter(|(at, _)| now.saturating_sub(*at) <= LAST_CALL_S).map(|(_, v)| v.clone()))
         .unwrap_or_default()
@@ -1460,14 +1461,14 @@ pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, 
         Ok(v) if v.get("ok").or_else(|| v.pointer("/result/ok")).and_then(Value::as_bool) == Some(false) => Some(("site", failure_of(route_id.as_deref()))),
         Ok(_) => None,
     };
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.locked();
     let map = last.get_or_insert_with(HashMap::new);
     let failure = failed.map(|(class, error)| Failure { at: now, tool, class, error }).or_else(|| map.get(agent).and_then(|l| l.failure.clone()));
     map.insert(agent.to_string(), Last { at: now, tool, route_id, failure });
 }
 
 fn last_of(agent: &str) -> Option<Last> {
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(agent).cloned())
+    LAST.locked().as_ref().and_then(|m| m.get(agent).cloned())
 }
 
 // ---- the primitive ----
@@ -1756,7 +1757,7 @@ mod tests {
         assert_eq!(reply["report"], "off", "{reply}");
         enqueue(&r, 1_000_000);
         assert_eq!(rt.block_on(flush(&on, 1_000_060)), 0, "nothing queued goes either");
-        assert!(got.lock().unwrap().is_empty());
+        assert!(got.locked().is_empty());
         store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         assert_eq!(rt.block_on(file(&on, r, c, "agent", 1_000_100))["report"], "sent");
         let _ = std::fs::remove_dir_all(home);
@@ -1782,8 +1783,7 @@ mod tests {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 8192];
-                loop {
-                    let Ok(n) = stream.read(&mut chunk) else { break };
+                while let Ok(n) = stream.read(&mut chunk) {
                     if n == 0 {
                         break;
                     }
@@ -1793,7 +1793,7 @@ mod tests {
                     let len: usize = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
                     if buf.len() >= end + 4 + len {
                         if let Ok(v) = serde_json::from_slice(&buf[end + 4..end + 4 + len]) {
-                            kept.lock().unwrap().push(v);
+                            kept.locked().push(v);
                         }
                         let b = body.to_string();
                         let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).as_bytes());
@@ -1830,11 +1830,11 @@ mod tests {
         assert_eq!(reply["scrubbed"]["query"], 1);
         assert!(reply["contents"].get("install_id").is_none(), "the agent is shown what goes public");
         typed(&reply);
-        assert_eq!(got.lock().unwrap()[0], r, "the relay is sent the report as built, install id and all");
+        assert_eq!(got.locked()[0], r, "the relay is sent the report as built, install id and all");
         // The same problem again today: not sent, and the issue is named.
         let again = rt.block_on(file(&cfg(&url), r.clone(), c.clone(), "agent", 1_000_100));
         assert_eq!((again["report"].clone(), again["issue"].clone()), (json!("already_sent"), json!("https://github.com/unbrowse-ai/unbrowse/issues/7")));
-        assert_eq!(got.lock().unwrap().len(), 1);
+        assert_eq!(got.locked().len(), 1);
         typed(&again);
         // Tomorrow it counts again.
         let tomorrow = rt.block_on(file(&cfg(&url), r, c, "agent", 1_000_000 + 86_400));
@@ -1864,7 +1864,7 @@ mod tests {
         assert_eq!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).len(), 1);
         let (up, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "new": true }));
         assert_eq!(rt.block_on(flush(&cfg(&up), 1_000_120)), 1);
-        assert_eq!(got.lock().unwrap()[0], r);
+        assert_eq!(got.locked()[0], r);
         assert!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).is_empty());
         // Off sends nothing, queued or not.
         let mut off = cfg(&up);
@@ -1873,7 +1873,7 @@ mod tests {
         let reply = rt.block_on(file(&off, r2, c2, "agent", 1_000_200));
         assert_eq!(reply["report"], "off");
         typed(&reply);
-        assert_eq!(got.lock().unwrap().len(), 1);
+        assert_eq!(got.locked().len(), 1);
         let _ = std::fs::remove_dir_all(home);
     }
 

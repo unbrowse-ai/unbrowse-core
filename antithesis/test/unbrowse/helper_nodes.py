@@ -92,7 +92,7 @@ def agent_post(name, token, path, body, timeout=120):
 
 def network_search(name, token, query="search items shop.example.com"):
     """A caller's search as the node answers it: (routes, answered by the peer network). A reply the peer network gave
-    carries `checked`; one without it fell back to reading every listed entry off the chain (api.rs `ask_network`)."""
+    carries `checked`; one without it fell back to reading every listed entry off the chain (api/search.rs `ask_network`)."""
     req = urllib.request.Request(f"{base(name)}/v1/routes?q={urllib.parse.quote(query)}", headers={"authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(req, timeout=60) as res:
