@@ -25,7 +25,7 @@ from .client import (
 # The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
 Unbrowse = UnbrowseNode
 from .models import AnswerField, AnswerFields, BrowseReply, CallResult, Capabilities, Card, Cut, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, PageAnswer, PagesResult, PaymentRefused, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Truncated, Whoami
-from .owner import UnbrowseOwner
+from .owner import DIBS_UNIT, UnbrowseOwner, check_dibs_amount
 
 __version__ = "0.1.0"
 
@@ -33,6 +33,8 @@ __all__ = [
     "Unbrowse",
     "UnbrowseNode",
     "UnbrowseOwner",
+    "DIBS_UNIT",
+    "check_dibs_amount",
     "OwnerCommands",
     "wire",
     "UnbrowseError",
