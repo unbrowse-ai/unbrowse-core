@@ -589,9 +589,7 @@ each other's route by site) and `erc8004 -- --ignored` (one identity per owner).
 - A real anchor without ERC-8004: on a forkless devnet nothing stops an identity choosing its address.
 - One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
 - Holding by DHT position: holding takes routes for sites the node already touches (§26, §53).
-- Receipts still go to the contributor's node over HTTP, found through the node ads folder on this machine
-  (`network::send_receipt`). On another machine the receipt doesn't arrive, and the payer's own claim pays the line,
-  or, if the payer's node is away, its watchtowers do (§14).
+
 
 ---
 
@@ -613,6 +611,11 @@ lines' own payees), so any node may submit one (R3.28). This is Lightning's watc
   Settlement's domain, each line's proof, that it passed and is within its voucher's total, that the window is open and
   that the payer authorised the agent. The store (`watching.json`) holds 4,096 lines, 512 for any one payer; the same
   line under a newer voucher replaces the one held, and lines past their window are let go.
+- **Receipts across machines.** A payee's node on this machine gets its receipt over HTTP (`network::send_receipt`,
+  found through the node ads folder). One on another machine gets it handed over on `/unbrowse/tower/1` by the peer
+  that served the body (`network::hand_receipt`): a line paying one of the receiving node's own listings is kept to
+  claim as its own, checked as a receipt is (`network::accept_receipt`, `Watch::hold`), and any other line is watched.
+  A node too old to know its own line holds it as a watchtower, which claims it before the window closes.
 - **Claim.** `watchtower::claim_watched`, in the claim loop, does nothing until the last quarter of the window's last
   epoch (`watchtower::due`, `TOWER_LEAD`), after the payer's claim (the first pass of e + 1) and the serving node's (half
   way through it). Then it claims what is still unclaimed from its own gas, only when that gas is no more than the
