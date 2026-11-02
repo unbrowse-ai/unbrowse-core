@@ -29,6 +29,39 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 | Settlement | `cd unbrowse-settlement && forge test` |
 | Telemetry worker | `cd unbrowse-telemetry && node --test test/*.test.mjs` |
 
+## Writing code
+
+The rules the rest of the code follows, so a change reads like the code around it.
+
+- **Red to green.** A fix starts as a test that fails on `main` for the reason the bug does, named for the property it
+  checks (`a_panic_holding_the_pages_never_takes_the_node_down`, never `test_fix_123`). The pull request names the
+  test and says it failed before. If the cause can't be shown, say what was found rather than ship a guess.
+- **Rules are pure functions.** Pull a decision out of the code that does I/O into a function a test can call with
+  plain values (`chain::claim_due`, `chain::check_due`, `build_config::share_mode`). Settings and the environment
+  come in as arguments, so a test never reads the machine it runs on. A rule that several programs share (the agent
+  API, the reports' scrub) lives as data each of them is tested against (`agent-api.json`,
+  `unbrowse-telemetry/schema.json`).
+- **Nothing panics on what it was sent.** Anything from a site, a peer, the chain or a file returns an error that says
+  what was wrong and what happens next. `expect` is for what the code itself guarantees, and its message says why
+  (`expect("checked in v4_pool")`). Locks are taken with `sync::Locked` and `sync::Shared`, which a panic elsewhere
+  can't poison, and a loop the node needs for as long as it runs goes through `sync::keep_running`, which starts it
+  again after a panic.
+- **One file, one part.** A file opens with a `//!` paragraph saying what it holds and why it's built that way. When
+  a file holds several parts, split it along them, as `chain.rs` and `api.rs` are, the parent keeping what the parts
+  share and `<name>/tests.rs` the tests. Moving code is a commit of its own, with no change in it.
+- **Comments say why.** A doc comment says what the item does and the reason for any choice that isn't obvious: the
+  incident, measurement or spec rule behind it (`spec §47.2`, `R6.14`, "Lightpanda reports whole seconds"). Don't
+  narrate the code.
+- **Commits say what changed for the person using it.** The subject is a sentence about behaviour ("A panic in one
+  request no longer breaks every later request that shares its state"), not a file list. The body says why, gives
+  the evidence (the failing test, the numbers before and after) and ends with its `Release:` trailer.
+- **Keep the diff to the change.** Don't reformat code you didn't change (the code isn't run through `rustfmt`), don't
+  bundle a refactor with a fix, and keep a pull request small enough to explain in one sentence, about 500 changed
+  lines. Say in the description why a larger one couldn't be split.
+- **Warnings are errors in CI.** `cargo clippy --workspace --all-targets -- -D warnings` runs on the node. Allow a lint
+  where it's wrong for that code, at that item, with the reason beside it; one the whole node chooses against goes in
+  `[workspace.lints.clippy]` in `unbrowse-node/Cargo.toml`, with its reason.
+
 ## Pull requests
 
 - One change per pull request, with a test that fails without it.
