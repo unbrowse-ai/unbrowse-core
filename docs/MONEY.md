@@ -223,7 +223,7 @@ flowchart TB
 
 **A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
 whether or not the node lists it: no voucher, no receipt line, nothing held under the key's cap, and no chain read for
-the fee (`api.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* nodes pay to fetch its body. The only call
+the fee (`api/call.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* nodes pay to fetch its body. The only call
 that pays is a fetch of another contributor's body on a cache miss; a body already kept runs again for free.
 
 **Deposit and vouchers.** The node's key deposits Settlement USDC (`deposit`) and authorises each agent key with a

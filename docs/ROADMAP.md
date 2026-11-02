@@ -238,7 +238,7 @@ Already done in the same spirit:
 - **Spec:** §5 rules move from not built to built, with the score formula written into the spec where §5 leaves it
   OPEN.
 - **Status: built** (branch `reputation`). `rank/reputation.rs` (`standings`, `order`, `beats`, `demote`), read from the
-  chain by `chain::reputation_history` up to the finalized block and used by `api.rs` `network_goal` (the pick) and
+  chain by `chain::reputation_history` up to the finalized block and used by `api/goal.rs` `network_goal` (the pick) and
   `merged` (search). A payer is linked to a contributor that reaches it in 2 hops of the payment graph: claimed lines,
   USDC sent between Settlement's wallets, and agent keys. Standing is earned only by paying strangers. Failures count
   only through the `Personhood` hook, which verifies nobody yet. Canaries are checked against the operator's

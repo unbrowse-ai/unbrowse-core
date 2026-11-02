@@ -1,0 +1,238 @@
+//! Browsing by hand: the node's browser driven a step at a time, and asking the owner when a page needs them.
+
+use super::*;
+
+/// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
+/// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
+/// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
+/// browser still holds the session the route will run with.
+/// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
+pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
+    let n = node.clone();
+    tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
+}
+
+pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
+    // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
+    // the node.
+    ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
+    let session = browse_session(a, named);
+    if args.first().map(String::as_str) == Some("ask_owner") {
+        return ask_owner(node, a, &args, &site, &session).await;
+    }
+    // A card goes in with no confirmation from the node (R1.31): what to ask its user before paying is the agent's
+    // call, and the activity log names the card and the page.
+    if let Some(card) = crate::browse::card_fill(&args) {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: a.name.clone(),
+            site: site.clone(),
+            what: format!("Filled the card {} at checkout", card.label),
+            kind: "vault".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    let who = a.name.clone();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let verb = args.first().cloned().unwrap_or_default();
+    let closes = verb == "close";
+    let leaves = matches!(verb.as_str(), "open" | "goto" | "navigate");
+    // A command that acts on the page can send something: the reply waits for what it set off and for the learn, so
+    // a route it made is named in this very reply and the agent can call it from the next step.
+    let acts = matches!(verb.as_str(), "click" | "dblclick" | "press" | "fill" | "type" | "select" | "check" | "uncheck" | "upload");
+    let learning = store::load_settings().map_while_browsing;
+    let eye = {
+        let events = node.events.clone();
+        move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        }
+    };
+    let (who2, eye2, goal2, verb2, session2) = (who.clone(), eye.clone(), goal.clone(), verb.clone(), session.clone());
+    let opened_for = goal.trim().to_string();
+    let n = node.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let (goal, session) = (goal2, session2);
+        let named = Some(site.as_str()).filter(|s| !s.is_empty());
+        let on = crate::browse::site(&args, named, &session)?;
+        // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
+        // keeps its own, and is learned under it below.
+        if !goal.trim().is_empty() && !leaves {
+            crate::browse::set_goal(&on, &session, &goal);
+        }
+        if learning && closes {
+            if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
+                crate::browse::note_learned(&on, &session, &r.id);
+            }
+        }
+        if closes {
+            crate::browse::set_goal(&on, &session, "");
+        }
+        // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
+        // once a command has started its browser.
+        if let Ok(keys) = n.key() {
+            crate::passkey::on_browse(&on, keys);
+        }
+        let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
+            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
+            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
+            (None, None) => crate::browse::act(&args, named, &who2, &session),
+        };
+        if let (Ok(_), Ok(keys)) = (&done, n.key()) {
+            crate::passkey::on_browse(&on, keys);
+            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            if crate::browse::vault_fill(&args).is_some() {
+                crate::passkey::signed_in(&on, keys);
+            }
+        }
+        if learning && acts && done.is_ok() {
+            // The browser logs a finished request only once it has settled (most of a second, and the next event
+            // after): a click that may send what was typed waits long enough to see it, a fill less.
+            let sends = !matches!(verb2.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
+            let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
+            crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
+            if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
+                crate::browse::note_learned(&on, &session, &r.id);
+            }
+        }
+        done.map(|text| (on, text))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = node.events.emit("activity", ());
+    // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
+    // learns from what the browser did either way.
+    let on = match &out {
+        Ok((on, _)) => Some(on.clone()),
+        Err(_) => crate::browse::last_site(&session),
+    };
+    if let (true, Some(on)) = (leaves && !learning, &on) {
+        crate::browse::set_goal(on, &session, &goal);
+    }
+    if let (true, false, Some(on)) = (learning, closes, on) {
+        let (n, session) = (node.clone(), session.clone());
+        tokio::task::spawn_blocking(move || {
+            if leaves {
+                if let Some(r) = learn::learn_auto(&on, Some(started), &who, &eye) {
+                    crate::browse::note_learned(&on, &session, &r.id);
+                }
+                crate::browse::set_goal(&on, &session, &goal);
+            }
+            // What the command set off lands in the log once it settles. A command that acts on the page was learned
+            // from before its reply; this catches what landed later still.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
+                crate::browse::note_learned(&on, &session, &r.id);
+            }
+            n.events.emit("activity", ());
+        });
+    }
+    let (on, output) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mut reply = json!({ "site": on, "output": output });
+    // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
+    // agent calls the route, no more clicking through that flow.
+    let routes = store::load_routes();
+    let brief = |r: &store::Route| {
+        let mut b = json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
+        let files: Vec<&String> = r.inputs.iter().filter(|i| i.file).map(|i| &i.name).collect();
+        if !files.is_empty() {
+            b["file_inputs"] = json!(files);
+        }
+        b
+    };
+    let learned: Vec<Value> = crate::browse::learned(&on, &session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
+    let site = unbrowse_learn::identity::site_of(&on);
+    let for_goal = Some(opened_for.as_str())
+        .filter(|g| leaves && !g.is_empty())
+        .and_then(|g| routes.iter().find(|r| route_matches_site(r, &site) && r.what.trim().eq_ignore_ascii_case(g)));
+    if !learned.is_empty() {
+        reply["learned"] = json!(learned);
+    }
+    if let Some(r) = for_goal {
+        reply["route_for_goal"] = brief(r);
+    }
+    if !learned.is_empty() || for_goal.is_some() {
+        reply["note"] = json!("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
+    }
+    if closes {
+        crate::browse::forget_learned(&on, &session);
+    }
+    Ok(reply)
+}
+
+/// The browsing session an agent's command belongs to: its key, and the session it runs in (`session`: the MCP
+/// session its client opened, else one it names, e.g. one per SDK client). Each session has its own tab in a site's
+/// browser (`browse::tab_of`), so agents browsing the same site at once each read and drive their own page, even two
+/// sharing one key; a key's commands that name no session share one tab, as before sessions.
+pub(super) fn browse_session(a: &Agent, named: &str) -> String {
+    format!("{}:{}", a.index, named.trim())
+}
+
+/// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
+/// person can pass). The window shows them the site's page live, and they click and type on it themselves; the
+/// agent's call waits until they give it back, or until its time is up. The agent hears how it went and where the
+/// page is now, never what was typed. The session the owner earned stays in the site's profile.
+pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (named, session2) = (site.trim().to_string(), session.to_string());
+    let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
+        // The owner's window shows the page of the session asking, not whichever tab acted last.
+        crate::browse::to_front(&on, &session2);
+        Ok(on)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if crate::hands::asks().iter().any(|x| x.site == on) {
+        return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
+    }
+    // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
+    // the agent hears so now, not after a wait nobody can answer.
+    let watching = node.events.clone();
+    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: on.clone(),
+        what: format!("Asked you to take over the page: {why}"),
+        kind: "hands".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let events = node.events.clone();
+    // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
+    let tab = crate::browse::tab_of(session);
+    let answer = crate::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
+        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
+        events.emit("activity", ());
+    })
+    .await;
+    let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
+    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
+    let (output, note) = match answer {
+        crate::hands::Answer::Done => (
+            "The owner did it on the page and gave it back.",
+            "The page is yours again, in the same profile, signed in if the owner signed in. Take a snapshot (snapshot -i) and carry on. Nothing the owner typed is shown to you. If a login should be kept for next time, the owner can save it to the vault; then you sign in with its vault: reference.",
+        ),
+        crate::hands::Answer::Declined => ("The owner gave the page back without doing it.", "Don't ask again for the same thing straight away: tell the user what you needed."),
+        crate::hands::Answer::NoAnswer => {
+            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
+            ("The owner didn't answer in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
+        }
+    };
+    Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
+}

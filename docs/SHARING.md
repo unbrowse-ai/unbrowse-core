@@ -6,8 +6,8 @@ paths, and for owners who want to know what leaves their machine. How the bytes 
 [NETWORK.md](NETWORK.md); what listing and fetching cost, and where a fee goes, is in [MONEY.md](MONEY.md).
 
 The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (signed listings and roots),
-`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api.rs` (`network_goal`,
-`call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
+`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api/goal.rs` (`network_goal`,
+`api/call.rs` `call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
 `delist_route`). The protocol is §2, §3, §5 and §7 in the papers (R2.1 to R2.28, R3.1 to R3.12, R5.1 to R5.22, R7.1 to
 R7.20).
 
@@ -122,7 +122,7 @@ answers seekers only with listings whose entries the chain shows live ([NETWORK.
 
 **Finding.** `unbrowse_search` asks the network for a query that names a site, and ranks other nodes' listings with the
 node's own routes. `unbrowse_do` with a url tries other contributors' listings for the page's site before the browser
-(R3.1, `api.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
+(R3.1, `api/goal.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
 A listing is a candidate when its description says the same words as the goal (any order, any case, `goal_words`), it
 wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried in the order §7 gives: the
 route's default first.
@@ -133,7 +133,7 @@ Settings). A listing over it is passed over as if it weren't offered: search mar
 in `network_skipped`, and `call_entry` checks the fee the chain holds now once more before paying (`over_max`, R3.3).
 At 0 the node uses only free routes and its own. A maximum the node can't read (a hand-edited file) pays for nothing.
 
-**Paying and fetching** (`api.rs` `call_entry`, `share::fetch`):
+**Paying and fetching** (`api/call.rs` `call_entry`, `share::fetch`):
 
 1. Read the entry from the chain: live, its contributor, its fee.
 2. Take the fee's place under the agent key's cap per epoch and the payer's deposit (`chain::reserve`),
