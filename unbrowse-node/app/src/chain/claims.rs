@@ -345,7 +345,7 @@ pub async fn check_lines(
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let court = FraudCourt::new(st.court().call().await.map_err(|e| e.to_string())?, &p);
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
     let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
     let l = FraudCourt::Listing {
         routeId: listing.route_id.clone(),
