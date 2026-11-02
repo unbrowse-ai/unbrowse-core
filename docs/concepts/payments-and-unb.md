@@ -115,7 +115,7 @@ proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the
 records no backer (`postBond`, R6.23); a backer's UNB has to reach the wallet first, since `postBond` takes it from the
 caller. Agents pay
 other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC) a fetch and the key's cap
-(`api.rs` `call_entry`, `chain::reserve`). The node claims by itself once a claim is worth its gas
+(`api/call.rs` `call_entry`, `chain::reserve`). The node claims by itself once a claim is worth its gas
 (`chain::claim_due`, [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way
 ([ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)).
 
