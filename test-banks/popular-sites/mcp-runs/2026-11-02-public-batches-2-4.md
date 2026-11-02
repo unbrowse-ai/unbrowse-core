@@ -35,12 +35,12 @@ bugs below were fixed; each fix is a commit on that branch.
 | stackoverflow.com | **blocked** | 0 | Cloudflare challenge; the node said so |
 | goodreads.com | **blocked** | 0 | 202 hold, then requests that never complete |
 | theguardian.com | not applicable | 0 | No first-party search page (`/search` is a 404) |
-| carousell.sg (future target) | **fail on the installed node, pass on a cold one** | 3 | The stored route answered the iPhone search with 0 listings (Certified tab). After one judgment the page went to hands. The marketplace URL then learned the empty page state and filter metadata. On a scratch node the same URL learned the search API, which answered every later search |
+| carousell.sg (future target) | **pass after judging and node fixes** | 4 | The stored route answered the iPhone search with 0 listings (Certified tab). After one judgment the page went to hands. The marketplace URL then learned the empty page state and filter metadata. On the fixed build, once the page-state route was renamed, the marketplace URL learns the search API (`POST /ds/search/cf/4.0/search/`), which answers later searches (MacBook Air) |
 
 **Counts.**
 - 15 inventory sites: 2 pass, 3 pass after retry, 1 pass after a node fix, 1 pass with a false failure, 2 pass after
   judging, 2 fail (both pass after node fixes), 2 blocked, 1 blocked by a region gate, 1 not applicable.
-- Carousell, outside the inventory: fail on the installed node.
+- Carousell, outside the inventory: pass after four judgments and the node fixes.
 - Of the 12 inventory sites with a search to test (the Guardian has none; two were blocked), 7 answered right
   without help (GitHub after a node fix), 2 more after judging, and 3 not at all on the first build. Of those,
   Target and archive.org pass after the node fixes; Best Buy stays behind its region gate.
