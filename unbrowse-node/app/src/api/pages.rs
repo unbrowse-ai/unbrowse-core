@@ -66,14 +66,19 @@ pub(super) fn has_value(v: &Value) -> bool {
 
 /// One page of several asked at once: its url, and the goal and inputs it has of its own, if any.
 pub(super) struct Page {
-    url: String,
+    pub(super) url: String,
     goal: String,
     inputs: HashMap<String, String>,
 }
 
 /// `pages`: each a url, or `{url, goal, inputs}`.
 pub(super) fn pages_arg(args: &Value) -> Vec<Page> {
-    let Some(pages) = args.get("pages").and_then(|p| p.as_array()) else { return Vec::new() };
+    let pages = match decoded(args.get("pages")) {
+        Some(Value::Array(a)) => a,
+        // One page named on its own.
+        Some(Value::String(url)) if !url.trim().is_empty() => vec![Value::String(url)],
+        _ => return Vec::new(),
+    };
     pages
         .iter()
         .filter_map(|p| match p {
@@ -83,6 +88,11 @@ pub(super) fn pages_arg(args: &Value) -> Vec<Page> {
         })
         .filter(|p| !p.url.trim().is_empty())
         .collect()
+}
+
+/// Whether `pages` was given and none of it reads as a page.
+pub(super) fn pages_unread(args: &Value) -> bool {
+    pages_arg(args).is_empty() && decoded(args.get("pages")).is_some_and(|p| !(p.is_null() || p == json!([]) || p == json!("")))
 }
 
 /// The most pages one `unbrowse_do` takes.

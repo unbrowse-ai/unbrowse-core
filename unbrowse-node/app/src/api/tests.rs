@@ -1327,3 +1327,27 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A client that writes a list or an object as JSON text (an MCP client whose copy of the tool's schema predates
+/// the argument sends it that way) is read as meaning the list or the object: its pages are pages, its fields are
+/// paths, its inputs are inputs. Pages that read as none are refused, never answered with the goal's own route.
+#[test]
+fn an_argument_written_as_json_text_means_what_it_says() {
+    let args = json!({
+        "goal": "search repositories",
+        "pages": "[{\"url\": \"https://code.example/search?q=tokio\"}, \"https://code.example/search?q=serde\"]",
+        "fields": "[\"items[].name\", \"total\"]",
+        "inputs": "{\"q\": \"tokio\"}",
+    });
+    let pages = pages_arg(&args);
+    assert_eq!(pages.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(), ["https://code.example/search?q=tokio", "https://code.example/search?q=serde"]);
+    assert_eq!(list_arg(&args, "fields"), ["items[].name", "total"]);
+    assert_eq!(strings(args.get("inputs")).get("q").map(String::as_str), Some("tokio"));
+    // A lone url is one page; a plain path stays a path.
+    assert_eq!(pages_arg(&json!({ "pages": "https://code.example/search?q=x" })).len(), 1);
+    assert_eq!(list_arg(&json!({ "fields": "total" }), "fields"), ["total"]);
+    assert_eq!(list_arg(&json!({ "fields": ["total"] }), "fields"), ["total"]);
+    // Pages that aren't pages are refused before the goal's route is called; no pages is the goal alone.
+    assert!(pages_unread(&json!({ "pages": "[1, 2]" })) && pages_unread(&json!({ "pages": 7 })));
+    assert!(!pages_unread(&json!({ "goal": "x" })) && !pages_unread(&json!({ "pages": [] })) && !pages_unread(&args));
+}
