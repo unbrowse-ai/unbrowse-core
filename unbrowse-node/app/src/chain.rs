@@ -234,8 +234,8 @@ sol! {
     }
 }
 sol! {
-    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by the route stakes' constructor for
-    /// Settlement, at `failures()`): how many of a payer's failed lines a claim may charge now, and whether a payer's
+    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by Settlement's own constructor,
+    /// at `failures()`): how many of a payer's failed lines a claim may charge now, and whether a payer's
     /// next failure would be free (R4.21).
     #[sol(rpc)]
     interface FailureCap {
