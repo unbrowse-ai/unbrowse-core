@@ -173,9 +173,17 @@ fn address(u: &url::Url) -> String {
 
 /// Whether `landed` is a page the site sent the reader to instead of `asked`: another page, whose address carries the
 /// asked page's own address to come back to (a sign-in, a consent wall, a check), the way `?dest=` or `?next=` does.
+/// A page of the same site may name it by its path alone (`?ReturnUrl=/domains/panel`); the site's front page (`/`) is
+/// in every address, so only a path below it counts.
 pub fn detour(asked: &url::Url, landed: &url::Url) -> bool {
     let (a, l) = (address(asked), address(landed));
-    a != l && landed.query().is_some_and(|q| crate::trace::carries_text(q, &a))
+    let Some(q) = landed.query().filter(|_| a != l) else { return false };
+    if crate::trace::carries_text(q, &a) {
+        return true;
+    }
+    let path = percent_encoding::percent_decode_str(asked.path()).decode_utf8_lossy().trim_end_matches('/').to_lowercase();
+    let same_site = asked.host_str().zip(landed.host_str()).is_some_and(|(x, y)| crate::identity::same_site(x, y));
+    same_site && path.len() > 1 && crate::trace::carries_text(q, &path)
 }
 
 /// A body that isn't JSON or a page, as an answer: text the site serves as data (a feed, XML, plain text, Markdown, a
@@ -290,6 +298,18 @@ mod tests {
         assert!(!detour(&asked, &canonical));
         let elsewhere = url::Url::parse("https://www.example.com/items?page=2").unwrap();
         assert!(!detour(&url::Url::parse("https://www.example.com/items").unwrap(), &elsewhere));
+        // A review site's next page of reviews, opened signed out, sent to the sign-in on its sister domain.
+        let page = url::Url::parse("https://www.glassdoor.sg/Reviews/Open-Government-Products-Reviews-E2503777_P2.htm?sort.sortType=RD&sort.ascending=false").unwrap();
+        let login = url::Url::parse("https://www.glassdoor.com/member/profile/login?reason=bot-detection&postLoginUrl=https%3A%2F%2Fwww.glassdoor.sg%2FReviews%2FOpen-Government-Products-Reviews-E2503777_P2.htm%3Fsort.sortType%3DRD").unwrap();
+        assert!(detour(&page, &login));
+        // A registrar's control panel sends to its sign-in on another host of the site, naming the panel by its path.
+        let panel = url::Url::parse("https://ap.www.namecheap.com/domains/domaincontrolpanel/example.si/domain").unwrap();
+        let signin = url::Url::parse("https://www.namecheap.com/myaccount/login/?ReturnUrl=%2fdomains%2fdomaincontrolpanel%2fexample.si%2fdomain").unwrap();
+        assert!(detour(&panel, &signin));
+        // The front page's path is in every address: only another site's whole address, or a path below the front, names it.
+        let home = url::Url::parse("https://www.example.com/").unwrap();
+        assert!(!detour(&home, &url::Url::parse("https://www.example.com/search?from=/").unwrap()));
+        assert!(!detour(&panel, &url::Url::parse("https://other.example/login?next=/domains/domaincontrolpanel/example.si/domain").unwrap()), "another site's path is its own");
     }
 
     /// A feed, a sitemap, Markdown and plain text are answers as text; a picture is not.
