@@ -17,7 +17,8 @@ pub fn is_html(body: &str) -> bool {
 }
 
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
-/// scripts, or null when it embeds none.
+/// scripts, or null when it embeds none or the one it embeds doesn't hold what the page shows (`holds_the_page`):
+/// then the page's answer is what it renders, its text and its links.
 pub fn read(body: &str, base: &url::Url) -> Value {
     let doc = Html::parse_document(body);
     let sel = |s: &str| Selector::parse(s).expect("static selector");
@@ -70,7 +71,63 @@ pub fn read(body: &str, base: &url::Url) -> Value {
             break;
         }
     }
-    json!({ "title": title, "state": state, "text": text.trim_end(), "links": links })
+    let text = text.trim_end();
+    let state = state.filter(|v| holds_the_page(v, text));
+    json!({ "title": title, "state": state, "text": text, "links": links })
+}
+
+/// The fewest words a page's text must have for its state to be judged against it: an app shell's text ("Loading…")
+/// says nothing of what its scripts will show, and its state is all there is.
+const JUDGED_WORDS: usize = 60;
+
+/// Whether a page's embedded state holds what the page shows: at least half its readable text, line by line, by
+/// length, is among the state's own values. A state that holds the page (a framework's page props) says the same
+/// names, titles and figures the page renders; one that holds a phrasebook, flags and settings (an i18n bundle, a
+/// navigation's config) shares only the labels around the content, never the content, and answering with it would
+/// answer with everything but what the page shows. A page whose text is too short to judge keeps its state.
+pub fn holds_the_page(state: &Value, text: &str) -> bool {
+    if text.split_whitespace().count() < JUDGED_WORDS {
+        return true;
+    }
+    let mut values = Vec::new();
+    strings(state, &mut values, 0);
+    let values: Vec<String> = values.into_iter().map(|v| v.to_lowercase()).collect();
+    let whole: std::collections::HashSet<&str> = values.iter().map(String::as_str).collect();
+    let joined = values.join("\n");
+    let mut lines: Vec<String> = text.lines().map(|l| squash(l).to_lowercase()).filter(|l| l.chars().any(char::is_alphanumeric)).collect();
+    lines.sort();
+    lines.dedup();
+    let all: usize = lines.iter().map(|l| l.len()).sum();
+    // A line is held as a value of its own, or inside a longer one (a sentence of a description); a short line is
+    // looked for whole only, since any text holds a number or a short word somewhere.
+    let held: usize = lines.iter().filter(|l| whole.contains(l.as_str()) || (l.len() >= 8 && joined.contains(l.as_str()))).map(|l| l.len()).sum();
+    held * 2 >= all
+}
+
+/// Every text and number in a JSON value, as text.
+fn strings(v: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::Object(m) => m.values().for_each(|x| strings(x, out, depth + 1)),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out, depth + 1)),
+        Value::String(s) => out.push(squash(s)),
+        Value::Number(n) => out.push(n.to_string()),
+        _ => {}
+    }
+}
+
+/// A page's answer, as a route that targets it answers: the JSON state it embeds in a `application/json` script
+/// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
+/// it is the page read.
+pub fn answer(body: &str, base: &url::Url) -> (Value, bool) {
+    let page = read(body, base);
+    let embedded = crate::trace::embedded_json(body).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    match embedded {
+        Some(state) if holds_the_page(&state, page["text"].as_str().unwrap_or_default()) => (state, false),
+        _ => (page, true),
+    }
 }
 
 /// Objects a script assigns whole, the way server-rendered pages hand their data to the client:
@@ -133,6 +190,43 @@ mod tests {
             </body></html>"#;
         let v = read(html, &url::Url::parse("https://example.com/").unwrap());
         assert_eq!(v["state"]["props"]["pageProps"]["items"][11], 12);
+    }
+
+    /// A page cut from a walk (`tests/fixtures/pages`): structure and text only, its state scrubbed.
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages").join(name)).expect("the fixture")
+    }
+
+    /// The walk that exposed it: a review site's search results, signed out. The page renders the companies found,
+    /// with their ratings and counts; the biggest object its scripts are handed is the site's phrasebook (`Write a
+    /// review`, `Company reviews`). Its route answered with the title and the phrasebook, never a company. The answer
+    /// is what the page renders, and that is what a call of it hands back by default.
+    #[test]
+    fn a_page_route_answers_with_what_the_page_shows() {
+        let base = url::Url::parse("https://www.glassdoor.sg/Search/results.htm?keyword=Open%20Government%20Products").unwrap();
+        let (answer, read) = answer(&fixture("search-results-signed-out.html"), &base);
+        assert!(read, "the page read, not its state");
+        assert!(answer["state"].is_null(), "a phrasebook isn't what the page shows");
+        let text = answer["text"].as_str().unwrap();
+        for shown in ["Open Government Partnership", "3.8", "80", "reviews", "Senior Software Engineer, Payment Products"] {
+            assert!(text.contains(shown), "{shown}");
+        }
+        let defaults = crate::fields::defaults(&crate::fields::paths(&answer), "find a company's reviews and rating on Glassdoor", &["Open Government Products".to_string()]);
+        assert!(defaults.iter().any(|f| f == "text"), "a call hands back the page's text by default: {defaults:?}");
+    }
+
+    /// The same property on other sites' walks: a code host's organisation page, whose embedded state is feature
+    /// flags, answers with what it renders; a blog post whose embedded state is the post answers with that state.
+    #[test]
+    fn a_state_answers_for_the_page_only_when_it_holds_it() {
+        let org = url::Url::parse("https://github.com/superdesigndev").unwrap();
+        let (flags, read) = answer(&fixture("org-page-its-state-is-flags.html"), &org);
+        assert!(read && flags["state"].is_null());
+        assert!(flags["text"].as_str().unwrap().contains("superdesigndev"));
+        let post = url::Url::parse("https://blog.ethereum.org/2014/08/08/ether-sale-a-statistical-overview").unwrap();
+        let (state, read) = answer(&fixture("blog-post-its-state-holds.html"), &post);
+        assert!(!read, "the state holds the post");
+        assert!(state.to_string().contains("Ether Sale: A Statistical Overview"));
     }
 
     #[test]

@@ -419,6 +419,8 @@ export class UnbrowseNode {
       note: str(r.note),
       owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
       url: str(r.url),
+      needsOwner: r.needs_owner === true,
+      next: Array.isArray(r.next) ? r.next.filter((x: unknown): x is string => typeof x === "string") : null,
     };
   }
 

@@ -543,7 +543,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                     loc: slot.loc,
                 };
             }
-            if !a.inputs.iter().any(|inp| inp.value == slot.value) {
+            if !a.inputs.iter().any(|inp| inp.value == slot.value && !crate::slots::is_flag(&inp.value)) {
                 if let Some(class) = walk.class_of(i, &slot) {
                     return Field { class, loc: slot.loc };
                 }
@@ -596,19 +596,12 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
 /// The caller's input that slot `n` of a request holds, if it holds one. Two inputs may hold the same value
 /// (`?limit=25&offset=25`), so the value alone never decides: the input the slot's own key names comes first, then
 /// one no other slot of the request is named for. Path pieces have no key, and keep their order: the k-th piece
-/// holding a value is the k-th input holding it, so `/firecrawl/firecrawl` asked as two inputs stays two.
+/// holding a value is the k-th input holding it, so `/firecrawl/firecrawl` asked as two inputs stays two. A flag
+/// (`is_flag`) is the caller's only where its own key names the input: under another name (`has_opted_out=false` beside
+/// a page's `?ascending=false`) it is that call's own setting.
 fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Option<&'t crate::trace::Input> {
     let slot = &all[n];
     let path = matches!(slot.loc, Loc::Path(_));
-    let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
-    let holding: Vec<&crate::trace::Input> = inputs.iter().filter(|i| same(&i.value)).collect();
-    if holding.len() <= 1 {
-        return holding.first().copied();
-    }
-    if path {
-        let before = all[..n].iter().filter(|s| matches!(s.loc, Loc::Path(_)) && same(&s.value)).count();
-        return holding.get(before).or(holding.last()).copied();
-    }
     let key = |loc: &Loc| -> Option<String> {
         match loc {
             Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
@@ -619,6 +612,16 @@ fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Op
         }
     };
     let own = key(&slot.loc);
+    let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
+    let holding: Vec<&crate::trace::Input> =
+        inputs.iter().filter(|i| same(&i.value)).filter(|i| !crate::slots::is_flag(&i.value) || own.as_deref() == Some(i.name.as_str())).collect();
+    if holding.len() <= 1 {
+        return holding.first().copied();
+    }
+    if path {
+        let before = all[..n].iter().filter(|s| matches!(s.loc, Loc::Path(_)) && same(&s.value)).count();
+        return holding.get(before).or(holding.last()).copied();
+    }
     if let Some(named) = holding.iter().find(|i| own.as_deref() == Some(i.name.as_str())) {
         return Some(named);
     }
@@ -628,7 +631,8 @@ fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Op
 
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
 fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, host: Option<&str>) -> Class {
-    if let Some(input) = a.inputs.iter().find(|inp| inp.value == value) {
+    // A flag that reached here is under another input's name (`input_at`): the call's own setting.
+    if let Some(input) = a.inputs.iter().find(|inp| inp.value == value && !crate::slots::is_flag(value)) {
         return Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) };
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
@@ -1010,6 +1014,23 @@ mod tests {
             resource_type: Some("Fetch".into()),
             main_frame: Some(true),
         }
+    }
+
+    /// A walked page's `?sort.ascending=false`, and a sign-in widget's status call on it sending
+    /// `has_opted_out_fedcm=false`: the same flag is no sign the call sends the caller's value. Under its own name it
+    /// still is the caller's, and a value that isn't a flag binds by value under any name, as before.
+    #[test]
+    fn a_flag_under_another_name_is_the_calls_own_setting() {
+        let target = call("GET", "https://accounts.widget.example/status?client_id=abc123&has_opted_out=false&ascending=false&q=desk", None, None, None);
+        let inputs = vec![crate::trace::Input::new("sort.ascending", "false"), crate::trace::Input::new("ascending", "false"), crate::trace::Input::new("keyword", "desk")];
+        let trace = Trace { exchanges: vec![target], inputs };
+        let graph = build(&[trace], |e| e.url.path() == "/status").unwrap();
+        let class = |key: &str| graph.steps[0].fields.iter().find(|f| f.loc == Loc::Query(key.into())).map(|f| f.class.clone()).unwrap();
+        assert!(!matches!(class("has_opted_out"), Class::Input { .. }), "{:?}", class("has_opted_out"));
+        assert!(matches!(class("ascending"), Class::Input { name, .. } if name == "ascending"));
+        assert!(matches!(class("q"), Class::Input { name, .. } if name == "keyword"));
+        let store_inputs: Vec<String> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| match &f.class { Class::Input { name, .. } => Some(name.clone()), _ => None }).collect();
+        assert!(!store_inputs.contains(&"sort.ascending".to_string()), "no input the call never sends under its name");
     }
 
     #[test]
