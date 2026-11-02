@@ -259,6 +259,7 @@ class Deployment(TypedDict):
     pool: str
     settlement: str
     dnssec: str
+    domains: str
     escrow_wait: int
     delegate: str
     chain_id: int
@@ -280,8 +281,19 @@ class DoArgs(_DoArgsRequired, total=False):
     """The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."""
     fields: List[str]
     """Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need."""
+    pages: List[DoArgsPagesItem]
+    """Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100."""
     browser: Literal["auto", "if_present", "never"]
     """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."""
+
+
+class _DoArgsPagesItemRequired(TypedDict):
+    url: str
+
+
+class DoArgsPagesItem(_DoArgsPagesItemRequired, total=False):
+    goal: str
+    inputs: Dict[str, str]
 
 
 class _DoResultBrowseRequired(TypedDict):
@@ -320,6 +332,56 @@ class _DoResultNetworkRequired(TypedDict):
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
     explored: bool
+
+
+class _DoResultPagesRequired(TypedDict):
+    how: Literal["pages"]
+    ms: int
+    count: Dict[str, int]
+    pages: List[PageAnswer]
+    fields: Dict[str, List[AnswerField]]
+
+
+class DoResultPages(_DoResultPagesRequired, total=False):
+    pending: List[str]
+    next: str
+
+
+class DomainProof(TypedDict):
+    domain: str
+    wallet: str
+    url: str
+    file: str
+    served: Optional[str]
+    unreachable: Optional[str]
+    deposit_unb: float
+    request: Optional[int]
+    tx: Optional[str]
+    next: str
+
+
+class DomainRound(TypedDict):
+    id: int
+    recheck: bool
+    state: Literal["waiting", "drawn", "done", "none"]
+    witnesses: List[str]
+    committed: int
+    revealed: int
+    named: int
+    commit_end: int
+    reveal_end: int
+
+
+class DomainStatus(TypedDict):
+    domain: str
+    wallet: Optional[str]
+    proven_by: Literal["dnssec", "http", "none"]
+    release_at: Optional[int]
+    escrow_usdc: float
+    backlog_usdc: float
+    checking: bool
+    seasoned: bool
+    round: Optional[DomainRound]
 
 
 class Earning(TypedDict):
@@ -689,6 +751,24 @@ class OwnerNodesKeysItem(TypedDict):
     name: Optional[str]
 
 
+class _PageAnswerRequired(TypedDict):
+    url: str
+    how: Literal["called", "learned", "network", "browse", "error"]
+    ms: int
+    ok: bool
+
+
+class PageAnswer(_PageAnswerRequired, total=False):
+    route_id: str
+    data: Any
+    error: Optional[str]
+    truncated: Optional[Truncated]
+    fields: List[AnswerField]
+    why: str
+    next: str
+    route_failed: RouteFailure
+
+
 class Passkey(TypedDict):
     id: str
     site: str
@@ -951,6 +1031,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     check_budget_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
+    witness: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -999,6 +1080,7 @@ class _SettingsRequired(TypedDict):
     check_budget_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
+    witness: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1244,7 +1326,7 @@ class Whoami(_WhoamiRequired, total=False):
 BrowserState = Literal["present", "missing", "installing"]
 
 
-DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse]
+DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
@@ -1273,7 +1355,7 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingExcl
 # Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
-    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
@@ -1334,6 +1416,8 @@ OWNER_WEB: Dict[str, str] = {
     "delist_all": "sent",
     "delist_route": "sent",
     "deposit": "sent",
+    "domain_prove_http": "sent",
+    "domain_status": "sent",
     "download_browser": "sent",
     "earn_from_use": "sent",
     "earnings": "sent",
@@ -1525,6 +1609,14 @@ class OwnerCommands:
     def deposit(self, amount: float) -> str:
         """Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction."""
         return self.command("deposit", {"amount": amount})
+
+    def domain_prove_http(self, domain: str, send: Optional[bool] = None) -> DomainProof:
+        """A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain."""
+        return self.command("domain_prove_http", _args({"domain": domain}, send=send))
+
+    def domain_status(self, domain: str) -> DomainStatus:
+        """Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round."""
+        return self.command("domain_status", {"domain": domain})
 
     def download_browser(self) -> Browsers:
         """Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends."""

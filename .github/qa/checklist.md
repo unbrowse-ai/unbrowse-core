@@ -30,9 +30,11 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
    - (only when check 5 ran) `unbrowse_browse` with `["eval", "document.querySelector('input[type=password]').value"]`
      on the signed-in site before leaving it, or on the login page right after filling: refused, or no password in
      the reply.
-7. **asking the owner waits, and ends clearly.** With the login page from check 4 open, `unbrowse_browse` with
-   `["ask_owner", "qa: no one will answer this", "--timeout", "10"]`. After about ten seconds the reply's `owner` is
-   `no_answer`, with the page's `url`; it is not an error and not a hang. Then `["snapshot", "-i"]` works again.
+7. **asking the owner reaches them, or says at once it can't.** QA runs no owner's window, and none can be opened
+   beside a node built from source. With the login page from check 4 open, `unbrowse_browse` with
+   `["ask_owner", "qa: no one will answer this", "--timeout", "10"]`. Within a few seconds (well before the ten) the
+   reply is an error saying no Unbrowse window is open and that nothing was asked; it is not a ten-second wait, an
+   `owner: no_answer`, or a hang. Then `["snapshot", "-i"]` works again.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
 9. **a url that is data is its own route, and a refusal says what the site said.** `unbrowse_do` with goal

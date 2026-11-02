@@ -34,7 +34,7 @@ pub fn landed_site(trace: &Trace) -> Option<String> {
             .filter(|e| e.is_main_document())
     };
     let framed = trace.exchanges.iter().any(|e| e.main_frame.is_some());
-    let through = if framed { pages().filter(|e| !e.is_refused()).last() } else { None };
+    let through = if framed { pages().rfind(|e| !e.is_refused()) } else { None };
     through.or_else(|| pages().next()).and_then(|e| e.url.host_str()).map(site_of)
 }
 

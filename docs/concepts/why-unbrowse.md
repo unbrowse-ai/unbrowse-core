@@ -74,7 +74,7 @@ route again. The network degrades to slow, never to broken.
   `unbrowse-node/app/src/autolist.rs`, `share.rs`, and the fee split in
   `unbrowse-settlement/src/lean/LeanSettlement.sol` (`_claim`), described in
   [MONEY.md §3](../MONEY.md#3-where-money-flows).
-- Falling back to the browser and relearning when no route serves: `api.rs` `network_goal`, then the walk.
+- Falling back to the browser and relearning when no route serves: `api/goal.rs` `network_goal`, then the walk.
 
 **Differs from the papers.**
 

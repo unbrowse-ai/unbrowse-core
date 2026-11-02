@@ -30,16 +30,17 @@ whole system is in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) §8.
 ## 1. The contracts
 
 The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploys them once
-(`unbrowse-node chain deploy`, `chain::deploy_as` in [`unbrowse-node/app/src/chain.rs`](../unbrowse-node/app/src/chain.rs)).
+(`unbrowse-node chain deploy`, `chain::deploy_as` in [`unbrowse-node/app/src/chain/deploy.rs`](../unbrowse-node/app/src/chain/deploy.rs)).
 
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
-| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, escrow and domain proofs, collecting from route pools | always |
+| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, each domain's escrow, collecting from route pools | always |
+| `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks and lapses, each route's pool, delegation vaults, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
-| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs, and reads the wallet a proven record names and a domain's canonical form for Settlement (`walletOf`, `canonicalDomain`), there only for room under EIP-170 | by Settlement's own constructor |
+| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
@@ -50,7 +51,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 On Arc, both networks' files name Arc's own USDC (`0x3600…0000`, `unbrowse-node/app/networks/*.json`, `existing`).
 Neither names a UNB. On mainnet the operator names Unbrowse's own UNB on the deploying machine with
 `UNBROWSE_ARC_MAINNET_UNB` (§6). So a testnet deploy builds the test UNB and a stand-in pool, and a mainnet deploy
-builds only the pool, the route stakes, Settlement and the delegate.
+builds only the pool, the route stakes, the domain proofs, Settlement and the delegate.
 
 ```mermaid
 flowchart LR
@@ -61,7 +62,10 @@ flowchart LR
     RS -->|"bondOf, track, forfeit"| S
     FC -->|"convict, decide, checkFor"| RS
     FC -->|"claimBatch (a fresh payer's check)"| S
-    S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
+    node -->|"claimEscrow, requestDomain, enlist, commit, reveal, settle, recheck, releaseEscrow"| D["Domains"]
+    S -->|"payee"| D
+    D -->|"payEscrow, bondOf (read only)"| S
+    D -->|"verifyRRSet (DNSSEC proofs)"| dnssec["FixedDNSSEC<br/>(made by Domains)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
     S -->|"holds"| usdc["USDC<br/>(fees, escrow, vesting, burn buffer)"]
     S -->|"holds"| unb["UNB<br/>(bonds)"]
@@ -79,16 +83,17 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait, identity, stakes)`. Every
+`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, identity, stakes, domains)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
-A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It makes its DNSSEC verifier
-(`new FixedDNSSEC(anchors)`), so the verifier's code is part of Settlement's own creation code. It makes `Listings`
+A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It takes the domain proofs
+(`domains`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its epoch length;
+it reads its `dnssec` from them. It makes `Listings`
 (`new Listings(this, identity)`), the one contract that may credit entries from signed listings. It takes the route
 stakes' books (`stakes`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its
-epoch length: the deployer makes `RouteStakes(settlement, epochLength)` with the address its next contract will have,
-then Settlement (§3a).
+epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming the address its contract after them will
+have, then Settlement (§3a).
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -102,10 +107,9 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `unbondEpochs` | 30 |
 | `platform` | the deployer: it receives the 5% platform share, and nothing else |
 | `pool` | the network's pool, or the stand-in deployed just before |
-| `anchors` | the IANA root's DS records, KSK-2017 (20326) and KSK-2024 (38696) (`chain::ROOT_ANCHORS`) |
-| `escrowWait` | 14 epochs (`chain::ESCROW_WAIT`; `escrow.wait` is OPEN in the spec) |
 | `identity` | the chain's ERC-8004 IdentityRegistry, whose owners sign listings; zero on a devnet with none, where a listing names its wallet (`IDENTITY_REGISTRY` in the deploy script) |
 | `stakes` | the `RouteStakes` the same key deployed just before, naming this Settlement |
+| `domains` | the `Domains` the same key deployed just before, naming this Settlement, made with `anchors`, the IANA root's DS records, KSK-2017 (20326) and KSK-2024 (38696) (`chain::ROOT_ANCHORS`), and `escrowWait` 14 epochs (`chain::ESCROW_WAIT`, `escrow.wait`) |
 
 ### Constants
 
@@ -136,8 +140,8 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | State | What it holds |
 |---|---|
 | `usdc`, `unb` (immutable) | the fee token and the bond token, fixed for the deployment's life |
-| `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
-| `dnssec` (immutable) | the verifier the constructor made |
+| `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool` (immutable) | the constructor's values; `pool` zero means none |
+| `dnssec`, `domains` (immutable) | the domain proofs, checked by the constructor, and the verifier they made |
 | `listings` (immutable) | the `Listings` contract the constructor made |
 | `stakes` (immutable) | the `RouteStakes` books, checked by the constructor |
 | `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
@@ -153,7 +157,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `passed` (passed lines claimed for its current contributor), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
 | `feeOf[contributor]` | the contributor's fee, one price for every entry it lists |
 | `holding[holder][routeId]` | a public note that a node serves a route |
-| `escrow[domainHash]`, `_sites[domainHash]` | each domain's escrow, and the wallet its DNSSEC proof named, when, and the signature's inception |
+| `escrow[domainHash]` | each domain's escrow; who it is paid to is `Domains`'s |
 | `_rootBlock[root]` | the block a listing root was first posted in |
 
 ### External functions
@@ -195,7 +199,8 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `RouteStakes.holdRoute(routeId)`, `RouteStakes.releaseHold(routeId)`, `RouteStakes.holding(holder, id)` | anyone | a public note that the sender serves an entry. Decides no payout and locks nothing. On `RouteStakes`, for room in Settlement's creation code |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
-| `forfeit(who, amount, reporter, usdc)` | the route stakes only | a conviction (with a `reporter`: the whole bond, filled and still unbonding, and every claim still vesting; 25% of the bond to the reporter, the rest burned; the entries leave the live set) or a backer's burn (`amount` of its bond, filled then unbonding); `usdc` joins the burn buffer. `Forfeited(who, amount, reporter, paid)` |
+| `payEscrow(domainHash, to, amount)` | `Domains` only | pays `amount` of a domain's escrow to `to`, for `Domains.releaseEscrow`, the one way escrow leaves |
+| `forfeit(who, amount, reporter, usdc)` | the route stakes | a conviction (with a `reporter`: the whole bond, filled and still unbonding, and every claim still vesting; 25% of the bond to the reporter, the rest burned; the entries leave the live set) or a backer's burn (`amount` of its bond, filled then unbonding); `usdc` joins the burn buffer. Witnessing never reaches it: a witness's answer deposits are held and slashed in `Domains`. `Forfeited(who, amount, reporter, paid)` |
 | `rootBlock(root)` | view | the first block, or 0 |
 | `FixedDNSSEC.canonicalDomain(domain)` | pure | ASCII lower case without a trailing dot; letters, digits, `-` and `_` in non-empty labels, at most 253 bytes |
 
@@ -252,15 +257,12 @@ only that contributor may list it again.
 | `withdrawVested()` | the earner | pays every vested claim; walks 14 buckets whatever the history |
 | `collectPool(key)` | the staker or delegator | takes what its stake earned from the route's pool, and what was split to it before (§3a), and pays it as a claim: withheld while its bond is short of its base price, the rest vesting; burned into the buffer while the wallet is marked. A key that is a wallet's address collects the caller's earnings as a delegator to it. `ZeroAmount` (from the route stakes) when there is nothing |
 | `vestedOf(who)`, `vestingOf(who)` | view | what is withdrawable now, and what is still vesting |
-| `claimEscrow(domain, proof)` | anyone | checks a DNSSEC proof of the TXT record at `_unbrowse.<domain>` and records the wallet it names (R4.14) |
-| `releaseEscrow(domain)` | anyone | pays the domain's accrued escrow to its proven wallet, `escrowWait` epochs after that wallet was proven |
-| `siteOf(domain)` | view | the proven wallet, the epoch its escrow is released from, the proof's inception |
 | `poolBuy(usdcMax, unbCap)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
 The other public getters are `usdc`, `unb`, `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`,
-`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `listings`, `stakes`, `escrowWait`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
+`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `domains`, `listings`, `stakes`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
 constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
@@ -274,7 +276,7 @@ Each claimed fee splits in `_claim`:
 | Share | To | How |
 |---|---|---|
 | 55% | the contributor, the entry's first lister, and the stake on its route | 70% of it (`Bond.entryPart`) to the contributor through `_earn`: withholding, then vesting; the rest (`Bond.poolPart`) to the route's pool in `RouteStakes` (§3a), or to the contributor too when no stake counts on the route |
-| 30% | `escrow[domainHash]` | released by `releaseEscrow` once the domain's wallet is proven and its wait is over; after that paid to the wallet directly |
+| 30% | `escrow[domainHash]` | paid straight to the wallet `Domains.payee` names, once its 14-epoch wait is over and no re-check is open; else it accrues, and `Domains.releaseEscrow` pays it out |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), then like the contributor's share |
 | the rest | the burn buffer, then burned by `burnBatch` | the 5% burn share, the servers' share when none qualifies, and rounding dust |
@@ -381,28 +383,8 @@ bucket, and so walks 14 slots however many claims the earner made.
 ### Escrow and domain proofs
 
 The 30% site share accrues to `escrow[keccak256(canonicalDomain(domain))]`, so every spelling of one host accrues to
-one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
-
-- **The record.** A TXT record at `_unbrowse.<domain>`, one of whose strings is `wallet=0x` followed by the wallet's 40
-  hex digits, either case. Other strings may sit beside it. Every record in the proven set must be at that name, of
-  type TXT and class IN; two different wallets in it are refused. The name proven is the one claimed, exactly: a proof
-  for `example.com` reaches no host under it, each of which proves its own record. Walking up to a parent would let
-  whoever runs a public suffix take every unclaimed host under it with one record.
-- **The proof.** `abi.encode` of the `RRSetWithSignature[]` ENS's `verifyRRSet` takes: the signed record sets from the
-  root's DNSKEY set down to the TXT set, as `@ensdomains/dnsprovejs` builds them. Anyone may submit it.
-- **The verifier.** `FixedDNSSEC`, ENS's `DNSSECImpl` at commit `c76c5ad` (vendored unchanged in
-  [`lib/ens-contracts`](lib/ens-contracts), MIT; see its `UPSTREAM`), made by Settlement's constructor with RSA/SHA-256
-  (algorithm 8), ECDSA P-256/SHA-256 (13) and the SHA-256 DS digest (2), and no owner. SHA-1 is left out (RFC 8624
-  retires it). Algorithm 13 uses the P-256 precompile at `0x100` (EIP-7951), as ENS's does; on a chain without it, a
-  zone signed only with algorithm 13 can't prove a domain. The anchors are the IANA root's; a node refuses a live
-  network's Settlement whose verifier has others (`chain::usable`).
-- **The wait.** `escrowWait` epochs after a wallet is first proven (14 on the node's deployments; `escrow.wait` is OPEN),
-  `releaseEscrow` pays it what accrued, and from then on each claim pays the site's share straight to it. A transfer
-  that fails leaves that share in escrow, so no site can stop a claim. A proof naming another wallet replaces the first
-  only when its signature's inception is later (serial-number order), and its wait starts again; a replayed older
-  record is refused (`StaleProof`).
-- **A domain that never proves.** Its escrow keeps accruing; what happens to it is OPEN (R4.16). How a domain without
-  DNSSEC proves control is OPEN too (R4.15): until it can, its escrow waits.
+one escrow (R4.13). Who it is paid to is decided in `Domains` (§2a); Settlement asks `Domains.payee` at each claim and
+pays out only through `payEscrow`.
 
 ### Events
 
@@ -427,8 +409,6 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 | `Claimed(payer, agent, entryId, amount, index)` | each line claimed |
 | `Vesting(who, epoch, amount)`, `VestedWithdrawn(who, amount)` | a share starts vesting; `withdrawVested` |
 | `PoolCollected(wallet, route, amount)` | `collectPool`; the amount then vests (`Vesting`) or is withheld (`BondWithheld`) like any claim |
-| `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have |
-| `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
 
 `Released(identity, id, amount)` is declared and never emitted, and the `releaseAt` fields are always zero. They are
@@ -440,6 +420,86 @@ USDC amounts (deposits, caps, vouchers, lines, fees, escrow, vesting) are in the
 `usdc`: 6 for Arc's USDC as an ERC-20, 18 for the node's devnet test USDC. UNB amounts (bond, prices, floor, opening
 price) are in 18. The contract never converts between them; only the pool's quote does. The forge suites run every
 test on both a 6-decimal and an 18-decimal USDC (§9).
+
+---
+
+## 2a. Domains: DNSSEC proofs, HTTP witnesses, the release and site policy
+
+`constructor(settlement, anchors, escrowWait, epochLength)`, deployed just before Settlement and naming it; it makes
+`FixedDNSSEC` on `anchors`. It moved out of Settlement, DNSSEC proof and release included, when Settlement had 117 bytes
+left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no owner and no admin.
+
+**DNSSEC (R4.14).** `claimEscrow(domain, proof)`:
+
+- **The record.** A TXT record at `_unbrowse.<domain>`, one of whose strings is `wallet=0x` followed by the wallet's 40
+  hex digits, either case. Other strings may sit beside it. Every record in the proven set must be at that name, of
+  type TXT and class IN; two different wallets in it are refused. The name proven is the one claimed, exactly: a proof
+  for `example.com` reaches no host under it, each of which proves its own record. Walking up to a parent would let
+  whoever runs a public suffix take every unclaimed host under it with one record.
+- **The proof.** `abi.encode` of the `RRSetWithSignature[]` ENS's `verifyRRSet` takes: the signed record sets from the
+  root's DNSKEY set down to the TXT set, as `@ensdomains/dnsprovejs` builds them. Anyone may submit it.
+- **The verifier.** `FixedDNSSEC`, ENS's `DNSSECImpl` at commit `c76c5ad` (vendored unchanged in
+  [`lib/ens-contracts`](lib/ens-contracts), MIT; see its `UPSTREAM`), made by `Domains`'s constructor with RSA/SHA-256
+  (algorithm 8), ECDSA P-256/SHA-256 (13) and the SHA-256 DS digest (2), and no owner. SHA-1 is left out (RFC 8624
+  retires it). Algorithm 13 uses the P-256 precompile at `0x100` (EIP-7951), as ENS's does; on a chain without it, a
+  zone signed only with algorithm 13 can't prove a domain. The anchors are the IANA root's; a node refuses a live
+  network's Settlement whose verifier has others (`chain::usable`).
+- **The wait.** `escrowWait` epochs (14, `escrow.wait`) after a wallet is first proven, `releaseEscrow` pays it what
+  accrued, and from then on each claim pays the site's share straight to it. A transfer that fails leaves that share in
+  escrow, so no site can stop a claim. A proof naming another wallet replaces the first only when its signature's
+  inception is later (serial-number order), and its wait starts again; a replayed older record is refused
+  (`StaleProof`). A proof replaces an HTTP binding whatever wallet it names, and its wait starts from it.
+
+**HTTP witnesses (R4.15).** A round is a request (`requestDomain(domain, wallet)`, deposit `DEPOSIT_BPS` of the bond
+floor) or a re-check (`recheck(domain)`, deposit `RECHECK_BPS`):
+
+| Step | Function | Who | What happens |
+|---|---|---|---|
+| enlist | `enlist()`, `unenlist()` | a wallet whose bond is filled to its base | joins the witness list (one slot per wallet, never moved) or leaves it; the bond is only read, never moved |
+| request | `requestDomain`, `recheck` | anyone | takes the deposit in UNB; fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's length |
+| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks): enlisted then and still, bonded to base, holding and having allowed an answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
+| commit | `commit(id, commitment(id, witness, found, salt))` | a drawn witness, within an epoch of the draw | takes an answer deposit of `stake()` (`STAKE_BPS`, 10% of the floor) from the witness's own UNB into `Domains` (`locked`); its bond must still be filled, and is never touched |
+| reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
+| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `FEE_BPS` (0.2% of the floor) from the deposit. Answer deposits come back, except those of the witnesses who named a bound wallet |
+| release | `release(id)` | anyone | returns the answer deposits a bound request still holds once its binding has seasoned (`SEASONING`, 90 epochs) with no re-check open, or the domain is no longer bound by it |
+
+A re-check may be asked for until the binding seasons, and a new request for an HTTP-bound domain only once it has
+(`InWindow` before). On `Overturned` the domain is unbound and its policy cleared; each first witness who named the
+wallet loses its answer deposit, held here; `REPORTER_BPS` (25%) of what they lose goes to the challenger and the rest
+is burned; the challenger has its deposit back less the fees. No bond is touched. Shares paid to the wallet before an
+overturn stay paid; later ones follow the new result. On `Stands` the challenger's deposit, less the fees, goes in
+equal parts to the first witnesses whose answer deposits are still held. A `Bound` or `Superseded` request returns its deposit less the fees;
+`Failed` and `Expired` burn the rest.
+
+**Payment.** `payee(domainHash)` is the domain's wallet once `escrowWait` epochs have passed since its proof or binding
+and no re-check is open, else zero. `releaseEscrow(domain)` pays a DNSSEC-proven wallet the whole escrow, and an
+HTTP-bound one only what accrued after its binding: `escrow − backlog`. The backlog waits for a DNSSEC proof.
+
+**Site policy (R4.17).** `setSitePolicy(domain, floor, executePrice, delisted, hosts)`, by the domain's wallet only:
+`hosts` at most `HOSTS_MAX` (64), each an exact lowercase host with an optional path prefix and no `*` (`BadHost`). An
+HTTP-bound wallet sets an execute price or hosts only once `seasoned`: `SEASONING` (90) epochs since its binding with
+no re-check open (`NotSeasoned`). `policyOf(domain)` reads it back; a change of wallet or an overturn clears it.
+
+**Views.** `siteOf(domain)` (wallet, release epoch, DNSSEC inception, zero for HTTP), `bindingOf(domain)` (`http`,
+the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `openOf(domainHash)`, `rounds`, `pool`,
+`poolSize`, `slotOf`, `locked`, `stake()`, `epoch()`, and the constants above.
+
+| Event | When |
+|---|---|
+| `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have, or replacing an HTTP binding |
+| `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
+| `Enlisted(witness, slot)`, `Unenlisted(witness)` | the witness list |
+| `Requested(id, domainHash, domain, wallet, by, seedBlock, recheck)` | `requestDomain`, `recheck` |
+| `Drawn(id, witnesses, commitEnd, revealEnd)`, `Committed(id, witness)`, `Revealed(id, witness, found)` | the round |
+| `Settled(id, domainHash, outcome)` | the round's end, whatever ended it |
+| `DomainBound(domainHash, domain, wallet, releaseAt, backlog)`, `Unbound(domainHash, wallet)` | an HTTP binding, an overturn |
+| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id` |
+| `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
+
+**Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
+`LeanSettlement` 23,153 / 33,988; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
+creation code); `Listings` 8,005 / 8,212; `RouteStakes` 23,317 / 47,368; `FraudCourt` 20,991 / 21,315; `FailureCap`
+2,120 / 2,254; `V4UnbPool` 9,403 / 10,642.
 
 ---
 
@@ -687,6 +747,19 @@ earning. The pool is a few thousand USDC deep, so some swaps are refused. Every 
 some named the payer, wallets left, wallets staked, and some collected from a pool. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
 runs = 512`); forge's invariant defaults apply otherwise.
 
+[`test/lean/DomainsInvariants.t.sol`](test/lean/DomainsInvariants.t.sol) drives the domain proofs the same way
+(`DomainsHandler`, on a 6-decimal USDC): lines claimed on two domains' routes, HTTP requests whose five witnesses answer
+honestly, falsely or not at all, re-checks, DNSSEC proofs naming one wallet or another (the verifier's answer stood in
+for), releases, witnesses unbonding and leaving, and quiet epochs.
+
+| Invariant | What must hold |
+|---|---|
+| `invariant_settlementUsdcEqualsItsLiabilities` | with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, vesting and burn buffer |
+| `invariant_escrowIsWhatAccruedLessWhatWasReleased` | each domain's escrow is every site share claimed while it had no payee, less what was released |
+| `invariant_witnessingNeverTouchesABond` | no request, draw, answer, settle, re-check or release ever moves a witness's bond, filled or unbonding |
+| `invariant_theBacklogMovesOnlyOnDnssec` | an HTTP-bound domain's escrow never falls below its backlog, and a release to an HTTP-bound wallet leaves exactly the backlog |
+| `invariant_domainsHoldsExactlyTheOpenDeposits` | `Domains` holds exactly the deposits of open rounds and the answer deposits still at stake, and nothing else |
+
 The same properties are checked against a running network in the Antithesis harness
 ([docs/TESTING.md](../docs/TESTING.md)).
 
@@ -704,17 +777,19 @@ forge test                                   # every suite, the Phase 1 contract
 forge test --match-path 'test/lean/*'        # the lean contracts only
 forge test --match-contract SixDecimal       # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
+forge test --match-test http                 # the HTTP domain proofs
 forge test --match-path 'test/lean/*' --gas-report
 ```
 
 | Suite | File | Covers |
 |---|---|---|
-| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and domain proofs against a signed test zone and ENS's real 2019 chain |
+| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, and HTTP witnesses (`test_http_*`, `testFuzz_http_*`): three of five bind and two don't, an overturned binding's witnesses lose their answer deposits and never their bonds, a re-check until seasoning, DNSSEC overrides, the backlog, seasoning, the seed and the draw |
 | `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic and the pool's split and running sum, fuzzed against the proofs |
 | `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checks and lapses fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs), bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the backing freeze scoped to the fraudulent entry, the cap pro rata, and void records |
 | `ListingsFraudTest`, `ListingsVoteTest` | `test/lean/Listings.t.sol` | convictions through the court: commit and reveal, the reporter's share, a zero-bond self-report, backers reached only through the entry, sparing by `markBroken`, marks, self-reporting never profits, exits, fresh-payer checks; and the jurors' vote with twenty eligible jurors |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
+| `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
 | `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
@@ -741,18 +816,19 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 ## 10. How the node carries the contracts
 
-The node doesn't compile Solidity. It embeds the forge artifacts of the five deployable contracts, copied into
-[`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `UNB.json`,
-`USDC.json`, `UnbPool.json` and `V4UnbPool.json`, the adapter a mainnet deploy puts over UNB's v4 pool. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
-it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
+The node doesn't compile Solidity. It embeds the forge artifacts of the deployable contracts, copied into
+[`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `Domains.json`,
+`UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool) and the
+leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
+it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
 After changing a contract, rebuild and copy the artifacts:
 
 ```sh
 cd unbrowse-settlement && forge build
-for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/UNB.sol:UNB lean/USDC.sol:USDC \
-         lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool; do
+for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/Domains.sol:Domains \
+         lean/UNB.sol:UNB lean/USDC.sol:USDC lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool; do
   cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
 done
 ```
@@ -765,11 +841,13 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 1. the test USDC, unless the network file names one;
 2. the test UNB, unless it names one;
 3. a stand-in `UnbPool`, unless it names a pool, then mints what it can, approves and seeds it (`addLiquidity`);
-4. `RouteStakes`, naming the address the key's next contract will have;
-5. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS` and checks the route stakes name it.
+4. the leak proof's verifier;
+5. `RouteStakes`, naming the address the key's contract after next will have;
+6. `Domains`, naming the same address, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS`;
+7. `LeanSettlement`, whose constructor checks that both name it.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
-contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain.rs`). On a live network a node refuses a
+contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`). On a live network a node refuses a
 deployment made from other code: "Settlement on … was deployed from other contracts than this node's; update the node"
 (`chain::usable`). So changing a contract means a new deployment, a new network file, and a release every node takes.
 
@@ -793,7 +871,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - The reserve never delegating (R10.9): the contract has no reserve address to refuse.
 - Moving a bond when its ERC-8004 identity changes owner (R6.21). `leave` is the same exit, asked for by the wallet.
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.
-- Domain proofs without DNSSEC (R4.15, OPEN), and what happens to escrow never claimed (R4.16, OPEN).
+- What happens to escrow never claimed (R4.16, OPEN).
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
 - Capacity limits per wallet (`Bond.capacity` is proved and not enforced). When they are, clean fees count the full
   contributor share of a wallet's lines, whatever the route pool took (R6.12, R6.26).
@@ -803,8 +881,8 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - Leaving in one write with stake counting on routes (R6.27): `leave` refuses while stake counts or is frozen, so a
   wallet takes its stake off each route first (the node does, then leaves). Stopping every route stake inside `leave`
   would need a loop over the wallet's routes.
-- Execute prices (R4.11, `setSitePolicy`). Skill lines split 90 / 5 / 5; an execute line, a site's own price, has no
-  entry kind here yet.
+- Paying execute prices (R4.11). `Domains.setSitePolicy` stores a site's price; skill lines split 90 / 5 / 5, and an
+  execute line, a site's own price, has no entry kind here yet.
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76).
 
 ## Licence

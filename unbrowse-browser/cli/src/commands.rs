@@ -3673,6 +3673,7 @@ mod tests {
             idle_timeout: None,
             default_timeout: None,
             no_auto_dialog: false,
+            no_console: false,
             model: None,
             plugins: Vec::new(),
             verbose: false,

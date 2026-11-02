@@ -757,7 +757,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| {
             Box::pin(async move {
                 let txs = earnings::collect_all(&node.chain, node.key()?).await?;
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
                 out(txs)
             })
         },
@@ -773,7 +773,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let e = earn_from_use(arg(a, "on")?, arg(a, "budget_unb")?)?;
-                let _ = node.events.emit("activity", ());
+                node.events.emit("activity", ());
                 out(e)
             })
         },
@@ -937,6 +937,27 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "leave",
         sdk_py: "leave",
         run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
+    },
+    // ---- domains (R4.14, R4.15) ----
+    OwnerCommand {
+        name: "domain_prove_http",
+        description: "A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain.",
+        input: || args(json!({ "domain": s(), "send": yes() }), &["domain"]),
+        returns: || r("DomainProof"),
+        web: Web::Sent,
+        sdk_ts: "domainProveHttp",
+        sdk_py: "domain_prove_http",
+        run: |node, a| Box::pin(async move { out(witness::prove_http(node, arg(a, "domain")?, arg::<Option<bool>>(a, "send")?.unwrap_or(false)).await?) }),
+    },
+    OwnerCommand {
+        name: "domain_status",
+        description: "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
+        input: || args(json!({ "domain": s() }), &["domain"]),
+        returns: || r("DomainStatus"),
+        web: Web::Sent,
+        sdk_ts: "domainStatus",
+        sdk_py: "domain_status",
+        run: |node, a| Box::pin(async move { out(witness::status(node, arg(a, "domain")?).await?) }),
     },
     OwnerCommand {
         name: "advance_day",
@@ -1368,6 +1389,8 @@ mod tests {
             ("register_backers", "writes to the chain"),
             ("fraud_close", "writes to the chain"),
             ("mark_broken", "writes to the chain"),
+            ("domain_prove_http", "reads the chain and fetches a site (its answer is checked in the witness Anvil test)"),
+            ("domain_status", "reads the chain (its answer is checked in the witness Anvil test)"),
             ("vote_commit", "writes to the chain"),
             ("vote_reveal", "writes to the chain"),
             ("advance_day", "writes to the chain"),

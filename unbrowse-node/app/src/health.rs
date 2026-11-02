@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::{chain, update, Node};
+use crate::sync::Locked;
 
 /// One part of readiness: whether it is up, and what it is or why not, in a line.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -37,7 +38,7 @@ fn check(r: Result<String, String>) -> Check {
 
 /// The chain answers: the live network's RPC as the chain it is named for, or the devnet started.
 fn chain_up(n: &Node) -> Result<String, String> {
-    if let Some(e) = n.chain_error.lock().unwrap().clone() {
+    if let Some(e) = n.chain_error.locked().clone() {
         return Err(e);
     }
     match (n.chain.network(), n.chain.deployed()) {
@@ -118,6 +119,7 @@ pub fn of(n: &Node) -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Shared;
     use crate::{arc, store, testchain};
     use std::sync::Arc;
 
@@ -139,7 +141,7 @@ mod tests {
         assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
         assert!(to_join(&n).unwrap_err().contains("waiting for the chain"));
         // Waiting on the Keychain: not ready on the key either.
-        *n.identity.write().unwrap() = None;
+        *n.identity.writing() = None;
         assert!(!of(&n).checks["keys"].ok && !of(&n).checks["identity"].ok);
     }
 
