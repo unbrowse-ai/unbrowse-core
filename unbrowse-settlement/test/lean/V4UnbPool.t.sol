@@ -328,7 +328,7 @@ contract SettlementOnV4ForkTest is V4Fork {
         // The fork keeps its own clock: the hook refuses a swap timed before the pool launched.
         (RouteStakes books, Domains dm) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
-            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm
+            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm, address(0)
         );
         agent = vm.addr(agentPk);
         vm.startPrank(payer);

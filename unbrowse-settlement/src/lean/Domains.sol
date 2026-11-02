@@ -313,6 +313,12 @@ contract Domains is ReentrancyGuard {
         return st.wallet;
     }
 
+    /// @notice The wallet a domain's escrow is claimed for, by DNSSEC or an HTTP binding, whether or not its wait is
+    ///         over; zero when unclaimed. The capability rewards read it as the site's owner (proposed spec R8.32).
+    function walletOf(bytes32 domainHash) external view returns (address) {
+        return _sites[domainHash].wallet;
+    }
+
     /// @dev Whether an HTTP binding has a re-check open.
     function _checking(Site storage st) private view returns (bool) {
         return st.http && _rounds[st.round].link != 0;

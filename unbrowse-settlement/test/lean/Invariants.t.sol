@@ -968,7 +968,7 @@ contract SettlementInvariants is Test {
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
-        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool, IIdentityRegistry(address(0)), books, dm);
+        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool, IIdentityRegistry(address(0)), books, dm, address(0));
         h = new SettlementHandler(s, unb, usdc, pool);
         unb.transferOwnership(address(h));
         usdc.transferOwnership(address(h));

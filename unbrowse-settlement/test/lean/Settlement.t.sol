@@ -146,7 +146,7 @@ contract LeanSettlementTest is Test {
     /// their bonds filled, two holders of the first.
     function _deploy(IUnbPool p) internal {
         (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d);
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d, address(0));
         dm = d;
         dnssec = FixedDNSSEC(s.dnssec());
         agent = vm.addr(agentPk);
@@ -1691,7 +1691,7 @@ contract LeanSettlementTest is Test {
     function test_dnssec_theVerifierAcceptsRecordsSignedUnderTheIanaRoot() public {
         (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, RealDnssec.rootAnchors(), ESCROW_WAIT);
         LeanSettlement onReal =
-            new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), books, d);
+            new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), books, d, address(0));
         FixedDNSSEC real = FixedDNSSEC(onReal.dnssec());
         Domains onRealDomains = onReal.domains();
         vm.warp(RealDnssec.AT);
@@ -2362,11 +2362,11 @@ contract LeanSettlementTest is Test {
         UnbPool elsewhere = new UnbPool(usdc, another);
         (RouteStakes st, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, IIdentityRegistry(address(0)), st, d);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, IIdentityRegistry(address(0)), st, d, address(0));
         UnbPool flipped = new UnbPool(IERC20(address(unb)), IERC20(address(usdc)));
         (st, d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, IIdentityRegistry(address(0)), st, d);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, IIdentityRegistry(address(0)), st, d, address(0));
     }
 
     /// The verifier is Settlement's own, made by its constructor: ENS's RSA/SHA-256 and P-256 algorithms and SHA-256
@@ -2643,7 +2643,7 @@ contract LeanSettlementTest is Test {
         p.addLiquidity(usd(SEED), SEED, 0, address(this));
         (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
-            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d
+            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d, address(0)
         );
         _deposit(payer, usd(100 ether));
         _authorize(payer, agent, usd(100 ether), 0);
@@ -3041,10 +3041,10 @@ contract LeanSettlementTest is Test {
             LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1)), TestZone.anchors(), ESCROW_WAIT, EPOCH
         );
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), wrong, d);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), wrong, d, address(0));
         (RouteStakes otherClock, Domains d2) = booksFor(address(this), EPOCH + 1, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), otherClock, d2);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), otherClock, d2, address(0));
     }
 
     /// Settlement takes only the domain proofs made for it, on its clock.
@@ -3052,7 +3052,7 @@ contract LeanSettlementTest is Test {
         Domains elsewhere = new Domains(LeanSettlement(makeAddr("someone else")), TestZone.anchors(), ESCROW_WAIT, EPOCH);
         (RouteStakes a,) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), a, elsewhere);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), a, elsewhere, address(0));
     }
 
     // ─────────────────────────────────────────── verifiers (R6.27, R6.29)

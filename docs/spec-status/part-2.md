@@ -152,36 +152,43 @@ set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rat
 
 ## §8. Bounties
 
-Nothing of this chapter is in the code: there is no bounty, part, reserve bounty, submission or match in
-`LeanSettlement`, and no bounty in the node.
+Branch `feat/capability-bounties` (2 November 2026) builds chapter 8 as rewritten by spec §80 (unbrowse-papers PR #43,
+R8.26 to R8.36, not yet merged there): `src/lean/RewardsReserve.sol` (launch sponsorship, and the one door recorded calls
+come in by), `src/lean/Bounties.sol` (USDC commitments), `src/lean/UnbVesting.sol`; tests
+`test/lean/CapabilityRewards.t.sol`. Unaudited, every rate a proposed constructor parameter, and not in the node's
+embedded artifacts or `chain::deploy_as` yet. Rows are judged against the §80 text; retired rules say so.
 
 | Rule | What it says | Binds | Status | Evidence, and the gap |
 |---|---|---|---|---|
-| R8.1 | A payer MAY post a part for an intent, in USDC, held in escrow | contract | **not built** | |
-| R8.2 | Parts stack, each with its own funder, amount and deadline | contract | **not built** | |
-| R8.3 | Deadline range and minimum amount, both OPEN | contract | **not built** | |
-| R8.4 | A part is paid when its funder first fetches an entry listed after it | contract | **not built** | |
-| R8.5 | A paid part goes to the earliest listing root for the route | contract | **not built** | Earliest-listing order (R2.18) isn't built either |
-| R8.6 | An unpaid part is refunded at its deadline | contract | **not built** | |
-| R8.7 | A posting fee or partial payout is OPEN | owner | **n/a** | Open |
-| R8.8 | At payout the USDC buys UNB through the pool; the pool fee disclosed | contract | **not built** | |
-| R8.9 | The UNB splits 90% builder, 5% platform, the rest burned | contract | **not built** | |
-| R8.10 | Bounty UNB fills the builder's bond first | contract | **not built** | |
-| R8.11 | Bounty UNB beyond the bond vests 14 epochs and is forfeitable | contract | **not built** | |
-| R8.12 | A UNB holder posts parts in USDC like anyone | | **not built** | |
-| R8.13 | Reserve rewards in two phases: 12 months, then until spent | contract | **not built** | No reserve |
-| R8.14 | Phase 1: founder-posted reserve bounties of 50,000 UNB | contract | **not built** | |
-| R8.15 | At most 137,000 UNB a day; one reward per route; the poster never paid | contract | **not built** | |
-| R8.16 | Phase 2: the reserve only matches buyer parts | contract | **not built** | |
-| R8.17 | Match `⌊m·x⌋` on UNB bought, `m` 5% | contract | **not built** | |
-| R8.18 | `m` never above the burn share | contract | **not built** | |
-| R8.19 | A daily match budget, OPEN | contract | **not built** | |
-| R8.20 | Bounty rewards and matches are not earnings | contract | **not built** | |
-| R8.21 | A submission posts nothing; a rejected one costs 10% of the reward, burned; one pending while it is owed | contract | **not built** | |
-| R8.22 | Review favours builders with a delivery record | | **n/a** | Review process; "delivery record" isn't defined |
-| R8.23 | Every decision is recorded on chain with a reason hash | contract | **not built** | |
-| R8.24 | A second reviewer group within 12 months; how, OPEN | | **n/a** | Launch governance |
-| R8.25 | The founder as sole reviewer is a disclosed trust point | | **n/a** | Disclosure |
+| R8.1 | An agent MAY commit USDC to a capability, held in escrow in Settlement | contract | **differs** | `Bounties.commit(capId, amount, deadline)`, anyone; the USDC is held by `Bounties`, not Settlement, which has under 1 KiB left under EIP-170 |
+| R8.2 | Commitments on a capability stack, each released or refunded on its own | contract | **built** | Positions queue per capability in posting order; one per committer and capability, a second commit tops it up (later deadline wins, counts from its epoch) |
+| R8.3 | Deadline range and minimum amount, both OPEN | contract | **partly** | `minCommit` and `maxDuration` are constructor parameters; values OPEN |
+| R8.4 | Retired by §80 | | **n/a** | |
+| R8.5 | Retired by §80 | | **n/a** | |
+| R8.6 | An unreleased commitment is refunded in full at its deadline | contract | **built** | `Bounties.refund`, anyone, after the deadline, the whole amount; nothing releases a position after its deadline |
+| R8.7 | Retired by §80 | | **n/a** | |
+| R8.8 | At release the USDC buys UNB through the pool; the pool fee disclosed | contract | **partly** | `Bounties.convert`, by the builder, through Settlement's pool (≤ 0.5% of its USDC, ≤ 1% impact); the fee isn't disclosed on chain |
+| R8.9 | The UNB splits 90% builder, 5% platform, the rest burned | contract | **built** | `Bounties.convert`: `BUILDER_BPS` 9,000, `BURN_BPS` 500, the rest to `settlement.platform()` |
+| R8.10 | Bounty UNB fills the builder's bond first | contract | **not built** | Settlement has no way to post bond for another wallet |
+| R8.11 | Bounty and sponsorship UNB vest 14 epochs; a fraud proof forfeits what still vests; vested is never clawed back | contract | **built** | `UnbVesting`: a conviction in `RouteStakes.frauds`/`fraudEpoch` while a bucket vests burns it (`clawback`, or at withdrawal) |
+| R8.12 | A UNB holder commits in USDC like anyone | | **built** | `commit` takes anyone's USDC |
+| R8.13 | Launch sponsorship for 12 months from token launch, then no bounty money | contract | **built** | `RewardsReserve.sponsoring()`: `launchAt` to `launchAt + sponsorFor`, both immutable. UNB left after stays in the reserve (§80.2 item 5) |
+| R8.14 | Retired by §80 | | **n/a** | |
+| R8.15 | At most 137,000 UNB an epoch network-wide and 50,000 UNB a capability; a call beyond either is sponsored nothing | contract | **built** | `capPerDay` per Settlement epoch, `capPerCapability` for good. A call that straddles a cap is sponsored up to it |
+| R8.16 to R8.19 | Retired by §80 | | **n/a** | |
+| R8.20 | Launch sponsorship is not earnings | contract | **built** | Held and vested by the reserve; Settlement's payer records, capacity and route pools never see it |
+| R8.21 to R8.25 | Retired by §80 | | **n/a** | |
+| R8.26 | A capability is the domain and task a listing names; how a task is identified, OPEN | contract | **partly** | `keccak256(abi.encode(domainHash, task))`; task is the entry's route key unless its contributor binds it once (`bindTask`) |
+| R8.27 | Each passed paid call on a new capability pays its builder 20% and payer 10% of the price in UNB, paid when the line is claimed | contract | **differs** | Paid when the claimed line is recorded (`RewardsReserve.record`, anyone, within 2 epochs), not inside the claim: Settlement's code-size room and gas-starvation of a claim hook |
+| R8.28 | The USDC-to-UNB rate, OPEN (needs the constitution) | contract | **partly** | The rate the last `burnBatch` swap realised (`LeanSettlement.lastBurnUsdc`, `lastBurnUnb`); no feed, no live quote, no setter. Marked OPEN in NatSpec |
+| R8.29 | Sponsorship goes to the entry that answered each call | contract | **built** | The line's entry's contributor |
+| R8.30 | Released by the committer's own passed call, or 2.5× counted volume (sponsored 1/4), consumed in posting order | contract | **built** | `Bounties.onCall`; counted volume taken by a position that then lapses unreleased is spent, not carried |
+| R8.31 | (a) to the answering builder; (b) split pro rata by counted volume answered | contract | **built** | `releasedTo` for (a); `countedBy` and `claimShare` for (b) |
+| R8.32 | No sponsorship when the builder or payer is the site's claimed escrow wallet | contract | **built** | `Domains.walletOf`, added for it |
+| R8.33 | Sponsorship paid on a domain is recorded and deducted from its escrow claim first | contract | **built** | `LeanSettlement.sponsorDebt`, `oweSponsorship`, `payEscrow`; while owed, a proven site's share waits in escrow. The deducted USDC goes to the burn buffer ("returned to the reserve's books as spent" read so) |
+| R8.34 | The proof is the payer-signed voucher and pass mark Settlement already verifies | contract | **built** | `record` requires `spentLine` for the line's key and `passed` |
+| R8.35 | Clients show a board of open commitments | client | **not built** | `Bounties.openOn` gives the figure; no client |
+| R8.36 | Wash bounds (a) to (c) | contract | **built** | Fuzzed: `testFuzz_wash_foreignDomain_recoversAtMost90pct`, `testFuzz_stealingACommitment_costsAtLeastWhatItReleases`. The own-site hole (informative, §80.2 item 4) is open: `test_hole_ownSiteRelease_costsLessThanTheCommitmentItReleases`, skipped |
 
 ## §9. Supply, allocation and distribution
 

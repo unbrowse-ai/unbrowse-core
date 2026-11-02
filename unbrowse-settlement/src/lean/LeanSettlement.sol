@@ -27,6 +27,11 @@ interface IBurnable {
     function burn(uint256 amount) external;
 }
 
+/// @dev What Settlement asks of the capability rewards it names: that they name it back.
+interface INamesSettlement {
+    function settlement() external view returns (address);
+}
+
 /// @title Unbrowse Settlement, the lean design (spec §27)
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
@@ -272,6 +277,18 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         contract (`RouteStakes.failures`), which alone writes to it, in claims. Its `failFree` and
     ///         `chargeableFailures` say whether a payer's failed line is free.
     FailureCap public immutable failures;
+    /// @notice The capability rewards (`RewardsReserve`, launch sponsorship and bounties), deployed just before this
+    ///         contract and naming it; zero for none. Its only power here is `oweSponsorship`: recording what it paid out
+    ///         on a domain, which that domain's site escrow repays first.
+    address public immutable rewards;
+    /// @notice USDC a domain's site escrow owes back for launch sponsorship paid on its capabilities (proposed, spec
+    ///         §8): while it is owed, the domain's site share accrues to its escrow, and `payEscrow` repays it first, into
+    ///         the burn buffer.
+    mapping(bytes32 => uint256) public sponsorDebt;
+    /// @notice The last `burnBatch`: USDC it sold and UNB it bought. The protocol's own price of UNB, which the
+    ///         capability rewards value sponsorship at.
+    uint256 public lastBurnUsdc;
+    uint256 public lastBurnUnb;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -368,6 +385,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice `amount` UNB of `who`'s bond was forfeited (R6.16, R6.31): `paid` of it to `reporter`, the rest burned.
     event Forfeited(address indexed who, uint256 amount, address indexed reporter, uint256 paid);
     event VestedWithdrawn(address indexed who, uint256 amount);
+    /// @notice `amount` of a domain's released escrow repaid its sponsorship debt, into the burn buffer.
+    event SponsorshipRepaid(bytes32 indexed domainHash, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────── errors
 
@@ -407,6 +426,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///        other is refused (`WrongStakes`).
     /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
     ///        is refused (`WrongStakes`).
+    /// @param rewards_ The capability rewards, deployed just before naming this contract, or zero for none; one naming
+    ///        another is refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -418,7 +439,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         IUnbPool pool_,
         IIdentityRegistry identity_,
         RouteStakes stakes_,
-        Domains domains_
+        Domains domains_,
+        address rewards_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -447,6 +469,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
         failures = stakes_.failures();
+        if (rewards_ != address(0) && INamesSettlement(rewards_).settlement() != address(this)) revert WrongStakes();
+        rewards = rewards_;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -1011,6 +1035,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             buffer -= usdcIn + reimbursed;
         }
         burnBuffer = buffer;
+        (lastBurnUsdc, lastBurnUnb) = (usdcIn, unbBurned);
         _burnUnb(unbBurned);
         if (reimbursed != 0) usdc.safeTransfer(msg.sender, reimbursed);
         emit BurnBatched(e, msg.sender, usdcIn, unbBurned, reimbursed, buffer);
@@ -1191,10 +1216,25 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice Pays `amount` of a domain's escrow to `to`, only for `domains`, which judges the proof and the wait
     ///         (`Domains.releaseEscrow`, R4.14, R4.15).
+    ///         Sponsorship the domain owes (`sponsorDebt`) is repaid first, into the burn buffer; the wallet is paid the
+    ///         rest.
     function payEscrow(bytes32 domainHash, address to, uint256 amount) external {
         if (msg.sender != address(domains)) revert NotAuthorized();
         escrow[domainHash] -= amount;
-        usdc.safeTransfer(to, amount);
+        uint256 d = sponsorDebt[domainHash];
+        if (d > amount) d = amount;
+        if (d != 0) {
+            sponsorDebt[domainHash] -= d;
+            burnBuffer += d;
+            emit SponsorshipRepaid(domainHash, d);
+        }
+        if (amount > d) usdc.safeTransfer(to, amount - d);
+    }
+
+    /// @notice Records `amount` USDC of launch sponsorship paid on `domainHash`'s capabilities, only for `rewards`.
+    function oweSponsorship(bytes32 domainHash, uint256 amount) external {
+        if (msg.sender != rewards) revert NotAuthorized();
+        sponsorDebt[domainHash] += amount;
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -1318,7 +1358,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // can't reach leaves it in escrow instead, so no site can stop a claim.
             uint256 site = amount * SITE_PCT / 100;
             address to = domains.payee(e.domainHash);
-            if (site == 0 || to == address(0) || !usdc.trySafeTransfer(to, site)) escrow[e.domainHash] += site;
+            // While the domain owes sponsorship back, the share waits in escrow, whose release repays it first.
+            if (site == 0 || to == address(0) || sponsorDebt[e.domainHash] != 0 || !usdc.trySafeTransfer(to, site)) {
+                escrow[e.domainHash] += site;
+            }
             paid = site + _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
             // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its
             // 30% only while stake counts on the route, and otherwise the entry is paid it too. A passed line may be a

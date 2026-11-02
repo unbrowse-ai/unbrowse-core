@@ -41,6 +41,8 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
+| `RewardsReserve` | [`src/lean/RewardsReserve.sol`](src/lean/RewardsReserve.sol) | launch sponsorship of capabilities in UNB, and the one door passed paid calls come in by for `Bounties` ([§3b](#3b-rewardsreserve-and-bounties-capability-rewards-proposed-unaudited)). **Unaudited, proposed.** | no: `script/DeployLean.s.sol` and the node pass zero |
+| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | USDC commitments to a capability, released to builders by passed paid calls, refunded at their deadline. **Unaudited, proposed.** | by RewardsReserve's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
@@ -83,7 +85,7 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, identity, stakes, domains)`. Every
+`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, identity, stakes, domains, rewards)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
@@ -93,7 +95,8 @@ it reads its `dnssec` from them. It makes `Listings`
 (`new Listings(this, identity)`), the one contract that may credit entries from signed listings. It takes the route
 stakes' books (`stakes`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its
 epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming the address its contract after them will
-have, then Settlement (§3a).
+have, then Settlement (§3a). `rewards` is the capability rewards' `RewardsReserve` (§3b), deployed just before Settlement and
+naming it, or zero for none; one naming another is refused (`WrongStakes`). Its only power here is `oweSponsorship`.
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -646,6 +649,65 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 
 ---
 
+## 3b. RewardsReserve and Bounties: capability rewards (proposed, unaudited)
+
+These two contracts build spec §80 (R8.26 to R8.36, unbrowse-papers PR #43; Lewis, 2 November 2026). They have not been
+audited. Every rate and cap is a constructor parameter, fixed for the deployment's life, and marked proposed in NatSpec.
+Neither has an owner or an admin.
+
+**The unit and the trigger.** A capability is `keccak256(abi.encode(domainHash, task))`. An entry's task is its route
+key (`LeanSettlement.entryRoute`) unless its contributor binds it, once, to another (`RewardsReserve.bindTask`), so
+several routes can serve one capability; how a task is named on chain is OPEN (§80.2 item 2). Nobody judges anything.
+The only trigger is a passed receipt line Settlement has claimed (R8.34): `RewardsReserve.record(payer, agent, epoch,
+line)` recomputes the line's spent-line key, requires `LeanSettlement.spentLine` and `line.passed`, records it once, and
+refuses it more than `REPORT_WINDOW` (2) epochs after its voucher's epoch. Anyone may record a call. Claims themselves
+don't change and pay nothing extra: R8.27 has sponsorship paid in the claim, but Settlement has under a kilobyte left
+under EIP-170, and a hook inside the claim could be starved of gas by whoever submits it. A skill's line is no
+capability.
+
+**Sponsorship (R8.13, R8.15, R8.27, R8.32, R8.33).** While `launchAt <= now < launchAt + sponsorFor`, each recorded call
+pays its builder (the entry's contributor) `builderBps` and its payer `payerBps` of the line's price in UNB, at the rate
+the last `burnBatch` swap realised (`LeanSettlement.lastBurnUsdc` / `lastBurnUnb`). That rate source is an OPEN item
+(R8.28): R0.6 and R10.17 allow no USDC-to-UNB conversion and no price feed, so it needs the owner and a constitution
+change. Nothing reads a feed or a live pool quote, and nobody can set the rate. Before the first batch it pays nothing.
+Caps: `capPerCapability` for good, `capPerDay` an epoch across the network, and the reserve's UNB beyond what it owes. A
+call whose builder or payer is the domain's claimed escrow wallet (`Domains.walletOf`) isn't sponsored. The USDC value
+paid is owed by the domain (`LeanSettlement.sponsorDebt`, written only by the reserve through `oweSponsorship`): while it
+is owed, the domain's site share accrues to its escrow even once proven, and `payEscrow` repays the debt first, into the
+burn buffer, and pays the wallet the rest. Sponsorship vests 14 epochs (`UnbVesting`); a conviction recorded by the route
+stakes (`frauds`, `fraudEpoch`) while it vests forfeits it: anyone may `clawback`, and a withdrawal burns it instead.
+Vested UNB is never clawed back.
+
+**Commitments (R8.1 to R8.12, R8.30, R8.31).** `commit(capId, amount, deadline)` escrows USDC. Positions stack per
+capability in posting order, one per committer and capability (a second commit tops it up). On each recorded call
+(`onCall`, from the reserve only): (a) a call by the committer itself releases all of its position to the builder that
+answered it; (b) any other payer's call is counted volume, its price, or `sponsoredWeightBps` of it when sponsored. The
+oldest open position takes counted volume until it holds `multipleBps` (2.5×) of its amount and is then released; only
+volume beyond that counts toward the next, so one 2.5`C` releases one `C`. A position released by volume is split
+between the builders that answered its counted volume, pro rata (`countedBy`, claimed with `claimShare`). Released USDC
+waits per builder until the builder calls `convert`, which buys UNB through Settlement's pool (at most 0.5% of its USDC,
+at most 1% impact) and splits it 90% vesting to the builder, 5% burned, 5% to the platform. `refund` returns a position
+not released by its deadline to its committer, in full, called by anyone.
+
+| Parameter | Proposed value |
+|---|---|
+| `builderBps`, `payerBps` | 2,000, 1,000 |
+| `capPerCapability`, `capPerDay` | 50,000 UNB, 137,000 UNB an epoch (OPEN, §68.3) |
+| `sponsorFor` | 365 days from `launchAt` |
+| `bountyMultipleBps`, `sponsoredWeightBps` | 25,000 (2.5×), 2,500 (1/4) |
+| `minCommit`, `maxDuration` | deployment's choice (R8.3, OPEN) |
+
+**The bounds (R8.36).** With Settlement's 55 / 30 / 5 / 5 / 5 split, a call whose builder, server and payer are one
+attacker on a domain it doesn't own returns at most 60% of its price unsponsored, or 90% with 20% + 10% sponsorship.
+Releasing another committer's `C` takes 2.5`C` of counted volume, which costs at least `C`. Both are fuzzed in
+`test/lean/CapabilityRewards.t.sol` (`testFuzz_wash_*`, `testFuzz_stealing*`), and `BountyInvariants` holds that the
+contract's USDC is exactly its open and unclaimed positions plus unconverted releases. **Known open hole (§80.2 item 4,
+for the owner):** on a domain the attacker owns, a fake dollar loses only 10 cents, so releasing `C` costs 0.25`C` and
+pays 0.864`C`. The candidate fix, deducting volume-released commitments from the site's escrow claim, is not built;
+`test_hole_ownSiteRelease_costsLessThanTheCommitmentItReleases` states the bound it would give and is skipped. Other
+choices where §80 is silent: counted volume a position took before passing its deadline unreleased is spent, not carried
+to the next; a top-up counts calls from its epoch on; one call reaches at most 16 positions.
+
 ## 4. IUnbPool and UnbPool
 
 **`IUnbPool`** is all Settlement asks of a pool: `usdc()`, `unb()`, `quoteUnbOut(usdcIn)`, `quoteUsdcIn(unbOut)`,
@@ -790,6 +852,7 @@ forge test --match-path 'test/lean/*' --gas-report
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
+| `CapabilityRewardsTest`, `BountyInvariants` | `test/lean/CapabilityRewards.t.sol` | §3b: the trigger, sponsorship and its caps, window, owner exclusion and escrow repayment, clawback, commitments (both releases, consumed volume, pro-rata split, deadline, refund, conversion), the fuzzed wash bounds, the bounties' solvency, and the skipped own-site hole test |
 | `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
@@ -883,6 +946,11 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   would need a loop over the wallet's routes.
 - Paying execute prices (R4.11). `Domains.setSitePolicy` stores a site's price; skill lines split 90 / 5 / 5, and an
   execute line, a site's own price, has no entry kind here yet.
+- The capability rewards in a deployment: `chain::deploy_as` and `script/DeployLean.s.sol` pass no reserve (zero), and
+  the node's embedded artifacts are still the ones from before `LeanSettlement` took one. Also not built for them: a
+  genesis allocation or lock of the reserve's UNB, the builders part paid first (§80.1), a relayer that records calls,
+  bounty UNB filling the builder's bond first (R8.10), disclosing the pool fee to committers (R8.8), the board (R8.35,
+  client), and any use of reserve UNB left after the window (§80.2 item 5).
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76).
 
 ## Licence

@@ -67,7 +67,7 @@ contract DeployLean is Script {
         Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool,
-            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains
+            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, address(0)
         );
         vm.stopBroadcast();
         console.log("USDC:", address(usdc));
