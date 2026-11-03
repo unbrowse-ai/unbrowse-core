@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
-import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { Activity } from "../core";
@@ -71,7 +71,6 @@ export function ActivityLog() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Activity</PageHeaderTitle>
-            <PageHeaderDescription>Everything this node did: route calls with how they went, money that moved with its reference, what it learned. A call that failed is never charged.</PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
             <Button variant="secondary" onClick={exportCsv} disabled={!rows.length}>Export CSV</Button>
@@ -121,9 +120,9 @@ export function ActivityLog() {
                     {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
                   </TableCell>
                   <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind] ?? r.kind}</TableCell>
-                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : unitOf(r) === "UNB" ? `${amount(r.unb, { sign: true })} UNB points` : `${r.unb < 0 ? "-" : "+"}${usd(Math.abs(r.unb))}`}</TableCell>
+                  <TableCell className="text-end data align-top">{r.unb == null ? null : unitOf(r) === "UNB" ? `${amount(r.unb, { sign: true })} UNB points` : `${r.unb < 0 ? "-" : "+"}${usd(Math.abs(r.unb))}`}</TableCell>
                   <TableCell className="align-top"><Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status></TableCell>
-                  <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : <span className="text-text-3">None</span>}</TableCell>
+                  <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : null}</TableCell>
                 </TableRow>
               ))
             )}

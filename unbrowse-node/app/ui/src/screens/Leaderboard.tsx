@@ -1,14 +1,12 @@
 import { Badge } from "@/components/quartz/ui/badge";
-import { Button } from "@/components/quartz/ui/button";
-import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { AreaId } from "../App";
 import type { BoardRow, RouteEntries, Wallet } from "../core";
 import { useLive } from "../node";
 import { count, short, usd3 } from "../lib/money";
 
 /** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
-export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
+export function Leaderboard() {
   const board = useLive<BoardRow[]>("board", undefined, 15000);
   const me = useLive<Wallet>("wallet");
   const rows = board.data ?? [];
@@ -19,7 +17,6 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Leaderboard</PageHeaderTitle>
-            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the network's public record, so anyone can recompute it.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
@@ -39,7 +36,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
           {board.error ? (
             <TableRow><TableCell colSpan={6} className="type-body text-fail-text">{board.error}</TableCell></TableRow>
           ) : rows.length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No routes listed on this network yet. List a route and it appears here once an agent pays for it.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No paid routes on this network yet.</TableCell></TableRow>
           ) : (
             rows.map((r, i) => {
               const you = me.data && r.contributor.toLowerCase() === me.data.address.toLowerCase();
@@ -49,12 +46,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
                   <TableCell>
                     <span className="flex items-center gap-2">
                       <span className="type-code-sm text-text-1">{short(r.contributor)}</span>
-                      {you && (
-                        <>
-                          <Badge kind="run" label="You" />
-                          <Button variant="link" onClick={() => go("routes")}>Your routes</Button>
-                        </>
-                      )}
+                      {you && <Badge kind="run" label="You" />}
                     </span>
                   </TableCell>
                   <TableCell className="text-end data">{count(r.entries)}</TableCell>
@@ -67,7 +59,6 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
           )}
         </TableBody>
       </Table>
-      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; the security hold and holding routes never enter it.</p>
 
       <Entries live={routes} />
     </>
@@ -83,8 +74,7 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
   const routes = live.data ?? [];
   const n = routes.reduce((k, r) => k + r.entries.length, 0);
   return (
-    <>
-      <Table title="Routes on the network" count={count(n)} status={live.error ? "fail" : undefined}>
+    <Table title="Routes on the network" count={count(n)} status={live.error ? "fail" : undefined}>
         <TableHeader>
           <TableRow>
             <TableHead className="w-[30%]">Route</TableHead>
@@ -130,10 +120,6 @@ function Entries({ live }: { live: { data: RouteEntries[] | null; error: string 
             )
           )}
         </TableBody>
-      </Table>
-      <p className="type-body-sm text-text-2">
-        Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the network's public record itself; stake never enters it.
-      </p>
-    </>
+    </Table>
   );
 }
