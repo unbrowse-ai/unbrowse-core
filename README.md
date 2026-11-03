@@ -202,10 +202,11 @@ page host and last failed call, as the node says them (an agent's own words neve
 whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
-Reports follow telemetry: on in a release, off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever
-telemetry is.
+Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
+follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
 ```bash
+unbrowse-node reports on         # opt in; `reports off` turns them off again
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```
