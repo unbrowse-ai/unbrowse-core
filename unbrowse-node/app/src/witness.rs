@@ -194,9 +194,9 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
 
     let enlisted = !dm.slotOf(me).call().await.map_err(e)?.is_zero();
     if on && !enlisted {
+        // A witness needs own stake on routes, its bond (spec §85), and not to have left.
         let b = s.bondOf(me).call().await.map_err(e)?;
-        let at_base = s.jurorOf(me, FixedBytes::ZERO).call().await.map_err(e)?.atBase;
-        if !b.left && !b.base.is_zero() && at_base != 0 && try_send!(dm.enlist(), "enlisting as a domain witness") {
+        if !b.left && !b.own.is_zero() && try_send!(dm.enlist(), "enlisting as a domain witness") {
             writes += 1;
         }
     } else if !on && enlisted && try_send!(dm.unenlist(), "leaving the domain witnesses") {
@@ -344,9 +344,10 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
 
 async fn deposit_units(d: &Deployment) -> Result<U256, String> {
     let read = ProviderBuilder::new().connect_http(chain::url());
-    let floor = LeanSettlement::new(d.settlement, &read).bondFloor().call().await.map_err(|e| e.to_string())?;
-    let bps = Domains::new(d.domains, &read).DEPOSIT_BPS().call().await.map_err(|e| e.to_string())?;
-    Ok(floor * bps / U256::from(10_000u64))
+    let dm = Domains::new(d.domains, &read);
+    let base = dm.DEPOSIT_BASE().call().await.map_err(|e| e.to_string())?;
+    let bps = dm.DEPOSIT_BPS().call().await.map_err(|e| e.to_string())?;
+    Ok(base * bps / U256::from(10_000u64))
 }
 
 /// `domain prove-http <domain>`: what to serve, whether it is served, and, with `send`, the request.
@@ -622,14 +623,12 @@ pub(crate) mod tests {
         let port = serve(file_for(site_addr));
         *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
 
-        // Five witness nodes: each lists a route, fills its bond to its base, and its first pass enlists it.
+        // Five witness nodes: each lists a route, stakes on it (its bond), and its first pass enlists it.
         let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
         for (i, w) in ws.iter().enumerate() {
             faucet(&chain, w, 2_000_000.0).await.unwrap();
             list_entry(&chain, w, &format!("witness-route-{i}"), "w.example", "a route").await.unwrap();
-            let base = s.bondOf(owner_address(w).unwrap()).call().await.unwrap().base;
-            // A little over the base, which a sum of whole UNB in floating point may round under.
-            post_bond(&chain, w, unb_f(base) + 1.0).await.unwrap();
+            stake_route(&chain, w, &format!("witness-route-{i}"), 50_000.0).await.unwrap();
             tick(w, &d, true).await.unwrap();
         }
         assert_eq!(dm.poolSize().call().await.unwrap(), U256::from(5));
@@ -667,15 +666,14 @@ pub(crate) mod tests {
         crate::apischema::check(&schema("DomainStatus"), &serde_json::to_value(&status).unwrap(), &types).unwrap();
         assert_eq!((status.proven_by.as_str(), status.round.map(|r| r.id)), ("http", Some(id)));
         assert!(dm.bindingOf("shop.example".into()).call().await.unwrap().http);
-        let fee = s.bondFloor().call().await.unwrap() * dm.FEE_BPS().call().await.unwrap() / U256::from(10_000u64);
+        let fee = dm.DEPOSIT_BASE().call().await.unwrap() * dm.FEE_BPS().call().await.unwrap() / U256::from(10_000u64);
         assert_eq!(unb.balanceOf(site_addr).call().await.unwrap(), held_before - fee * U256::from(5), "the deposit back, less five fees");
         let stake = dm.stake().call().await.unwrap();
         let mut bonds = Vec::new();
         for w in &ws {
             let a = owner_address(w).unwrap();
             assert_eq!(dm.locked(a).call().await.unwrap(), stake, "its answer deposit held until the binding seasons");
-            let b = s.bondOf(a).call().await.unwrap();
-            bonds.push(b.filled + b.unbonding);
+            bonds.push(s.bondOf(a).call().await.unwrap().filled);
         }
 
         // A line claimed on the domain during the window is held in its escrow; after the window it is released to
@@ -723,8 +721,7 @@ pub(crate) mod tests {
             let a = owner_address(w).unwrap();
             tick(w, &d, true).await.unwrap();
             assert_eq!(dm.locked(a).call().await.unwrap(), U256::ZERO, "its deposit back once the binding seasons");
-            let b = s.bondOf(a).call().await.unwrap();
-            assert_eq!(b.filled + b.unbonding, bond, "witnessing never touches the bond");
+            assert_eq!(s.bondOf(a).call().await.unwrap().filled, bond, "witnessing never touches the bond");
         }
         *ORIGIN.locked() = None;
     }
@@ -739,7 +736,6 @@ pub(crate) mod tests {
             k
         };
         let read = ProviderBuilder::new().connect_http(url());
-        let s = LeanSettlement::new(d.settlement, &read);
         let site = wallet();
         let port = serve(file_for(owner_address(&site).unwrap()));
         *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
@@ -747,8 +743,7 @@ pub(crate) mod tests {
         for (i, w) in ws.iter().enumerate() {
             faucet(chain, w, 2_000_000.0).await.unwrap();
             list_entry(chain, w, &format!("policy-witness-{i}"), "w.example", "a route").await.unwrap();
-            let base = s.bondOf(owner_address(w).unwrap()).call().await.unwrap().base;
-            post_bond(chain, w, unb_f(base) + 1.0).await.unwrap();
+            stake_route(chain, w, &format!("policy-witness-{i}"), 50_000.0).await.unwrap();
             tick(w, d, true).await.unwrap();
         }
         faucet(chain, &site, 10_000.0).await.unwrap();

@@ -64,11 +64,11 @@ test "the bridge sends only the commands the window uses" {
 }
 
 test "the bridge sends the bond, pricing and the owner's hands as the node names them, and never the old pledges" {
-    for ([_][]const u8{ "post_bond", "request_unbond", "unbond", "withdraw_vested", "set_pricing", "hands_input", "update_status" }) |c| {
+    for ([_][]const u8{ "stake_route", "unbond", "withdraw_vested", "set_pricing", "hands_input", "update_status" }) |c| {
         var buf: [64]u8 = undefined;
         try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .send);
     }
-    for ([_][]const u8{ "pledge", "request_unpledge", "unpledge", "set_route_fee" }) |c| {
+    for ([_][]const u8{ "pledge", "request_unpledge", "unpledge", "set_route_fee", "post_bond", "request_unbond" }) |c| {
         var buf: [64]u8 = undefined;
         try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .refuse);
     }

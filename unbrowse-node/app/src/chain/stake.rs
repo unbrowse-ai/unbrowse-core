@@ -1,24 +1,23 @@
 //! The bond, route stakes and delegation, and leaving the network.
+//!
+//! A wallet's bond is exactly the UNB it has staked on routes, own and delegated, stake cooling off a route included
+//! (R6.3, R6.24, spec §85). It starts at zero and has no price. It fills only as stake: the builder's part of a released
+//! bounty, half of every claim of a wallet that lists (withheld, swapped and staked on the claim's routes), and top-ups
+//! and delegation the wallet stakes on routes it names. Withholding has no target, so it applies to every claim.
 
 use super::*;
 
+/// Lets Settlement take up to `amount` UNB of the owner's for top-ups. Nothing is posted: since spec §85 the bond is
+/// stake on routes only, and `stake_route` sends a top-up with the stake it names. Kept only for tests outside this
+/// module that still call it before `stake_route`.
+#[cfg(test)]
 pub async fn post_bond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
     approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).postBond(unb_units(amount)), "posting the bond");
-    log("Posted UNB to the bond", "bond", Some(-amount), &tx, Some("One bond backs every entry; a full bond stops claims being withheld, and it never raises what you earn".into()));
-    Ok(tx)
-}
-
-pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
-    let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnbond(unb_units(amount)), "the unbond request");
-    log("Asked to unbond UNB", "bond", None, &tx, Some("Only bond above the base price and above what is staked on routes can leave; it returns after the unbonding delay".into()));
-    Ok(tx)
+    Ok(String::new())
 }
 
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
@@ -46,13 +45,17 @@ pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
     }
 }
 
-/// Assigns `amount` UNB of the bond, own and delegated, to any route (R6.24). It counts from the epoch close after
-/// this wallet's next check of the route (R6.27): a paid line on another identity's entry there at its price, or a line
-/// its own entry served for another payer. The route is named as the node names it.
+/// Stakes `amount` UNB on any route (R6.24): UNB delegated to this wallet and not yet staked, and its own UNB out of
+/// the bond, first; the rest is a top-up from the wallet (R6.23), which Settlement takes in the same write. It counts
+/// from the epoch close after this wallet's next check of the route (R6.27): a paid line on another identity's entry
+/// there at its price, or a line its own entry served for another payer. The route is named as the node names it.
 pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
+    let signer = owner_signer(keys)?;
+    let me = signer.address();
+    let p = as_signer(signer).await?;
     let st = stakes_of(&p, &d).await?;
+    approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
     let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
     store::remember_stake(route_id);
     log("Staked UNB on a route", "bond", None, &tx, Some(format!("Stake counts from the epoch after this node checks the route, and while it checks it every {CHECK_EVERY} epochs")));
@@ -66,11 +69,12 @@ pub async fn unstake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
     let tx = send!(RouteStakes::new(st, &p).unstakeFrom(route_key(route_id)?, unb_units(amount)), "taking stake off the route");
-    log("Took stake off a route", "bond", None, &tx, Some("It cools for the unbonding delay before it can be staked again or unbonded".into()));
+    log("Took stake off a route", "bond", None, &tx, Some("It cools for the unbonding delay, still your bond, then leaves it: the node frees it and pays it back to the wallet".into()));
     Ok(tx)
 }
 
-/// Frees stake taken off a route once it has cooled.
+/// Frees stake taken off a route once it has cooled: it leaves the bond (R6.24), and the wallet's own UNB is free to
+/// withdraw (`unbond`) or stake again.
 pub async fn release_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
@@ -228,23 +232,30 @@ pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Re
     Ok(d.usdc_f(total))
 }
 
-/// This wallet's bond free to stake: filled and delegated, less what is assigned, cooling or frozen.
+/// UNB this wallet holds unstaked and may stake with no top-up: its own UNB out of the bond and UNB delegated to it
+/// and not yet staked, less what is staked, cooling or frozen.
 pub async fn free_bond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let b = LeanSettlement::new(d.settlement, &p).bondOf(me).call().await.map_err(|e| e.to_string())?;
     let delegated = RouteStakes::new(stakes_of(&p, &d).await?, &p).delegated(me).call().await.map_err(|e| e.to_string())?;
-    Ok(unb_f((b.filled + delegated).saturating_sub(b.assigned)))
+    Ok(unb_f((b.filled + delegated).saturating_sub(b.bond)))
 }
 
 // ── delegation (R6.30)
 
-/// Delegates `amount` UNB from this wallet to `wallet`, for shares of its vault: the UNB counts in that wallet's bond
-/// and it may stake it; this wallet is paid `1 − κ` of its pool earnings in proportion of delegated to total bond.
+/// Delegates `amount` UNB from this wallet to `wallet`, any wallet with an identity (R6.30), for shares of its vault:
+/// the UNB counts in that wallet's bond once it stakes it on a route, and this wallet is paid `1 − κ` of its pool
+/// earnings in proportion of delegated stake to its whole bond. No bond is needed to receive it.
 pub async fn delegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    // The identity the contract checks speaks for the wallet: its ERC-8004 agentId, or on a chain with none, the wallet.
+    let agent_id = match crate::erc8004::registry_of(chain) {
+        Some(_) => crate::erc8004::identity_of(chain, w).await?.ok_or_else(|| format!("{wallet} has no identity on this chain to delegate to"))?,
+        None => format!("{w:#x}"),
+    };
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
     let units = unb_units(amount);
@@ -253,8 +264,8 @@ pub async fn delegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str,
     let mut routes = staked_routes(&p, st, d.block, w).await?;
     routes.sort();
     send!(UNB::new(d.unb, &p).approve(st, units), "approving UNB for the delegation");
-    let tx = send!(RouteStakes::new(st, &p).delegate(w, units, routes), "delegating UNB");
-    log(&format!("Delegated UNB to {wallet}"), "bond", Some(amount), &tx, Some("It counts in that wallet's bond; taking it out waits the unbonding delay".into()));
+    let tx = send!(RouteStakes::new(st, &p).delegate(w, agent_id, units, routes), "delegating UNB");
+    log(&format!("Delegated UNB to {wallet}"), "bond", Some(amount), &tx, Some("It counts in that wallet's bond once staked on a route; taking it out waits the unbonding delay".into()));
     Ok(tx)
 }
 
@@ -372,10 +383,10 @@ pub async fn delegation(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &st
 }
 
 /// Leaves the network (R6.14): every route stake of this wallet's taken off first (R6.24), where it cools, then
-/// `leave()`, which takes its entries out of the live set and starts its whole bond unbonding. The bond comes back
-/// `claims.unbond` epochs from now (`unbond`, which the claim loop sends once it is due, `unbond_due`). Stake frozen by
-/// a fraud proof can't be taken off until the vote decides it, so leaving waits for that. Returns the transaction and
-/// the epoch the bond comes back in.
+/// `leave()`, which takes its entries out of the live set. The stake leaves the bond `claims.unbond` epochs from now,
+/// and the claim loop frees it and pays the wallet's own UNB back then (`unbond_due`). Stake frozen by a fraud proof
+/// can't be taken off until the vote decides it, so leaving waits for that. Returns the transaction and the epoch the
+/// stake has cooled by.
 pub async fn leave(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(String, u64), String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
@@ -395,30 +406,54 @@ pub async fn leave(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(Strin
     }
     let s = LeanSettlement::new(d.settlement, &p);
     let tx = send!(s.leave(), "leaving");
-    let back = s.bondOf(me).call().await.map_err(|e| e.to_string())?.unbondAt;
-    log("Left the network", "bond", None, &tx, Some(format!("Your routes are out of the live set and your whole bond is unbonding: it comes back in epoch {back}, {UNBOND} epochs from now, and the node collects it then")));
+    let back = s.epoch().call().await.map_err(|e| e.to_string())? + UNBOND;
+    log("Left the network", "bond", None, &tx, Some(format!("Your routes are out of the live set and your stake is cooling off them: it leaves the bond in epoch {back}, {UNBOND} epochs from now, and the node pays it back then")));
     Ok((tx, back))
 }
 
-/// Collects a finished unbonding, once it is due: what `leave` or `request_unbond` started comes back to the wallet
-/// with no word from the owner (R6.14). Nothing while nothing is due.
+/// Frees every route stake of this wallet's that has finished cooling, so it leaves the bond (R6.24), and withdraws
+/// the wallet's own UNB out of the bond, with no word from the owner. Nothing while nothing has cooled or is free.
 pub async fn unbond_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let read = ProviderBuilder::new().connect_http(url());
-    let s = LeanSettlement::new(d.settlement, &read);
-    let b = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
-    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    if b.unbonding.is_zero() || now < b.unbondAt {
+    let st_addr = stakes_of(&read, &d).await?;
+    let st = RouteStakes::new(st_addr, &read);
+    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
+    let mut cooled = Vec::new();
+    for route in staked_routes(&read, st_addr, d.block, me).await? {
+        let c = st.checkOf(route, me).call().await.map_err(|e| e.to_string())?;
+        if !c.cool.is_zero() && c.coolUntil <= now {
+            cooled.push(route);
+        }
+    }
+    let b = LeanSettlement::new(d.settlement, &read).bondOf(me).call().await.map_err(|e| e.to_string())?;
+    if cooled.is_empty() && b.filled <= b.own {
         return Ok(None);
+    }
+    if !cooled.is_empty() {
+        let p = as_signer(owner_signer(keys)?).await?;
+        let st = RouteStakes::new(st_addr, &p);
+        for route in cooled {
+            send!(st.release(route), "freeing cooled stake");
+        }
     }
     unbond(chain, keys).await.map(Some)
 }
 
+/// Withdraws this wallet's own UNB that is out of its bond: stake that cooled off its routes and was freed (R6.24). The
+/// cooling was the wait, so there is no second one.
 pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).unbond(), "the unbond");
-    log("Unbonded UNB", "bond", None, &tx, None);
+    let me = p.default_signer_address();
+    let s = LeanSettlement::new(d.settlement, &p);
+    let b = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let free = b.filled.saturating_sub(b.own);
+    if free.is_zero() {
+        return Err("nothing of this wallet's is out of its bond: take stake off a route (unstake_route) and let it cool first".into());
+    }
+    let tx = send!(s.unbond(free), "withdrawing UNB out of the bond");
+    log("Withdrew UNB that left the bond", "bond", Some(unb_f(free)), &tx, None);
     Ok(tx)
 }
