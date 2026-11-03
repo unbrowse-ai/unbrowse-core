@@ -200,8 +200,12 @@ node", `chain::usable`), so the file and the release that carries it must match.
 ### The command
 
 ```
-unbrowse-node chain deploy [--pool <usdc> <unb>]
+unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]
 ```
+
+The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` in whole UNB, `domain.deposit` and
+`domain.witness_fee` in whole USDC, and `domain.minority_loss` as a share (0.25 is a quarter of an answer deposit).
+Each is required and fixed for the deployment's life; none has a default, and zero is refused.
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
 `UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `platform` (the 5% share's recipient, with no other
@@ -242,7 +246,7 @@ for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
 ```sh
 unbrowse-node wallet address          # the deployer: fund it with testnet USDC from https://faucet.circle.com
 unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN=arc-testnet
-unbrowse-node chain deploy --pool 1000 1000
+unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
 ```
 
 The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
@@ -272,7 +276,7 @@ export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
 export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
 export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
 unbrowse-node chain arc-mainnet
-unbrowse-node chain deploy
+unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
 ```
 
 The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
@@ -307,7 +311,7 @@ to a UNB address named in the deployer's network file), the deployer funded from
 ```sh
 anvil --port 8611 --chain-id 5042002 --base-fee 20000000000
 # … stand-in USDC at 0x3600…0000, minted to the deployer …
-UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --pool 1000 1000
+UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
 ```
 
 What it showed: with no `--pool` the deploy is refused before anything is sent; a seed above the deployer's balance is
@@ -519,7 +523,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 ### Arc testnet
 
 1. Fund the deployer's key with testnet USDC (gas and the pool's USDC seed).
-2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
+2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.

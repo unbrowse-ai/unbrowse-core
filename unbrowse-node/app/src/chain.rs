@@ -260,14 +260,46 @@ const UNBOND: u64 = 30;
 /// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
 /// (R6.14, R6.16).
 pub const VEST_EPOCHS: u64 = 14;
-/// `fraud.juror_stake` (R6.34): OPEN (owner), so a deployment passes zero until it is set, and a juror then needs only
-/// some own stake counted in every epoch of the last 90.
-const JUROR_STAKE: u64 = 0;
-/// `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): an HTTP domain request's deposit and each
-/// revealing witness's fee, in USDC. Both OPEN (owner), so a deployment passes zero until they are set: a request then
-/// costs nothing and a witness is paid nothing.
-const DOMAIN_DEPOSIT: u64 = 0;
-const DOMAIN_WITNESS_FEE: u64 = 0;
+/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `fraud.juror_stake` (R6.34),
+/// in whole UNB; `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and
+/// `domain.minority_loss` (spec §86), a share of an answer deposit. None has a default: `chain deploy` takes each from
+/// the owner (`--juror-stake`, `--domain-deposit`, `--witness-fee`, `--minority-loss`), and the contracts refuse zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenValues {
+    pub juror_stake: f64,
+    pub domain_deposit: f64,
+    pub witness_fee: f64,
+    pub minority_loss: f64,
+}
+
+impl OpenValues {
+    /// The values as the constructors take them: UNB and USDC (of `usdc_decimals`) in smallest units, the share in
+    /// basis points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the
+    /// deposit, as the contracts check, so a deploy is refused before anything is sent.
+    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256, U256), String> {
+        let unb = amounts::units(self.juror_stake, UNB_DECIMALS, Round::Down);
+        let deposit = amounts::units(self.domain_deposit, usdc_decimals, Round::Down);
+        let fee = amounts::units(self.witness_fee, usdc_decimals, Round::Down);
+        let bps = self.minority_loss * 10_000.0;
+        if unb.is_zero() {
+            return Err("--juror-stake (fraud.juror_stake) must be some UNB above zero".into());
+        }
+        if deposit.is_zero() || fee.is_zero() {
+            return Err("--domain-deposit and --witness-fee (domain.deposit, domain.witness_fee) must each be some USDC above zero".into());
+        }
+        if fee.saturating_mul(U256::from(5u8)) > deposit {
+            return Err("--domain-deposit must cover the five witnesses' fees (5 × --witness-fee)".into());
+        }
+        if !(bps >= 1.0 && bps <= 10_000.0 && bps.fract() == 0.0) {
+            return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
+        }
+        Ok((unb, deposit, fee, U256::from(bps as u64)))
+    }
+}
+
+/// The devnet's own stand-ins for the open values: the node's private test chain needs some to deploy itself, and these
+/// are never a live network's (`chain deploy` takes the owner's). Not protocol values.
+pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { juror_stake: 1_000.0, domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
 /// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
@@ -727,7 +759,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)

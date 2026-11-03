@@ -355,7 +355,7 @@ ratings; they now weigh reports.
 | `fraud.reveal_delay` | 1 epoch | `FraudCourt.REVEAL_DELAY` 1 | yes |
 | `fraud.vote_epochs` | 7 epochs | `FraudCourt.VOTE_EPOCHS` 7 (commits for 6, reveals in the 7th) | yes |
 | `fraud.juror_epochs` | 90 epochs | `FraudCourt.JUROR_EPOCHS` 90: own stake counted without a lapse that long (`RoutePool` `run`) | yes |
-| `fraud.juror_stake` | not set, open | `FraudCourt.jurorStake`, a constructor value; deployments pass 0 until it is set | not built |
+| `fraud.juror_stake` | not set, open | `FraudCourt.jurorStake`, a constructor value with no default: zero is refused (`NoJurorStake`); `chain deploy --juror-stake`, DeployLean `JUROR_STAKE` (required) | n/a |
 | `fraud.juror_payers` | 10 | `FraudCourt.JUROR_PAYERS` 10, `RouteStakes.payersOf` | yes |
 | `fraud.quorum` | 20 | `FraudCourt.QUORUM` 20 | yes |
 | `fraud.detector` | not set, open | `FraudCourt.DETECTOR` 1, the `unbrowse_detector` crate the node pins (`recipe::of_route`) | n/a |
@@ -421,7 +421,8 @@ ratings; they now weigh reports.
 | `domain.witnesses`, `domain.majority` | 5, 3 | `Domains.sol` `WITNESSES` 5, `MAJORITY` 3 | yes |
 | `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd` an `epochLength` apart | yes |
 | `domain.stake`, `domain.recheck` | 10% of the witness's own counted stake at the request; 1 times the largest answer deposit still held (spec §85 item 6) | `STAKE_BPS` 1,000 of the pledge (`answerDeposit`), the pledge at most the own stake that counts now (`ownCounted`, `RouteStakes.heldOn(.., 0)`); `RECHECK` 1 (`_largestHeld`) | yes |
-| `domain.deposit`, `domain.witness_fee` | not set, open (owner), in USDC | `Domains` constructor immutables `deposit` and `witnessFee`, refused when five fees exceed the deposit; the deploys pass 0 until set (`chain::DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`) | n/a |
+| `domain.deposit`, `domain.witness_fee` | not set, open (owner), in USDC | `Domains` constructor immutables `deposit` and `witnessFee`, with no default: a zero fee is refused (`ZeroAmount`), and five fees over the deposit (`FeesOverDeposit`); `chain deploy --domain-deposit --witness-fee`, DeployLean `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE` (required) | n/a |
+| `domain.minority_loss` | not set, open (owner), a share (spec §86) | `Domains.minorityLossBps`, a constructor immutable in basis points, 1 to 10,000 (`ZeroAmount`, `BadShare`); `_minority` at `settle`: when `MAJORITY` reveals name one wallet, each reveal naming another loses that share of its answer deposit, burned; no-file reveals and non-revealers lose nothing; first rounds and re-checks; `chain deploy --minority-loss`, DeployLean `DOMAIN_MINORITY_LOSS_BPS` (required) | yes |
 | `domain.seasoning` | 90 epochs | `SEASONING` 90 | yes |
 | `domain.seed_delay`, `domain.max_probes`, `domain.draw_history` | 8 blocks, 64, 8,191 blocks | `SEED_DELAY` 8, `MAX_PROBES` 64, `HISTORY_BLOCKS` 8,191 | yes |
 | `escrow.unclaimed` | not set | it stays in Settlement; nothing expires it | n/a |

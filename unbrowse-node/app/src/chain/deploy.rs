@@ -26,6 +26,7 @@ pub(super) async fn deploy_as(
     test_usdc_decimals: u8,
     seed: Option<PoolSeed>,
     escrow_wait: u64,
+    open: &OpenValues,
 ) -> Result<Deployment, String> {
     let me = signer.address();
     let platform = me;
@@ -76,6 +77,8 @@ pub(super) async fn deploy_as(
         }
     };
     let seed_units = seed.map(|s| (usdc_units(s.usdc, usdc_decimals), unb_units(s.unb)));
+    // The open values, checked before anything is sent.
+    let (juror_stake, domain_deposit, witness_fee, minority_loss) = open.units(usdc_decimals)?;
     if let Some((u, b)) = seed_units {
         if u.is_zero() || b.is_zero() {
             return Err("a pool is seeded with some of each token".into());
@@ -137,12 +140,12 @@ pub(super) async fn deploy_as(
     let next = me.create(nonce + 2);
     let stakes = made(
         "the route stakes",
-        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, U256::from(JUROR_STAKE)), "deploy the route stakes"),
+        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, juror_stake), "deploy the route stakes"),
     )?;
     let domains = made(
         "the domain proofs",
         &crate::rpc::mined!(
-            Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH, U256::from(DOMAIN_DEPOSIT), U256::from(DOMAIN_WITNESS_FEE)),
+            Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH, domain_deposit, witness_fee, minority_loss),
             "deploy the domain proofs"
         ),
     )?;
@@ -258,7 +261,7 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
-pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<PoolSeed>) -> Result<(PathBuf, NetworkFile), String> {
+pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<PoolSeed>, open: &OpenValues) -> Result<(PathBuf, NetworkFile), String> {
     check_rpc(l).await?;
     let mut file = network_file(l.net)?;
     set_live(Some(l.clone()));
@@ -273,7 +276,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     if let Some(v) = &v4 {
         v4_guard(l.net, &file.existing, v, seed)?;
     }
-    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow_wait(file.escrow_wait)?).await?;
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow_wait(file.escrow_wait)?, open).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
