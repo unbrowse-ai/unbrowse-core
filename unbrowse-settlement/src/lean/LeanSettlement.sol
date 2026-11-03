@@ -255,6 +255,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint64 public immutable unbondEpochs;
     /// @notice The platform share's recipient (spec §47.2). It has no other role: no function is its alone (R1.10).
     address public immutable platform;
+    /// @notice Platform share not yet paid out: a transfer to `platform` that fails (e.g. a USDC blacklist) is kept
+    ///         here instead of reverting the claim, and `payPlatform` sends it later.
+    uint256 public platformOwed;
     /// @notice The UNB/USDC pool every swap goes through (R9.27), fixed at construction like every other address here
     ///         (R10.3); zero means none, and then nothing is swapped. Its pair is this contract's own USDC and UNB.
     IUnbPool public immutable pool;
@@ -652,6 +655,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         k.revoked = true;
         k.revokedAt = epoch() + 1;
         emit AgentRevoked(msg.sender, agent);
+    }
+
+    /// @notice Sends the held platform share to `platform`. Anyone may call it; it pays only `platform`.
+    function payPlatform() external {
+        uint256 a = platformOwed;
+        platformOwed = 0;
+        usdc.safeTransfer(platform, a);
     }
 
     /// @notice An agent key; spentThisEpoch is what has been claimed under the current epoch's vouchers.
@@ -1349,7 +1359,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (a.pending > a.balance) a.pending = a.balance;
 
         uint256 platformCut = amount * PLATFORM_PCT / 100;
-        if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
+        if (platformCut != 0 && !usdc.trySafeTransfer(platform, platformCut)) platformOwed += platformCut;
         uint256 toContributor;
         uint256 paid; // the site's share and the servers'
         uint256 pool; // the contributor share's pool part
