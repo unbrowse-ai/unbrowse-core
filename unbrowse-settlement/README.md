@@ -197,7 +197,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
 | `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network, the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`, the same key), and its passed lines start again from zero; if it had passed the gate, the wallet it leaves loses that gate on its route. A skill's listing names no site, and its entry no domain |
 | `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked. A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers, which the court records (`FraudCourt.showChecks`, from this call's own calldata) |
-| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing; later claims pay its contributor |
+| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's first credit; later claims pay its contributor. After that the credit is final, through `show` too (audit D-3) |
 | `RouteStakes.holdRoute(routeId)`, `RouteStakes.releaseHold(routeId)`, `RouteStakes.holding(holder, id)` | anyone | a public note that the sender serves an entry. Decides no payout and locks nothing. On `RouteStakes`, for room in Settlement's creation code |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
@@ -450,14 +450,16 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
   accrued, and from then on each claim pays the site's share straight to it. A transfer that fails leaves that share in
   escrow, so no site can stop a claim. A proof naming another wallet replaces the first only when its signature's
   inception is later (serial-number order), and its wait starts again; a replayed older record is refused
-  (`StaleProof`). A proof replaces an HTTP binding whatever wallet it names, and its wait starts from it.
+  (`StaleProof`). An HTTP binding counts as signed when it was bound (`_bind` records the time as its inception): a
+  proof replaces it when it names the bound wallet, or when it was signed after the binding, and its wait starts from
+  it; an older proof naming another wallet is `StaleProof` (audit D-1).
 
 **HTTP witnesses (R4.15).** A round is a request (`requestDomain(domain, wallet)`, deposit `DEPOSIT_BPS` of the bond
 floor) or a re-check (`recheck(domain)`, deposit `RECHECK_BPS`):
 
 | Step | Function | Who | What happens |
 |---|---|---|---|
-| enlist | `enlist()`, `unenlist()` | a wallet whose bond is filled to its base | joins the witness list (one slot per wallet, never moved) or leaves it; the bond is only read, never moved |
+| enlist | `enlist()`, `unenlist()` | a wallet whose bond is filled to its base | joins the witness list (one slot per wallet, never moved, taken again when it comes back, so cycling adds no dead slots, audit D-2) or leaves it; the bond is only read, never moved |
 | request | `requestDomain`, `recheck` | anyone | takes the deposit in UNB; fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's length |
 | draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks): enlisted then and still, bonded to base, holding and having allowed an answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
 | commit | `commit(id, commitment(id, witness, found, salt))` | a drawn witness, within an epoch of the draw | takes an answer deposit of `stake()` (`STAKE_BPS`, 10% of the floor) from the witness's own UNB into `Domains` (`locked`); its bond must still be filled, and is never touched |
@@ -519,18 +521,19 @@ withdrawal wait is Settlement's `unbondEpochs` (`claims.unbond`, 30).
 | Function | Who | What |
 |---|---|---|
 | `post(text, amount)` | any UNB holder | locks `amount`, a multiple of `UNIT` (1,000 UNB), on intent `keccak256(text)`; no fee, no deadline; stakes stack, one id each (R8.1 to R8.3) |
-| `report(intent, entryId)` | the entry's builder | names its live entry against an intent; nobody checks it (R8.4) |
-| `release(id, rid, agent, epoch, line)` | anyone | `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`) |
-| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request, once every report counted against it is declined (`unanswered`); a release before then still pays (R8.6) |
+| `report(intent, entryId)` | the entry's builder | names its live entry against an intent; nobody checks it (R8.4). One live report per builder and intent: another only once the last one's respond window has passed (audit B-3) |
+| `release(id, rid, agent, epoch, line)`, `releaseFor(id, rid, agent, epoch, line, sig)` | the poster; anyone with the poster's EIP-712 `Verify(id, rid, since)` signature (`verifyDigest`) | the poster's explicit verify of report `rid` (audit B-1): a declined report never releases (`Answered`), a line for less than the entry's fee is `NotPaid` (S-1), and a builder whose route failed on this stake is never paid on it again, nor any report from before a reopen (B-2). `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`) |
+| `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request, once every report counted against it when the withdrawal was asked is declined (`unanswered`); reports made after the request don't hold it (audit B-3); a release before then still pays (R8.6) |
 | `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted): the poster's dibs stake still on that route comes off it uncooled, out of its bond, back to the bounty as an open stake. The next route the poster verifies is a release of what remains, paid as any (R8.5): a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
 | `collect(gid)` | anyone | a vested grant to its builder, or burned when a fraud against it was proven before it vested (R8.11) |
-| `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | a free, public decline (`Declined`); or the whole open stake burned when a report counted against it (made on its intent since it opened) got neither a verify nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28). A requested withdrawal doesn't stop the clock (owner, option A) |
+| `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | a free, public decline (`Declined`) of `rid` and every report counted against the stake before it, one transaction however many (audit B-3); or the whole open stake burned when a report counted against it (made on its intent since it opened) got neither a verify nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28). A requested withdrawal doesn't stop the clock (owner, option A) |
 
 Settlement's hook: `dibs(who, amount, from, to)`, only `bounties`, fills `who`'s bond with `amount` UNB drawn from them
 and, with `to` set, stakes it on `to`; with `from` set it takes `who`'s dibs stake off the failed route `from`, out of
 its bond, and sends that UNB back to the bounties (R8.5). The route stakes
 keep `dibsOn[route][wallet]`, the dibs part of a wallet's stake: `unstakeFrom` takes it off first, and `unfreeze`
-burns none of it when a proof on the route stands (R8.30), so a poster is never burned for the builder it verified.
+burns none of it when a proof on the route stands (R8.30), so a poster is never burned for the builder it verified; it
+goes back on the route as dibs stake, so `reopen` still pulls it back to the bounty (audit R-5).
 Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.dibs_self_dealing_loses`).
 
 ## 3. Bond, the bond arithmetic
@@ -585,8 +588,10 @@ line, so a payee can't keep a verifier out by not claiming.
 
 **Fresh payer wallets (§73.5 item 5).** `FraudCourt.check(voucher, agentSig, line, proof, staker, stakerSig, listing,
 listingSig, terms)` lets a payer wallet claim its own line, carrying the staker's EIP-191 signature over
-`RouteStakes.payerDigest(staker, payer)`; the line checks the route for the staker. The two are linked only then; a
-staker checking for itself signs over its own wallet. Only the payer may send it.
+`FraudCourt.payerDigest(staker, payer)` (it names the route stakes' address, the digest it was when RouteStakes held
+it); the line checks the route for the staker. The two are linked only then; a staker checking for itself signs over
+its own wallet. Only the payer may send it. A line under `MIN_CHECK_CENTS` (one cent, in USDC's units) is never a
+check, whatever the listed price (audit R-8).
 
 **Lapses, exact and O(1) (R6.27).** The route keeps counted stake bucketed by the epoch it lapses at (`lapsing`) and
 folds the buckets due at its first touch in a later epoch, recording the running sum they left at (`lapseAcc`). The sum
@@ -603,12 +608,15 @@ as a claim.
 RouteStakes holds. It counts in the wallet's bond (Settlement's withholding and `requestUnbond` read `delegated`) and may
 be staked. When a wallet's pool earnings are taken (`split`, anyone may, or its own `collectPool`), `(1 − κ)·D/B` goes to
 the vault's running sum per share and the rest is due to the wallet; delegators collect with `collectPool` keyed by the
-wallet's address. `setCommission` takes effect after `claims.unbond`. `undelegate(wallet, shares, routes)` takes the UNB
+wallet's address. `delegate(wallet, amount, routes)` splits the wallet's earnings on each route first, at the vault as
+it stood: `routes`, strictly ascending, must hold all of the wallet's counting stake (`NotSplit`), so a delegator that
+arrives just before a split takes none of the backlog (audit R-2). `setCommission` takes effect after `claims.unbond`. `undelegate(wallet, shares, routes)` takes the UNB
 out of the bond now, trims the wallet's stake on the routes given until its counting stake fits, and `withdrawExit` pays
 it `claims.unbond` epochs later. Forfeits lower the UNB behind each share, with no loop. The split is fixed when the
 earnings are taken, at the bond's make-up then.
 
-**Conviction (R6.16, R6.32, §73.5 item 3).** A submitter commits `commitment(pair, submitter)` to the court and reveals
+**Conviction (R6.16, R6.32, §73.5 item 3).** A submitter commits `commitment(pair, submitter, evidenceOf(sigA, sigB))`
+to the court (the evidence is bound, so nobody can pre-commit to a case it holds no proof of, audit R-1) and reveals
 the two listings (one route, one version, two bodies, both signed by the identity's key) at least one epoch later. The
 signer must have an entry on the route: a content of the pair credited to it, or its `listEntry` entry for the route.
 The first reveal convicts (`RouteStakes.convict`): the whole bond, filled and still unbonding, every claim still
@@ -656,7 +664,7 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 | `RouteStakes` | Who may call | What it does |
 |---|---|---|
 | `stakeOn`, `unstakeFrom`, `release` | the wallet | assigns stake; takes it off to cool; frees cooled stake. `Staked(wallet, route, delta, staked, assigned)` |
-| `delegate(wallet, amount)`, `undelegate(wallet, shares, routes)`, `withdrawExit(wallet)`, `setCommission(bps)` | anyone; the wallet for its commission | the vault |
+| `delegate(wallet, amount, routes)`, `undelegate(wallet, shares, routes)`, `withdrawExit(wallet)`, `setCommission(bps)` | anyone; the wallet for its commission | the vault |
 | `split(route, wallet)` | anyone | takes a wallet's earnings on a route and credits its delegators' part |
 | `register(route, wallet, k)`, `unfreeze(route, k, wallet)`, `clearVoid(route, wallet)` | anyone | judges a record against proof `k`; settles a frozen backer once decided; takes a convicted wallet's record out of a route |
 | `line(...)`, `collect(key, wallet)` | Settlement only | a claimed line's pool part and checks; a collection (a route's key, or a wallet's address for a delegator) |
@@ -671,8 +679,10 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 | `close(pair)` | anyone, after the vote | decides the proof and pays or burns the reporter's share |
 | `check(...)` | anyone when the staker is the payer (a line paid from a wallet's deposit is that wallet's check, whichever key it granted signed it, spec §76.2 item 2); the payer wallet otherwise | a check for a staker, carrying the entry's signed listing and terms |
 | `listedPrice(entry, listing, sig, terms)`, `priceOf(terms)` | view | the price an entry's signed listing lists |
-| `signedFor(wallet, digest, sig, live)` | view | whether a signature speaks for a wallet: its own, or an agent key it granted in Settlement (spec §76.2 item 1); live, as a listing's first claim needs, or ever granted, as a fraud proof and the listed price take it |
-| `leakOf(digest)`, `revealLeak(listing, sig, publicValues, proof)`; `skillOf(digest)`, `revealSkill(listing, sig, body, at)` | anyone, at least an epoch after `commit(commitment(case, submitter))` to be paid | R6.15 (b) and (c), one path: a leak proof, or a skill's body (its SHA-256 is the content id of `listing`, a listing naming no site) holding `"endpoint":"http` or `"url":"http` at byte `at`. The listing must be signed by its identity's wallet or a key the wallet ever granted (`signedFor`). Either forfeits the contributor's own bond and claims still vesting and takes its entries on the route down (`RouteStakes.forfeitLeak`), so no later line of them, a skill's included, is paid; 25% of the bond goes to the first committed reporter at `close`; no backer is reached and nobody is marked |
+| `signedFor(wallet, digest, sig, live)` | view | whether a signature speaks for a wallet: its own, or an agent key it granted in Settlement (spec §76.2 item 1); live, as a listing's first claim needs, or ever granted, as the listed price takes it |
+| `pin(wallet, digest, sig)`, `pinned(pinKey(...))` | anyone | records a signature valid for its wallet now; Listings pins each listing it credits to a wallet with code. Fraud evidence is a pinned signature, one valid now, one by the wallet's own key (EIP-7702 included), or one by a key the wallet granted that was unrevoked and unexpired at the proof's commitment epoch, so a rotated smart-account key can't void a fraud (audit R-3) and a key revoked before anyone committed can't frame the wallet (R-7) |
+| `commitment(key, submitter, evidence)`, `evidenceOf(sigA, sigB)`, `leakEvidenceOf(publicValues, proof)`, `skillEvidenceOf(at)`, `payerDigest(staker, payer)` | view | what a reporter commits to; what a staker signs for a fresh payer's checks |
+| `leakOf(digest)`, `revealLeak(listing, sig, publicValues, proof)`; `skillOf(digest)`, `revealSkill(listing, sig, body, at)` | anyone, at least an epoch after `commit(commitment(case, submitter, evidence))` to be paid | R6.15 (b) and (c), one path: a leak proof, or a skill's body (its SHA-256 is the content id of `listing`, a listing naming no site) holding `"endpoint":"http` or `"url":"http` at byte `at`. The listing must be signed by its identity's wallet or a key the wallet ever granted (`signedFor`). Either forfeits the contributor's own bond and claims still vesting and takes its entries on the route down (`RouteStakes.forfeitLeak`), so no later line of them, a skill's included, is paid; 25% of the bond goes to the first committed reporter at `close`; no backer is reached and nobody is marked |
 
 ---
 
@@ -863,7 +873,9 @@ for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes
 done
 ```
 
-On 31 October 2026 the embedded artifacts were copied from a fresh `forge build` for the route pools (spec §71). The landing site's
+On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes;
+the others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
+pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
 
 `chain::deploy_as` deploys them in this order, signed by one key that becomes `platform` and nothing more:
@@ -914,6 +926,36 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   and spec §79 retired the relayer and pay on fetch outright.
 - The node posts, reports, verifies, declines and withdraws dibs stakes (`unbrowse-node dibs …`), but nothing on it
   calls `reopen`, `burnSilent` or `collect` yet: anyone may, by hand.
+- From the 2026-11-02 audit, still open: a listing's `site` is the contributor's word on chain (D-5). Nodes don't run
+  a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
+  line pays it, but a payer that skips the node can; closing it on chain needs a proof that binds a route's hosts to
+  its site. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18 as written), so a
+  squatter with a guessed body can still take an entry in its first 7 epochs (D-3). A key a wallet granted and hasn't
+  revoked still speaks for it in a fraud proof (R-7: revoke a leaked key at once). The 18 Lows and 15 Infos of the
+  report are not addressed here.
+
+### The 2026-11-02 audit fixes
+
+`/home/deck/work/audits/unbrowse-core-contracts-2026-11-02/REPORT.md` found 4 Highs and 11 Mediums; each fix has a
+regression test built from its PoC's walk, named for the property that stops it.
+
+| Finding | Fix | Test |
+|---|---|---|
+| B-1 (High) | `release` is the poster's alone (or `releaseFor` with its EIP-712 `Verify(id, rid, since)`), naming one report; a declined report never releases | `BountiesAttacks.t.sol` |
+| B-2 (High) | a (builder, route) that failed on a stake is never paid on it again; a reopened stake takes only reports from after the reopen | `BountiesAttacks.t.sol` |
+| R-1 (High) | `commitment(case, submitter, evidence)` binds the proof to be revealed | `test_aCommitmentWithoutTheProofTakesNoReporterShare` |
+| R-3 (High) | `FraudCourt.pin`; Listings pins listings it credits to wallets with code; evidence takes the wallet's own key | `CourtAttacks.t.sol` |
+| B-3 | `decline` is a cursor; one live report per builder and intent; reports after `requestWithdraw` don't hold it | `BountiesAttacks.t.sol` |
+| S-1 | a passed line counts (spent, payer, renewal) only if it pays at least the entry's fee and not zero | `SettlementAttacks.t.sol`, `BountiesAttacks.t.sol` |
+| S-2 | a join presses on the price only once its bond is posted | `SettlementAttacks.t.sol` |
+| R-2 | `delegate(wallet, amount, routes)` splits first | `test_aLateDelegatorTakesNoneOfTheBacklog` |
+| R-5 | spared dibs goes back on the route as dibs | `StakesAttacks.t.sol` |
+| R-7 | a granted key is evidence only if live at the commitment | `CourtAttacks.t.sol` |
+| R-8 | a check pays at least `MIN_CHECK_CENTS` | `test_aCheckPricedAtDustChecksNothing` |
+| D-1 | an HTTP binding's inception is its bind time | `test_aDnssecProofSignedBeforeTheBindingIsStale` |
+| D-2 | a returning witness takes its old slot | `test_enlistCyclingReusesTheSlot` |
+| D-3 | credit final after `CREDIT_FINAL_EPOCHS` (partly: see above) | `test_aFinalCreditCantBeTakenByAnEarlierRoot` |
+| D-5 | node-side check only (see above) | `recipe::a_body_never_runs_under_a_site_it_doesnt_call` |
 
 ## Licence
 

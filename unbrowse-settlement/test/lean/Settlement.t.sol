@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor, booksFor, LEAK_PROGRAM} from "../utils/Stakes.sol";
+import {stakesFor, booksFor, LEAK_PROGRAM, routes2} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -457,7 +457,6 @@ contract LeanSettlementTest is Test {
         assertEq(f.FAIL_MIN_LINES(), 20); // N = refund.min_lines
         assertEq(f.FAIL_WINDOW(), 30); // refund.window
         assertEq(f.settlement(), address(s));
-        assertEq(address(s.stakes().failures()), address(f), "the route stakes made it, for this Settlement");
     }
 
     /// Only Settlement counts lines, in a claim it has checked: no one else can raise a payer's counts or charge it.
@@ -2821,7 +2820,7 @@ contract LeanSettlementTest is Test {
         LeanSettlement.Voucher memory v =
             LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, 0, 0, Merkle.root(leaves));
         FraudCourt court = s.stakes().court();
-        (uint8 sv, bytes32 sr, bytes32 sss) = vm.sign(_ownerPk(p), s.stakes().payerDigest(p, p));
+        (uint8 sv, bytes32 sr, bytes32 sss) = vm.sign(_ownerPk(p), s.stakes().court().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _signedListing(entryId, price);
         bytes memory sig = _sign(pk, v);
         bytes32[] memory proof = Merkle.proof(leaves, 0);
@@ -3218,7 +3217,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         vm.startPrank(d);
         unb.approve(address(st), amount);
-        st.delegate(w, amount);
+        st.delegate(w, amount, routes2(ROUTE_A, ROUTE_B));
         vm.stopPrank();
     }
 
@@ -3417,6 +3416,14 @@ contract LeanSettlementTest is Test {
     }
 
     /// Five witnesses enlisted, and `domain` bound to `wallet` by all five naming it.
+    /// Binds `wallet` by HTTP a day before the test zone's TXT signature, then comes back to the zone's time.
+    function _bindBeforeTheZoneSigned(string memory domain, address wallet) internal {
+        uint256 t = vm.getBlockTimestamp();
+        vm.warp(TestZone.INCEPTION - 1 days);
+        _bind(domain, wallet);
+        vm.warp(t);
+    }
+
     function _bind(string memory domain, address wallet) internal returns (uint256 id, address[5] memory ws) {
         if (dm.poolSize() < 5) _enlist(5);
         id = _request(domain, wallet, claimant);
@@ -3547,8 +3554,9 @@ contract LeanSettlementTest is Test {
         }
     }
 
+    /// A binding counts as signed when it was bound: the test zone's proof, signed after it, replaces it.
     function test_http_aDnssecProofOverridesAnHttpBindingDuringItsWindow() public {
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         dm.claimEscrow(DOMAIN, TestZone.shop());
         (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE);
@@ -3567,7 +3575,7 @@ contract LeanSettlementTest is Test {
     }
 
     function test_http_aDnssecProofOverridesAnHttpBindingAfterItsWindow() public {
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         _warpEpochs(ESCROW_WAIT + 1);
         assertEq(dm.payee(keccak256(bytes(DOMAIN))), siteWallet);
         dm.claimEscrow(DOMAIN, TestZone.shop());
@@ -3595,7 +3603,7 @@ contract LeanSettlementTest is Test {
         bytes32 h = keccak256(bytes(DOMAIN));
         _accrueOn(_id("before"), DOMAIN);
         assertEq(s.escrow(h), usd(3 ether));
-        _bind(DOMAIN, siteWallet);
+        _bindBeforeTheZoneSigned(DOMAIN, siteWallet);
         (,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
         assertEq(backlog, usd(3 ether));
         _accrueOn(_id("in-window"), DOMAIN);
@@ -3928,6 +3936,116 @@ contract LeanSettlementTest is Test {
         vm.prank(submitter);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.forfeit(contributor, 1, address(0), 0);
+    }
+    // ─────────────────────────────────────────── 2026-11-02 audit, R-2: a delegation splits what was earned first
+
+    /// R-2: what a wallet's stake earned before a delegation is split at the vault as it stood, so a delegator that
+    /// arrives just before a split, then leaves, takes none of the backlog the delegators before it backed.
+    function test_aLateDelegatorTakesNoneOfTheBacklog() public {
+        RouteStakes st = s.stakes();
+        (address w, uint256 wpk) = _verifier("jit-victim", 4 ether);
+        address honest = makeAddr("long-term delegator");
+        address atk = makeAddr("jit delegator");
+        _delegate(honest, w, 100 ether);
+        _stakeOn(w, ROUTE_A, 104 ether);
+        _check(w, wpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(1);
+        for (uint256 i; i < 5; ++i) {
+            _lines(ENTRY_A, 1, usd(100 ether));
+            _check(w, wpk, ENTRY_A, usd(1 ether));
+            _warpEpochs(1);
+        }
+        (,, uint256 e) = st.stakeOf(ROUTE_A, w);
+        assertGt(e, 0, "w has a backlog of pool earnings");
+        uint256 honestFair = e * 100 ether / 104 ether;
+
+        _delegate(atk, w, 1000 ether);
+        st.split(ROUTE_A, w);
+        (uint256 sh,,,,) = st.positionOf(w, atk);
+        vm.prank(atk);
+        st.undelegate(w, sh, new bytes32[](0));
+
+        (,, uint256 atkEarned,,) = st.positionOf(w, atk);
+        (,, uint256 honestEarned,,) = st.positionOf(w, honest);
+        assertEq(atkEarned, 0, "the late delegator backed none of it");
+        assertApproxEqRel(honestEarned, honestFair, 0.01e18, "the delegator that backed it keeps its share");
+    }
+
+    /// A delegation must name every route the wallet's counting stake is on, in ascending order, so nothing it earned
+    /// is left unsplit; a list that misses one, or repeats one, is refused.
+    function test_aDelegationThatSkipsAStakedRouteIsRefused() public {
+        RouteStakes st = s.stakes();
+        (address w,) = _verifier("staked on two", 4 ether);
+        address d = makeAddr("delegator");
+        _delegate(makeAddr("first"), w, 100 ether);
+        _stakeOn(w, ROUTE_A, 50 ether);
+        _stakeOn(w, ROUTE_B, 50 ether);
+        unb.faucet(d, 10 ether);
+        vm.startPrank(d);
+        unb.approve(address(st), 10 ether);
+        bytes32[] memory one = new bytes32[](1);
+        one[0] = ROUTE_A;
+        vm.expectRevert(RouteStakes.NotSplit.selector);
+        st.delegate(w, 10 ether, one);
+        bytes32[] memory twice = new bytes32[](2);
+        (twice[0], twice[1]) = (ROUTE_A, ROUTE_A);
+        vm.expectRevert(RouteStakes.NotSplit.selector);
+        st.delegate(w, 10 ether, twice);
+        vm.stopPrank();
+    }
+
+    // ─────────────────────────────────────────── 2026-11-02 audit, R-8: a check costs at least a cent
+
+    /// A listing may price its route at almost nothing, but a line under `MIN_CHECK_CENTS` checks nothing, so a staker
+    /// can't keep its stake counting through an entry it prices at dust; a line of a cent at the same price does.
+    function test_aCheckPricedAtDustChecksNothing() public {
+        (address v, uint256 vpk) = _verifier("dust checker", 6 ether);
+        _stakeOn(v, ROUTE_A, 6 ether);
+        uint256 cent = s.stakes().court().MIN_CHECK_CENTS() * 10 ** (usdc.decimals() - 2);
+        _checkExpecting(v, vpk, ENTRY_A, cent - 1, 1, FraudCourt.NotACheck.selector);
+        _warpEpochs(1);
+        (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
+        assertEq(counted, 0, "a dust line is no check");
+        _checkExpecting(v, vpk, ENTRY_A, cent, 1, bytes4(0));
+        _warpEpochs(1);
+        (counted,,,) = s.stakes().routePool(ROUTE_A);
+        assertEq(counted, 6 ether, "a cent is");
+    }
+
+    // ─────────────────────────────────────────── 2026-11-02 audit, D-1 and D-2: Domains
+
+    /// D-1: a binding counts as signed when it was bound. A DNSSEC proof anyone could have kept from before it, naming
+    /// another wallet, is stale: the binding stands, and the backlog waits for a proof signed after it.
+    function test_aDnssecProofSignedBeforeTheBindingIsStale() public {
+        _accrueOn(_id("before"), DOMAIN);
+        _bind(DOMAIN, siteWallet); // at the zone's time, after its signature
+        vm.expectRevert(Domains.StaleProof.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w,, uint32 inception) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet, "the binding stands");
+        assertEq(inception, 0, "an HTTP binding shows no DNSSEC inception");
+        (bool http,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
+        assertTrue(http);
+        assertEq(backlog, usd(3 ether));
+    }
+
+    /// D-2: a witness that leaves and comes back takes its old slot, so cycling enlist and unenlist adds no dead slots
+    /// and the draw still finds five witnesses.
+    function test_enlistCyclingReusesTheSlot() public {
+        _enlist(6);
+        uint256 size = dm.poolSize();
+        address w = dm.pool(0);
+        vm.startPrank(w);
+        for (uint256 i; i < 50; ++i) {
+            dm.unenlist();
+            dm.enlist();
+        }
+        vm.stopPrank();
+        assertEq(dm.poolSize(), size, "no slot added");
+        assertEq(dm.slotOf(w), 1, "its first slot");
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("after cycling"));
+        assertTrue(_witnessesOf(id)[4] != address(0), "five drawn");
     }
 }
 

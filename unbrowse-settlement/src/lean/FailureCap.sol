@@ -7,9 +7,8 @@ pragma solidity 0.8.28;
 ///         protocol/params.toml [refund]; formal/UnbLaunch.lean §13 `failFree`). `n` and `f` are the payer's lines and
 ///         failed lines over the window, summed over all its agent keys, from the counts its vouchers carry (R3.13,
 ///         R4.21). No record is needed: with none, `n` is taken as N, so a fresh payer fails free at most ρ·N = 5 times.
-/// @dev The route stakes make this contract in their own constructor, naming the Settlement they were deployed for, so
-///      its code is part of theirs and Settlement checks it at construction (`LeanSettlement.failures`). It is apart
-///      only so Settlement stays within EIP-170's 24,576 bytes and its creation code within EIP-3860's. It has no owner
+/// @dev Settlement makes this contract in its own constructor, naming itself (`LeanSettlement.failures`). It is apart
+///      only so Settlement stays within EIP-170's 24,576 bytes. It has no owner
 ///      and nothing here can be changed. Its one write, `count`, is Settlement's alone, made in each claim after the
 ///      voucher's signature, the key and the line's proof have been checked, as `poolBuy` is callable only by
 ///      Settlement itself. Everything else is a view.

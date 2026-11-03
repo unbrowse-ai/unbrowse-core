@@ -90,8 +90,9 @@ class UnbrowseOwner(OwnerCommands):
 
     def dibs_post(self, intent: str, amount: float) -> wire.DibsDone:
         """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
-        number of 1,000 UNB, no fee, no deadline. Only your own passed paid call to a route a builder reports for it
-        releases it (``dibs_verify``). Answer each report within 30 epochs (``dibs_verify`` or ``dibs_decline``), or
+        number of 1,000 UNB, no fee, no deadline. Only you release it, naming the report that answered it, with your own
+        passed paid call to that report's route (``dibs_verify(id, report)``); a declined report never releases. Answer
+        each report within 30 epochs (``dibs_verify``, or ``dibs_decline``, which declines through the report named), or
         anyone may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
         check_dibs_amount(amount)
         return super().dibs_post(intent, amount)

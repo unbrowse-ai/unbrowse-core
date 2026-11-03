@@ -72,7 +72,7 @@ contract LeakTest is ListingsBase {
     }
 
     function _commit(address by) internal {
-        bytes32 c = court.commitment(court.leakOf(DIGEST), by);
+        bytes32 c = court.commitment(court.leakOf(DIGEST), by, court.leakEvidenceOf(_values(DIGEST, K, 1), ""));
         vm.prank(by);
         court.commit(c);
     }
@@ -103,7 +103,7 @@ contract LeakTest is ListingsBase {
         unb.faucet(backer, b);
         vm.startPrank(backer);
         unb.approve(address(st), b);
-        st.delegate(alice, b);
+        st.delegate(alice, b, new bytes32[](0));
         vm.stopPrank();
         vm.prank(alice);
         st.stakeOn(route, 3 ether);
@@ -169,7 +169,7 @@ contract LeakTest is ListingsBase {
     /// nothing, even after the leaker bonds again.
     function test_leak_aTakenDownEntryPaysNoLaterLine() public {
         _prove(reporter);
-        assertTrue(st.takenDown(st.takedownKey(alice, route)), "her entries on the route are taken down");
+        assertTrue(st.takenDown(keccak256(abi.encode(alice, route))), "her entries on the route are taken down");
         (,,, bool live) = s.entry(_id(CONTENT));
         assertFalse(live, "it stops being live");
         (uint256 balance,,) = s.account(payer);

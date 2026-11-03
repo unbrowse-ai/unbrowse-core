@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {booksFor} from "../utils/Stakes.sol";
+import {booksFor, routes2} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -237,7 +237,7 @@ abstract contract ListingsBase is Test {
     {
         Batch memory b = _batch(entryId, amount);
         FraudCourt court_ = s.stakes().court();
-        bytes memory stakerSig = _sig(PAYER_PK, s.stakes().payerDigest(payer, payer));
+        bytes memory stakerSig = _sig(PAYER_PK, s.stakes().court().payerDigest(payer, payer));
         bytes memory lsig = _sig(signerPk, ls.digest(l));
         vm.prank(payer);
         if (err != bytes4(0)) vm.expectRevert(err);
@@ -673,6 +673,22 @@ contract ListingsTest is ListingsBase {
         uint64 y = s.rootBlock(b.root);
         return x < y || (x == y && a.index < b.index);
     }
+
+    /// D-3 (2026-11-02 audit): a squatter that pre-posted a root over a guessed body can't take the entry from its
+    /// credited builder once the credit is final, through `correctCredit` or `show`.
+    function test_aFinalCreditCantBeTakenByAnEarlierRoot() public {
+        Listings.Shown memory squat = _postOne(COPIER_PK, CONTENT); // a guessed body, never served
+        vm.roll(block.number + 1);
+        Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        _claimWith(_one(real), id, 10 ether);
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(squat);
+        ls.show(_one(squat));
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the builder keeps its entry");
+    }
 }
 
 /// The same, on a chain with an ERC-8004 registry: a listing names its contributor by `agentId`, and its signer must be
@@ -798,7 +814,8 @@ contract ListingsFraudTest is ListingsBase {
     }
 
     function _commit(uint256 pk, string memory content, address by) internal {
-        bytes32 c = court.commitment(_pair(pk, content), by);
+        (,bytes memory sa,, bytes memory sb) = _conflict(pk, content);
+        bytes32 c = court.commitment(_pair(pk, content), by, court.evidenceOf(sa, sb));
         vm.prank(by);
         court.commit(c);
     }
@@ -834,7 +851,7 @@ contract ListingsFraudTest is ListingsBase {
         unb.faucet(d, amount);
         vm.startPrank(d);
         unb.approve(address(st), amount);
-        st.delegate(w, amount);
+        st.delegate(w, amount, routes2(route, ls.routeKeyOf("a1b2c3")));
         vm.stopPrank();
     }
 
@@ -948,8 +965,10 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(onRoute, 4 ether);
     }
 
-    /// A fraudster with nothing filled burns nobody else's stake, whoever reports it (§73.5 item 1).
-    function test_fraud_aZeroBondSelfReportBurnsNobody() public {
+    /// A fraudster with almost nothing filled burns at most ten times that of anyone else's stake, whoever reports it
+    /// (§73.5 item 1). A check must pay at least `MIN_CHECK_CENTS` (R-8), so the fresh entry a payer checks through
+    /// always fills its contributor's bond a little; the self-report takes back at most a quarter of that.
+    function test_fraud_aDustBondSelfReportBurnsAtMostTenTimesIt() public {
         address fresh = vm.addr(FRESH_PK);
         Listings.Shown memory f = _postOne(FRESH_PK, CONTENT);
         ls.show(_one(f)); // credited without a line: nothing withheld into a bond
@@ -962,18 +981,19 @@ contract ListingsFraudTest is ListingsBase {
         (address c,,,) = s.entry(_id("sha256:fresh-body"));
         assertEq(c, fresh);
         assertEq(_filled(fresh), 0);
-        // The payer checks the route through the fresh entry with lines too small to withhold anything.
-        _claimN(_id("sha256:fresh-body"), 1, 2);
-        assertEq(_filled(fresh), 0, "still nothing filled");
+        // The payer checks the route through the fresh entry with the smallest line that is a check.
+        _claimN(_id("sha256:fresh-body"), 1, court.MIN_CHECK_CENTS() * 10 ** (usdc.decimals() - 2));
+        uint256 dust = _filled(fresh);
+        assertLt(dust, 0.01 ether, "a dust bond");
         address sybil = makeAddr("fresh's sybil");
         Listings.Listing memory a = _listing(fresh, "sha256:fresh-body");
         Listings.Listing memory b = _listing(fresh, OTHER);
         bytes32 pair = court.pairOf(ls.digest(a), ls.digest(b));
-        vm.prank(sybil);
-        court.commit(court.commitment(pair, sybil));
-        _warp(1);
         bytes memory sa = _sig(FRESH_PK, ls.digest(a));
         bytes memory sb = _sig(FRESH_PK, ls.digest(b));
+        vm.prank(sybil);
+        court.commit(court.commitment(pair, sybil, court.evidenceOf(sa, sb)));
+        _warp(1);
         vm.prank(sybil);
         court.reveal(a, sa, b, sb);
         (, uint32 k) = st.proofsOn(route, _id("sha256:fresh-body"));
@@ -984,10 +1004,9 @@ contract ListingsFraudTest is ListingsBase {
         court.close(pair);
         uint256 supply = unb.totalSupply();
         st.unfreeze(route, k, payer);
-        assertEq(unb.totalSupply(), supply, "nothing burned");
-        assertEq(_filled(payer), 10 ether);
-        assertFalse(st.marked(payer), "nobody marked");
-        assertEq(unb.balanceOf(sybil), 0, "and the sybil earns nothing");
+        assertLe(supply - unb.totalSupply(), 10 * dust, "at most ten times the fraudster's bond burned");
+        assertGe(_filled(payer), 10 ether - 10 * dust);
+        assertLe(unb.balanceOf(sybil), dust / 4, "and the sybil takes back at most a quarter of its own bond");
     }
 
     /// An equivocation spares its backers when the contributor marked the version broken before any commitment, and
@@ -1277,7 +1296,7 @@ contract ListingsFraudTest is ListingsBase {
         uint64 e = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
-        bytes memory stakerSig = _sig(COPIER_PK, st.payerDigest(copier, fresh));
+        bytes memory stakerSig = _sig(COPIER_PK, st.court().payerDigest(copier, fresh));
         uint256 before = s.vestingOf(alice);
         Listings.Listing memory al = _listing(alice, CONTENT);
         bytes memory alSig = _sig(ALICE_PK, ls.digest(al));
@@ -1295,7 +1314,7 @@ contract ListingsFraudTest is ListingsBase {
         (, bool counts,) = st.stakeOf(route, copier);
         assertTrue(counts);
         // A staker can't check its own entry from a fresh wallet either.
-        bytes memory aliceSig = _sig(ALICE_PK, st.payerDigest(alice, fresh));
+        bytes memory aliceSig = _sig(ALICE_PK, st.court().payerDigest(alice, fresh));
         vm.prank(fresh);
         vm.expectRevert(FraudCourt.NotACheck.selector);
         court.check(v, agentSig, l, new bytes32[](0), alice, aliceSig, al, alSig, TERMS);

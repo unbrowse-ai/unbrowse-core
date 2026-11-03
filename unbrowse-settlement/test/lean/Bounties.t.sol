@@ -51,6 +51,7 @@ abstract contract BountiesBase is Test {
 
     mapping(bytes32 => string) internal _contentOf;
     mapping(address => uint256) internal _ownerKeys;
+    mapping(uint256 => address) internal _posterOf;
     uint256 internal _ix;
 
     function setUp() public virtual {
@@ -165,6 +166,7 @@ abstract contract BountiesBase is Test {
         _unb(who, amount);
         vm.prank(who);
         id = b.post(INTENT, amount);
+        _posterOf[id] = who;
     }
 
     function _report(address who, bytes32 entry) internal returns (uint256 rid) {
@@ -180,11 +182,16 @@ abstract contract BountiesBase is Test {
 
     /// `p` pays for one passed line on `entry` through its agent key `pk`, claimed at once.
     function _pay(address p, uint256 pk, bytes32 entry) internal returns (Paid memory x) {
-        x.line = LeanSettlement.Line(_ix++, entry, _price(), true, new address[](0));
+        return _payAmount(p, pk, entry, _price());
+    }
+
+    /// `p` pays `amount` for one passed line on `entry` through its agent key `pk`, claimed at once.
+    function _payAmount(address p, uint256 pk, bytes32 entry, uint256 amount) internal returns (Paid memory x) {
+        x.line = LeanSettlement.Line(_ix++, entry, amount, true, new address[](0));
         x.agent = vm.addr(pk);
         x.epoch = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(
-            p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + _price(), 0, 0, s.lineLeaf(x.line)
+            p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + amount, 0, 0, s.lineLeaf(x.line)
         );
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
@@ -208,7 +215,7 @@ abstract contract BountiesBase is Test {
             p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + _price(), 0, 0, s.lineLeaf(x.line)
         );
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.payerDigest(p, p));
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(_ownerKeys[p], st.court().payerDigest(p, p));
         (Listings.Listing memory l, bytes memory lsig) = _listing(entryOwner, entry, domain);
         FraudCourt court = st.court();
         vm.prank(p);
@@ -225,7 +232,10 @@ abstract contract BountiesBase is Test {
         );
     }
 
+    /// The stake's poster verifies report `rid` with its paid line `x` (R8.26): only the poster may.
     function _release(uint256 id, uint256 rid, Paid memory x) internal {
+        address who = _posterOf[id];
+        vm.prank(who == address(0) ? poster : who);
         b.release(id, rid, x.agent, x.epoch, x.line);
     }
 
@@ -408,6 +418,7 @@ contract BountiesTest is BountiesBase {
         LeanSettlement.Line memory l = LeanSettlement.Line(999, ENTRY_A, _price(), true, new address[](0));
         uint64 e = s.epoch();
         address a = vm.addr(POSTER_AGENT);
+        vm.prank(poster);
         vm.expectRevert(Bounties.NotPaid.selector);
         b.release(id, rid, a, e, l);
     }
@@ -455,6 +466,7 @@ contract BountiesTest is BountiesBase {
         _unb(builder, x);
         vm.prank(builder);
         uint256 id = b.post(INTENT, x);
+        _posterOf[id] = builder;
         uint256 rid = _report(builder, ENTRY_A);
         Paid memory p = _pay(builder, uint256(keccak256("builder-agent")), ENTRY_A);
         // What it holds in UNB, the stake it posted included (its own paid call withheld some USDC into its bond).
@@ -841,18 +853,16 @@ contract BountiesTest is BountiesBase {
         b.burnSilent(id, rid);
     }
 
-    /// Owner decision (option A): the respond window keeps running through a requested withdrawal. A report made
-    /// during the wait blocks the withdrawal until it is declined, and silence past its window burns the stake whole.
+    /// Owner decision (option A), narrowed by the audit (B-3): the respond window keeps running through a requested
+    /// withdrawal. A report made during the wait doesn't hold the withdrawal up, but silence past its window burns the
+    /// stake whole while it is still here.
     function test_silenceBurnsAStakeBeingWithdrawn() public {
         uint256 id = _post(poster, 6 * K);
         vm.prank(poster);
         b.requestWithdraw(id);
         _warp(5);
         uint256 rid = _report(builder, ENTRY_A);
-        _warp(UNBOND - 5); // the withdrawal is due
-        vm.prank(poster);
-        vm.expectRevert(Bounties.Unanswered.selector);
-        b.withdraw(id);
+        _warp(UNBOND - 5); // the withdrawal is due; the poster doesn't take it
         _warp(5);
         vm.expectRevert(Bounties.TooEarly.selector);
         b.burnSilent(id, rid);
@@ -867,9 +877,9 @@ contract BountiesTest is BountiesBase {
 
     function test_aDeclinedReportLetsTheWithdrawalThrough() public {
         uint256 id = _post(poster, 6 * K);
+        uint256 rid = _report(builder, ENTRY_A);
         vm.prank(poster);
         b.requestWithdraw(id);
-        uint256 rid = _report(builder, ENTRY_A);
         _warp(UNBOND);
         vm.startPrank(poster);
         vm.expectRevert(Bounties.Unanswered.selector);
@@ -970,7 +980,9 @@ contract BountiesHandler is BountiesBase {
         n = bound(n, 1, 50);
         _unb(a, n * K);
         vm.prank(a);
-        ids.push(b.post(INTENT, n * K));
+        uint256 id = b.post(INTENT, n * K);
+        _posterOf[id] = a;
+        ids.push(id);
         ghostOpen += n * K;
     }
 
@@ -987,22 +999,29 @@ contract BountiesHandler is BountiesBase {
         uint256 id = ids[i % ids.length];
         Bounties.Dibs memory d = b.dibsOf(id);
         if (d.state != Bounties.State.Open || d.exitAt == 0 || s.epoch() < d.exitAt) return;
-        bool owes = b.unanswered(id) != 0;
+        // Only the reports counted when the withdrawal was asked hold it up; a later one never does.
         vm.prank(d.poster);
-        if (owes) {
-            vm.expectRevert(Bounties.Unanswered.selector);
-            b.withdraw(id);
-            return;
+        try b.withdraw(id) returns (uint256 amount) {
+            ghostOpen -= amount;
+        } catch (bytes memory why) {
+            require(bytes4(why) == Bounties.Unanswered.selector, "only an unanswered report holds it");
+            require(b.unanswered(id) != 0, "and one is");
         }
-        ghostOpen -= b.withdraw(id);
     }
 
     uint256[] public rids;
     uint256 public silenceBurns;
 
-    /// A builder reports again; every open stake on the intent now owes an answer.
+    /// A builder reports again; every open stake on the intent now owes an answer. A builder has one live report per
+    /// intent, so a report inside its last one's window is refused.
     function report(bool onB) external {
-        rids.push(onB ? _report(builder2, ENTRY_B) : _report(builder, ENTRY_A));
+        (address who, bytes32 e) = onB ? (builder2, ENTRY_B) : (builder, ENTRY_A);
+        vm.prank(who);
+        try b.report(intent, e) returns (uint256 rid) {
+            rids.push(rid);
+        } catch (bytes memory why) {
+            require(bytes4(why) == Bounties.Answered.selector, "only a live report refuses another");
+        }
     }
 
     function decline(uint256 i, uint256 r) external {
@@ -1051,6 +1070,7 @@ contract BountiesHandler is BountiesBase {
         if (d.state != Bounties.State.Open) return;
         bytes32 entry = onB ? ENTRY_B : ENTRY_A;
         uint256 rid = onB ? ridB : ridA;
+        if (b.declined(id, rid)) return;
         uint256 k;
         for (; k < 3 && actors[k] != d.poster; ++k) {}
         if (other) {

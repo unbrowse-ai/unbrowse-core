@@ -39,6 +39,14 @@ relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against t
 the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
 changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
 
+The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
+poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
+cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
+R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first),
+R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs) and
+R4.14 (an HTTP binding's inception is its bind time). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
+the papers by a separate run; R2.18's finality is a spec change still to be written.
+
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
 - **unknown** marks the two rules whose answer lies outside this repo (R9.1, R10.2: the mainnet UNB's source).

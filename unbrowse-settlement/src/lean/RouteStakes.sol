@@ -8,7 +8,6 @@ import {RoutePool} from "./RoutePool.sol";
 import {Bond} from "./Bond.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
-import {FailureCap} from "./FailureCap.sol";
 import {ISP1Verifier} from "./ISP1Verifier.sol";
 
 /// @dev UNB burns its holder's own balance; a token without `burn` is sent to the burn address instead.
@@ -60,14 +59,14 @@ contract RouteStakes {
     using SafeERC20 for IERC20;
 
     /// @notice How long a backer whose stake a proof took stays marked, from the vote's end (`fraud.mark_epochs`).
-    uint64 public constant MARK_EPOCHS = 90;
+    uint64 internal constant MARK_EPOCHS = 90;
     /// @notice The most a proof takes from backers in all, as a multiple of the fraudster's own forfeited bond
     ///         (`fraud.backing_cap`).
-    uint256 public constant BACKING_CAP = 10;
+    uint256 internal constant BACKING_CAP = 10;
     /// @notice Distinct payers counted per contributor, as far as the court's juror rule needs (`fraud.juror_payers`).
-    uint256 public constant PAYERS_COUNTED = 10;
+    uint256 internal constant PAYERS_COUNTED = 10;
     /// @notice A check keeps stake counting this many epochs (`route_pool.check_every`).
-    uint64 public constant CHECK_EVERY = RoutePool.CHECK_EVERY;
+    uint64 internal constant CHECK_EVERY = RoutePool.CHECK_EVERY;
 
     LeanSettlement public immutable settlement;
     /// @notice Settlement's epoch length: stake counts from the close of the epoch it was added in.
@@ -76,10 +75,6 @@ contract RouteStakes {
     /// @notice Where fraud proofs are committed, revealed and voted on (R6.16, R6.34). Made by this contract's
     ///         constructor, and the only caller of `convict` and `decide`.
     FraudCourt public immutable court;
-    /// @notice The free-failure cap Settlement's claims are judged by (R4.20 to R4.25), made by this contract's
-    ///         constructor for the Settlement it names, which takes it as its own (`LeanSettlement.failures`): here only
-    ///         because Settlement's creation code has no room left under EIP-3860.
-    FailureCap public immutable failures;
 
     RoutePool.Book private _book;
 
@@ -156,6 +151,7 @@ contract RouteStakes {
     error BadCommission();
     error NotCourt();
     error TakenDown();
+    error NotSplit();
 
     /// @notice What leak proofs took down (R6.36), by `takedownKey(leaker, route)`: no line a claim credits to the
     ///         leaker's entries on that route is ever paid again, even after it bonds again and relists. Other
@@ -168,8 +164,9 @@ contract RouteStakes {
     ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30).
     mapping(bytes32 => mapping(address => uint256)) internal dibsOn;
 
-    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under.
-    function takedownKey(address contributor, bytes32 route) public pure returns (bytes32) {
+    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under:
+    ///         `keccak256(abi.encode(contributor, route))`.
+    function takedownKey(address contributor, bytes32 route) internal pure returns (bytes32) {
         return keccak256(abi.encode(contributor, route));
     }
 
@@ -179,7 +176,6 @@ contract RouteStakes {
         settlement = settlement_;
         epochLength = epochLength_;
         court = new FraudCourt(this, verifier_, leakProgram_);
-        failures = new FailureCap(address(settlement_));
     }
 
     modifier onlyCourt() {
@@ -295,12 +291,6 @@ contract RouteStakes {
         emit Checked(staker, route, entry, payer);
     }
 
-    /// @notice What a staker signs (EIP-191) to link payer wallet `payer` to itself for checks.
-    function payerDigest(address staker, address payer) public view returns (bytes32) {
-        bytes32 h = keccak256(abi.encode("unbrowse/check-payer", block.chainid, address(this), staker, payer));
-        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
-    }
-
     /// @notice What Settlement pays `who` for `key`, and USDC to burn. A route's key pays `who`'s earnings there and on
     ///         every route split before, burned while `who` is marked. A key that is an address (its top 96 bits zero)
     ///         pays `who`'s earnings as a delegator to that wallet.
@@ -356,12 +346,26 @@ contract RouteStakes {
     // ─────────────────────────────────────────────────────────────── delegation (R6.30)
 
     /// @notice Delegates `amount` UNB from the caller to `wallet`, a wallet that has posted bond or joined and hasn't
-    ///         left, for shares of its vault. The UNB counts in the wallet's bond, and the wallet may stake it.
-    function delegate(address wallet, uint256 amount) external {
+    ///         left, for shares of its vault. The UNB counts in the wallet's bond, and the wallet may stake it. What the
+    ///         wallet's stake earned before now is split first, at the vault as it stood (R6.30): `routes`, in strictly
+    ///         ascending order, must hold all of its stake that counts, so a delegation made just before a split takes
+    ///         no share of earnings it didn't back.
+    function delegate(address wallet, uint256 amount, bytes32[] calldata routes) external {
         if (amount == 0) revert ZeroAmount();
         (uint256 filled, uint256 base,,,,, bool left) = settlement.bondOf(wallet);
         if (left) revert Left();
         if (filled == 0 && base == 0) revert NotBonded();
+        uint256 covered;
+        bytes32 last;
+        for (uint256 i; i < routes.length; ++i) {
+            bytes32 r = routes[i];
+            if (i != 0 && r <= last) revert NotSplit();
+            last = r;
+            _split(r, wallet);
+            (uint256 on,,) = _book.stakeOf(r, wallet, epoch());
+            covered += on;
+        }
+        if (covered < _live(wallet)) revert NotSplit();
         Vault storage V = _vaults[wallet];
         if (V.unb == 0 && V.shares != 0) _endVault(wallet, V);
         Position storage P = _syncPosition(wallet, msg.sender);
@@ -567,11 +571,12 @@ contract RouteStakes {
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
         (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
-        // The dibs part of what was frozen is spared (R8.30): verifying a builder by use is not backing it.
+        // The dibs part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
+        // on the route as dibs stake, so the bounty can still take it back when the route has failed (R8.5).
         uint256 d = dibsOn[route][wallet];
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
-        dibsOn[route][wallet] -= d;
+        if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
         uint256 del;
         uint64 markedUntil;
         if (burn != 0) {

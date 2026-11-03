@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -16,7 +17,7 @@ interface IBurnableToken {
 }
 
 /// @title The fraud court: committed proofs and the accident vote (R6.15, R6.16, R6.31, R6.34; spec §73.5 items 3 to 6)
-/// @notice **Proofs are committed, then revealed (§73.5 item 3).** A submitter commits `commitment(pair, submitter)` and
+/// @notice **Proofs are committed, then revealed (§73.5 item 3).** A submitter commits `commitment(pair, submitter, evidenceOf(sigA, sigB))` and
 ///         reveals the proof (two listings of one route and one version with different bodies, both signed by the key
 ///         that speaks for their identity, R6.15 (a)) at least `REVEAL_DELAY` epochs later. The first reveal convicts
 ///         the fraudster at once (`RouteStakes.convict`): its whole bond is forfeited in every case. Later reveals of the
@@ -33,7 +34,7 @@ interface IBurnableToken {
 ///         **Leaked credentials (R6.15 (b), R6.36).** `revealLeak` takes a zero-knowledge proof, checked by `verifier`
 ///         against the pinned leak program `leakProgram`, that the body whose SHA-256 is a listing's content identifier
 ///         matches pattern `k` of detector version `DETECTOR`; the body stays private. It follows the same commitment
-///         rule (commit `commitment(leakOf(digest), submitter)`, reveal `REVEAL_DELAY` later, the earliest commitment
+///         rule (commit `commitment(leakOf(digest), submitter, leakEvidenceOf(publicValues, proof))`, reveal `REVEAL_DELAY` later, the earliest commitment
 ///         revealed takes the share at `close`). The penalty is the leaker's bond only (`RouteStakes.forfeitLeak`): no
 ///         proof is opened on the route, so no backer is frozen or marked, and there is no vote. The entry is taken down
 ///         and `Leaked` names the site's domain hash, so its owner and the leaker know to rotate the credential.
@@ -87,6 +88,9 @@ contract FraudCourt {
     }
 
     mapping(bytes32 => Commit) public commits;
+    /// @notice Signatures found valid for their wallet when pinned (`pin`), by `pinKey(wallet, digest, sig)`: evidence
+    ///         that stays the wallet's when a smart account later rotates its key or changes its ERC-1271 logic.
+    mapping(bytes32 => bool) public pinned;
     mapping(bytes32 => Case) public cases;
     /// @notice keccak256(wallet, routeId, version) => the block the wallet marked that version broken in (zero: never).
     mapping(bytes32 => uint64) public brokenAt;
@@ -126,6 +130,12 @@ contract FraudCourt {
     error BadTerms();
     error NotThisLeak();
 
+    event Pinned(address indexed wallet, bytes32 indexed digest);
+
+    /// @notice The least a line pays for it to check a route (R6.27): one cent, in USDC's own units, whatever the
+    ///         contributor's terms list, so a staker can't keep its stake counting with checks priced at nothing.
+    uint256 public constant MIN_CHECK_CENTS = 1;
+
     constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_) {
         stakes = stakes_;
         verifier = verifier_;
@@ -143,9 +153,27 @@ contract FraudCourt {
         return da < db ? keccak256(abi.encode(da, db)) : keccak256(abi.encode(db, da));
     }
 
-    /// @notice What a submitter commits to: the pair it will reveal and itself.
-    function commitment(bytes32 pair, address submitter) public pure returns (bytes32) {
-        return keccak256(abi.encode(pair, submitter));
+    /// @notice What a submitter commits to: the case it will reveal (a pair, `leakOf`, `skillOf`), itself, and the
+    ///         evidence it will reveal (`evidenceOf`, `leakEvidenceOf`, `skillEvidenceOf`). A case id alone is public, so
+    ///         a commitment to it alone could be made by anyone for every listing before any proof exists; one bound to
+    ///         the evidence can only be made by whoever holds the proof.
+    function commitment(bytes32 key, address submitter, bytes32 evidence) public pure returns (bytes32) {
+        return keccak256(abi.encode(key, submitter, evidence));
+    }
+
+    /// @notice The evidence of a fraud proof (R6.15 (a)): the two signatures, in the order `reveal` takes them.
+    function evidenceOf(bytes calldata sigA, bytes calldata sigB) public pure returns (bytes32) {
+        return keccak256(abi.encode(sigA, sigB));
+    }
+
+    /// @notice The evidence of a leak proof (R6.15 (b)): its public values and the system's proof of them.
+    function leakEvidenceOf(bytes calldata publicValues, bytes calldata proof) public pure returns (bytes32) {
+        return keccak256(abi.encode(publicValues, proof));
+    }
+
+    /// @notice The evidence of a skill-calls-a-site proof (R6.15 (c)): the byte the request's address is at.
+    function skillEvidenceOf(uint256 at) public pure returns (bytes32) {
+        return keccak256(abi.encode(at));
     }
 
     /// @notice Commits to a proof. The first commitment of a hash stands.
@@ -180,15 +208,15 @@ contract FraudCourt {
         address w = L.walletOf(a.agentId);
         bytes32 da = L.digest(a);
         bytes32 db = L.digest(b);
-        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
-        if (!signedFor(w, da, sigA, false) || !signedFor(w, db, sigB, false)) {
-            revert BadSignature();
-        }
         bytes32 pair = pairOf(da, db);
-        Commit memory c = commits[commitment(pair, msg.sender)];
+        Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
         bool committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
+        if (!_evidence(w, da, sigA, committed ? c.epoch : now_) || !_evidence(w, db, sigB, committed ? c.epoch : now_)) {
+            revert BadSignature();
+        }
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(a.routeId);
@@ -238,7 +266,7 @@ contract FraudCourt {
             revert NotThisLeak();
         }
         verifier.verifyProof(leakProgram, publicValues, proof);
-        (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed) = _forfeitAlone(leakOf(digest), l, sig);
+        (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed) = _forfeitAlone(leakOf(digest), leakEvidenceOf(publicValues, proof), l, sig);
         if (opened) emit Leaked(digest, entry, domainHash, w, k, v, msg.sender, committed);
     }
 
@@ -248,18 +276,18 @@ contract FraudCourt {
     ///      contributor's own bond and claims still vesting forfeited, its entries on the route taken down, the reporter
     ///      paid 25% of the bond at `close`, no backer reached and nobody marked (`RouteStakes.forfeitLeak`). A later
     ///      reveal while the case is open may name an earlier commitment.
-    function _forfeitAlone(bytes32 key, Listings.Listing calldata l, bytes calldata sig)
+    function _forfeitAlone(bytes32 key, bytes32 evidence, Listings.Listing calldata l, bytes calldata sig)
         private
         returns (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed)
     {
         LeanSettlement s = stakes.settlement();
         Listings L = s.listings();
         w = L.walletOf(l.agentId);
-        if (!signedFor(w, L.digest(l), sig, false)) revert BadSignature();
-        Commit memory c = commits[commitment(key, msg.sender)];
+        Commit memory c = commits[commitment(key, msg.sender, evidence)];
         committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
         if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        if (!_evidence(w, L.digest(l), sig, committed ? c.epoch : now_)) revert BadSignature();
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(l.routeId);
@@ -324,12 +352,52 @@ contract FraudCourt {
         return !live || (!revoked && (expiry == 0 || expiry > block.timestamp));
     }
 
+    /// @notice The key `pinned` keeps `sig` over `digest_` for `wallet` under.
+    function pinKey(address wallet, bytes32 digest_, bytes calldata sig) public pure returns (bytes32) {
+        return keccak256(abi.encode(wallet, digest_, keccak256(sig)));
+    }
+
+    /// @notice Records that `sig` over `digest_` speaks for `wallet` now (`signedFor`, live), so it stays evidence
+    ///         against the wallet whatever the wallet's key or code does later (R-3). Anyone may: a reporter that holds
+    ///         a smart account's conflicting listing pins it, after its commitment, before the account can rotate.
+    ///         Listings pins every listing it credits to a wallet with code.
+    function pin(address wallet, bytes32 digest_, bytes calldata sig) external {
+        if (!signedFor(wallet, digest_, sig, true)) revert BadSignature();
+        pinned[pinKey(wallet, digest_, sig)] = true;
+        emit Pinned(wallet, digest_);
+    }
+
+    /// @dev Whether `sig` over `digest_` is evidence against `wallet` in a proof whose commitment (or reveal, if none)
+    ///      was in epoch `at` (R6.15): pinned while it was valid; valid for the wallet now (an EOA's, or ERC-1271); by
+    ///      the wallet's own key, whatever code it has since delegated to (EIP-7702); or by a key the wallet granted,
+    ///      unrevoked and unexpired at `at`. A key revoked before anyone committed to a proof can't frame the wallet
+    ///      with what it signs after (R-7); a fraud signed before the revocation is caught by a commitment made then.
+    function _evidence(address wallet, bytes32 digest_, bytes calldata sig, uint64 at) private view returns (bool) {
+        if (pinned[pinKey(wallet, digest_, sig)] || SignatureChecker.isValidSignatureNow(wallet, digest_, sig)) {
+            return true;
+        }
+        (address k, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest_, sig);
+        if (err != ECDSA.RecoverError.NoError) return false;
+        if (k == wallet) return true;
+        LeanSettlement s = stakes.settlement();
+        (uint256 cap, uint64 expiry,,) = s.agentOf(wallet, k);
+        if (cap == 0) return false;
+        uint64 r = s.revokedAt(wallet, k);
+        return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochLength());
+    }
+
+    /// @dev The least a line pays for it to be a check: `MIN_CHECK_CENTS` in USDC's units.
+    function _minCheck(LeanSettlement s) private view returns (uint256) {
+        uint8 d = IERC20Metadata(address(s.usdc())).decimals();
+        return d < 2 ? MIN_CHECK_CENTS : MIN_CHECK_CENTS * 10 ** (d - 2);
+    }
+
     // ─────────────────────────────────────────────────────────────── a skill that calls a website (R6.15 (c))
 
     event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
 
     /// @notice The case id of a skill, the body whose SHA-256 is `digest`, found calling a website: what a prover
-    ///         commits to (`commitment(skillOf(digest), prover)`) before it reveals.
+    ///         commits to (`commitment(skillOf(digest), prover, skillEvidenceOf(at))`) before it reveals.
     function skillOf(bytes32 digest) public pure returns (bytes32) {
         return keccak256(abi.encode("unbrowse/skill-calls-site", digest));
     }
@@ -348,7 +416,7 @@ contract FraudCourt {
             revert NotThisEntry();
         }
         if (!_holds(body, at, '"endpoint":"http') && !_holds(body, at, '"url":"http')) revert NotConflicting();
-        (address w, bytes32 entry,, bool opened,) = _forfeitAlone(skillOf(digest), l, sig);
+        (address w, bytes32 entry,, bool opened,) = _forfeitAlone(skillOf(digest), skillEvidenceOf(at), l, sig);
         if (opened) emit SkillCallsSite(digest, entry, w, msg.sender, at);
     }
 
@@ -360,9 +428,16 @@ contract FraudCourt {
 
     // ─────────────────────────────────────────────────────────────── checks from a fresh payer (§73.5 item 5)
 
+    /// @notice What a staker signs (EIP-191) to link payer wallet `payer` to itself for checks. It names the route
+    ///         stakes' address, so the digest is the one it was when RouteStakes held it.
+    function payerDigest(address staker, address payer) public view returns (bytes32) {
+        bytes32 h = keccak256(abi.encode("unbrowse/check-payer", block.chainid, address(stakes), staker, payer));
+        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
+    }
+
     /// @notice A check (R6.29): the payer, the caller, claims its own passed line, which pays the payees exactly as any
     ///         claim does, and the line checks the line's route for `staker`, whose signature over the payer
-    ///         (`stakes.payerDigest`) links the two only now, so the payer may be a fresh wallet (§73.5 item 5). The
+    ///         (`payerDigest`) links the two only now, so the payer may be a fresh wallet (§73.5 item 5). The
     ///         claim carries the entry's signed listing `listing`, its contributor's signature and its terms in full:
     ///         the line counts only if it pays another identity's entry at least the price those terms list
     ///         (`Listings.listedPrice`, §73.5 item 2). This lives here, not in RouteStakes, only for room under EIP-170.
@@ -382,7 +457,7 @@ contract FraudCourt {
         // staker is linked only by the payer, who sends it, carrying the staker's signature (§73.5 item 5).
         if (staker != v.payer) {
             if (msg.sender != v.payer) revert NotThePayer();
-            if (!SignatureChecker.isValidSignatureNow(staker, stakes.payerDigest(staker, v.payer), stakerSig)) {
+            if (!SignatureChecker.isValidSignatureNow(staker, payerDigest(staker, v.payer), stakerSig)) {
                 revert BadSignature();
             }
         }
@@ -391,7 +466,7 @@ contract FraudCourt {
         uint256 price = listedPrice(l.entryId, listing, listingSig, terms);
         // A failed line is never a check (R6.27), nor a skill's line: a skill is no route (R4.10).
         if (
-            contributor == staker || contributor == v.payer || l.amount < price || l.amount == 0 || !l.passed
+            contributor == staker || contributor == v.payer || l.amount < price || l.amount < _minCheck(s) || !l.passed
                 || domainHash == 0
         ) revert NotACheck();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
@@ -425,6 +500,8 @@ contract FraudCourt {
             if (_priced(id, l, shown[i].sig, terms[i]) != 3) continue;
             (bool ok, uint256 price) = _price(terms[i]);
             if (!ok) continue;
+            uint256 least = _minCheck(s);
+            if (price < least) price = least;
             (address c, bytes32 domainHash,,) = s.entry(id);
             if (domainHash == 0) continue; // a skill's entry: its lines check no route (R4.10)
             bytes32 route = s.entryRoute(id);
@@ -432,7 +509,6 @@ contract FraudCourt {
                 address p = vs[j].payer;
                 if (
                     lines[j].entryId == id && lines[j].passed && p != c && lines[j].amount >= price
-                        && lines[j].amount != 0
                 ) {
                     stakes.checkFor(route, p, id, p);
                 }

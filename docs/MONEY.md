@@ -162,7 +162,7 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 | Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 97,022 | 0.0024 | | Owner (`unstake_route`); the stake cools for 30 epochs |
 | Free cooled stake | `RouteStakes.release(route)` | 51,544 | 0.0013 | | Owner (`release_route`), 30 epochs after taking it off |
 | Collect from a route's pool | `collectPool(route)` | 170,002 | 0.0042 | the pool earnings, USDC, vesting | Owner (`collect_pool`); burned while the wallet is marked |
-| Delegate UNB to a wallet | `RouteStakes.delegate(wallet, amount)` | 132,201 first | 0.0033 | the amount, UNB | Owner (`delegate`), after approving the route stakes for UNB |
+| Delegate UNB to a wallet | `RouteStakes.delegate(wallet, amount, routes)` (every route the wallet stakes on, ascending: its earnings are split first) | 132,201 first | 0.0033 | the amount, UNB | Owner (`delegate`), after approving the route stakes for UNB |
 | Take a delegation out | `RouteStakes.undelegate(wallet, shares, routes)`, then `withdrawExit(wallet)` | 111,738, then 46,464 | 0.0028, 0.0012 | the amount comes back 30 epochs later | Owner (`undelegate`, `withdraw_exit`) |
 | Set the delegators' commission | `RouteStakes.setCommission(bps)` | 50,798 | 0.0013 | | Owner (`set_commission`); applies 30 epochs later |
 | Unbond | `unbond` | 43,210 | 0.0011 | the amount comes back | Owner, 30 epochs later |
@@ -190,11 +190,11 @@ own key; an amount that isn't whole thousands is refused before anything is sign
 |---|---|---:|---|---|
 | Post a dibs stake (`dibs post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 207,656 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
 | Report an entry (`dibs report`) | `Bounties.report(intent, entryId)` | 133,449 median | | The entry's own builder |
-| Release on the poster's own passed paid call (`dibs verify`) | `Bounties.release(id, rid, agent, epoch, line)` | up to 452,514 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | Anyone may submit; only the poster's claimed line works |
+| Release on the poster's own passed paid call (`dibs verify <id> <report>`) | `Bounties.release(id, rid, agent, epoch, line)`, or `releaseFor(…, sig)` with the poster's EIP-712 verify | up to 452,514 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | The poster, naming the report (anyone with its signature, `releaseFor`); only its own claimed line for at least the entry's fee works; a declined report never releases |
 | Move a failed route's stake | `Bounties.reopen(id)`, then `release` on the next report | 147,400 median, then `release` | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
 | Collect a vested builder grant | `Bounties.collect(gid)` | up to 73,796 | to the builder, or burned on a fraud before it vested | Anyone, 14 epochs on |
-| Withdraw an unreleased stake (`dibs withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,346 + 38,498 median | back in full, once every report on it is declined | The poster |
-| Decline a report (`dibs decline`) | `Bounties.decline(id, rid)` | 55,207 median | free | The poster, within 30 epochs of the report |
+| Withdraw an unreleased stake (`dibs withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,346 + 38,498 median | back in full, once every report counted when the withdrawal was asked is declined | The poster |
+| Decline reports (`dibs decline`) | `Bounties.decline(id, rid)`: `rid` and every report before it, one write | 55,207 median | free | The poster, within 30 epochs of the report |
 | Burn a silent stake | `Bounties.burnSilent(id, rid)` | 44,041 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report |
 
 ### The operator's actions

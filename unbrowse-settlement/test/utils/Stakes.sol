@@ -46,3 +46,33 @@ function booksWith(
     st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
     dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength);
 }
+
+/// `xs` in strictly ascending order, duplicates dropped: the route list `RouteStakes.delegate` takes. A route with no
+/// stake on it is harmless to list; every route with stake that counts must be listed.
+function ascending(bytes32[] memory xs) pure returns (bytes32[] memory out) {
+    out = new bytes32[](xs.length);
+    uint256 n;
+    for (uint256 i; i < xs.length; ++i) {
+        bytes32 x = xs[i];
+        uint256 j = n;
+        bool dup;
+        for (uint256 k; k < n; ++k) if (out[k] == x) dup = true;
+        if (dup) continue;
+        while (j != 0 && out[j - 1] > x) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = x;
+        ++n;
+    }
+    assembly ("memory-safe") {
+        mstore(out, n)
+    }
+}
+
+/// Two routes, as `ascending` lists them.
+function routes2(bytes32 a, bytes32 b) pure returns (bytes32[] memory xs) {
+    xs = new bytes32[](2);
+    (xs[0], xs[1]) = (a, b);
+    return ascending(xs);
+}
