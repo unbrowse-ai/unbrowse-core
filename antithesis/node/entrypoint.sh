@@ -7,6 +7,8 @@
 #   NODE_ROLE     contributor (keeps the shop's routes to list: a search; one that writes; and one that writes but
 #                 is listed in read words) or caller
 #                 (signed in to the shop)
+#   STORAGE_GB    the body store's bound (default 1.0); a node given a few kilobytes keeps about one ~1 KB body, so a
+#                 second fetch makes it let go of its least recently used (store.rs `body_bound`)
 #
 # The node's agent API listens on 127.0.0.1 only and answers only Host headers naming that address
 # (api.rs `own_host_only`). The door is a plain TCP relay from :7700 to it, so a caller in another container still
@@ -34,7 +36,7 @@ if [ ! -f "$UNBROWSE_HOME/root.key" ]; then
   cat > "$UNBROWSE_HOME/settings.json" <<EOF
 {
   "map_while_browsing": true, "hold_routes": false, "signed_in_calls": true, "paused": false, "api_port": 7788,
-  "storage_gb": 1.0, "excluded": [], "share_routes": "$share", "share_notice_seen": true, "private_network": true,
+  "storage_gb": ${STORAGE_GB:-1.0}, "excluded": [], "share_routes": "$share", "share_notice_seen": true, "private_network": true,
   "terms_accepted": "2026-10-29", "peer_network": true, "light": false, "auto_update": false, "passkeys": false,
   "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5
 }

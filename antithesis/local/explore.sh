@@ -24,7 +24,7 @@ DIR=${EXPLORE_DIR:-$HERE/explore}
 RUNS=${EXPLORE_RUNS:-8}
 MIN=${EXPLORE_MINUTES:-6}
 RANDOM=${EXPLORE_SEED:-$(date +%s)}
-ALL=(partition split slow lossy pause stall crash chain)
+ALL=(partition split cut slow lossy pause stall crash chain)
 mkdir -p "$DIR/runs"; touch "$DIR/corpus.tsv" "$DIR/seen.txt" "$DIR/failures.tsv"
 log() { echo "== $(date -u +%FT%TZ) $*"; }
 
