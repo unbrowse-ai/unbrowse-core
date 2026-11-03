@@ -955,7 +955,7 @@ mod tests {
                            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
         }))
         .unwrap();
-        // Learned after a's owner signed in: listing needs the sign-in (R1.35).
+        // Learned after a went on the network: listing needs that (R1.35), and a wallet linked to a changes nothing.
         crate::testchain::sign_in(&a);
         store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
         crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");

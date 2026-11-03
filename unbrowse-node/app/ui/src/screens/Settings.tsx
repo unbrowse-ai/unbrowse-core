@@ -260,7 +260,8 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   );
 }
 
-/** Your account: signed in with email or Google in the browser, linked to this node by one signature. */
+/** A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
+ *  signature. The node needs none: it is on the network with its own wallet (spec §86). */
 function AccountSection() {
   const link = useLive<OwnerLink>("link_status");
   const act = useAction();
@@ -270,17 +271,17 @@ function AccountSection() {
     link.reload();
   };
   return (
-    <Section title="Your account" description="Sign in with email or Google in your browser and your account owns this node: earnings cash out to it, and your other nodes can share it. This node keeps only the signature that links them.">
+    <Section title="Linked wallet" description="Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and earnings cash out to it, and your other nodes can share it. This node keeps only the signature that links them.">
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="type-label font-medium text-text-1">{l?.owner ? "Signed in" : l?.waiting ? "Waiting for you in the browser" : "Not signed in"}</span>
-          {l?.owner && <span className="type-code-sm text-text-3">Account {short(l.owner)}</span>}
+          <span className="type-label font-medium text-text-1">{l?.owner ? "Linked" : l?.waiting ? "Waiting for you in the browser" : "None linked (optional)"}</span>
+          {l?.owner && <span className="type-code-sm text-text-3">Wallet {short(l.owner)}</span>}
           {(act.error ?? l?.error) && <span className="type-body-sm text-fail-text">{act.error ?? l?.error}</span>}
         </div>
         {l?.owner ? (
-          <Button size="sm" variant="secondary" pending={act.busy === "unlink"} onClick={() => run("unlink", "unlink")}>Sign out</Button>
+          <Button size="sm" variant="secondary" pending={act.busy === "unlink"} onClick={() => run("unlink", "unlink")}>Unlink</Button>
         ) : (
-          <Button size="sm" variant="secondary" pending={act.busy === "start"} onClick={() => run("start", "link_start")}>{l?.waiting ? "Open the sign-in again" : "Sign in"}</Button>
+          <Button size="sm" variant="secondary" pending={act.busy === "start"} onClick={() => run("start", "link_start")}>{l?.waiting ? "Open the page again" : "Link a wallet"}</Button>
         )}
       </div>
     </Section>

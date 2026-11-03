@@ -148,8 +148,8 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
-    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0 or !signed, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
-    look.small(c, if (signed) "Cash out sends it to your account." else "Sign in first: earnings cash out to your account.");
+    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
+    look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
 }
 
 /// Advanced: where the balance sits, in USDC on Arc, and the chain's day.
@@ -321,7 +321,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     defer p.end();
     look.panelBody(c);
     {
-        const it = look.item(c, "node-address", "This node's address", "Signs the node's writes and pays their network fees. USDC sent here counts in your balance.");
+        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
         defer it.end();
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);
@@ -331,13 +331,13 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     look.rule(c);
     {
         const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
-        const it = look.item(c, "owner-wallet", "Your account", if (owner.len > 0) "" else "Not signed in: your node stays local until you sign in");
+        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Earnings cash out here" else "None, and none is needed: your node uses its own wallet");
         defer it.end();
         if (owner.len > 0) look.mono(c, owner, null);
         it.right();
-        copyButton(a, c, "Copy", owner, "Copied your account's address");
+        copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
         if (owner.len > 0) {
-            if (look.ghost(c, "Sign out", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
         }
     }
     signIn(a, c);
@@ -350,10 +350,10 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     }
 }
 
-/// Signing in to the network (R1.35), while the owner hasn't: a button that opens the website's sign-in in the owner's
-/// browser (`link_start`), and, while the node waits for it, that it is waiting, with a way to start again. Why the
-/// last one failed shows under it. The node says when the sign-in lands (its `identity` event), and the window reads
-/// `link_status` again then. Nothing when signed in.
+/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). A button that opens
+/// the website's sign-in in the owner's browser (`link_start`), and, while the node waits for it, that it is waiting,
+/// with a way to start again. Why the last one failed shows under it. The node says when the link lands (its
+/// `identity` event), and the window reads `link_status` again then. Nothing once a wallet is linked.
 pub fn signIn(a: *App, c: *ui.Context) void {
     const l = a.store.get(.link_status) orelse return;
     if (l.owner != null) return;
@@ -361,10 +361,10 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     if (l.waiting) {
-        look.body(c, "Waiting for you to sign in in your browser…");
+        look.body(c, "Waiting for you to finish in your browser…");
         look.small(c, "Sign in with email or Google on the page that opened. Closed it? Start again.");
     } else {
-        look.body(c, "Sign in to use other people's routes and earn from yours. Until you do, your node is local: nothing leaves this computer.");
+        look.body(c, "Your node is on the network with its own wallet already. Linking yours, with email or Google, is optional: earnings then cash out to it.");
     }
     if (l.@"error") |e| look.failText(c, e);
     const r = ui.div(c).row().gap(8);
@@ -372,7 +372,7 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     const busy = a.store.isBusy("link_start");
     if (l.waiting) {
         if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
-    } else if (look.primary(c, "Sign in", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.

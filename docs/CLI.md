@@ -183,9 +183,9 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 
 | Command | What it does and prints |
 |---|---|
-| `sign-in` | **Running node.** Signs the owner in to the network (R1.35): opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what signing in does and shows which routes the node will share (the first listing waits for that). Until the owner signs in the node is local: it learns and calls routes, joins no network, writes nothing to the chain and lists nothing |
-| `sign-in --wallet <address>` | **Running node.** Starts a sign-in with a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
-| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Signs in with what the wallet signed, then the same as `sign-in` |
+| `sign-in` | **Running node.** Links a wallet of the owner's to the node, which is optional: the node joins the network with its own wallet (spec §86), and a linked wallet receives withdrawals and can pay for several nodes. Opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what linking does and shows which routes the node will share (the first listing waits for that) |
+| `sign-in --wallet <address>` | **Running node.** Starts linking a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
+| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Links the wallet with what it signed, then the same as `sign-in` |
 
 ### telemetry
 

@@ -209,7 +209,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         // reads as local, which shows nothing about what will be shared.
         run: |node, _| Box::pin(async move {
             let v = autolist::view_on(&node.chain);
-            if crate::link::signed_in_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
+            if crate::link::on_network_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
                 autolist::previewed();
             }
             out(v)
