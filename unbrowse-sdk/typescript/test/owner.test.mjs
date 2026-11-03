@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UnbrowseOwner, UnbrowseError, BadRequestError, DIBS_UNIT, checkDibsAmount } from "../dist/index.js";
+import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
@@ -65,17 +65,17 @@ const COMMANDS = {
   wallet: () => {
     throw [400, "the chain isn't up"];
   },
-  // Dibs bounties, as the node answers them (a DibsDone, a DibsView): no chain behind them.
-  dibs_post: (a) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
-  dibs_report: (a) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
-  dibs_verify: (a) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
-  dibs_decline: (a) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
-  dibs_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
-  dibs_show: (a) => dibsView(a.id),
-  dibs_list: (a) => (a.mine ? [dibsView(7)] : [dibsView(8), dibsView(7)]),
+  // Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
+  bounty_post: (a) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
+  bounty_report: (a) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
+  bounty_verify: (a) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
+  bounty_decline: (a) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
+  bounty_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
+  bounty_show: (a) => bountyView(a.id),
+  bounty_list: (a) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
 };
 
-function dibsView(id) {
+function bountyView(id) {
   return {
     id, intent: "index facebook", intent_id: "0xi", poster: "0xP", mine: id === 7, state: "open", amount: 2000, open_on_intent: 4000, since: 3, epoch: 10,
     withdraw: "waiting", exit_at: 33, unanswered: 1, silence_deadline: 39, burnable: false, entry: null, route: null, builder: null,
@@ -417,34 +417,34 @@ test("local reads the token and port where the node keeps them", () => {
   assert.equal(nodeAddress(home), process.env.UNBROWSE_NODE || "http://127.0.0.1:7790");
 });
 
-test("each dibs method posts its command with the arguments the node takes", async () => {
+test("each bounty method posts its command with the arguments the node takes", async () => {
   const o = owner();
-  assert.equal((await o.dibsPost("index facebook", 2000)).id, 7);
-  assert.deepEqual([last().url, last().body], ["/owner/dibs_post", { intent: "index facebook", amount: 2000 }]);
-  await o.dibsReport(7, "kept-route");
-  assert.deepEqual([last().url, last().body], ["/owner/dibs_report", { id: 7, route: "kept-route" }]);
-  assert.equal((await o.dibsVerify(7, 2)).did, "released");
-  assert.deepEqual([last().url, last().body], ["/owner/dibs_verify", { id: 7, report: 2 }]);
-  assert.deepEqual((await o.dibsDecline(7)).txs, ["0xd1", "0xd2"]);
+  assert.equal((await o.bountyPost("index facebook", 2000)).id, 7);
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_post", { intent: "index facebook", amount: 2000 }]);
+  await o.bountyReport(7, "kept-route");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_report", { id: 7, route: "kept-route" }]);
+  assert.equal((await o.bountyVerify(7, 2)).did, "released");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_verify", { id: 7, report: 2 }]);
+  assert.deepEqual((await o.bountyDecline(7)).txs, ["0xd1", "0xd2"]);
   assert.equal(last().body.id, 7);
-  await o.dibsDecline(7, 2);
+  await o.bountyDecline(7, 2);
   assert.deepEqual(last().body, { id: 7, report: 2 });
-  assert.equal((await o.dibsWithdraw(7)).did, "withdraw_requested");
-  assert.deepEqual([last().url, last().body], ["/owner/dibs_withdraw", { id: 7 }]);
-  const one = await o.dibsShow(7);
+  assert.equal((await o.bountyWithdraw(7)).did, "withdraw_requested");
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_withdraw", { id: 7 }]);
+  const one = await o.bountyShow(7);
   assert.deepEqual([one.amount, one.silence_deadline, one.withdraw, one.reports[0].respond_by], [2000, 39, "waiting", 39]);
-  assert.deepEqual((await o.dibsList()).map((d) => d.id), [8, 7]);
-  assert.deepEqual((await o.dibsList(true)).map((d) => d.id), [7]);
+  assert.deepEqual((await o.bountyList()).map((d) => d.id), [8, 7]);
+  assert.deepEqual((await o.bountyList(true)).map((d) => d.id), [7]);
   assert.deepEqual(last().body, { mine: true });
 });
 
-test("a dibs stake that isn't whole thousands of UNB is refused before anything is sent", async () => {
-  assert.equal(DIBS_UNIT, 1000);
+test("a bounty stake that isn't whole thousands of UNB is refused before anything is sent", async () => {
+  assert.equal(BOUNTY_UNIT, 1000);
   const sent = seen.length;
   for (const bad of [1500, 0, -1000, 999, 1000.5, NaN, Infinity]) {
-    await assert.rejects(owner().dibsPost("index facebook", bad), (e) => e instanceof BadRequestError && /whole number of 1,000 UNB/.test(e.message), String(bad));
-    assert.throws(() => checkDibsAmount(bad), BadRequestError);
+    await assert.rejects(owner().bountyPost("index facebook", bad), (e) => e instanceof BadRequestError && /whole number of 1,000 UNB/.test(e.message), String(bad));
+    assert.throws(() => checkBountyAmount(bad), BadRequestError);
   }
   assert.equal(seen.length, sent, "nothing reached the node");
-  checkDibsAmount(20_000);
+  checkBountyAmount(20_000);
 });

@@ -53,6 +53,42 @@ export type Backed = {
 };
 export type Backing = { budget: number; risk: string; routes: Backed[] };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
+export type BountyDone = {
+  id: number;
+  did: "posted" | "reported" | "released" | "declined" | "withdraw_requested" | "withdrawn";
+  txs: string[];
+  note: string;
+};
+export type BountyReport = {
+  id: number;
+  entry: string;
+  builder: string;
+  at: number;
+  respond_by: number;
+  counted: boolean;
+  declined: boolean;
+};
+export type BountyView = {
+  id: number;
+  intent: string;
+  intent_id: string;
+  poster: string;
+  mine: boolean;
+  state: "none" | "open" | "released" | "withdrawn" | "burned";
+  amount: number;
+  open_on_intent: number;
+  since: number;
+  epoch: number;
+  withdraw: "none" | "waiting" | "blocked" | "ready" | "closed";
+  exit_at: number;
+  unanswered: number;
+  silence_deadline: number | null;
+  burnable: boolean;
+  reports: BountyReport[];
+  entry: string | null;
+  route: string | null;
+  builder: string | null;
+};
 export type BrowseReply = {
   site: string;
   output: string;
@@ -168,42 +204,6 @@ export type Deployment = {
   chain_id: number;
   block: number;
   code: string;
-};
-export type DibsDone = {
-  id: number;
-  did: "posted" | "reported" | "released" | "declined" | "withdraw_requested" | "withdrawn";
-  txs: string[];
-  note: string;
-};
-export type DibsReport = {
-  id: number;
-  entry: string;
-  builder: string;
-  at: number;
-  respond_by: number;
-  counted: boolean;
-  declined: boolean;
-};
-export type DibsView = {
-  id: number;
-  intent: string;
-  intent_id: string;
-  poster: string;
-  mine: boolean;
-  state: "none" | "open" | "released" | "withdrawn" | "burned";
-  amount: number;
-  open_on_intent: number;
-  since: number;
-  epoch: number;
-  withdraw: "none" | "waiting" | "blocked" | "ready" | "closed";
-  exit_at: number;
-  unanswered: number;
-  silence_deadline: number | null;
-  burnable: boolean;
-  reports: DibsReport[];
-  entry: string | null;
-  route: string | null;
-  builder: string | null;
 };
 export type DoResult =
   | {
@@ -920,6 +920,34 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: BoardRow[];
   };
+  bounty_decline: {
+    args: { id: number; report?: number | null };
+    result: BountyDone;
+  };
+  bounty_list: {
+    args: { mine?: boolean | null };
+    result: BountyView[];
+  };
+  bounty_post: {
+    args: { intent: string; amount: number };
+    result: BountyDone;
+  };
+  bounty_report: {
+    args: { id: number; route: string };
+    result: BountyDone;
+  };
+  bounty_show: {
+    args: { id: number };
+    result: BountyView;
+  };
+  bounty_verify: {
+    args: { id: number; report: number };
+    result: BountyDone;
+  };
+  bounty_withdraw: {
+    args: { id: number };
+    result: BountyDone;
+  };
   browsers: {
     args: Record<string, never>;
     result: Browsers;
@@ -979,34 +1007,6 @@ export interface OwnerCommandTypes {
   deposit: {
     args: { amount: number };
     result: string;
-  };
-  dibs_decline: {
-    args: { id: number; report?: number | null };
-    result: DibsDone;
-  };
-  dibs_list: {
-    args: { mine?: boolean | null };
-    result: DibsView[];
-  };
-  dibs_post: {
-    args: { intent: string; amount: number };
-    result: DibsDone;
-  };
-  dibs_report: {
-    args: { id: number; route: string };
-    result: DibsDone;
-  };
-  dibs_show: {
-    args: { id: number };
-    result: DibsView;
-  };
-  dibs_verify: {
-    args: { id: number; report: number };
-    result: DibsDone;
-  };
-  dibs_withdraw: {
-    args: { id: number };
-    result: DibsDone;
   };
   domain_prove_http: {
     args: { domain: string; send?: boolean };
@@ -1353,7 +1353,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", dibs_decline: "sent", dibs_list: "sent", dibs_post: "sent", dibs_report: "sent", dibs_show: "sent", dibs_verify: "sent", dibs_withdraw: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_decline: "sent", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "sent", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1412,6 +1412,41 @@ export abstract class OwnerCommands {
   /** The contributors' leaderboard, from the chain's own logs. */
   board(): Promise<BoardRow[]> {
     return this.command<OwnerResult<"board">>("board");
+  }
+
+  /** Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn. */
+  bountyDecline(id: number, report?: number | null): Promise<BountyDone> {
+    return this.command<OwnerResult<"bounty_decline">>("bounty_decline", { id, report });
+  }
+
+  /** Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own. */
+  bountyList(mine?: boolean | null): Promise<BountyView[]> {
+    return this.command<OwnerResult<"bounty_list">>("bounty_list", { mine });
+  }
+
+  /** Stakes UNB from the wallet on an intent no route answers yet ("index facebook"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake. */
+  bountyPost(intent: string, amount: number): Promise<BountyDone> {
+    return this.command<OwnerResult<"bounty_post">>("bounty_post", { intent, amount });
+  }
+
+  /** Reports a route this node lists (or an entry id of the wallet's) as the answer to a bounty stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake. */
+  bountyReport(id: number, route: string): Promise<BountyDone> {
+    return this.command<OwnerResult<"bounty_report">>("bounty_report", { id, route });
+  }
+
+  /** One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands. */
+  bountyShow(id: number): Promise<BountyView> {
+    return this.command<OwnerResult<"bounty_show">>("bounty_show", { id });
+  }
+
+  /** Releases one of the owner's open bounty stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count. */
+  bountyVerify(id: number, report: number): Promise<BountyDone> {
+    return this.command<OwnerResult<"bounty_verify">>("bounty_verify", { id, report });
+  }
+
+  /** Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays. */
+  bountyWithdraw(id: number): Promise<BountyDone> {
+    return this.command<OwnerResult<"bounty_withdraw">>("bounty_withdraw", { id });
   }
 
   /** The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch). */
@@ -1487,41 +1522,6 @@ export abstract class OwnerCommands {
   /** Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction. */
   deposit(amount: number): Promise<string> {
     return this.command<OwnerResult<"deposit">>("deposit", { amount });
-  }
-
-  /** Declines a report on one of the owner's open dibs stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn. */
-  dibsDecline(id: number, report?: number | null): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_decline">>("dibs_decline", { id, report });
-  }
-
-  /** Every dibs stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own. */
-  dibsList(mine?: boolean | null): Promise<DibsView[]> {
-    return this.command<OwnerResult<"dibs_list">>("dibs_list", { mine });
-  }
-
-  /** Stakes UNB from the wallet on an intent no route answers yet ("index facebook"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake. */
-  dibsPost(intent: string, amount: number): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_post">>("dibs_post", { intent, amount });
-  }
-
-  /** Reports a route this node lists (or an entry id of the wallet's) as the answer to a dibs stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake. */
-  dibsReport(id: number, route: string): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_report">>("dibs_report", { id, route });
-  }
-
-  /** One dibs stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands. */
-  dibsShow(id: number): Promise<DibsView> {
-    return this.command<OwnerResult<"dibs_show">>("dibs_show", { id });
-  }
-
-  /** Releases one of the owner's open dibs stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count. */
-  dibsVerify(id: number, report: number): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_verify">>("dibs_verify", { id, report });
-  }
-
-  /** Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays. */
-  dibsWithdraw(id: number): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_withdraw">>("dibs_withdraw", { id });
   }
 
   /** A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain. */
