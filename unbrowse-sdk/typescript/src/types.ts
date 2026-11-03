@@ -187,6 +187,11 @@ export type RouteFailure = { routeId: string; error: string | null };
  * passed them over and paid nothing. `why` says so in a sentence, with both numbers.
  */
 export type NetworkSkipped = { entries: { entryId: string; feeUsdc: number }[]; maxFetchUsdc: number; why: string };
+/**
+ * The site's routes other contributors list in other words than the goal's. The node doesn't take one for the goal by
+ * guessing: if one does what you asked, `call(entryId)` runs it, paid like any route, its fee only if the call passes.
+ */
+export type NetworkOffers = { entries: { entryId: string; what: string; feeUsdc: number }[]; next: string };
 
 /**
  * A route other contributors list did the goal, but its fee couldn't be paid: this agent's daily limit, or the balance
@@ -210,6 +215,7 @@ export type DoResult<T = Json> =
       pickedBy: string | null;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
+      networkOffers: NetworkOffers | null;
       paymentRefused: PaymentRefused | null;
     }
   /**
@@ -237,6 +243,7 @@ export type DoResult<T = Json> =
       why: string;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
+      networkOffers: NetworkOffers | null;
       paymentRefused: PaymentRefused | null;
     };
 
@@ -326,6 +333,9 @@ export type Judgment = {
   what?: string;
   /** The paths in the answer that are what you asked for: kept as the route's default fields. */
   fields?: string[];
+  /** `true` when calling the route changes something on the site whatever its method says (a GET that unsubscribes
+   * or adds to a cart): it is held as a write from then on. `false` takes back an earlier `true`. */
+  writes?: boolean;
 };
 
 /** A page a route was judged not to do, and why. */
@@ -338,6 +348,8 @@ export type JudgeResult = {
   wrongPages: WrongPage[];
   /** Whether its name (`route.what`) is an agent's words. */
   named: boolean;
+  /** Whether an agent said calling it changes the site, so it is held as a write. */
+  writes: boolean;
   /** The default fields an agent chose, if any. */
   fields: string[];
   next: string;

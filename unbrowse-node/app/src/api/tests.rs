@@ -706,7 +706,7 @@ fn an_entry_over_the_owners_maximum_is_never_paid() {
     assert_eq!(over_max(0.0, 0.0), None, "at 0 a free entry is still used");
     assert!(over_max(0.000001, 0.0).is_some(), "at 0 nothing that costs anything is");
     assert_eq!(Skipped::default().said(), None, "nothing passed over, nothing said");
-    let skipped = Skipped { max: 0.05, entries: vec![("0xb".into(), 0.9), ("0xa".into(), 0.5)] };
+    let skipped = Skipped { max: 0.05, entries: vec![("0xb".into(), 0.9), ("0xa".into(), 0.5)], ..Default::default() };
     let said = skipped.said().unwrap();
     let why = said["why"].as_str().unwrap();
     assert!(why.contains("2 routes") && why.contains("cheapest costs $0.50") && why.contains("maximum of $0.05"), "{why}");
@@ -921,6 +921,18 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     // isn't learned again because the fields came back empty.
     let (status, Json(r)) = run("unbrowse_do", &[], json!({ "goal": "search shop items by name", "url": phones, "browser": "never" }));
     assert_eq!((status, r["how"].clone(), r["result"]["data"]["items"].clone()), (StatusCode::OK, json!("called"), json!([])), "{r}");
+    // A GET the agent saw change the site is a write from then on, read back as one, and a goal that only reads stops
+    // calling it (R1.25); false takes the mark back.
+    let (status, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "writes": true }));
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!((j["judged"]["writes"].clone(), j["route"]["write"].clone()), (json!(true), json!(true)), "{j}");
+    let kept = store::load_route("items").unwrap();
+    assert!(kept.write && kept.judged.writes, "kept as a write through a read of the record");
+    assert!(crate::recipe::compile(&kept).is_ok_and(|r| r.write), "and listed as one");
+    let (_, Json(j)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "writes": false }));
+    assert_eq!(j["route"]["write"], json!(false), "{j}");
+    assert!(!store::load_route("items").unwrap().write);
+
     // A route on the network keeps its listing's name.
     store::update_route("items", |r| r.listing = Some(store::Listing { entry_id: "0x01".into(), tx: "0x02".into(), listed_at: 1, live: true })).unwrap();
     let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong", "what": "something else" }));
@@ -941,12 +953,14 @@ fn a_learn_of_the_same_call_keeps_what_agents_judged() {
         wrong: vec![store::WrongPage { page: "https://shop.example/search?q=phone".into(), why: "no items".into(), by: "agent".into(), at: 1 }],
         named: true,
         fields: true,
+        writes: true,
     };
     store::save_route(&judged).unwrap();
     let (kept, fresh) = store::keep_learned(route("same-call", "shop.example", "search shop items", &["q"])).unwrap();
     assert!(fresh);
     assert_eq!((kept.what.as_str(), kept.fields.clone()), ("get shop search suggestions", vec!["items[].name".to_string()]));
     assert!(kept.judged.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
+    assert!(store::load_route("same-call").unwrap().write, "and a write an agent saw stays one");
     assert!(kept.judged.wrong_for("https://shop.example/search?q=lamp").is_none());
     // An unjudged route takes the learn's goal, as before.
     store::save_route(&route("other-call", "shop.example", "old words", &[])).unwrap();
@@ -1216,4 +1230,26 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(browse::EVAL_NOTE.contains("never learned") && browse::EVAL_NOTE.contains("click"));
     let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
+}
+
+/// A site's listings in other words than the goal's go to the agent to judge, with the id to call one by, rather than
+/// being taken for the goal by a guess or dropped unsaid (R3.2); none is said when there are none.
+#[test]
+fn listings_in_other_words_are_offered_to_the_agent() {
+    let none = goal::Skipped::default();
+    assert!(none.offers().is_none());
+    let s = goal::Skipped { others: vec![("0xab".into(), "show item price".into(), 0.01)], ..Default::default() };
+    let o = s.offers().expect("offered");
+    assert_eq!(o["entries"][0]["entry_id"], "0xab");
+    assert_eq!(o["entries"][0]["what"], "show item price");
+    assert!(o["next"].as_str().unwrap().contains("unbrowse_call"), "{o}");
+}
+
+/// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
+/// a payer past its free-failure cap would pay for an exploration that failed, and a write is never explored.
+#[test]
+fn only_a_payer_within_its_free_failures_explores() {
+    assert!(goal::explores(false, true), "a read, within the cap");
+    assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
+    assert!(!goal::explores(true, true), "a write");
 }

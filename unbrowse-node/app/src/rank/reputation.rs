@@ -94,8 +94,8 @@ pub struct History {
     pub entries: Vec<Listed>,
     pub uses: Vec<Use>,
     pub links: Vec<Link>,
-    /// Failure reports. None reach the chain yet: a failed line is never claimed, and no report channel is built (R5.1,
-    /// R5.7).
+    /// Failed uses the chain shows: failed lines claimed past their payer's free-failure cap (R4.22), which a claim
+    /// marks failed. A failed line within the cap is never claimed, so it never reaches the chain.
     pub failures: Vec<Failure>,
     /// The disclosed canary operator (R5.9): the platform.
     pub canary_operator: Option<Address>,

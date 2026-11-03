@@ -220,7 +220,7 @@ impl Listings for ServedListings {
 /// doesn't.
 pub fn registry(node: &Node) -> Result<Registries, String> {
     Ok(match erc8004::registry_of(&node.chain) {
-        Some(net) => Registries::Erc8004(Erc8004Registry { registry: net.identity, from_block: node.chain.registry_from()? }),
+        Some(net) => Registries::Erc8004(Erc8004Registry::new(net.identity, node.chain.registry_from()?)),
         None => Registries::Devnet(DevnetRegistry),
     })
 }

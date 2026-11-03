@@ -127,6 +127,10 @@ A listing is a candidate when its description says the same words as the goal (a
 wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried in the order §7 gives: the
 route's default first.
 
+A listing is taken for a goal only when its description has the goal's words. The site's other listings aren't
+guessed at: `unbrowse_do` gives them to the agent in `network_offers` (entry id, what it does, fee), and the agent calls
+one that does what it asked with `unbrowse_call` and the entry id (R3.2, `Skipped::offers`).
+
 **The per-fetch maximum.** The node pays another contributor's fee by itself, with nothing to approve, up to the
 owner's `max_fetch_usdc` (0.05 USDC by default, `store::MAX_FETCH_USDC`; `unbrowse-node max-fetch [usdc]` or
 Settings). A listing over it is passed over as if it weren't offered: search marks it `over_max`, `unbrowse_do` says so
