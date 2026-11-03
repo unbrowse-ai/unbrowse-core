@@ -173,7 +173,7 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
     case "listed":
       return ["ok", "Shared", null];
     case "local":
-      return ["idle", "On this Mac", r.signed_in ? "Learned before you signed in, so it stays here" : "Routes stay here until you sign in"];
+      return ["idle", "On this Mac", r.signed_in ? "Learned while this node was off the network, so it stays here" : "Routes stay here while this node is off the network"];
     case "preview":
       return ["waiting", "Will be shared", "Shared from your next listing pass; keep it off the network if it's private"];
     case "queued":

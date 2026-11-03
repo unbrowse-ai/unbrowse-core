@@ -1541,10 +1541,10 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
     let _ = WAKE.set(wake.clone());
     tokio::spawn(async move {
         // Once the node is up, then on every report the node queues itself, and every quarter hour. Nothing is sent
-        // until the owner has signed in: a local node sends nothing (R1.35), and what it queued waits.
+        // while the node is local: a node off the network sends nothing (R1.35), and what it queued waits.
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            if crate::link::signed_in_now().is_some() {
+            if crate::link::on_network_now().is_some() {
                 flush(&cfg, store::now()).await;
             }
             let _ = tokio::time::timeout(Duration::from_secs(900), wake.notified()).await;

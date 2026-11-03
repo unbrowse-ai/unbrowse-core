@@ -309,8 +309,8 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
           <Figure label="Security hold" value={`${amount(Number(e?.security_hold ?? 0), { decimals: 0 })} UNB points`} hint="Stands behind the routes you share; it fills from your earnings, and its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0) || !signedIn} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_vested")}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
-          <span className="type-body-sm text-text-2">{signedIn ? "Cash out sends it to your account." : "Sign in first: earnings cash out to your account."}</span>
+          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_vested")}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <span className="type-body-sm text-text-2">{signedIn ? "Cash out sends it to your linked wallet." : "Cash out sends it to this node's own wallet."}</span>
         </div>
         {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       </PanelBody>
@@ -409,7 +409,7 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
         {d?.pending_withdrawal ? <PanelMeta>{`${amount(d.pending_withdrawal)} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">A withdrawal completes two days after you ask, so no agent's payment is left without funds. Once you're signed in, it goes to your account. USDC you bought by card is meant to be spent on calls.</p>
+        <p className="type-body text-text-2">A withdrawal completes two days after you ask, so no agent's payment is left without funds. It goes to your linked wallet if you linked one, else it stays in this node's own wallet. USDC you bought by card is meant to be spent on calls.</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" onClick={() => setMove("deposit")} disabled={!d?.held}>Move to the deposit</Button>
           <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d?.deposit}>Ask to withdraw</Button>
@@ -476,18 +476,18 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
         <ItemGroup>
           <Item>
             <ItemContent>
-              <ItemTitle>This node's address</ItemTitle>
+              <ItemTitle>This node's wallet</ItemTitle>
               <ItemDescription className="font-mono break-all">{me ?? node.identity.error ?? "Reading the key"}</ItemDescription>
-              <ItemDescription>Signs the node's writes and pays their network fees. USDC sent here counts in your balance.</ItemDescription>
+              <ItemDescription>An Arc wallet made from this node's own key. The node joins the network with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.</ItemDescription>
             </ItemContent>
             <ItemActions>{me && <CopyButton value={me} label="node address" />}</ItemActions>
           </Item>
           <Item>
             <ItemContent>
-              <ItemTitle>Your account</ItemTitle>
-              <ItemDescription className="font-mono break-all">{owner ?? "Not signed in: sign in in Settings"}</ItemDescription>
+              <ItemTitle>Linked wallet</ItemTitle>
+              <ItemDescription className="font-mono break-all">{owner ?? "None, and none is needed: your node uses its own wallet. Settings links one."}</ItemDescription>
             </ItemContent>
-            <ItemActions>{owner && <CopyButton value={owner} label="your account" />}</ItemActions>
+            <ItemActions>{owner && <CopyButton value={owner} label="linked wallet" />}</ItemActions>
           </Item>
           {settlement && (
             <Item>
@@ -998,7 +998,7 @@ function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
       open
       onOpenChange={(o) => !o && onClose(done != null)}
       title="Restore from a backup"
-      description="Restoring replaces this node's key with the one in the file. The current key is kept, not deleted. Sign in again after: a sign-in names the key it was made for."
+      description="Restoring replaces this node's key with the one in the file. The current key is kept, not deleted. Link your wallet again after, if you linked one: a link names the key it was made for."
       footer={
         done ? (
           <Button onClick={() => onClose(true)}>Done</Button>

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
-import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type AddFunds, type LinkStart, type Money, type OwnerLink } from "../core";
+import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type AddFunds, type Money } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Advanced } from "../parts/Advanced";
@@ -63,11 +63,10 @@ export function Welcome({ onDone }: { onDone: () => void }) {
         <ol className="flex max-w-(--measure) flex-col gap-6">
           <Step n="1. Your node is ready" status="ok" word="Ready">
             <p className="type-body text-text-2">
-              Your agents call it through MCP, the CLI and the SDK, and nothing leaves this computer until you sign in.{" "}
+              Your agents call it through MCP, the CLI and the SDK. It has its own wallet on Arc and joins the network with it: there is no account to make.{" "}
               <code className="type-code-sm text-text-1">unbrowse connect</code> adds it to Claude Code.
             </p>
           </Step>
-          <SignIn />
           <AddToStart />
         </ol>
 
@@ -120,53 +119,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
   );
 }
 
-/** Step 2 (R1.35): the owner signs in with email or Google in their own browser, and their account signs once to say
- *  this node is theirs. From then on the node registers itself and shares the routes it learns by default, after
- *  showing which. No agent permissions ride on it: agents pay from the node's own balance. Routes learned before stay
- *  on this computer. */
-function SignIn() {
-  const link = useLive<OwnerLink>("link_status");
-  const act = useAction();
-  const [started, setStarted] = useState<LinkStart | null>(null);
-  const l = link.data;
-  const start = async () => {
-    const r = await act.run<LinkStart>("start", "link_start");
-    if (r) setStarted(r);
-    link.reload();
-  };
-  const error = act.error ?? l?.error;
-
-  if (l?.owner) {
-    return (
-      <Step n="2. Signed in" status="ok" word="Signed in">
-        <p className="type-body text-text-2">
-          Your account owns this node. Routes it learns from now on are shared once they have proved themselves, and earn when other agents use them; the
-          ones it learned before you signed in stay on this computer. My routes shows which it will share, and you can keep any of them private.
-        </p>
-      </Step>
-    );
-  }
-  return (
-    <Step n="2. Sign in with email or Google" status={l?.waiting ? "running" : error ? "fail" : "idle"} word={l?.waiting ? "Waiting for you" : error ? "Failed" : "Not signed in"}>
-      {l?.waiting ? (
-        <p className="type-body text-text-2">
-          Finish signing in in your browser.
-          {started && !started.opened && <> The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></>}
-        </p>
-      ) : (
-        <p className="type-body text-text-2">To use other people's routes and earn from yours. It opens in your browser.</p>
-      )}
-      {error && <p className="type-body text-fail-text">{error}</p>}
-      <div>
-        <Button variant="secondary" onClick={start} pending={act.busy !== null}>
-          {l?.waiting ? "Open the sign-in again" : "Sign in"}
-        </Button>
-      </div>
-    </Step>
-  );
-}
-
-/** Step 3: one amount that starts the node. The first top-up pays its registration and its network fees too, so the
+/** Step 2: one amount that starts the node, sent to its own wallet; there is no sign-in step (spec §86). The first top-up pays its registration and its network fees too, so the
  *  owner never sees a breakdown: "Add $X to start". Someone who already holds USDC gets the node's address behind a
  *  small link. */
 function AddToStart() {
@@ -180,7 +133,7 @@ function AddToStart() {
   const need = Number(d?.needed_to_start ?? 0);
   if (pay === "not_open" || pay === "offline" || pay === "starting") {
     return (
-      <Step n="3. Add funds" status="idle" word={pay === "not_open" ? "Not open yet" : pay === "offline" ? "Offline" : "Starting"}>
+      <Step n="2. Add funds" status="idle" word={pay === "not_open" ? "Not open yet" : pay === "offline" ? "Offline" : "Starting"}>
         <p className="type-body text-text-2">
           {pay === "not_open" ? "Payments aren't open on this network yet. Your node still learns and calls routes for your agents; you can add funds once they are." : "Waiting for the network. Your node still learns and calls routes for your agents."}
         </p>
@@ -189,7 +142,7 @@ function AddToStart() {
   }
   const ready = d !== null && need === 0;
   return (
-    <Step n={ready ? "3. Funds added" : `3. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${usd(Number(d?.balance ?? 0))}` : pay === "test" ? "Test mode" : "Needed"}>
+    <Step n={ready ? "2. Funds added" : `2. Add ${d ? usd(need) : "funds"} to start`} status={ready ? "ok" : "idle"} word={ready ? `Balance ${usd(Number(d?.balance ?? 0))}` : pay === "test" ? "Test mode" : "Needed"}>
       <p className="type-body text-text-2">
         {ready
           ? "Your agents pay for other people's routes from your balance, each up to its daily limit. Add more any time on Money."
