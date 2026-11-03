@@ -254,7 +254,7 @@ first run with sharing on says so once, on the log and in the window (`autolist:
 |---|---|---|
 | Globally | `unbrowse-node share off` | lists nothing more. What is listed stays listed |
 | A site | Settings, excluded sites | a route reaching an excluded host is never listed |
-| A route | `unbrowse-node share route <id> off` | kept off the network, and delisted if it was listed. `on` shares it, even before it has earned it |
+| A route | `unbrowse-node share route <id> off` | kept off the network from now on. What is listed stays listed: turning sharing off delists nothing (R2.14a); delisting is a separate signed withdrawal (`delist_route`, `share delist`, R2.16). `on` shares it, even before it has earned it |
 | Everything | `unbrowse-node share delist` | delists every route this node lists, each kept off until shared again (`autolist::delist_all`) |
 
 `unbrowse-node share` shows the mode, today's count against the cap, what stops listing now, and each route's
@@ -323,7 +323,9 @@ trusted for a score and two nodes on one chain pick the same default (R5.20; the
 
 - **A use** is a claimed line, paid from a deposit. Settlement claims only passed lines, so every claim is a passed
   use.
-- **A linked payer counts for nothing** (R5.18). A payer is linked to a contributor when it is the contributor, or the
+- **A linked payer's use is no switch evidence** (R5.18). It still counts in shared reputation, the entry's pass rate
+  (R5.3), but never towards a challenger taking the default or an entry leaving unverified. A payer is linked to a
+  contributor when it is the contributor, or the
   payment graph has a path of at most 2 edges from the contributor to it. The edges are what the chain shows:
   - a claimed line runs from its payer to the entry's contributor;
   - USDC sent from one wallet Settlement knows to another runs from the sender to the receiver;
@@ -333,9 +335,11 @@ trusted for a score and two nodes on one chain pick the same default (R5.20; the
   contributor's money or keys reaching the payer do. So does a ring whose members pay each other.
 - **A payer's standing** `w(j)` (R5.2) comes from its independent lines before that epoch, on entries of contributors
   it isn't linked to:
-  - it is zero without a record: 20 lines, 3 sites, and 2 epochs since the first (the refund right's counts);
+  - it is zero for a payer with no record: fewer than 20 such paid lines over the 30 epochs before the use
+    (`refund.min_lines`, `refund.window`; the old site and age counts are retired);
   - otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h 7), its spend in
-    USDC (h 0.5) and the distinct sites it paid for (h 5).
+    USDC (h 0.5) and its spread, the distinct routes and sites it paid for (h 5). This shape is the client's default
+    while `rating.payer_weight` is open.
 
   A ring that pays only itself has no standing to lend.
 - **A failure** counts only from a verified person (R1.33, R5.4), once per person per route per epoch. No proof of
@@ -346,21 +350,26 @@ trusted for a score and two nodes on one chain pick the same default (R5.20; the
   line is never a use. A payer that misreported one has no standing for 30 epochs. Settlement has no place for
   commitments or reveals yet, so none are read; the client side is built and tested.
 
-**The formula.** Each counted use adds `w(j)` to its entry's `P`, and each counted failure adds it to `F`. Both decay by
+**The formula.** Each use by a payer with standing adds `w(j)` to its entry's `P`, and each counted failure adds it to
+`F`; the same sums less linked payers' are the entry's switch evidence. Both decay by
 `δ = 0.5^(1/7)` an epoch (a half-life of 7 epochs). The pass rate is `θ̂ = (2 + P) / (4 + P + F)` (R5.16).
 
 **The default** (R5.17):
 
-- The first entry to reach 30 counted uses is the route's default. An entry under that is tagged unverified (R3.36).
-- The default keeps its place until a challenger at the floor shows `P(θ_c − θ_i > 0.02) ≥ 95%` under the two Beta
-  posteriors, tested at every epoch. Ties keep the earlier listing.
-- A default that stops being live hands over to the best entry left at the floor.
+- A route's default starts as its earliest live listing. An entry with fewer than 30 counted uses is tagged
+  unverified (R3.36); that tag is no floor on the default.
+- The default keeps its place until any live challenger's switch evidence shows `P(θ_c − θ_i > 0.02) ≥ 95%` under the
+  two Beta posteriors, tested at every epoch. Ties keep the earlier listing.
+- A default that stops being live hands over to the live entry with the best switch evidence, the earlier listing on
+  a tie.
 
 **Picking** (`rank::reputation::order`, used by `network_goal`):
 
 - The default is tried first, then the rest by pass rate, counted uses, fee and listing.
 - 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
-  contributor's pooled pass rate, and the reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  contributor's travelling pass rate (R5.5): its uses on domains whose escrow another wallet claimed, plus, for an
+  entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. The chain reader
+  doesn't fill the escrow claims yet, so every contributor gets the prior's rate. The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
   so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
 - An entry demoted here goes last.
 - An entry the chain doesn't show yet is unverified, with no evidence.

@@ -432,11 +432,13 @@ take effect at the next start.
 doesn't match is set aside for that body on its `k`-th failure for `min(2^(k-1), 32)` epochs. A good serve clears it.
 A refusal isn't a failure: the provider answered.
 
-**The dark set** (`share::Dark`, R7.11, R7.12). An entry none of whose asked providers served its body is off the
-ranking for the rest of that epoch and `min(2^(k-1), 32)` epochs after it on its `k`-th dark epoch; callers skip it and
-try the next. A body served clears it. Only providers that were asked and served nothing mark an entry dark: the
-caller's own failure (no chain, not on the network, no provider found to ask) doesn't (`NoBody::dark`). Both sets are
-kept under the node's home and survive a restart (§4a).
+**The dark set** (`share::Dark`, R7.11, R7.12). An entry none of whose providers serves its body is off the ranking for
+the rest of that epoch and `min(2^(k-1), 32)` epochs after it on its `k`-th dark epoch; callers skip it and try the
+next. A body served clears it. An entry is dark only when none of its providers serves it (R7.20): those asked served
+nothing, every provider of its body is already set aside (perhaps for serving nothing under another entry with the same
+body), or the lookups answered with no provider at all (`share::no_provider_left`). The caller's own failure (no chain,
+not on the network, its keys, a provider lookup that errored and left it knowing nobody) doesn't mark it
+(`NoBody::dark`). Both sets are kept under the node's home and survive a restart (§4a).
 
 ---
 

@@ -222,10 +222,12 @@ Already done in the same spirit:
   - Almost all of §5 (ratings, reputation, the default entry, exploration, canaries) is unbuilt.
   - A network entry is picked by matching words and the lowest fee (see `docs/SPEC-STATUS.md` part 1, §5).
 - **Design:**
-  - An entry's score comes from claimed, passed lines on chain, weighted by the payer's own standing, so a payer an
-    audit links to the contributor counts for nothing.
+  - An entry's score comes from claimed, passed lines on chain, weighted by the payer's own standing (R5.3); a payer
+    an audit links to the contributor gives no switch evidence (R5.18).
   - Failure reports count only from payers verified as persons (R1.33).
-  - The default entry for an intent is the best score above an evidence floor (30 counted uses, R5.18).
+  - The default entry for an intent is its earliest listing until a challenger wins the sequential test (R5.17); an
+    entry under 30 counted uses is tagged unverified (R3.36, `ranking.unverified_uses`), which is no floor on the
+    default.
   - A small share of picks explores unverified entries.
   - Canaries are the platform's disclosed test calls (R1.10).
   - Every node computes scores locally from chain events. No node is trusted for them.

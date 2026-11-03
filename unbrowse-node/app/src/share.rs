@@ -632,9 +632,10 @@ pub struct Got {
     pub body: Vec<u8>,
 }
 
-/// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): some
-/// were asked and none served the listed body. A failure of the caller's own (its chain, its keys, its disk, no
-/// provider found to ask) says nothing about the entry and doesn't set it aside. `refused` says the listed body was
+/// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): those
+/// asked served no listed body, every provider was already set aside for serving nothing, or the lookups found none.
+/// A failure of the caller's own (its chain, its keys, its disk, no network, a provider lookup that errored) says
+/// nothing about the entry and doesn't set it aside. `refused` says the listed body was
 /// served and is one this node won't run (`recipe::goes_where_it_may`): its body is set aside, not dark, and the try
 /// is never made, so it makes no line (R2.28).
 #[derive(Debug)]
@@ -642,6 +643,19 @@ pub struct NoBody {
     pub why: String,
     pub dark: bool,
     pub refused: bool,
+}
+
+/// Why a fetch has no provider left to ask, given how many providers of the body it knew of before those set aside
+/// (R7.20) were left out, and whether a lookup of them errored. An entry is dark only when none of its providers serves
+/// it (R7.11, R7.20): every provider it knew set aside for serving nothing (perhaps under another entry with the same
+/// body), or lookups that answered with no provider at all, mean none serves it. Only a lookup that errored and left
+/// it knowing nobody is this node's own failure, which says nothing about the entry.
+fn no_provider_left(known: usize, lookup_failed: bool) -> NoBody {
+    match (known, lookup_failed) {
+        (0, true) => NoBody { why: "this node couldn't look up the nodes that serve the body".into(), dark: false, refused: false },
+        (0, false) => NoBody { why: "no node serves the body".into(), dark: true, refused: false },
+        _ => NoBody { why: "every node that serves the body served nothing lately and is set aside".into(), dark: true, refused: false },
+    }
 }
 
 /// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
@@ -668,20 +682,29 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     // The voucher's payer: the owner's wallet once it granted this agent's key, else the node's own (spec §76.1).
     let me = chain::payer_of(node.keys.as_ref(), agent, epoch).map_err(fail)?;
 
-    let contributors: Vec<PeerId> = match peers::registry(node) {
-        Ok(r) => r.identity(&l.agent_id).await.ok().flatten().map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
-        Err(_) => vec![],
+    // Who serves the body. A lookup that errors is this node's own failure, kept apart from one that found nobody.
+    let (contributors, identity_failed): (Vec<PeerId>, bool) = match peers::registry(node) {
+        Ok(r) => match r.identity(&l.agent_id).await {
+            Ok(i) => (i.map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(), false),
+            Err(_) => (vec![], true),
+        },
+        Err(_) => (vec![], true),
+    };
+    let (table, table_failed) = match net.find_body_providers(content_id).await {
+        Ok(found) => (found, false),
+        Err(_) => (vec![], true),
     };
     let mut asked = contributors.clone();
-    for p in net.find_body_providers(content_id).await.unwrap_or_default() {
+    for p in table {
         if !asked.contains(&p) {
             asked.push(p);
         }
     }
     asked.retain(|p| *p != net.peer_id());
+    let known = asked.len();
     let asked = node.share.providers().usable(content_id, asked, epoch);
     if asked.is_empty() {
-        return Err(fail("no node that serves the body answers now".into()));
+        return Err(no_provider_left(known, identity_failed || table_failed));
     }
 
     let mut why = Vec::new();
@@ -1136,6 +1159,30 @@ mod tests {
         };
         let e = fetch(&node, 0, &v).await.err().expect("no body");
         assert!(!e.dark, "{}", e.why);
+    }
+
+    /// An entry is dark when none of its providers serves it (R7.11, R7.20): when every provider of its body is already
+    /// set aside, as after they served nothing under another entry with the same body, the entry is set aside too,
+    /// though nobody was asked for it. A lookup that errored and found nobody is the caller's own failure.
+    #[test]
+    fn an_entry_whose_providers_are_all_set_aside_is_dark() {
+        let share = Share::default();
+        let (a, b) = (chain::test_entry("a"), chain::test_entry("b"));
+        let body = "sha256:cd";
+        let peer = PeerId::random();
+        // Under entry A, the body's one provider served nothing.
+        share.providers().failed(body, peer, 10);
+        let known = 1;
+        assert!(share.providers().usable(body, [peer], 10).is_empty());
+        // Entry B lists the same body: no provider is left to ask, and B is dark.
+        let e = no_provider_left(known, false);
+        assert!(e.dark && !e.refused, "{}", e.why);
+        share.served_nothing(b, 10);
+        assert!(share.off_until(b, 10).is_some(), "B is off the ranking");
+        assert_eq!(share.off_until(a, 10), None);
+        assert!(no_provider_left(0, false).dark, "lookups that answered with nobody: no provider serves it");
+        assert!(!no_provider_left(0, true).dark, "a lookup that errored says nothing about the entry");
+        assert!(no_provider_left(2, true).dark, "providers it knew, all set aside");
     }
 
     fn fetched_route(steps: serde_json::Value) -> store::Route {
