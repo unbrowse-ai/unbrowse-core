@@ -1931,7 +1931,7 @@ class OwnerCommands:
         return self.command("settings")
 
     def share_route(self, id: str, on: bool) -> KeptRoute:
-        """Shares one route, even one delisted before, or keeps it off the network, delisting it if it is listed."""
+        """Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route."""
         return self.command("share_route", {"id": id, "on": on})
 
     def share_status(self) -> ShareStatus:
