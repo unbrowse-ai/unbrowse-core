@@ -15,16 +15,16 @@ from .client import DEFAULT_NODE, _send, error_for
 # A call the owner runs may heal by walking the site again: it can take minutes.
 DEFAULT_TIMEOUT = 330.0
 
-# ``bounty.minimum``: a dibs stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
-DIBS_UNIT = 1000
+# ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
+BOUNTY_UNIT = 1000
 
 
-def check_dibs_amount(amount: float) -> None:
-    """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``DIBS_UNIT`` UNB (1,000, 2,000, …):
-    the stake the bounties take. ``dibs_post`` checks it before anything is sent."""
+def check_bounty_amount(amount: float) -> None:
+    """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
+    the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
     ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % DIBS_UNIT != 0:
-        raise error_for(f"a dibs stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
+    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
+        raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
 
 
 class UnbrowseOwner(OwnerCommands):
@@ -88,14 +88,14 @@ class UnbrowseOwner(OwnerCommands):
         self.earn_from_use(unb != 0, None if unb == 0 else unb)
         return self.settings()
 
-    def dibs_post(self, intent: str, amount: float) -> wire.DibsDone:
+    def bounty_post(self, intent: str, amount: float) -> wire.BountyDone:
         """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
         number of 1,000 UNB, no fee, no deadline. Only you release it, naming the report that answered it, with your own
-        passed paid call to that report's route (``dibs_verify(id, report)``); a declined report never releases. Answer
-        each report within 30 epochs (``dibs_verify``, or ``dibs_decline``, which declines through the report named), or
+        passed paid call to that report's route (``bounty_verify(id, report)``); a declined report never releases. Answer
+        each report within 30 epochs (``bounty_verify``, or ``bounty_decline``, which declines through the report named), or
         anyone may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
-        check_dibs_amount(amount)
-        return super().dibs_post(intent, amount)
+        check_bounty_amount(amount)
+        return super().bounty_post(intent, amount)
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
