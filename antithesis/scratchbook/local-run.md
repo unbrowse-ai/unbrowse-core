@@ -253,3 +253,34 @@ listing. With no owner driver running: 0 of 6 write goals served, 6 of 6 searche
 `properties/listings-of-one-body-all-count.md`; the new Sometimes for it was hit 11 times and never true.
 
 Still open: an Antithesis tenant and API key are needed for `snouty launch`.
+
+## Running it locally, with faults (`antithesis/local/`)
+
+With no tenant, `antithesis/local/soak.sh` (from the repo root) is the run: it builds the images, brings the topology
+up with `local/override.yaml` (SDK assertions to files), waits for setup, runs the drivers for `SOAK_MINUTES` while
+`local/nemesis.sh` injects faults, stops the faults, waits a minute, runs the `eventually_` and `finally_` commands,
+and reads every assertion back (`local/summarise.py`). It prints `ANTITHESIS_LOCAL_SOAK_PASSED` only when no Always,
+AlwaysOrUnreachable or Unreachable was violated.
+
+The nemesis partitions a node, the chain or the shop (netem loss 100%), slows one (netem delay), pauses one (SIGSTOP),
+crashes a node (SIGKILL, then start) or crashes Anvil, one fault at a time, every `NEMESIS_GAP` seconds or so. It
+enters a container's network namespace with `podman unshare nsenter` and the host's `tc`, so it works rootless. It is
+a stand-in: seeded (`NEMESIS_SEED`) but not deterministic, with no exploration and no replay. What Antithesis adds
+over it is exactly those.
+
+### First fault soak (2026-11-03, `NEMESIS_SEED=1103`, 20 min)
+
+`ANTITHESIS_LOCAL_SOAK_FAILED violations=1`: 72 driver rounds, 29 faults (18 crashes: Anvil 5, node-1 6, node-2 4,
+node-3 3; 5 partitions; 3 pauses; 3 slowdowns), 68 assertions.
+
+- The one violation is the known R1.28 deviation (11/11): `epoch()` reads `block.timestamp`, so a clock jump in one
+  block moves the epoch. Not caused by faults.
+- Every recovery check held once faults stopped: every passed line claimed once, every caller finds the contributor's
+  listing, the holds match the chain, every acknowledged paid call left a line, and no more lines than calls.
+- Under faults the money checks held 24/24 (USDC and UNB conservation, no line claimed twice, key caps), and R6.9 held
+  6/6.
+- Not reached (Sometimes, never true): a body served by a seeder rather than its contributor (4); a background pass
+  outliving a chain stall of over two minutes (pauses here last at most 60 s); a peer admitted after its registry read
+  failed (16); and the write goal (62, the `Share::saw` defect in `properties/listings-of-one-body-all-count.md`).
+- The driver loop must wait on the drivers' own pids: a bare `wait` also waits on the nemesis, so the first attempt ran
+  one round in 2 h.
