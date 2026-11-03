@@ -12,7 +12,7 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {LEAK_PROGRAM, JUROR_STAKE, DOMAIN_DEPOSIT, WITNESS_FEE} from "../utils/Stakes.sol";
+import {LEAK_PROGRAM, JUROR_STAKE, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
 /// One Settlement with its bounties, two builders' entries on two routes, and wallets that post, pay and check.
@@ -71,7 +71,7 @@ abstract contract BountiesBase is Test {
         SP1MockVerifier ver = new SP1MockVerifier();
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
         st = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM, JUROR_STAKE);
-        Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE);
+        Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
         b = new Bounties(next, unb);
         s = new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, IIdentityRegistry(address(0)), st, d, address(b));
         poster = _named("poster");
@@ -907,7 +907,7 @@ contract BountiesTest is BountiesBase {
         SP1MockVerifier ver = new SP1MockVerifier();
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 3));
         RouteStakes books = new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM, JUROR_STAKE);
-        Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE);
+        Domains d = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
         Bounties wrong = new Bounties(LeanSettlement(address(0xBEEF)), unb);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, IIdentityRegistry(address(0)), books, d, address(wrong));

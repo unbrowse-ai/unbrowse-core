@@ -97,9 +97,14 @@ epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming t
 have, then Settlement (§3a). `bounties` is zero for none, or the bounties deployed just before Settlement and
 naming it (refused with `WrongStakes` otherwise); their one power is `bounty` (§2b).
 
-The node deploys it with the values in `chain.rs` (`EPOCH`, `UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`, and
-`JUROR_STAKE` for `RouteStakes`), and
-[`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones:
+The node deploys it with the values in `chain.rs` (`EPOCH`, `UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`), and
+[`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones. The values the papers leave OPEN (owner)
+have no default anywhere: `chain deploy` takes them as flags (`--juror-stake <unb> --domain-deposit <usdc>
+--witness-fee <usdc> --minority-loss <share>`, `chain::OpenValues`, checked before anything is sent) and the script as
+required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in smallest units, and
+`DOMAIN_MINORITY_LOSS_BPS`); the constructors refuse zero (`FraudCourt.NoJurorStake`, `Domains.ZeroAmount`,
+`Domains.BadShare` above 10,000 bps). Only the node's private devnet deploys itself with stand-ins
+(`chain::DEVNET_OPEN`), never a live network:
 
 | Parameter | Value |
 |---|---|
@@ -454,7 +459,7 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
 | draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake not lapsed, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
 | commit | `commit(id, commitment(id, witness, found, salt), routes)` | a drawn witness, within an epoch of the draw | takes an answer deposit of `answerDeposit(pledge)` (`STAKE_BPS`, 10% of the pledge it was drawn with) from the witness's own UNB into `Domains` (`locked`); its own stake must still count on `routes` to that pledge, and is never touched |
 | reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
-| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet |
+| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet. Spec §86, in both kinds of round: when 3 reveals name one wallet (the settled answer), each reveal naming another wallet loses `minorityLossBps` (`domain.minority_loss`, OPEN) of its answer deposit, burned, and has the rest back at once; a reveal of none and a witness that didn't reveal lose nothing |
 | release | `release(id)` | anyone | returns the answer deposits a bound request still holds once its binding has seasoned (`SEASONING`, 90 epochs) with no re-check open, or the domain is no longer bound by it |
 
 A re-check may be asked for until the binding seasons, and a new request for an HTTP-bound domain only once it has
@@ -465,8 +470,8 @@ stay paid; later ones follow the new result. On `Stands` the challenger's UNB de
 witnesses whose answer deposits are still held. Whatever the outcome, the fees a re-check's witnesses didn't take go
 back to the challenger. A `Bound` or `Superseded` request returns its deposit less the fees; `Failed` and `Expired` burn
 the rest: the USDC joins Settlement's burn buffer (`burnFromDomains`, R4.6). The constructor refuses a witness fee that
-five times over exceeds the deposit (`FeesOverDeposit`); deploys pass 0 for both until the owner sets them
-(`DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`).
+five times over exceeds the deposit (`FeesOverDeposit`), a zero fee or minority loss (`ZeroAmount`), and a minority
+loss above the whole answer deposit (`BadShare`); every deploy names all three (no default).
 
 **Payment.** `payee(domainHash)` is the domain's wallet once `escrowWait` epochs have passed since its proof or binding
 and no re-check is open, else zero. `releaseEscrow(domain)` pays a DNSSEC-proven wallet the whole escrow, and an
@@ -492,7 +497,7 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `Drawn(id, witnesses, commitEnd, revealEnd)`, `Committed(id, witness)`, `Revealed(id, witness, found)` | the round |
 | `Settled(id, domainHash, outcome)` | the round's end, whatever ended it |
 | `DomainBound(domainHash, domain, wallet, releaseAt, backlog)`, `Unbound(domainHash, wallet)` | an HTTP binding, an overturn |
-| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id` |
+| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id`, or `minorityLossBps` of it burned at round `id`'s settle for naming a wallet off the settled answer (spec §86) |
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
@@ -871,7 +876,9 @@ for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes
 done
 ```
 
-On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes;
+On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes,
+and again for spec §86 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
+`LeanSettlement` change only in metadata);
 the others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.

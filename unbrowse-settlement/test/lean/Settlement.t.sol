@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor, booksFor, LEAK_PROGRAM, JUROR_STAKE, routes2, DOMAIN_DEPOSIT, WITNESS_FEE} from "../utils/Stakes.sol";
+import {stakesFor, booksFor, LEAK_PROGRAM, JUROR_STAKE, routes2, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -3012,7 +3012,7 @@ contract LeanSettlementTest is Test {
         RouteStakes wrong = new RouteStakes(LeanSettlement(makeAddr("someone else")), EPOCH, new SP1MockVerifier(), LEAK_PROGRAM, JUROR_STAKE);
         // Domains for the contract after them, so only the books are wrong.
         Domains d = new Domains(
-            LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1)), TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE
+            LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1)), TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS
         );
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, IIdentityRegistry(address(0)), wrong, d, address(0));
@@ -3023,7 +3023,7 @@ contract LeanSettlementTest is Test {
 
     /// Settlement takes only the domain proofs made for it, on its clock.
     function test_domains_settlementRefusesDomainsThatNameAnother() public {
-        Domains elsewhere = new Domains(LeanSettlement(makeAddr("someone else")), TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE);
+        Domains elsewhere = new Domains(LeanSettlement(makeAddr("someone else")), TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
         (RouteStakes a,) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(usdc, unb, EPOCH, UNBOND, platform, pool, IIdentityRegistry(address(0)), a, elsewhere, address(0));
@@ -4118,10 +4118,163 @@ contract LeanSettlementTest is Test {
     function test_http_theFeesComeOutOfTheDeposit() public {
         LeanSettlement next = LeanSettlement(makeAddr("next"));
         vm.expectRevert(Domains.FeesOverDeposit.selector);
-        new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, 4, 1);
-        Domains ok = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, 5, 1);
+        new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, 4, 1, MINORITY_LOSS);
+        Domains ok = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, 5, 1, MINORITY_LOSS);
         assertEq(ok.deposit(), 5);
         assertEq(ok.witnessFee(), 1);
+    }
+
+    // ─────────────────────────────────────────── spec §86: a minority that named another wallet loses a share
+
+    /// The share of an answer deposit a minority reveal loses (`domain.minority_loss`).
+    function _loss() internal pure returns (uint256) {
+        return _stake() * MINORITY_LOSS / 10_000;
+    }
+
+    /// A first round binds on three reveals; the one that named another wallet loses `domain.minority_loss` of its
+    /// answer deposit, burned, and has the rest back; the one that found no file, and the one that didn't answer, lose
+    /// nothing (spec §86).
+    function test_http_aRevealOffTheSettledAnswerBurnsItsMinorityLoss() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("minority"));
+        address[5] memory ws = _witnessesOf(id);
+        address[5] memory found = _naming(siteWallet, 3);
+        found[3] = liar;
+        uint256 supply = unb.totalSupply();
+        _answer(id, found, 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet, "three reveals bind");
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its minority share");
+        assertEq(dm.locked(ws[3]), 0, "and has the rest back now");
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB, "found no file: loses nothing");
+        assertEq(supply - unb.totalSupply(), _loss(), "the loss is burned");
+        assertEq(_feesOf(ws[3]), _fee(), "it revealed, so it is paid");
+        for (uint256 i; i < 3; ++i) {
+            assertEq(dm.locked(ws[i]), _stake(), "the settled answer's deposits stay held until seasoning");
+        }
+        assertEq(unb.balanceOf(address(dm)), 3 * _stake());
+    }
+
+    /// The settled answer is whatever wallet three reveals name, not the wallet asked for: a request whose majority
+    /// names another wallet fails, and the reveals that named the wallet asked for are the minority that loses.
+    function test_http_namingTheRequestedWalletOffTheSettledAnswerLoses() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("other wallet"));
+        address[5] memory ws = _witnessesOf(id);
+        address[5] memory found = _naming(liar, 3);
+        found[3] = siteWallet;
+        found[4] = siteWallet;
+        uint256 supply = unb.totalSupply();
+        _answer(id, found, 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "the wallet asked for isn't bound");
+        for (uint256 i; i < 3; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB, "named the settled answer: all back");
+        }
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss());
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss());
+        assertEq(supply - unb.totalSupply(), 2 * _loss());
+        assertEq(unb.balanceOf(address(dm)), 0);
+    }
+
+    /// With no wallet named by three reveals there is no settled answer, and nobody loses anything.
+    function test_http_withNoSettledAnswerNoRevealLoses() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("split answers"));
+        address[5] memory ws = _witnessesOf(id);
+        address[5] memory found = _naming(siteWallet, 2);
+        found[2] = liar;
+        found[3] = liar;
+        uint256 supply = unb.totalSupply();
+        _answer(id, found, 31);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+        }
+        assertEq(supply, unb.totalSupply(), "nothing burns");
+    }
+
+    /// A re-check's witnesses answer under the same rule: the one naming another wallet than the settled one loses its
+    /// share; one that committed and never revealed loses nothing.
+    function test_http_aRecheckMinorityLosesAndANonRevealerDoesNot() public {
+        _bind(DOMAIN, siteWallet);
+        _enlist(5);
+        uint256 rc = _recheck(DOMAIN);
+        _draw(rc, keccak256("recheck minority"));
+        address[5] memory ws = _witnessesOf(rc);
+        address[5] memory found = _naming(siteWallet, 3);
+        found[3] = liar;
+        for (uint256 i; i < 5; ++i) {
+            bytes32 c = dm.commitment(rc, ws[i], found[i], _salt(rc, ws[i]));
+            vm.prank(ws[i]);
+            dm.commit(rc, c, _routesA());
+        }
+        // Witness 4 committed, holding its deposit, but never reveals.
+        for (uint256 i; i < 4; ++i) {
+            vm.prank(ws[i]);
+            dm.reveal(rc, found[i], _salt(rc, ws[i]));
+        }
+        _warpEpochs(2);
+        uint256 supply = unb.totalSupply();
+        dm.settle(rc);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet, "the binding stands");
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its share");
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB, "didn't reveal: loses nothing");
+        assertEq(_feesOf(ws[4]), 0, "and isn't paid");
+        for (uint256 i; i < 3; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+        }
+        assertEq(supply - unb.totalSupply(), _loss() + (_stake() - _stake() / 5 * 5), "only the minority share burns");
+    }
+
+    /// An overturn on reveals of no file has no settled answer: the re-check's witnesses who named the bound wallet
+    /// lose nothing to §86 (the first witnesses still lose theirs to the overturn, R4.15 item 5).
+    function test_http_anOverturnOnNoFileCostsTheRecheckMinorityNothing() public {
+        _bind(DOMAIN, siteWallet);
+        _enlist(5);
+        uint256 rc = _recheck(DOMAIN);
+        _draw(rc, keccak256("no file"));
+        address[5] memory ws = _witnessesOf(rc);
+        _answer(rc, _naming(siteWallet, 2), 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "three found no file: overturned");
+        for (uint256 i; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB, "no settled answer, no minority loss");
+        }
+    }
+
+    /// `domain.minority_loss` has no default: zero, or more than the whole deposit, is refused; so are a zero witness
+    /// fee and a zero juror stake (R10.11: open values are named by the deployer).
+    function test_openValuesAreNamedAtDeployment() public {
+        LeanSettlement next = LeanSettlement(makeAddr("next"));
+        vm.expectRevert(Domains.ZeroAmount.selector);
+        new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, 0);
+        vm.expectRevert(Domains.BadShare.selector);
+        new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, 10_001);
+        vm.expectRevert(Domains.ZeroAmount.selector);
+        new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, 0, MINORITY_LOSS);
+        Domains ok = new Domains(next, TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, 10_000);
+        assertEq(ok.minorityLossBps(), 10_000);
+        SP1MockVerifier ver = new SP1MockVerifier();
+        vm.expectRevert(FraudCourt.NoJurorStake.selector);
+        new RouteStakes(next, EPOCH, ver, LEAK_PROGRAM, 0);
+    }
+
+    /// Splitting one wallet's pledge across several wallets gains no draw weight: the list weighs pledged stake, so
+    /// four wallets of 10 add what one wallet of 40 adds, and each posts a tenth of its own pledge.
+    function test_http_splittingAPledgeGainsNoDrawWeight() public {
+        uint256 w0 = dm.weight();
+        _enlistWith(1, 40 ether);
+        uint256 one = dm.weight() - w0;
+        _enlistWith(4, 10 ether);
+        uint256 four = dm.weight() - w0 - one;
+        assertEq(one, 40 ether);
+        assertEq(four, one, "the same stake, split, weighs the same");
+        assertEq(dm.answerDeposit(40 ether), 4 * dm.answerDeposit(10 ether), "and risks the same");
+        assertEq(dm.answerDeposit(10 ether), 1 ether, "an answer deposit is 10% of the pledge");
     }
 
     /// Only Domains adds to the burn buffer through `burnFromDomains`.

@@ -38,7 +38,10 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///           4. `settle`: when `MAJORITY` reveals name the wallet, the domain is bound to it, its challenge window of
 ///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails and the
 ///              rest of the deposit burns (Settlement's burn buffer, R4.6). Answer deposits come back at the settle,
-///              except those of the witnesses who named a bound wallet, which stay until the binding seasons.
+///              except those of the witnesses who named a bound wallet, which stay until the binding seasons. When
+///              `MAJORITY` reveals name one wallet, the settled answer, each reveal naming another wallet loses
+///              `minorityLossBps` of its answer deposit, burned, in a first round or a re-check (spec §86); a reveal
+///              that found no file, and a witness that doesn't reveal, lose nothing.
 ///           5. Until the binding seasons, anyone may deposit `RECHECK` times the largest answer deposit the first
 ///              witnesses still hold, in UNB, for a `recheck` by fresh witnesses. If `MAJORITY` of them don't name the
 ///              bound wallet, the binding is overturned: the first witnesses who named it lose their answer deposits, a
@@ -152,7 +155,7 @@ contract Domains is ReentrancyGuard {
     /// @notice A request (`recheck` false) or a re-check of a binding. `link` is a request's open re-check, or the
     ///         request a re-check checks. Bit i of the masks is `witnesses[i]`. `tickets` and `weight` are the list as
     ///         it stood at the request; `pledges` the drawn witnesses' pledges, whose `STAKE_BPS` each answer deposit
-    ///         is. `deposit` is in USDC: a request's deposit, or the fees a re-check's challenger put up for its
+    ///         is. `commits[i]` holds witness i's commitment until it reveals, then the wallet it revealed. `deposit` is in USDC: a request's deposit, or the fees a re-check's challenger put up for its
     ///         witnesses; `unbIn` a re-check's deposit in UNB.
     struct Round {
         bytes32 domain;
@@ -194,6 +197,10 @@ contract Domains is ReentrancyGuard {
     /// @notice What each witness that reveals an answer is paid, in USDC, from its round's deposit
     ///         (`domain.witness_fee`, R4.15 item 3). OPEN (owner): fixed at deployment to the value the owner sets.
     uint256 public immutable witnessFee;
+    /// @notice The share of its answer deposit, in basis points, a witness loses, burned, when its reveal names a
+    ///         wallet other than the settled answer `MAJORITY` reveals agree on (`domain.minority_loss`, R4.15 item 4,
+    ///         spec §86). OPEN (owner): fixed at deployment to the value the owner sets.
+    uint256 public immutable minorityLossBps;
 
     mapping(bytes32 => Site) private _sites;
     mapping(bytes32 => Policy) private _policies;
@@ -232,7 +239,8 @@ contract Domains is ReentrancyGuard {
     /// @notice An HTTP binding of `wallet` to the domain, which shares are paid to from `releaseAt` (R4.15).
     event DomainBound(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt, uint256 backlog);
     event Unbound(bytes32 indexed domainHash, address indexed wallet);
-    /// @notice A witness lost its answer deposit of `amount` UNB for naming a wallet a re-check overturned.
+    /// @notice A witness lost `amount` UNB of its answer deposit: all of it for naming a wallet a re-check overturned,
+    ///         or `minorityLossBps` of it for naming a wallet other than its round's settled answer (spec §86).
     event Slashed(uint256 indexed id, address indexed witness, uint256 amount);
     event SitePolicySet(bytes32 indexed domainHash, uint256 floor, uint256 executePrice, bool delisted, string[] hosts);
 
@@ -260,6 +268,7 @@ contract Domains is ReentrancyGuard {
     error BadHost();
     error BadRoutes();
     error FeesOverDeposit();
+    error BadShare();
 
     /// @param settlement_ The Settlement deployed next by the same key, which checks it is named here.
     /// @param anchors_ The DNSSEC trust anchors, the root's DS records in wire form (`chain::ROOT_ANCHORS`).
@@ -268,16 +277,20 @@ contract Domains is ReentrancyGuard {
     /// @param deposit_ `domain.deposit`, a request's deposit in USDC's smallest unit. OPEN (owner).
     /// @param witnessFee_ `domain.witness_fee`, each revealing witness's fee in USDC's smallest unit. OPEN (owner). The
     ///        fees of a round's witnesses come out of its deposit, so `WITNESSES` of them may not exceed it.
+    /// @param minorityLossBps_ `domain.minority_loss`, in basis points of an answer deposit, above zero and at most all
+    ///        of it. OPEN (owner). None of the three open values has a default: zero is refused.
     constructor(
         LeanSettlement settlement_,
         bytes memory anchors_,
         uint64 escrowWait_,
         uint64 epochLength_,
         uint256 deposit_,
-        uint256 witnessFee_
+        uint256 witnessFee_,
+        uint256 minorityLossBps_
     ) {
         if (address(settlement_) == address(0)) revert ZeroAddress();
-        if (epochLength_ == 0) revert ZeroAmount();
+        if (epochLength_ == 0 || witnessFee_ == 0 || minorityLossBps_ == 0) revert ZeroAmount();
+        if (minorityLossBps_ > BPS) revert BadShare();
         if (witnessFee_ * WITNESSES > deposit_) revert FeesOverDeposit();
         settlement = settlement_;
         dnssec = address(new FixedDNSSEC(anchors_));
@@ -285,6 +298,7 @@ contract Domains is ReentrancyGuard {
         epochLength = epochLength_;
         deposit = deposit_;
         witnessFee = witnessFee_;
+        minorityLossBps = minorityLossBps_;
     }
 
     function epoch() public view returns (uint64) {
@@ -767,6 +781,7 @@ contract Domains is ReentrancyGuard {
         if (r.revealed & bit != 0) revert Answered();
         if (r.committed & bit == 0 || r.commits[k] != commitment(id, msg.sender, found, salt)) revert BadReveal();
         r.revealed |= bit;
+        r.commits[k] = bytes32(uint256(uint160(found)));
         if (found == r.wallet) r.named |= bit;
         emit Revealed(id, msg.sender, found);
     }
@@ -785,6 +800,7 @@ contract Domains is ReentrancyGuard {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
         if (block.timestamp < r.revealEnd && r.revealed != _all()) revert TooEarly();
+        _minority(id, r);
         if (!r.recheck) {
             bool agreed = _count(r.named) >= MAJORITY;
             if (agreed && _bind(r, uint64(id))) {
@@ -798,6 +814,46 @@ contract Domains is ReentrancyGuard {
         _free(r, r.held, 0);
         if (_count(r.revealed & ~r.named) >= MAJORITY) return _end(id, r, Outcome.Overturned);
         _end(id, r, Outcome.Stands);
+    }
+
+    /// @dev Spec §86: when `MAJORITY` reveals name one wallet, each reveal naming another wallet loses
+    ///      `minorityLossBps` of its answer deposit, burned, and has the rest back now. A reveal of no wallet (no file
+    ///      found) and a witness that didn't reveal lose nothing. With `MAJORITY` over half of `WITNESSES`, at most one
+    ///      wallet settles, and it is never among the minority, so this never touches a deposit held for a binding.
+    function _minority(uint256 id, Round storage r) private {
+        address settled;
+        for (uint256 i; i < WITNESSES && settled == address(0); ++i) {
+            address a = _found(r, i);
+            if (a == address(0)) continue;
+            uint256 n;
+            for (uint256 j; j < WITNESSES; ++j) {
+                if (_found(r, j) == a) ++n;
+            }
+            if (n >= MAJORITY) settled = a;
+        }
+        if (settled == address(0)) return;
+        IERC20 unb = _unb();
+        uint256 lost;
+        for (uint256 i; i < WITNESSES; ++i) {
+            address a = _found(r, i);
+            uint8 bit = uint8(1 << i);
+            if (a == address(0) || a == settled || r.held & bit == 0) continue;
+            address w = r.witnesses[i];
+            uint256 amount = answerDeposit(r.pledges[i]);
+            uint256 loss = amount * minorityLossBps / BPS;
+            locked[w] -= amount;
+            r.held &= ~bit;
+            lost += loss;
+            emit Slashed(id, w, loss);
+            if (amount != loss) unb.safeTransfer(w, amount - loss);
+        }
+        _burn(unb, lost);
+    }
+
+    /// @dev The wallet witness `i` of `r` revealed: zero for none found, or no reveal.
+    function _found(Round storage r, uint256 i) private view returns (address) {
+        if (r.revealed & (1 << i) == 0) return address(0);
+        return address(uint160(uint256(r.commits[i])));
     }
 
     /// @dev Binds a request's wallet to its domain, unless DNSSEC proved the domain meanwhile. The escrow it holds now

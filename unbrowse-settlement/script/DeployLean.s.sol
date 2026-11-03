@@ -67,20 +67,19 @@ contract DeployLean is Script {
         bool bounty = vm.envOr("BOUNTIES", false);
         LeanSettlement next =
             LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + (bounty ? 3 : 2)));
-        // `fraud.juror_stake` (R6.34) is OPEN (owner): JUROR_STAKE, in UNB's smallest unit, once it is set. Unset it is
-        // zero, and a juror then needs only some own stake counted in every epoch of the last 90.
-        uint256 jurorStake = vm.envOr("JUROR_STAKE", uint256(0));
-        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, jurorStake);
-        // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6) are OPEN (owner): DOMAIN_DEPOSIT and
-        // DOMAIN_WITNESS_FEE, in USDC's smallest unit, once they are set. Unset they are zero: a request then costs
-        // nothing and a witness is paid nothing.
+        // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
+        // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
+        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
+        // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
+        // USDC's smallest unit; `domain.minority_loss` (spec §86): DOMAIN_MINORITY_LOSS_BPS, in basis points.
         Domains domains = new Domains(
             next,
             ROOT_ANCHORS,
             ESCROW_WAIT,
             EPOCH_LENGTH,
-            vm.envOr("DOMAIN_DEPOSIT", uint256(0)),
-            vm.envOr("DOMAIN_WITNESS_FEE", uint256(0))
+            vm.envUint("DOMAIN_DEPOSIT"),
+            vm.envUint("DOMAIN_WITNESS_FEE"),
+            vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
         );
         address bounties = bounty ? address(new Bounties(next, unb)) : address(0);
         settlement = new LeanSettlement(

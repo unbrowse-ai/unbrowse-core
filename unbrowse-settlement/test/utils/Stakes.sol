@@ -21,6 +21,9 @@ uint256 constant JUROR_STAKE = 1_000e18;
 uint256 constant DOMAIN_DEPOSIT = 100e6;
 uint256 constant WITNESS_FEE = 1e6;
 
+// The tests' `domain.minority_loss` (spec §86), in basis points of an answer deposit. OPEN (owner): a test fixture.
+uint256 constant MINORITY_LOSS = 2_500;
+
 /// The route stakes for the next contract `deployer` (the calling contract, `address(this)`) creates after them: deploy
 /// Settlement straight after, as the node's `chain::deploy_as` does, and its constructor finds itself named.
 function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
@@ -53,7 +56,7 @@ function booksWith(
 ) returns (RouteStakes st, Domains dm) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 2);
     st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
-    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength, DOMAIN_DEPOSIT, WITNESS_FEE);
+    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
 }
 
 /// `xs` in strictly ascending order, duplicates dropped: the route list `RouteStakes.delegate` takes. A route with no

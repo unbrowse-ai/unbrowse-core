@@ -191,7 +191,8 @@ contract DomainsHandler is Test {
         if (held) escrowModel[h] += amount * 30 / 100;
     }
 
-    /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `names` has bit i, else none.
+    /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `asked` has bit i, else, by
+    /// the seed, another wallet or none, so minority losses (spec §86) are played too.
     function _round(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
         uint256 bonds = _bonds();
         _play(id, asked, answers, seed);
@@ -207,7 +208,7 @@ contract DomainsHandler is Test {
         if (st != Domains.State.Drawn) return;
         for (uint256 i; i < 5; ++i) {
             if (answers & (1 << i) == 0) continue;
-            address found = asked & (1 << i) != 0 ? wallet : address(0);
+            address found = _found(asked, wallet, seed, i);
             bytes32 c = dm.commitment(id, ws[i], found, bytes32(i));
             vm.prank(ws[i]);
             try dm.commit(id, c, _routes(_indexOf(ws[i]))) {} catch {}
@@ -215,12 +216,17 @@ contract DomainsHandler is Test {
         vm.warp(block.timestamp + EPOCH);
         for (uint256 i; i < 5; ++i) {
             if (answers & (1 << i) == 0) continue;
-            address found = asked & (1 << i) != 0 ? wallet : address(0);
+            address found = _found(asked, wallet, seed, i);
             vm.prank(ws[i]);
             try dm.reveal(id, found, bytes32(i)) {} catch {}
         }
         vm.warp(block.timestamp + EPOCH);
         dm.settle(id);
+    }
+
+    function _found(uint8 asked, address wallet, bytes32 seed, uint256 i) private pure returns (address) {
+        if (asked & (1 << i) != 0) return wallet;
+        return (uint256(seed) >> i) & 1 != 0 ? address(0xB0B) : address(0);
     }
 
     function _indexOf(address w) private view returns (uint256 i) {

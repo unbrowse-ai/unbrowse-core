@@ -137,6 +137,7 @@ contract FraudCourt {
     error Closed_();
     error NoCase();
     error NotAJuror();
+    error NoJurorStake();
     error BadVote();
     error NotThePayer();
     error NotACheck();
@@ -154,6 +155,8 @@ contract FraudCourt {
         stakes = stakes_;
         verifier = verifier_;
         leakProgram = leakProgram_;
+        // OPEN (owner): the deployer passes the value decided; zero would make any counted stake a juror's.
+        if (jurorStake_ == 0) revert NoJurorStake();
         jurorStake = jurorStake_;
     }
 
