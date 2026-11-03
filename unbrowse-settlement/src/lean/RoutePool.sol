@@ -488,15 +488,19 @@ library RoutePool {
     }
 
     /// @notice Stake of `who`'s on `r` that has counted (R6.27) in every epoch of the last `epochs` and counts now: its
-    ///         run's stake once the run is that old, else zero (R6.34). A void record has none.
+    ///         run's stake once the run is that old, else zero (R6.34). With `epochs` zero, all of its stake that counts
+    ///         now, stake added during the run and warm since included (R6.27: what a domain witness pledges, R4.15
+    ///         item 2). A void record has none.
     function heldFor(Book storage bk, bytes32 r, address who, uint64 epochs, uint64 now_)
         internal
         view
         returns (uint256)
     {
         Stake storage s = bk.stakes[r][who];
-        if (s.gen != bk.gen[who] || s.lapse <= now_ || s.run == 0 || uint64(s.run) + epochs > now_) return 0;
-        return s.runStake;
+        if (s.gen != bk.gen[who] || s.lapse <= now_) return 0;
+        if (epochs == 0) return s.warmEpoch < now_ ? s.amount + s.warm : s.amount;
+        // A record with no run (`run` zero) has no run stake either: `_renew` sets both, a freeze and `clearVoid` clear both.
+        return uint64(s.run) + epochs > now_ ? 0 : s.runStake;
     }
 
     /// @notice What proof `k` on `r` would freeze of `who`'s stake if it were judged now: zero once it was judged, when

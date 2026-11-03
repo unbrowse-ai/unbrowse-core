@@ -3998,6 +3998,29 @@ contract LeanSettlementTest is Test {
         assertEq(dm.weight(), 2 * PLEDGE, "the list weighs what is pledged");
     }
 
+    /// A witness's own counted stake is all its stake that counts now (R6.27), not only the stake its run began with
+    /// (R6.34's juror clock): stake it adds while its checks keep the route counting, such as its withheld earnings
+    /// (R6.9), counts toward its pledge from the next epoch close, without a lapse first (R4.15 item 2, spec §85 item 6).
+    function test_http_stakeAddedWhileCountingCountsTowardThePledge() public {
+        bytes32[] memory rs = _routesA();
+        _enlist(1); // lists the witnesses' route
+        (address v, uint256 vpk) = _verifier("topped up", 0);
+        _stakeOn(v, ROUTE_W, PLEDGE);
+        _check(v, vpk, _entryW, usd(1 ether));
+        _warpEpochs(1);
+        assertEq(dm.ownCounted(v, rs), PLEDGE);
+        _stakeOn(v, ROUTE_W, 2 * PLEDGE);
+        assertEq(dm.ownCounted(v, rs), PLEDGE, "stake added this epoch counts from its close");
+        _warpEpochs(1);
+        _check(v, vpk, _entryW, usd(1 ether)); // the run goes on: no lapse came between
+        assertEq(dm.ownCounted(v, rs), 3 * PLEDGE, "the top-up counts once warm");
+        assertEq(s.stakes().heldOn(ROUTE_W, v, 1), PLEDGE, "the juror's clock still credits only the run's stake");
+        vm.prank(v);
+        dm.enlist(3 * PLEDGE, rs);
+        (uint256 pledge,,,,) = dm.witnessOf(v);
+        assertEq(pledge, 3 * PLEDGE);
+    }
+
     /// The draw is weighed by pledged stake (spec §85 item 6): with no floor, wallets holding dust stake may enlist, yet
     /// they are almost never drawn, so a majority of witnesses costs a majority of the stake pledged, not a count of
     /// wallets. Five witnesses pledging 10 UNB and twenty pledging a hundred-millionth of that: over many seeds every
