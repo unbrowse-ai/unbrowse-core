@@ -1,4 +1,4 @@
-//! Dibs bounties (spec §80, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released by the poster's own
+//! Bounties (spec §80, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released by the poster's own
 //! passed paid call to the entry a builder reported. The owner posts, declines, verifies and withdraws its own stakes;
 //! as a builder it reports its own entries. Every write is signed by the owner's root key, as a stake on a route is.
 //!
@@ -11,7 +11,7 @@ use super::*;
 mod abi {
     use alloy::sol;
     sol!(
-        /// The dibs bounties: posts, reports, the release, declines, withdrawals and the silence burn (spec §80).
+        /// the bounties: posts, reports, the release, declines, withdrawals and the silence burn (spec §80).
         #[sol(rpc)]
         #[allow(clippy::too_many_arguments)]
         Bounties,
@@ -20,23 +20,23 @@ mod abi {
 }
 pub use abi::Bounties;
 
-/// `bounty.minimum`: a dibs stake is a whole number of these UNB (`Bounties.UNIT`).
-pub const DIBS_UNIT: u64 = 1_000;
+/// `bounty.minimum`: a bounty stake is a whole number of these UNB (`Bounties.UNIT`).
+pub const BOUNTY_UNIT: u64 = 1_000;
 
 /// `bounty.respond_window`: epochs a poster has after a report to verify or decline it (`Bounties.RESPOND_WINDOW`).
 pub const RESPOND_WINDOW: u64 = 30;
 
-/// `amount` whole UNB as a dibs stake, in units: refused unless it is a whole, positive number of `DIBS_UNIT`s, as
+/// `amount` whole UNB as a bounty stake, in units: refused unless it is a whole, positive number of `BOUNTY_UNIT`s, as
 /// `post` would refuse it (`BadAmount`), before anything is signed.
-pub fn dibs_units(amount: f64) -> Result<U256, String> {
-    let unit = DIBS_UNIT as f64;
+pub fn bounty_units(amount: f64) -> Result<U256, String> {
+    let unit = BOUNTY_UNIT as f64;
     if !amount.is_finite() || amount <= 0.0 || amount.fract() != 0.0 || amount % unit != 0.0 {
-        return Err(format!("a dibs stake is a whole number of {} UNB (1,000, 2,000, 3,000, …); {amount} isn't one", "1,000"));
+        return Err(format!("a bounty stake is a whole number of {} UNB (1,000, 2,000, 3,000, …); {amount} isn't one", "1,000"));
     }
     Ok(unb_units(amount))
 }
 
-/// A dibs stake's state, as `Bounties.State` numbers it.
+/// A bounty stake's state, as `Bounties.State` numbers it.
 pub fn state_name(state: u8) -> &'static str {
     match state {
         1 => "open",
@@ -59,9 +59,9 @@ pub fn withdraw_state(open: bool, exit_at: u64, now: u64, unanswered: u64) -> &'
     }
 }
 
-/// One report on a dibs stake's intent, as the stake sees it.
+/// One report on a bounty stake's intent, as the stake sees it.
 #[derive(Clone, Debug, Serialize, PartialEq)]
-pub struct DibsReport {
+pub struct BountyReport {
     pub id: u64,
     pub entry: String,
     pub builder: String,
@@ -74,9 +74,9 @@ pub struct DibsReport {
     pub declined: bool,
 }
 
-/// A dibs stake as the owner reads it: what it holds, its reports, the silence deadline and its withdrawal.
+/// A bounty stake as the owner reads it: what it holds, its reports, the silence deadline and its withdrawal.
 #[derive(Clone, Debug, Serialize)]
-pub struct DibsView {
+pub struct BountyView {
     pub id: u64,
     /// The intent as it was posted; empty when the post's log can't be read.
     pub intent: String,
@@ -100,16 +100,16 @@ pub struct DibsView {
     /// The earliest `respond_by` of those: past it, anyone may burn the whole open stake. None when nothing is due.
     pub silence_deadline: Option<u64>,
     pub burnable: bool,
-    pub reports: Vec<DibsReport>,
+    pub reports: Vec<BountyReport>,
     /// Once released: the entry that answered it, its route and its builder.
     pub entry: Option<String>,
     pub route: Option<String>,
     pub builder: Option<String>,
 }
 
-/// What a dibs write did: the stake, what was done, its transactions and what comes next.
+/// What a bounty write did: the stake, what was done, its transactions and what comes next.
 #[derive(Clone, Debug, Serialize)]
-pub struct DibsDone {
+pub struct BountyDone {
     pub id: u64,
     pub did: String,
     pub txs: Vec<String>,
@@ -117,7 +117,7 @@ pub struct DibsDone {
 }
 
 /// The silence deadline of `reports`: the earliest `respond_by` among those counted and not declined.
-pub fn silence_deadline(reports: &[DibsReport]) -> Option<u64> {
+pub fn silence_deadline(reports: &[BountyReport]) -> Option<u64> {
     reports.iter().filter(|r| r.counted && !r.declined).map(|r| r.respond_by).min()
 }
 
@@ -125,16 +125,16 @@ pub fn silence_deadline(reports: &[DibsReport]) -> Option<u64> {
 pub async fn bounties_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
     let b = LeanSettlement::new(d.settlement, p).bounties().call().await.map_err(|e| e.to_string())?;
     if b == Address::ZERO {
-        return Err("this network has no dibs bounties: its Settlement was deployed naming none (spec §80, R8.11)".into());
+        return Err("this network has no bounties: its Settlement was deployed naming none (spec §80, R8.11)".into());
     }
     Ok(b)
 }
 
-/// Posts `amount` UNB, a whole number of 1,000, as a dibs stake on `intent`, from the owner's wallet: no fee, no
+/// Posts `amount` UNB, a whole number of 1,000, as a bounty stake on `intent`, from the owner's wallet: no fee, no
 /// deadline (R8.1 to R8.3).
-pub async fn dibs_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &str, amount: f64) -> Result<DibsDone, String> {
+pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &str, amount: f64) -> Result<BountyDone, String> {
     use alloy::sol_types::SolEvent;
-    let units = dibs_units(amount)?;
+    let units = bounty_units(amount)?;
     if intent.trim().is_empty() {
         return Err("intent: say what the route should do, such as \"index facebook\"".into());
     }
@@ -144,24 +144,24 @@ pub async fn dibs_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &str
     let p = as_signer(signer).await?;
     let b = bounties_of(&p, &d).await?;
     approve(&p, b, d.unb, me, units).await?;
-    let receipt = crate::rpc::mined!(Bounties::new(b, &p).post(intent.to_string(), units), "posting the dibs stake");
+    let receipt = crate::rpc::mined!(Bounties::new(b, &p).post(intent.to_string(), units), "posting the bounty stake");
     if !receipt.status() {
-        return Err("posting the dibs stake was reverted".into());
+        return Err("posting the bounty stake was reverted".into());
     }
     let tx = tx_hash(&receipt);
     let id = receipt.inner.logs().iter().find_map(|l| Bounties::Posted::decode_log(&l.inner).ok()).map(|e| e.data.id).unwrap_or_default();
     let id: u64 = id.try_into().unwrap_or(0);
-    log("Posted a dibs stake", "bond", Some(-amount), &tx, Some(format!("Released only by your own passed paid call to a route a builder reports for \"{intent}\"")));
-    Ok(DibsDone {
+    log("Posted a bounty stake", "bond", Some(-amount), &tx, Some(format!("Released only by your own passed paid call to a route a builder reports for \"{intent}\"")));
+    Ok(BountyDone {
         id,
         did: "posted".into(),
         txs: vec![tx],
-        note: format!("Dibs stake {id}: {amount} UNB on \"{intent}\". Builders report routes for it; answer each within {RESPOND_WINDOW} epochs (verify or decline), or anyone may burn it."),
+        note: format!("Bounty stake {id}: {amount} UNB on \"{intent}\". Builders report routes for it; answer each within {RESPOND_WINDOW} epochs (verify or decline), or anyone may burn it."),
     })
 }
 
-/// Reports the owner's own live entry `entry` against dibs stake `id`'s intent (R8.4).
-pub async fn dibs_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<DibsDone, String> {
+/// Reports the owner's own live entry `entry` against bounty stake `id`'s intent (R8.4).
+pub async fn bounty_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
@@ -169,22 +169,22 @@ pub async fn dibs_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, e
     let p = as_signer(signer).await?;
     let b = bounties_of(&p, &d).await?;
     let bt = Bounties::new(b, &p);
-    let dibs = bt.dibsOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
-    if dibs.poster == Address::ZERO {
-        return Err(format!("there is no dibs stake {id}"));
+    let bounty = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
+    if bounty.poster == Address::ZERO {
+        return Err(format!("there is no bounty stake {id}"));
     }
     let e = LeanSettlement::new(d.settlement, &p).entry(entry).call().await.map_err(|e| e.to_string())?;
     if e.contributor != me || !e.live {
         return Err(format!("entry {entry:#x} isn't a live entry of this wallet's: list the route first"));
     }
-    let receipt = crate::rpc::mined!(bt.report(dibs.intent, entry), "reporting the entry");
+    let receipt = crate::rpc::mined!(bt.report(bounty.intent, entry), "reporting the entry");
     if !receipt.status() {
         return Err("reporting the entry was reverted".into());
     }
     let tx = tx_hash(&receipt);
     let rid = receipt.inner.logs().iter().find_map(|l| Bounties::Reported::decode_log(&l.inner).ok()).map(|e| e.data.rid).unwrap_or_default();
-    log("Reported a route for a dibs stake", "bond", None, &tx, Some("Only the poster's own passed paid call to the entry releases it".into()));
-    Ok(DibsDone {
+    log("Reported a route for a bounty stake", "bond", None, &tx, Some("Only the poster's own passed paid call to the entry releases it".into()));
+    Ok(BountyDone {
         id,
         did: "reported".into(),
         txs: vec![tx],
@@ -206,7 +206,7 @@ async fn reports_on(p: &impl Provider, b: Address, from: u64, intent: FixedBytes
     Ok(out)
 }
 
-/// The text each dibs stake was posted with, by id, from the bounties' `Posted` logs.
+/// The text each bounty stake was posted with, by id, from the bounties' `Posted` logs.
 async fn posted_texts(p: &impl Provider, b: Address, from: u64) -> Result<std::collections::BTreeMap<u64, String>, String> {
     use alloy::sol_types::SolEvent;
     let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Posted::SIGNATURE_HASH);
@@ -218,19 +218,19 @@ async fn posted_texts(p: &impl Provider, b: Address, from: u64) -> Result<std::c
     Ok(out)
 }
 
-async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: String, me: Address) -> Result<DibsView, String> {
+async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: String, me: Address) -> Result<BountyView, String> {
     let bt = Bounties::new(b, p);
     let e = |e: alloy::contract::Error| e.to_string();
-    let x = bt.dibsOf(U256::from(id)).call().await.map_err(e)?;
+    let x = bt.bountyOf(U256::from(id)).call().await.map_err(e)?;
     if x.poster == Address::ZERO {
-        return Err(format!("there is no dibs stake {id}"));
+        return Err(format!("there is no bounty stake {id}"));
     }
     let now: u64 = LeanSettlement::new(d.settlement, p).epoch().call().await.map_err(e)?;
     let open = x.state == 1;
     let mut reports = Vec::new();
     for (rid, entry, builder, at) in reports_on(p, b, d.block, x.intent).await? {
         let declined = bt.declined(U256::from(id), U256::from(rid)).call().await.map_err(e)?;
-        reports.push(DibsReport {
+        reports.push(BountyReport {
             id: rid,
             entry: format!("{entry:#x}"),
             builder: builder.to_checksum(None),
@@ -244,7 +244,7 @@ async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: Stri
     let deadline = if open { silence_deadline(&reports) } else { None };
     let released = x.state == 2;
     let open_on = bt.openOn(x.intent).call().await.map_err(e)?;
-    Ok(DibsView {
+    Ok(BountyView {
         id,
         intent: text,
         intent_id: format!("{:#x}", x.intent),
@@ -267,8 +267,8 @@ async fn view(p: &impl Provider, d: &Deployment, b: Address, id: u64, text: Stri
     })
 }
 
-/// Dibs stake `id` as it stands.
-pub async fn dibs_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<DibsView, String> {
+/// Bounty stake `id` as it stands.
+pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyView, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
@@ -277,8 +277,8 @@ pub async fn dibs_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> 
     view(&p, &d, b, id, text, me).await
 }
 
-/// Every dibs stake posted on this network, newest first; `mine` keeps the owner's own.
-pub async fn dibs_list(chain: &Chain, keys: &(dyn KeyStore + Sync), mine: bool) -> Result<Vec<DibsView>, String> {
+/// Every bounty stake posted on this network, newest first; `mine` keeps the owner's own.
+pub async fn bounty_list(chain: &Chain, keys: &(dyn KeyStore + Sync), mine: bool) -> Result<Vec<BountyView>, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
@@ -294,23 +294,23 @@ pub async fn dibs_list(chain: &Chain, keys: &(dyn KeyStore + Sync), mine: bool) 
 }
 
 /// The owner's open stake `id`, or why it can't be written to.
-async fn my_open(bt: &Bounties::BountiesInstance<impl Provider>, id: u64, me: Address) -> Result<Bounties::Dibs, String> {
-    let x = bt.dibsOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
+async fn my_open(bt: &Bounties::BountiesInstance<impl Provider>, id: u64, me: Address) -> Result<Bounties::Bounty, String> {
+    let x = bt.bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?;
     if x.poster == Address::ZERO {
-        return Err(format!("there is no dibs stake {id}"));
+        return Err(format!("there is no bounty stake {id}"));
     }
     if x.poster != me {
-        return Err(format!("dibs stake {id} isn't yours: only its poster can answer, verify or withdraw it"));
+        return Err(format!("bounty stake {id} isn't yours: only its poster can answer, verify or withdraw it"));
     }
     if x.state != 1 {
-        return Err(format!("dibs stake {id} is {}, not open", state_name(x.state)));
+        return Err(format!("bounty stake {id} is {}, not open", state_name(x.state)));
     }
     Ok(x)
 }
 
 /// Declines report `rid` on the owner's open stake `id` and every report counted against it before it, or, when `rid`
 /// is none, every report counted against it (R8.28): one transaction however many, free, and public.
-pub async fn dibs_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: Option<u64>) -> Result<DibsDone, String> {
+pub async fn bounty_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: Option<u64>) -> Result<BountyDone, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
@@ -326,8 +326,8 @@ pub async fn dibs_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, 
     }
     let through = match rid {
         Some(r) if counted.contains(&r) => r,
-        Some(r) => return Err(format!("report {r} isn't counted against dibs stake {id}")),
-        None => *counted.iter().max().ok_or_else(|| format!("dibs stake {id} has no report to decline"))?,
+        Some(r) => return Err(format!("report {r} isn't counted against bounty stake {id}")),
+        None => *counted.iter().max().ok_or_else(|| format!("bounty stake {id} has no report to decline"))?,
     };
     let mut due = Vec::new();
     for r in counted.into_iter().filter(|r| *r <= through) {
@@ -336,17 +336,17 @@ pub async fn dibs_decline(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, 
         }
     }
     if due.is_empty() {
-        return Err(format!("dibs stake {id} has no report left to decline through report {through}"));
+        return Err(format!("bounty stake {id} has no report left to decline through report {through}"));
     }
     let tx = send!(bt.decline(U256::from(id), U256::from(through)), format!("declining reports through {through}"));
-    log("Declined reports on a dibs stake", "bond", None, &tx, None);
+    log("Declined reports on a bounty stake", "bond", None, &tx, None);
     let n = due.len();
-    Ok(DibsDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined {n} report{} through report {through}: {due:?}", if n == 1 { "" } else { "s" }) })
+    Ok(BountyDone { id, did: "declined".into(), txs: vec![tx], note: format!("Declined {n} report{} through report {through}: {due:?}", if n == 1 { "" } else { "s" }) })
 }
 
 /// Withdraws the owner's open stake `id` in two steps: asked first (`requestWithdraw`), then taken back once the
 /// unstake period has passed and every report counted against it is declined.
-pub async fn dibs_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<DibsDone, String> {
+pub async fn bounty_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -> Result<BountyDone, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
@@ -358,22 +358,22 @@ pub async fn dibs_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
     let unanswered: u64 = bt.unanswered(U256::from(id)).call().await.map_err(|e| e.to_string())?.try_into().unwrap_or(u64::MAX);
     match withdraw_state(true, x.exitAt, now, unanswered) {
         "none" => {
-            let tx = send!(bt.requestWithdraw(U256::from(id)), "asking to withdraw the dibs stake");
+            let tx = send!(bt.requestWithdraw(U256::from(id)), "asking to withdraw the bounty stake");
             let at: u64 = now.saturating_add(LeanSettlement::new(d.settlement, &p).unbondEpochs().call().await.map_err(|e| e.to_string())?);
-            log("Asked to withdraw a dibs stake", "bond", None, &tx, None);
-            Ok(DibsDone {
+            log("Asked to withdraw a bounty stake", "bond", None, &tx, None);
+            Ok(BountyDone {
                 id,
                 did: "withdraw_requested".into(),
                 txs: vec![tx],
                 note: format!("Withdrawable from epoch {at}. Run withdraw again then. Reports still count until then: answer each or the stake can be burned."),
             })
         }
-        "waiting" => Err(format!("dibs stake {id} can be withdrawn from epoch {} ({} epochs from now)", x.exitAt, x.exitAt - now)),
-        "blocked" => Err(format!("dibs stake {id} has {unanswered} report(s) not yet declined: verify or decline each first (dibs decline {id})")),
+        "waiting" => Err(format!("bounty stake {id} can be withdrawn from epoch {} ({} epochs from now)", x.exitAt, x.exitAt - now)),
+        "blocked" => Err(format!("bounty stake {id} has {unanswered} report(s) not yet declined: verify or decline each first (bounty decline {id})")),
         _ => {
-            let tx = send!(bt.withdraw(U256::from(id)), "withdrawing the dibs stake");
-            log("Withdrew a dibs stake", "bond", Some(unb_f(x.amount)), &tx, None);
-            Ok(DibsDone { id, did: "withdrawn".into(), txs: vec![tx], note: format!("{} UNB back in the wallet", unb_f(x.amount)) })
+            let tx = send!(bt.withdraw(U256::from(id)), "withdrawing the bounty stake");
+            log("Withdrew a bounty stake", "bond", Some(unb_f(x.amount)), &tx, None);
+            Ok(BountyDone { id, did: "withdrawn".into(), txs: vec![tx], note: format!("{} UNB back in the wallet", unb_f(x.amount)) })
         }
     }
 }
@@ -424,7 +424,7 @@ fn my_lines(keys: &(dyn KeyStore + Sync), payer: Address, since: u64, decimals: 
 /// passed paid call to that report's entry, once the entry's builder has claimed it (R8.26): the builder's part pays
 /// it, the rest stays the owner's stake on the route. Only the poster releases, naming the report; a declined report
 /// never releases.
-pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<DibsDone, String> {
+pub async fn bounty_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<BountyDone, String> {
     use alloy::sol_types::SolValue;
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
@@ -435,7 +435,7 @@ pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, r
     let x = my_open(&bt, id, me).await?;
     let s = LeanSettlement::new(d.settlement, &p);
     let Some((_, entry, builder, _)) = reports_on(&p, b, d.block, x.intent).await?.into_iter().find(|(r, ..)| *r == rid && *r >= x.firstRid) else {
-        return Err(format!("report {rid} isn't counted against dibs stake {id}: `dibs show {id}` lists its reports"));
+        return Err(format!("report {rid} isn't counted against bounty stake {id}: `bounty show {id}` lists its reports"));
     };
     if bt.declined(U256::from(id), U256::from(rid)).call().await.map_err(|e| e.to_string())? {
         return Err(format!("report {rid} is declined: a declined report never releases the stake"));
@@ -460,9 +460,9 @@ pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, r
             continue;
         }
         let line = abi::LeanSettlement::Line { index: l.line.index, entryId: l.line.entryId, amount: l.line.amount, passed: l.line.passed, holders: l.line.holders.clone() };
-        let tx = send!(bt.release(U256::from(id), U256::from(rid), l.agent, l.epoch, line), "releasing the dibs stake");
-        log("Released a dibs stake by your own use", "bond", None, &tx, Some("Half went to the builder (5% of it burned, 5% to the platform); the rest is your stake on the route".into()));
-        return Ok(DibsDone {
+        let tx = send!(bt.release(U256::from(id), U256::from(rid), l.agent, l.epoch, line), "releasing the bounty stake");
+        log("Released a bounty stake by your own use", "bond", None, &tx, Some("Half went to the builder (5% of it burned, 5% to the platform); the rest is your stake on the route".into()));
+        return Ok(BountyDone {
             id,
             did: "released".into(),
             txs: vec![tx],
@@ -476,13 +476,13 @@ pub async fn dibs_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, r
 mod tests {
     use super::*;
 
-    /// A dibs stake is a whole number of 1,000 UNB: anything else is refused before it is signed, saying so.
+    /// A bounty stake is a whole number of 1,000 UNB: anything else is refused before it is signed, saying so.
     #[test]
-    fn a_dibs_stake_is_whole_thousands_of_unb() {
-        assert_eq!(dibs_units(1_000.0), Ok(unb_units(1_000.0)));
-        assert_eq!(dibs_units(20_000.0), Ok(unb_units(20_000.0)));
+    fn a_bounty_stake_is_whole_thousands_of_unb() {
+        assert_eq!(bounty_units(1_000.0), Ok(unb_units(1_000.0)));
+        assert_eq!(bounty_units(20_000.0), Ok(unb_units(20_000.0)));
         for bad in [0.0, -1_000.0, 1_500.0, 999.0, 1_000.5, f64::NAN, f64::INFINITY] {
-            let e = dibs_units(bad).unwrap_err();
+            let e = bounty_units(bad).unwrap_err();
             assert!(e.contains("whole number of 1,000 UNB"), "{bad}: {e}");
         }
     }
@@ -500,7 +500,7 @@ mod tests {
             (Bounties::declineCall::SIGNATURE, Bounties::declineCall::SELECTOR),
             (Bounties::requestWithdrawCall::SIGNATURE, Bounties::requestWithdrawCall::SELECTOR),
             (Bounties::withdrawCall::SIGNATURE, Bounties::withdrawCall::SELECTOR),
-            (Bounties::dibsOfCall::SIGNATURE, Bounties::dibsOfCall::SELECTOR),
+            (Bounties::bountyOfCall::SIGNATURE, Bounties::bountyOfCall::SELECTOR),
             (Bounties::unansweredCall::SIGNATURE, Bounties::unansweredCall::SELECTOR),
         ] {
             assert_eq!(ids.get(sig).and_then(|v| v.as_str()), Some(hex::encode(sel).as_str()), "{sig}");
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn a_post_sends_the_intent_and_its_units() {
         use alloy::sol_types::SolCall;
-        let call = Bounties::postCall { text: "index facebook".into(), amount: dibs_units(2_000.0).unwrap() };
+        let call = Bounties::postCall { text: "index facebook".into(), amount: bounty_units(2_000.0).unwrap() };
         let data = call.abi_encode();
         assert_eq!(&data[..4], Bounties::postCall::SELECTOR.as_slice());
         let back = Bounties::postCall::abi_decode(&data).unwrap();
@@ -528,8 +528,8 @@ mod tests {
         assert_eq!(withdraw_state(false, 40, 41, 0), "closed");
     }
 
-    fn report(id: u64, at: u64, counted: bool, declined: bool) -> DibsReport {
-        DibsReport { id, entry: String::new(), builder: String::new(), at, respond_by: at + RESPOND_WINDOW, counted, declined }
+    fn report(id: u64, at: u64, counted: bool, declined: bool) -> BountyReport {
+        BountyReport { id, entry: String::new(), builder: String::new(), at, respond_by: at + RESPOND_WINDOW, counted, declined }
     }
 
     /// The silence deadline is the earliest answer still owed: declined reports and those from before the stake

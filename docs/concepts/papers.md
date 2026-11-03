@@ -27,7 +27,7 @@ The code is what runs. Where they differ, the concept pages say so, each in its 
 | [Three parties, one node](the-node.md) | Settlement keyed by the node's address, not the identity; one identity per node |
 | [Routes and the registry](routes-and-registry.md) | listing writes an entry on chain; an entry is one contributor's route; credit goes to the first `listEntry`, with no `correctCredit` |
 | [Search and ranking](search-and-ranking.md) | words and price only, cheapest first; no ratings, reputation, default entry or exploration |
-| [Payments and UNB](payments-and-unb.md) | failed uses pay nothing for anyone, with no refund right; no capacity or credential-leak proof; dibs bounties built (`Bounties.sol`) but in no deployment by default |
+| [Payments and UNB](payments-and-unb.md) | failed uses pay nothing for anyone, with no refund right; no capacity or credential-leak proof; bounties built (`Bounties.sol`) but in no deployment by default |
 | [Identity and the vault](identity-and-vault.md) | the node's key is the wallet; no proof of personhood |
 | [Decentralised from launch](decentralised.md) | an admin binds domains and the platform can replace the pool; nothing deployed on Arc yet |
 

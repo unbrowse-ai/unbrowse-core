@@ -14,7 +14,7 @@ The design behind Unbrowse, as PDF and, for the papers written here, Markdown.
 | [*Internal APIs Drift*](internal-apis-drift.pdf) | Keeping a shared map of first-party routes true as sites change (draft) |
 
 These are the papers as of 3 November 2026 (unbrowse-papers `staging` at faa967d), through spec §82: no sponsor or
-faucet (§76), no suggested price (§77), no ratings (§78), no relayer and no pay on fetch (§79), bounties as dibs
+faucet (§76), no suggested price (§77), no ratings (§78), no relayer and no pay on fetch (§79), bounties as bounty
 stakes (§80), domains proven by HTTP witnesses (§81), and change notices and serving budgets (§82). The *Mining the
 Machine Web* PDF was built before the 29 October allocation change and still shows the earlier allocation; its source
 has the current one. Apart from *Internal APIs Are All You Need*, they describe a design, not
