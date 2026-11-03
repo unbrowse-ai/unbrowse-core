@@ -6187,8 +6187,9 @@ fn eval_timed_out(error: &str, within: std::time::Duration) -> String {
         return error.to_string();
     }
     format!(
-        "the script didn't finish within {} s, so its answer was given up on (it may still be running in the page): \
+        "{}{} s, so its answer was given up on (it may still be running in the page): \
          return sooner, or give eval --timeout <ms> (up to {})",
+        super::browser::EVAL_TIMED_OUT_LEAD,
         within.as_secs_f64(),
         EVAL_TIMEOUT_MOST_MS
     )
@@ -14470,6 +14471,9 @@ mod tests {
         let said = super::eval_timed_out("CDP command timed out: Runtime.evaluate", std::time::Duration::from_secs(30));
         assert!(said.contains("didn't finish within 30 s") && said.contains("--timeout"), "{said}");
         assert_eq!(super::eval_timed_out("Evaluation error: x", std::time::Duration::from_secs(30)), "Evaluation error: x");
+        // The answer goes out through to_ai_friendly_error (execute_command), which must not flatten it
+        // to "Operation timed out" for naming --timeout (QA check 11, 2026-11-02).
+        assert_eq!(super::super::browser::to_ai_friendly_error(&said), said);
     }
 
     #[tokio::test]
