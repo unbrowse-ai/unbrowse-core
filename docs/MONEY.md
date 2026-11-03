@@ -177,24 +177,24 @@ Every write that reads the bond price first closes the epochs since the last wri
 a quiet network the first write of an epoch pays for that: the forge tests' dearest `postBond` and `requestUnbond` ran
 to about 2.8 million gas after a long quiet spell.
 
-### Dibs bounties
+### Bounties
 
 `Bounties.sol` (spec §80, papers PR lekt9/unbrowse-papers#46, merged to staging 6ab23ea). No deployment ships it by default (R8.11 OPEN):
 the node's `chain::deploy` names none. Where a Settlement names bounties, the owner works them without calldata:
-`unbrowse-node dibs post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#dibs)), the owner commands
-`dibs_*`, and the SDKs' `dibsPost` … `dibsShow` (`dibs_post` … `dibs_show` in Python). The node signs each with its
+`unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
+`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). The node signs each with its
 own key; an amount that isn't whole thousands is refused before anything is signed. Gas from the forge gas report on
 `test/lean/Bounties.t.sol`, not from a chain.
 
 | Action | Call | Gas (forge) | Token | Who |
 |---|---|---:|---|---|
-| Post a dibs stake (`dibs post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 207,656 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
-| Report an entry (`dibs report`) | `Bounties.report(intent, entryId)` | 133,449 median | | The entry's own builder |
-| Release on the poster's own passed paid call (`dibs verify <id> <report>`) | `Bounties.release(id, rid, agent, epoch, line)`, or `releaseFor(…, sig)` with the poster's EIP-712 verify | up to 452,514 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | The poster, naming the report (anyone with its signature, `releaseFor`); only its own claimed line for at least the entry's fee works; a declined report never releases |
+| Post a bounty stake (`bounty post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 207,656 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
+| Report an entry (`bounty report`) | `Bounties.report(intent, entryId)` | 133,449 median | | The entry's own builder |
+| Release on the poster's own passed paid call (`bounty verify <id> <report>`) | `Bounties.release(id, rid, agent, epoch, line)`, or `releaseFor(…, sig)` with the poster's EIP-712 verify | up to 452,514 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | The poster, naming the report (anyone with its signature, `releaseFor`); only its own claimed line for at least the entry's fee works; a declined report never releases |
 | Move a failed route's stake | `Bounties.reopen(id)`, then `release` on the next report | 147,400 median, then `release` | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
 | Collect a vested builder grant | `Bounties.collect(gid)` | up to 73,796 | to the builder, or burned on a fraud before it vested | Anyone, 14 epochs on |
-| Withdraw an unreleased stake (`dibs withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,346 + 38,498 median | back in full, once every report counted when the withdrawal was asked is declined | The poster |
-| Decline reports (`dibs decline`) | `Bounties.decline(id, rid)`: `rid` and every report before it, one write | 55,207 median | free | The poster, within 30 epochs of the report |
+| Withdraw an unreleased stake (`bounty withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,346 + 38,498 median | back in full, once every report counted when the withdrawal was asked is declined | The poster |
+| Decline reports (`bounty decline`) | `Bounties.decline(id, rid)`: `rid` and every report before it, one write | 55,207 median | free | The poster, within 30 epochs of the report |
 | Burn a silent stake | `Bounties.burnSilent(id, rid)` | 44,041 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report |
 
 ### The operator's actions
