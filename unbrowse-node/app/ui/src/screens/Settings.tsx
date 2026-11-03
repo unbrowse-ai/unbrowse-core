@@ -287,7 +287,7 @@ function AccountSection() {
   );
 }
 
-/** Security: the node's backup key, as 24 words or an encrypted file, folded away until the owner opens it. */
+/** Security: the node's backup key, as its recovery phrase (12 seed words, or 24 for an older node) or an encrypted file, folded away until the owner opens it. */
 function SecuritySection() {
   const node = useNode();
   return (

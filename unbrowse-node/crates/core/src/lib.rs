@@ -8,6 +8,7 @@ pub mod identity;
 pub mod keystore;
 pub mod recovery;
 pub mod sealed;
+pub mod seed;
 pub mod vault;
 
 pub use backup::BackupError;
