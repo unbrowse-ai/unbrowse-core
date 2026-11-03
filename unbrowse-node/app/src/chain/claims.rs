@@ -344,7 +344,6 @@ pub async fn check_lines(
     let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
-    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
     let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
     let l = FraudCourt::Listing {
