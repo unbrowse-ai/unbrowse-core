@@ -25,6 +25,11 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I papers/sync.py check
+      # Every number core hard-codes equals papers/params.toml (papers/params-map.json says where each one lives).
+      # Report-only until the contracts follow spec §84 and §85: it fails today on the retired priced bond, the domain
+      # deposits priced off it and the credit-finality window. Drop continue-on-error when it prints PARAMS_CHECK_PASSED.
+      - run: python3 -I papers/params_check.py
+        continue-on-error: true
 
   sdk-typescript:
     name: SDK (TypeScript)
