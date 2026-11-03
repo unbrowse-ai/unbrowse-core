@@ -260,7 +260,7 @@ test "the backup key is shown on ask in Settings, Security, and wiped on hide; a
     a.go(.settings);
     a.security_open = true;
     t.settle(1);
-    try std.testing.expect(t.containsText("These 24 words are your node's backup key."));
+    try std.testing.expect(t.containsText("These words are your node's backup key."));
     try t.clickText("Show the words");
     try std.testing.expectEqualStrings("wallet_phrase {}", a.store.lastLog());
     const words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
@@ -268,11 +268,19 @@ test "the backup key is shown on ask in Settings, Security, and wiped on hide; a
     t.settle(1);
     try std.testing.expect(t.hasText("title"));
     try std.testing.expect(t.hasText("24"));
+    try std.testing.expect(t.containsText("These 24 words are an older node's key."));
     snap(&t, "test-phrase");
     try t.clickText("Hide");
     t.settle(1);
     try std.testing.expect(a.phrase == null);
     try std.testing.expect(!t.hasText("title"));
+    // A node made from seed words shows 12, and says they open its wallet in any wallet app. The public test phrase.
+    a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"test test test test test test test test test test test junk\"", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.hasText("junk"));
+    try std.testing.expect(t.containsText("These 12 words are a standard wallet's seed words."));
+    try t.clickText("Hide");
+    t.settle(1);
     // Leaving the screen wipes a phrase left showing.
     a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"" ++ words ++ "\"", .arena = arena.allocator() });
     a.go(.vault);

@@ -443,7 +443,9 @@ systemctl --user status unbrowse-node
   replaced by one of its own when it goes away, so `systemctl --user restart unbrowse-node` brings the service's back.
   Windows before this rule did start one, and it held port 7788 while the service crash-looped.
 - **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
-  system keystore (`main.rs`, `root_store`). Back up the recovery phrase, or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
+  system keystore (`main.rs`, `root_store`). A node made from seed words keeps them beside it in
+  `~/.unbrowse/root.key.seed`, readable by you alone. Back up the recovery phrase (12 seed words, which open the wallet
+  in any wallet app, or an older node's 24 words), or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
 - **Logs.** The node writes only to standard error, so under systemd it is the journal:
   `journalctl --user -u unbrowse-node -f`. There is no log file.
 - **Data and disk.** Everything is in `~/.unbrowse` (`UNBROWSE_HOME` moves it): settings, routes, the vault, the

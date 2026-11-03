@@ -412,13 +412,17 @@ fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
 
 // ---- the recovery phrase ----
 
-/// The root key as 24 words, for the owner to write down and keep off this machine. Shown in the window on the
-/// owner's ask; no agent can ask for it, and the shell never prints it.
+/// The node's recovery phrase, for the owner to write down and keep off this machine: 12 seed words for a node made
+/// from them, which open this node's wallet in any wallet app, or 24 words for an older node, which bring back this
+/// node only (its wallet goes into a wallet app through `wallet export`). The word count says which. Shown in the
+/// window on the owner's ask; no agent can ask for it, and the shell never prints it.
 fn wallet_phrase(node: St) -> Result<String, String> {
-    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
-    let words = unbrowse_core::recovery::phrase(&root);
-    log_key_event("Showed the recovery phrase");
-    Ok(words.to_string())
+    let phrase = unbrowse_core::recovery::phrase(node.key()?).map_err(|e| e.to_string())?;
+    log_key_event(match phrase {
+        unbrowse_core::recovery::Phrase::Seed(_) => "Showed the recovery phrase (12 seed words)",
+        unbrowse_core::recovery::Phrase::Key(_) => "Showed the recovery phrase (24 words of an older key)",
+    });
+    Ok(phrase.words().to_string())
 }
 
 #[derive(Serialize)]
@@ -428,7 +432,8 @@ struct RestoreView {
     previous: Option<String>,
 }
 
-/// Brings back the root key its 24 words write out. The key it replaces is kept in the Keychain first.
+/// Brings back the root key its words make: 12 seed words, or an older node's 24 words. The key it replaces is kept
+/// in the Keychain first.
 fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = restore_root(keys, &words)?;
@@ -523,7 +528,7 @@ fn log_key_event(what: &str) {
 
 const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this node's address, its owner, network and gas
        unbrowse-node wallet address [--copy]   the address alone, to pipe
-       unbrowse-node wallet restore            the 24 words on stdin (the recovery phrase is shown in the window, never here)
+       unbrowse-node wallet restore            the 12 or 24 words on stdin (the recovery phrase is shown in the window, never here)
        unbrowse-node wallet export <file>      an encrypted backup of this node's key, under the passphrase on stdin
        unbrowse-node wallet import <file>      the key in that backup, on this machine or a new one; the passphrase on stdin";
 
@@ -531,7 +536,8 @@ const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this 
 /// root key store with no node running, and never anything secret. `wallet address` prints the address alone, so it
 /// pipes; plain `wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
 /// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
-/// `wallet restore`: the root key from its 24 words, read from stdin, for a machine where no one opens the window.
+/// `wallet restore`: the root key from its 12 seed words or an older node's 24 words, read from stdin, for a machine
+/// where no one opens the window.
 /// Run it with the node stopped: a running node keeps the key it started with until it restarts.
 fn wallet_cli(args: &[String]) -> i32 {
     let (copy, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--copy");
@@ -3152,6 +3158,31 @@ mod tests {
         assert_eq!(done.previous.as_deref(), Some(theirs.as_str()));
         let kept = FileStore::new(store::home().join("devnet").join(format!("root.key.replaced.{theirs}")), None);
         assert_eq!(kept.get().unwrap().map(|k| unbrowse_core::backup::address_of(&k[..].try_into().unwrap()).unwrap().to_checksum()), Some(theirs));
+        assert!(kept.seed().unwrap().is_some(), "the replaced key's seed words are kept beside it");
+        assert!(other.seed().unwrap().is_none(), "a backup's key comes with no seed words");
+    }
+
+    /// 12 seed words restore the address any wallet app opens with them, over an older node's key, which is kept
+    /// beside the root key; the node then shows those 12 words. An older node's 24 words still bring it back.
+    #[test]
+    fn twelve_seed_words_restore_the_wallet_any_wallet_app_opens() {
+        let _home = store::scratch_home("seed-words");
+        let keys = unbrowse_core::MemoryStore::default();
+        keys.set(&[0x11; 32]).unwrap();
+        let older = load_or_create(&keys).unwrap().address.to_checksum();
+        let older_words = zeroize::Zeroizing::new(unbrowse_core::recovery::phrase(&keys).unwrap().words().to_string());
+        assert_eq!(older_words.split(' ').count(), 24, "an older node shows its 24 words");
+
+        let test_words = "test test test test test test test test test test test junk";
+        let done = restore_root(&keys, test_words).unwrap();
+        assert_eq!((done.address.as_str(), done.previous.as_deref()), ("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", Some(older.as_str())));
+        assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), test_words);
+
+        let done = restore_root(&keys, &older_words).unwrap();
+        assert_eq!(done.address, older);
+        assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), older_words.as_str());
+        let e = restore_root(&keys, "test test test test test test test test test test junk").err().unwrap();
+        assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
     /// "Earn from routes I use" starts at 0 and turning it on without a budget is refused by name (spec §76.1 item 3);

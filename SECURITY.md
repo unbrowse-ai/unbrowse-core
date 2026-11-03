@@ -35,13 +35,17 @@ have a different shape here, and a few don't apply. Each rule below names what h
 ### The root key
 
 The owner's address, every agent key and every derived password are made from one root key, and the Keychain
-holds the only copy. The window's Wallet screen shows it as a 24-word recovery phrase (BIP-39), to write down and keep
-off the machine, and restores from one (`crates/core/src/recovery.rs`). The words are the key's own bytes, so writing
-them out changes nothing: a restored node has the same address, agents and passwords. A restore never drops the key it
-replaces; that key is kept in the Keychain under its address first. A phrase with a wrong word, a wrong count or a
-failing checksum changes nothing. The phrase is an owner command: no agent can ask for it, and the shell never prints
-it (`unbrowse-node wallet restore` reads one from stdin). It is not a hardware wallet's phrase: another wallet that
-reads these words derives other addresses.
+holds the only copy. The window's Wallet screen shows it as a recovery phrase (BIP-39), to write down and keep off the
+machine, and restores from one (`crates/core/src/recovery.rs`). A new node's key is made from 12 seed words at the
+standard Ethereum path `m/44'/60'/0'/0/0` (`crates/core/src/seed.rs`), so the same 12 words open the same address in
+MetaMask, Rabby or any EVM wallet. The node keeps the words beside the key, in the same store, to show them again. A
+node made before seed words keeps its key as it is (its address is its identity on chain) and shows 24 words: the
+key's own bytes, which bring back this node only; another wallet reading them derives another address, so its wallet
+goes into a wallet app through `wallet export`. A restored node has the same address, agents and passwords. A restore
+never drops the key it replaces; that key, and its seed words, are kept in the Keychain under its address first. A
+phrase with a wrong word, a count other than 12 or 24, or a failing checksum changes nothing. The phrase is an owner
+command: no agent can ask for it, and the shell never prints it (`unbrowse-node wallet restore` reads one from
+stdin).
 
 ### Website passkeys
 
