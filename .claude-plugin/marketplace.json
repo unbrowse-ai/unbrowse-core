@@ -1,0 +1,16 @@
+{
+  "name": "unbrowse",
+  "description": "Unbrowse for Claude Code: the node's tools and the agent skills",
+  "owner": {
+    "name": "Unbrowse",
+    "url": "https://unbrowse.ai"
+  },
+  "plugins": [
+    {
+      "name": "unbrowse",
+      "source": "./integrations/claude-code",
+      "description": "Use websites through the Unbrowse node on this machine: say what you want and get the site's own JSON back",
+      "category": "development"
+    }
+  ]
+}

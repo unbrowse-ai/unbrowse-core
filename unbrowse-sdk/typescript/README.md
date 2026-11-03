@@ -242,6 +242,7 @@ for pages that need clicks or typing. `node` defaults to `new Unbrowse()`.
 | LangChain | `unbrowse/langchain` | `DynamicStructuredTool[]` for `createAgent` or `bindTools` | `@langchain/core` 1 |
 | Mastra | `unbrowse/mastra` | tools for `new Agent({ tools })` | `@mastra/core` 1 |
 | OpenAI Agents | `unbrowse/openai-agents` | `FunctionTool[]` for `new Agent({ tools })` | `@openai/agents` 0.20 or later |
+| Any other host | `unbrowse/tools` | `TOOLS` (every tool's name, description and input schema) and `runTool(node, spec, input)`, which answers what the MCP server would; the [integrations](../../integrations) build their tools from it | none |
 
 The frameworks are optional peer dependencies, so `npm i unbrowse` installs none of them. A tool answers what the MCP
 server would: the node's JSON, or `{ error, code }` when a call fails, so the model reads what went wrong and the run
