@@ -33,6 +33,10 @@ contract ListingsHandler is Test {
     /// What each wallet was owed as contributor: 55% of every line claimed while it held the credit.
     mapping(address => uint256) public owed;
     uint256 public claims;
+    /// Claims that carried a posted listing, and how many of those landed. A carried claim names the content its listing
+    /// lists, so each must land: a run of random calls may hold none at all, and that says nothing about the contract.
+    uint256 public carriedChances;
+    uint256 public carriedClaims;
     uint256 public corrections;
     /// Set when the contract did what it must not: a correction or a listEntry it should have refused went through, or
     /// one it should have taken was refused. A handler's own revert is dropped by the fuzzer, so breaches are recorded.
@@ -126,7 +130,11 @@ contract ListingsHandler is Test {
         c %= 2;
         amount = bound(amount, 1 ether, 20 ether);
         Listings.Shown[] memory shown = new Listings.Shown[](carry && _posted.length != 0 ? 1 : 0);
-        if (shown.length == 1) shown[0] = _posted[i % _posted.length];
+        if (shown.length == 1) {
+            shown[0] = _posted[i % _posted.length];
+            c = _contentOf(shown[0]);
+            carriedChances += 1;
+        }
 
         LeanSettlement.Line[] memory lines = new LeanSettlement.Line[](1);
         lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0));
@@ -145,6 +153,7 @@ contract ListingsHandler is Test {
             (address paid,,,) = s.entry(_id(c));
             owed[paid] += amount * 55 / 100;
             claims += 1;
+            if (shown.length == 1) carriedClaims += 1;
         } catch {}
     }
 
@@ -229,9 +238,10 @@ contract ListingsInvariants is ListingsBase {
         }
     }
 
-    /// The runs did what they are for: listings were shown with claims, and credits were corrected.
+    /// The runs did what they are for: every claim that carried a posted listing was taken. Forge checks this at the end of
+    /// each run, and a run of random calls can post nothing or carry nothing (a CI seed on 2026-11-03 did), so the check
+    /// is that each chance landed, not that a chance came up.
     function afterInvariant() external view {
-        assertGt(h.claims(), 0);
-        assertGt(h.posted(), 0);
+        assertEq(h.carriedClaims(), h.carriedChances(), "a claim carrying a posted listing of its content was refused");
     }
 }
