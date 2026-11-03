@@ -4,6 +4,8 @@
 #
 #   partition   a node, the chain or the shop drops every packet (netem loss 100%) for 10-90 s
 #   split       two nodes stop reaching each other, everything else still reaches both, for 10-90 s
+#   cut         a node stops reaching the chain, and still reaches its peers and the shop, for 20-150 s: its registry
+#               reads and hold writes fail while peers keep talking to it
 #   slow        a node, the chain or the shop answers late (netem delay 300-1500 ms, jitter) for 30-120 s
 #   lossy       a node, the chain or the shop drops, duplicates and reorders some packets for 30-120 s
 #   pause       a node or the chain is frozen (SIGSTOP) for 5-60 s
@@ -26,7 +28,7 @@
 set -u
 STOP=${NEMESIS_STOP:-/tmp/unbrowse-nemesis.stop}
 GAP=${NEMESIS_GAP:-20}
-KINDS=${NEMESIS_KINDS:-partition,partition,split,slow,lossy,pause,stall,crash,crash,chain}
+KINDS=${NEMESIS_KINDS:-partition,partition,split,cut,slow,lossy,pause,stall,crash,crash,chain}
 SCHED=${NEMESIS_SCHEDULE:-/dev/null}
 RANDOM=${NEMESIS_SEED:-$(date +%s)}
 IFS=, read -r -a DRAW <<< "$KINDS"
@@ -84,6 +86,8 @@ while [ ! -e "$STOP" ]; do
       [ "$a" = "$b" ] && b=${NODES[$(( (RANDOM % 2 + 1 + ${a##*-} - 1) % 3 ))]}
       block_to "$a" "$(ip_of "$b")" && block_to "$b" "$(ip_of "$a")" && say "split $a|$b ${t}s" && record split "$a|$b" "$t" - &&
         { hold "$t"; unnetem "$a"; unnetem "$b"; say "unsplit $a|$b"; } || { unnetem "$a"; unnetem "$b"; } ;;
+    cut) c=$(pick "${NODES[@]}"); t=$(between 20 150)
+      block_to "$c" "$(ip_of unbrowse-chain)" && say "cut $c ${t}s" && record cut "$c" "$t" - && { hold "$t"; unnetem "$c"; say "uncut $c"; } || unnetem "$c" ;;
     slow) c=$(pick "${NET_TARGETS[@]}"); t=$(between 30 120); ms=$(between 300 1500)
       netem "$c" delay "${ms}ms" "$((ms / 3))ms" && say "slow $c ${ms}ms ${t}s" && record slow "$c" "$t" "${ms}ms" && { hold "$t"; unnetem "$c"; say "fast $c"; } ;;
     lossy) c=$(pick "${NET_TARGETS[@]}"); t=$(between 30 120); l=$(between 5 30)

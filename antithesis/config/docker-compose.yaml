@@ -117,6 +117,9 @@ services:
       <<: *node-env
       NODE_NAME: node-3
       NODE_ROLE: caller
+      # A body store of about one body, so its bound is reached: node-2 keeps the default and the paths a full store
+      # never takes.
+      STORAGE_GB: "0.000004"
       NODE_KEY: "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"
     volumes:
       - node-3-data:/data
