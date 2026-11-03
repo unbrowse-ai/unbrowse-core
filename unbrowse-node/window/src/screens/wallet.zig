@@ -394,15 +394,25 @@ pub fn shortAddress(a: *App, c: *ui.Context) void {
     copyButton(a, c, "Copy address", me, "Copied the node's address");
 }
 
-/// The root key as 24 words: shown only while asked for, never kept anywhere but on screen, wiped on hide.
+/// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
+/// words for an older node, which bring back this node only. The word count says which. Shown only while asked for,
+/// never kept anywhere but on screen, wiped on hide.
 pub fn recovery(a: *App, c: *ui.Context) void {
-    const p = look.panel(c, "Backup key as 24 words", "Settings, Security");
+    const p = look.panel(c, "Recovery phrase", "Settings, Security");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    look.body(c, "These 24 words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
-    look.small(c, "They bring back this node, here or on another computer. Another wallet app reading them makes a different address.");
+    look.body(c, "These words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
+    if (a.phrase) |words| {
+        var count = std.mem.tokenizeScalar(u8, words, ' ');
+        var shown: usize = 0;
+        while (count.next()) |_| shown += 1;
+        look.small(c, if (shown == 12)
+            "These 12 words are a standard wallet's seed words. They open this node's wallet, the same address, in MetaMask, Rabby or any other wallet app, and bring this node back here or on another computer."
+        else
+            "These 24 words are an older node's key. They bring back this node only: another wallet app reading them makes a different address. To open this node's wallet in a wallet app, export an encrypted backup of its key and import that.");
+    } else look.small(c, "A node made with seed words shows 12, which open its wallet in any wallet app. An older node shows 24, which bring back this node only.");
     if (a.phrase) |words| {
         const grid = ui.div(c).row().wFull().gap(12).p(12).rounded(10).border(look.x(c).frame);
         defer grid.end();
@@ -438,13 +448,13 @@ pub fn recovery(a: *App, c: *ui.Context) void {
 
 fn restoreKey(a: *App, c: *ui.Context) void {
     const d = kit.dialog(c, "restorekey", &a.dialog_open, .{
-        .title = "Restore from the 24 words",
+        .title = "Restore from your words",
         .description = "Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted.",
         .ok = "",
         .cancel = "",
     }) orelse return;
     {
-        const f = look.field(c, "The 24 words", .{});
+        const f = look.field(c, "Your 12 or 24 words", .{});
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
         f.end();
     }

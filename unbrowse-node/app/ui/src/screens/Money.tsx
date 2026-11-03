@@ -648,8 +648,9 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
 }
 
 /**
- * The root key as 24 words. The words live in this component's state only while shown: hiding them or leaving the
- * screen drops them, and nothing caches them.
+ * The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or
+ * 24 words for an older node, which bring back this node only. The word count says which. The words live in this
+ * component's state only while shown: hiding them or leaving the screen drops them, and nothing caches them.
  */
 export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   const [words, setWords] = useState<string[] | null>(null);
@@ -671,12 +672,19 @@ export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>Backup key as 24 words</PanelTitle>
+        <PanelTitle>Recovery phrase</PanelTitle>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <p className="type-body text-text-2">
-          These 24 words are your node's backup key. Its balance, every agent and every derived password come from it, and this computer's keychain holds the only copy. Write them down and keep them off this computer: anyone with them has all of it. They bring back this node; another wallet app reading them shows a different address.
+          These words are your node's backup key. Its balance, every agent and every derived password come from it, and this computer's keychain holds the only copy. Write them down and keep them off this computer: anyone with them has all of it.
         </p>
+        {words && (
+          <p className="type-body text-text-2">
+            {words.length === 12
+              ? "These 12 words are a standard wallet's seed words. They open this node's wallet, the same address, in MetaMask, Rabby or any other wallet app, and bring this node back here or on another computer."
+              : "These 24 words are an older node's key. They bring back this node only: another wallet app reading them shows a different address. To open this node's wallet in a wallet app, export an encrypted backup of its key and import that."}
+          </p>
+        )}
         {words && (
           <ol className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-lg bg-well p-3 sm:grid-cols-4">
             {words.map((w, i) => (
@@ -1036,7 +1044,7 @@ function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
     <Dialog
       open
       onOpenChange={(o) => !o && onClose(done != null)}
-      title="Restore from the 24 words"
+      title="Restore from your words"
       description="Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted."
       footer={
         done ? (
@@ -1044,12 +1052,12 @@ function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
         ) : (
           <>
             <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
-            <Button pending={busy} onClick={restore} disabled={n !== 24}>Restore this key</Button>
+            <Button pending={busy} onClick={restore} disabled={n !== 12 && n !== 24}>Restore this key</Button>
           </>
         )
       }
     >
-      {!done && <Field label="Your 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} of 24 words`} />}
+      {!done && <Field label="Your 12 or 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} words: 12 seed words, or an older node's 24`} />}
       {done && (
         <p className="type-body text-text-1">
           {done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept in your Keychain.` : `That's this node's key already: ${done.address}.`}

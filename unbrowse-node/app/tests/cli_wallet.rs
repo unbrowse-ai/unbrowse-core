@@ -110,6 +110,36 @@ fn other_wallet_words_show_the_usage() {
     let _ = std::fs::remove_dir_all(&h);
 }
 
+/// `wallet restore` takes 12 seed words on stdin: the node becomes the wallet any wallet app opens with them, keeps the
+/// words beside the key, and keeps the key it replaced. The words are never printed back.
+#[test]
+fn restore_takes_twelve_seed_words_from_stdin() {
+    use std::io::Write;
+    let h = home("restore-seed");
+    let words = "test test test test test test test test test test test junk";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_unbrowse-node"))
+        .args(["wallet", "restore"])
+        .env("UNBROWSE_HOME", &h)
+        .env("UNBROWSE_CHAIN", "devnet")
+        .env("UNBROWSE_DEVNET_PORT", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(words.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).starts_with("restored 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), "{}", out(&o));
+    assert!(out(&o).contains(ADDRESS), "names the key it kept: {}", out(&o));
+    assert!(!out(&o).contains("junk") && !err(&o).contains("junk"), "the words are never printed");
+    assert!(h.join("devnet/root.key.seed").exists(), "the seed words are kept beside the key");
+    assert!(h.join(format!("devnet/root.key.replaced.{ADDRESS}")).exists(), "the old key is kept");
+    let o = node(&h, &["wallet", "address"], None);
+    assert_eq!(out(&o), "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266\n");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
 /// `agent new` on a node the owner keeps off the network makes the key and prints its setup, and touches no chain: a
 /// local node writes nothing there (R1.35), and joining grants the key.
 #[test]
