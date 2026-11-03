@@ -233,8 +233,16 @@ fn active_page_index_after_add(
     }
 }
 
+/// Unbrowse fork: how an eval that ran past its time is answered (`actions::eval_timed_out`). That answer
+/// already says what happened and what to do, and it names `eval --timeout`, so the generic rewrites below
+/// must leave it alone: the "timeout" one would flatten it to "Operation timed out".
+pub const EVAL_TIMED_OUT_LEAD: &str = "the script didn't finish within ";
+
 /// Converts common error messages into AI-friendly, actionable descriptions.
 pub fn to_ai_friendly_error(error: &str) -> String {
+    if error.starts_with(EVAL_TIMED_OUT_LEAD) {
+        return error.to_string();
+    }
     let lower = error.to_lowercase();
     // Classify a genuine locator miss first: its anchored shape ("No element
     // found: ...") echoes the selector/name, which may itself contain a word like
@@ -3117,6 +3125,15 @@ mod tests {
             to_ai_friendly_error("Timeout waiting for element"),
             "Operation timed out. The page may still be loading or the element may not exist."
         );
+    }
+
+    #[test]
+    fn test_to_ai_friendly_error_keeps_an_eval_that_ran_past_its_time() {
+        let said = format!(
+            "{EVAL_TIMED_OUT_LEAD}30 s, so its answer was given up on (it may still be running in the page): \
+             return sooner, or give eval --timeout <ms> (up to 300000)"
+        );
+        assert_eq!(to_ai_friendly_error(&said), said);
     }
 
     #[test]
