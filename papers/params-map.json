@@ -1079,7 +1079,7 @@
     "fees.smallest_unit": "USDC's own decimals, read from the token at runtime",
     "fees.suggested_detail": "open (text): core still uses 0.01, see open_in_code",
     "fraud.detector": "open (text): code pins detector version 1, see open_in_code",
-    "fraud.juror_stake": "open (owner): RouteStakes takes it as a constructor argument (jurorStake_, passed to FraudCourt); deploys pass 0, unset (chain.rs JUROR_STAKE, DeployLean JUROR_STAKE env), so a juror needs only some own stake counted throughout",
+    "fraud.juror_stake": "open (owner): RouteStakes takes it as a constructor argument (jurorStake_, passed to FraudCourt, which refuses zero); no default: chain deploy --juror-stake, DeployLean JUROR_STAKE env (required)",
     "fraud.proof_system": "open (text): code pins SP1 Groth16 (ISP1Verifier); not a number",
     "launch.pilot_agents": "pilot size: not in code",
     "launch.pilot_length": "open: not in code",
@@ -1108,8 +1108,9 @@
     "supply.total": "live token on Arc mainnet; core's UNB.sol is a faucet test token with no supply constant",
     "vesting.lock_long": "launch lock: not in core code",
     "vesting.lock_short": "launch lock: not in core code",
-    "domain.deposit": "open (owner): Domains takes it as a constructor argument (deposit_, USDC); deploys pass 0, unset (chain.rs DOMAIN_DEPOSIT, DeployLean DOMAIN_DEPOSIT env)",
-    "domain.witness_fee": "open (owner): Domains takes it as a constructor argument (witnessFee_, USDC; WITNESSES of them may not exceed the deposit); deploys pass 0, unset (chain.rs DOMAIN_WITNESS_FEE, DeployLean DOMAIN_WITNESS_FEE env)"
+    "domain.deposit": "open (owner): Domains takes it as a constructor argument (deposit_, USDC, at least five fees); no default: chain deploy --domain-deposit, DeployLean DOMAIN_DEPOSIT env (required)",
+    "domain.witness_fee": "open (owner): Domains takes it as a constructor argument (witnessFee_, USDC, above zero; WITNESSES of them may not exceed the deposit); no default: chain deploy --witness-fee, DeployLean DOMAIN_WITNESS_FEE env (required)",
+    "domain.minority_loss": "open (owner): Domains takes it as a constructor argument (minorityLossBps_, basis points 1 to 10,000); no default: chain deploy --minority-loss (a share), DeployLean DOMAIN_MINORITY_LOSS_BPS env (required)"
   },
   "stale_in_code": []
 }
