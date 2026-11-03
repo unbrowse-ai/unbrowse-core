@@ -1,0 +1,47 @@
+# A pull request that changes the release scripts or the update metadata is checked here: the metadata the release
+# script writes is the metadata the node checks, with test keys (its fixture). release.yml holds the signing keys and
+# runs only for main, so no pull request's code ever runs in it.
+name: Release check
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-check.yml
+      - .github/scripts/**
+      - unbrowse-node/updates/**
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Release scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Test the update metadata script
+        run: node --test .github/scripts/test/*.test.mjs
+      # The release workflow has no trigger a pull request can fire, and every job that reads a signing secret runs in
+      # the `release` environment.
+      - name: The release workflow never runs for a pull request
+        run: |
+          python3 - <<'PY'
+          import sys, yaml
+          wf = yaml.safe_load(open(".github/workflows/release.yml"))
+          on = wf.get(True, wf.get("on"))
+          bad = [t for t in on if t in ("pull_request", "pull_request_target")]
+          if bad:
+              sys.exit(f"release.yml runs on {bad}: it holds the signing keys")
+          for name, job in wf["jobs"].items():
+              text = yaml.safe_dump(job)
+              if "UNBROWSE_RELEASE_KEY" in text or "UNBROWSE_TARGETS_KEY" in text or "UNBROWSE_TIMESTAMP_KEY" in text:
+                  if job.get("environment") != "release":
+                      sys.exit(f"job {name} reads a signing key outside the release environment")
+          print("RELEASE_WORKFLOW_MAIN_ONLY")
+          PY
