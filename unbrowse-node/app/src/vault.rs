@@ -673,14 +673,25 @@ pub struct Skipped {
     pub count: usize,
 }
 
-/// The logins in an export: a CSV ([`read_csv`]) or a password manager's JSON ([`read_json`]).
+/// The logins in an export: a CSV ([`read_csv`]) or a password manager's JSON ([`read_json`]). A login saved in an
+/// app is left out: [`read_export_with`] can say which site an app's logins belong to.
+#[cfg(test)]
 pub fn read_export(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+    read_export_with(text, &mut |_| None)
+}
+
+/// [`read_export`], with `apps` saying which site a login saved in an app belongs to (None: no site the node can be
+/// sure of, and the login is left out).
+pub fn read_export_with(text: &str, apps: Apps) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
     let text = text.trim_start_matches('\u{feff}');
     if is_json(text) {
-        return read_json(text);
+        return read_json(text, apps);
     }
-    read_csv(text)
+    read_csv(text, apps)
 }
+
+/// Which site an app's logins belong to, for an import (`applinks.rs` asks the web).
+pub type Apps<'a> = &'a mut dyn FnMut(&App) -> Option<String>;
 
 /// Whether an export is JSON rather than a CSV: a CSV's first cell is never an object or a list.
 pub fn is_json(text: &str) -> bool {
@@ -690,7 +701,7 @@ pub fn is_json(text: &str) -> bool {
 /// The logins in a password manager's JSON export: Bitwarden's (`items[].login`) and the FIDO Alliance's Credential
 /// Exchange Format (`accounts[].items[]`, a `basic-auth` credential scoped to the item's URLs). A file with no logins
 /// in it (one passkey, say) reads as none: the caller says what else it held. An encrypted export can't be read here.
-pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+pub fn read_json(text: &str, apps: Apps) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
     let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| "this JSON doesn't read: export it again, unencrypted".to_string())?;
     if v["encrypted"].as_bool() == Some(true) || v["passwordProtected"].as_bool() == Some(true) {
         return Err("this export is encrypted: export it again as plain JSON (or CSV), import it, then delete the file".into());
@@ -702,8 +713,9 @@ pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), St
     };
     let s = |v: &serde_json::Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
     let mut take = |address: Option<String>, account: String, password: String, code: Option<String>| {
-        let Some(site) = address.as_deref().and_then(web_site) else {
-            return skip("no address on the web (an app's login or a note)");
+        let site = match address.as_deref().map(|a| login_site(a, apps)).unwrap_or(Err(NO_ADDRESS)) {
+            Ok(site) => site,
+            Err(why) => return skip(why),
         };
         if account.is_empty() {
             return skip("no username");
@@ -716,7 +728,7 @@ pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), St
     // Bitwarden: one item per entry; a login item holds its addresses, username, password and code key.
     for item in v["items"].as_array().into_iter().flatten() {
         let Some(login) = item.get("login").filter(|l| l.is_object()) else { continue };
-        let address = login["uris"].as_array().into_iter().flatten().map(|u| s(&u["uri"])).find(|u| web_site(u).is_some());
+        let address = signs_in_at(login["uris"].as_array().into_iter().flatten().map(|u| s(&u["uri"])).collect());
         let password = login["password"].as_str().unwrap_or_default().to_string();
         let has_passkey = login["fido2Credentials"].as_array().is_some_and(|p| !p.is_empty());
         if password.is_empty() && has_passkey {
@@ -729,7 +741,7 @@ pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), St
         let urls = |c: &serde_json::Value| c["urls"].as_array().into_iter().flatten().map(s).collect::<Vec<_>>();
         let scope: Vec<String> = item["scope"]["urls"].as_array().into_iter().flatten().map(s).collect();
         for c in item["credentials"].as_array().into_iter().flatten().filter(|c| c["type"] == "basic-auth") {
-            let address = scope.iter().chain(urls(c).iter()).find(|u| web_site(u).is_some()).cloned();
+            let address = signs_in_at(scope.iter().chain(urls(c).iter()).cloned().collect());
             let field = |k: &str| c[k].get("value").map(|x| x.as_str().unwrap_or_default().to_string()).unwrap_or_else(|| c[k].as_str().unwrap_or_default().to_string());
             take(address, field("username").trim().to_string(), field("password"), None);
         }
@@ -740,8 +752,9 @@ pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), St
 /// The logins in a CSV a browser or a password manager exported. Every exporter writes one header row and one row
 /// per login, and names its columns its own way (`url`, `login_uri`, `Web Site`; `username`, `login_username`,
 /// `Login Name`), so the columns are found by what their names say: the page's address, the account, the password.
-/// A row without an address on the web (an app's login, a note), an account or a password is left out and counted.
-pub fn read_csv(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+/// A row without an address on the web (a note, or an app no website claims), an account or a password is left out
+/// and counted.
+pub fn read_csv(text: &str, apps: Apps) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
     let rows = csv_rows(text.trim_start_matches('\u{feff}'));
     let header = rows.first().ok_or("the file is empty")?;
     let names: Vec<String> = header.iter().map(|h| h.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()).collect();
@@ -769,9 +782,12 @@ pub fn read_csv(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), Str
     };
     for row in rows.iter().skip(1).filter(|r| r.iter().any(|c| !c.trim().is_empty())) {
         let cell = |i: usize| row.get(i).map(|c| c.trim()).unwrap_or_default();
-        let Some(site) = web_site(cell(url)) else {
-            skip("no address on the web (an app's login or a note)");
-            continue;
+        let site = match login_site(cell(url), apps) {
+            Ok(site) => site,
+            Err(why) => {
+                skip(why);
+                continue;
+            }
         };
         if cell(account).is_empty() {
             skip("no username");
@@ -795,6 +811,55 @@ fn web_site(address: &str) -> Option<String> {
     let host = u.host_str()?.trim_start_matches("www.");
     clean_site(host).ok()
 }
+
+/// An Android app a login was saved in: its package, and the SHA-256 of its signing certificate where the export kept
+/// it (`android://<cert hash>@<package>/`; Bitwarden's `androidapp://<package>` keeps none).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct App {
+    pub package: String,
+    pub cert: Option<Vec<u8>>,
+}
+
+fn app_of(address: &str) -> Option<App> {
+    let (scheme, rest) = address.trim().split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "android" | "androidapp") {
+        return None;
+    }
+    let rest = rest.trim_end_matches('/');
+    let (cert, package) = match rest.rsplit_once('@') {
+        Some((hash, package)) => (cert_of(hash), package),
+        None => (None, rest),
+    };
+    let named = package.contains('.') && package.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    named.then(|| App { package: package.to_string(), cert })
+}
+
+/// A certificate hash as an export writes it: base64 of its 32 bytes, in either alphabet, padded or not.
+fn cert_of(hash: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+    use base64::Engine;
+    let padded = format!("{}{}", hash, "=".repeat((4 - hash.len() % 4) % 4));
+    STANDARD.decode(&padded).or_else(|_| URL_SAFE.decode(&padded)).ok().filter(|b| b.len() == 32)
+}
+
+/// Of a login's addresses, the one it signs in at: a page on the web, else the app it was saved in.
+fn signs_in_at(addresses: Vec<String>) -> Option<String> {
+    let web = addresses.iter().find(|a| web_site(a).is_some());
+    web.or_else(|| addresses.iter().find(|a| app_of(a).is_some())).cloned()
+}
+
+/// The site a login signs in on: its page's, or, for a login saved in an app, the site `apps` says the app's logins
+/// belong to. `Err` says why there is none, so an import can count what it left out.
+fn login_site(address: &str, apps: Apps) -> Result<String, &'static str> {
+    if let Some(site) = web_site(address) {
+        return Ok(site);
+    }
+    let app = app_of(address).ok_or(NO_ADDRESS)?;
+    apps(&app).and_then(|site| clean_site(&site).ok()).ok_or(UNCLAIMED_APP)
+}
+
+const NO_ADDRESS: &str = "no address on the web (an app's login or a note)";
+const UNCLAIMED_APP: &str = "an app's login, and no website names that app as sharing its logins";
 
 /// The rows of a CSV: commas between cells, a cell in double quotes may hold commas, line breaks and `""` for a quote.
 fn csv_rows(text: &str) -> Vec<Vec<String>> {
@@ -825,9 +890,10 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 /// Imports an export into the vault: each login's password is kept as a stored login ([`Keep`]: the system's
-/// keystore, or sealed beside a root key kept in a file). A login the vault already has keeps the vault's password.
-pub fn import(keep: &Keep, text: &str, who: &str) -> Result<Imported, String> {
-    let (logins, mut skipped) = read_export(text)?;
+/// keystore, or sealed beside a root key kept in a file). A login the vault already has keeps the vault's password. A
+/// login saved in an app comes in under the site `apps` says the app's logins belong to.
+pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported, String> {
+    let (logins, mut skipped) = read_export_with(text, apps)?;
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
@@ -940,6 +1006,43 @@ mod tests {
         assert!(read_export(r#"{"encrypted":true,"encKeyValidation_DO_NOT_EDIT":"x","data":"y"}"#).unwrap_err().contains("encrypted"));
         assert_eq!(read_export(r#"{"credentialId":"x","relyingParty":"a.example","privateKey":"k"}"#).unwrap().0, []);
         assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
+    }
+
+    /// A login saved in an app comes in under the site that app's logins belong to, as each exporter writes the app
+    /// (with its signing certificate's hash, or the package alone). An app no site claims is counted, not kept, and a
+    /// login with a page on the web keeps that page's site whatever app it was saved in too.
+    #[test]
+    fn a_login_saved_in_an_app_comes_in_under_the_site_that_claims_the_app() {
+        let cert = "H03VTDHFbjK-A0vxIR-qUcSfcGGo6s4EQpl1v8ClN4s=";
+        let mut asked = Vec::new();
+        let mut apps = |a: &App| {
+            asked.push(a.clone());
+            (a.package == "com.ride.passenger").then(|| "ride.example".to_string())
+        };
+        let csv = format!("name,url,username,password,note\nRide,android://{cert}@com.ride.passenger/,me,pw1,\nOther,android://{cert}@com.other.app/,me,pw2,\n");
+        let (logins, skipped) = read_export_with(&csv, &mut apps).unwrap();
+        assert_eq!(logins, [Exported { site: "ride.example".into(), account: "me".into(), password: "pw1".into(), code: None }]);
+        assert_eq!(skipped, [(UNCLAIMED_APP.to_string(), 1)]);
+        assert_eq!(asked[0], App { package: "com.ride.passenger".into(), cert: cert_of(cert) });
+        assert_eq!(asked[0].cert.as_ref().map(Vec::len), Some(32));
+
+        let bitwarden = r#"{"items":[
+            {"login":{"uris":[{"uri":"androidapp://com.ride.passenger"}],"username":"me","password":"pw1"}},
+            {"login":{"uris":[{"uri":"androidapp://com.ride.passenger"},{"uri":"https://shop.example/login"}],"username":"me","password":"pw2"}}]}"#;
+        let (logins, _) = read_export_with(bitwarden, &mut |a: &App| (a.cert.is_none() && a.package == "com.ride.passenger").then(|| "ride.example".to_string())).unwrap();
+        assert_eq!(logins.iter().map(|l| l.site.as_str()).collect::<Vec<_>>(), ["ride.example", "shop.example"]);
+
+        let cxf = r#"{"accounts":[{"items":[{"scope":{"urls":["android://com.ride.passenger"]},"credentials":[
+            {"type":"basic-auth","username":{"value":"me"},"password":{"value":"pw3"}}]}]}]}"#;
+        let (logins, _) = read_export_with(cxf, &mut |a: &App| (a.package == "com.ride.passenger").then(|| "ride.example".to_string())).unwrap();
+        assert_eq!(logins.iter().map(|l| l.site.as_str()).collect::<Vec<_>>(), ["ride.example"]);
+
+        // A site that comes back as no address at all is not taken.
+        assert_eq!(read_export_with(&csv, &mut |_| Some("nodots".into())).unwrap().1, [(UNCLAIMED_APP.to_string(), 2)]);
+        // Offline, an app's login is left out rather than guessed at.
+        assert_eq!(read_export(&csv).unwrap().1, [(UNCLAIMED_APP.to_string(), 2)]);
+        assert!(app_of("android://not base64@com.ride.passenger").is_some_and(|a| a.cert.is_none()));
+        assert!(app_of("android://@").is_none() && app_of("androidapp://nodots").is_none() && app_of("https://ride.example").is_none());
     }
 
     /// A node with its root key in a file seals each secret under that key: the file holds no secret in the clear, a
