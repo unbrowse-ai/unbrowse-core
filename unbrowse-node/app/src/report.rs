@@ -1836,6 +1836,8 @@ mod tests {
     #[test]
     fn a_report_is_sent_once_a_day_and_the_reply_names_its_issue() {
         let home = store::scratch_home("report-send");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/7", "number": 7, "new": true, "reports": 1 }));
         let (r, c) = wrong_data();
@@ -1859,6 +1861,8 @@ mod tests {
     #[test]
     fn a_report_waits_while_the_relay_is_away_and_goes_when_it_is_back() {
         let home = store::scratch_home("report-queue");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let closed = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1894,6 +1898,8 @@ mod tests {
     #[test]
     fn a_report_the_relay_refuses_is_dropped_not_queued() {
         let home = store::scratch_home("report-refused");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (url, _) = relay(400, json!({ "error": "tool is not an allowed value" }));
         let (r, c) = wrong_data();
