@@ -196,6 +196,13 @@ impl Drop for Env {
 /// A node with a fresh owner key and no network, its chain not started.
 /// Signs `node`'s owner in with a wallet of the test's own, as an owner bringing a wallet does (`link_message`,
 /// `link_wallet`): from here the node is on the network (R1.35). The wallet's key, to sign as the owner again.
+/// Keeps the node in this test's home off the network, as an owner who switched the peer network off: it is local.
+pub fn keep_local() {
+    let mut s = crate::store::load_settings();
+    s.peer_network = false;
+    crate::store::save_settings(&s).unwrap();
+}
+
 pub fn sign_in(node: &Arc<Node>) -> alloy::signers::local::PrivateKeySigner {
     let owner = alloy::signers::local::PrivateKeySigner::random();
     sign_in_as(node, &owner);

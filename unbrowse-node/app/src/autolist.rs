@@ -331,9 +331,9 @@ pub struct RouteView {
     pub standing: Waiting,
 }
 
-/// When the owner signed in on this node, if they have.
+/// When this node went on the network, if it has (`link::on_network_since`).
 fn signed_in_since() -> Option<u64> {
-    crate::link::signed_in_now().map(|l| l.linked)
+    crate::link::on_network_now()
 }
 
 /// Tells the owner once, in the activity log and the node's output, which routes it will share, when some are waiting
@@ -702,10 +702,9 @@ mod tests {
         let home = store::scratch_home("autolist-no-settlement");
         let s = Settings { share_routes: ShareMode::All, share_previewed: true, ..Settings::default() };
         store::save_settings(&s).unwrap();
-        // Learned after the owner signed in.
+        // Learned after the node went on the network.
         store::save_route(&Route { local: Some(false), ..route("r", "shop.example", 3, 2) }).unwrap();
         let node = crate::testchain::node("autolist");
-        crate::testchain::sign_in(&node);
         assert!(tick(&node).await.is_empty());
         let v = view();
         assert!(matches!(v.blocked, Some(Blocked::NoSettlement { .. })), "{:?}", v.blocked);
@@ -725,14 +724,15 @@ mod tests {
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
         let node = crate::testchain::node("autolist");
         node.chain.start().await.expect("the devnet");
-        store::save_settings(&Settings { share_routes: ShareMode::Used, list_per_day: Some(3), ..Settings::default() }).unwrap();
+        store::save_settings(&Settings { share_routes: ShareMode::Used, list_per_day: Some(3), peer_network: false, ..Settings::default() }).unwrap();
         for (id, passed, days) in [("light", 5, 1), ("heavy", 30, 6), ("middle", 9, 3), ("next", 7, 2), ("new", 1, 1)] {
-            // Learned after the owner signs in, below.
+            // Learned after the node goes on the network, below.
             store::save_route(&Route { local: Some(false), ..route(id, &format!("{id}.example"), passed, days) }).unwrap();
         }
-        // Local until the owner signs in, and then not before they have seen what is shared.
-        assert!(tick(&node).await.is_empty(), "no one signed in");
-        crate::testchain::sign_in(&node);
+        // Local while the owner keeps it off the network, and on it, not before they have seen what is shared. No
+        // sign-in: the node is on the network with its own wallet (spec §86).
+        assert!(tick(&node).await.is_empty(), "off the network");
+        store::save_settings(&Settings { peer_network: true, ..store::load_settings() }).unwrap();
         assert!(tick(&node).await.is_empty(), "not shown yet");
         assert!(matches!(view().routes[0].standing, Waiting::Preview | Waiting::Local { .. } | Waiting::BelowThreshold { .. }));
         previewed();

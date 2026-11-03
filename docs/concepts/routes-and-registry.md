@@ -80,7 +80,7 @@ never to broken.
   there is no `correctCredit` (R2.18, R3.22). Copying is stopped on the client instead: a node refuses to list a body
   it fetched from another contributor (`main.rs` `list_route`).
 - **Signed-in routes.** The spec lists a route learned behind a sign-in like any other (R2.13). The code lists a route
-  learned from the owner's own browsing as its recipe, with placeholders, once the owner has signed in, and refuses any
+  learned from the owner's own browsing as its recipe, with placeholders, once the node is on the network, and refuses any
   whose body would need a credential removed to be shared (`recipe::of_route`). A body that needs a cookie session is shared, and the caller's own session supplies it.
 - **Host binding** is the registrable-domain rule only: a session value or secret goes only to hosts on the site's
   registrable domain (`share::bound`, R2.27 kind (a)). The site-declared and browser-seen kinds (b) and (c) are not

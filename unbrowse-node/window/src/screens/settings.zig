@@ -63,18 +63,19 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (a.settings_advanced) earning(a, c, s.auto_stake_unb, s.check_budget_usdc);
 }
 
-/// Your account: signed in with email or Google in the browser, linked to this node by one signature.
+/// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
+/// signature. The node needs none: it is on the network with its own wallet (spec §86).
 fn account(a: *App, c: *ui.Context) void {
-    const sec = section(c, "Your account", "Sign in with email or Google in your browser and your account owns this node: earnings cash out to it. This node keeps only the signature that links them.");
+    const sec = section(c, "Linked wallet", "Your node has its own Arc wallet and needs no account. Link a wallet with email or Google in your browser and earnings cash out to it. This node keeps only the signature that links them.");
     defer sec.end();
     const l = a.store.get(.link_status) orelse return look.body(c, "Reading…");
     if (l.owner) |owner| {
         const r = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer r.end();
-        look.label(c, "Signed in");
-        look.mono(c, c.print("Account {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
+        look.label(c, "Linked");
+        look.mono(c, c.print("Wallet {s}", .{@import("../fmt.zig").short(c.alloc(), owner)}), null);
         ui.spacer(c);
-        if (look.secondary(c, "Sign out", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+        if (look.secondary(c, "Unlink", .{ .loading = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
     } else wallet.signIn(a, c);
 }
 
