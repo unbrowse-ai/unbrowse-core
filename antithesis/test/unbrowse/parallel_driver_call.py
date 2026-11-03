@@ -54,7 +54,7 @@ def pick(w):
 
 def seen():
     try:
-        with urllib.request.urlopen(f"{N.SITE}/_seen", timeout=5) as r:
+        with urllib.request.urlopen(N.SEEN, timeout=5) as r:
             return json.loads(r.read())
     except Exception:
         return None

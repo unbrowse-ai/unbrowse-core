@@ -36,6 +36,18 @@ def back_on(name):
         pass
 
 
+def relisted():
+    """Faults stopping includes the owner driver's delists: the contributor lists its routes again, as an owner would,
+    so a caller not finding a listing is the network's fault and never the absence of one. A route already listed is
+    refused, which is fine."""
+    for route in ("route-items", "route-cart", "route-lookup"):
+        try:
+            status, reply = N.owner(N.CONTRIBUTOR, "list_route", {"id": route})
+            print(f"relist {route}: {status} {str(reply)[:160]}", flush=True)
+        except N.NodeDown:
+            pass
+
+
 def finds(name):
     back_on(name)
     for a in N.agents(name):
@@ -48,9 +60,8 @@ def finds(name):
 
 def holds_match(name):
     held = {h["entry_id"].lower() for h in (N.read_json(f"/nodes/{name}/held.json", []) or [])}
-    s = C.contracts()["settlement"]
-    listed = {l["entryId"].lower() for l in s.logs("EntryListed")}
-    on_chain = {e for e in listed if s.call("holding", N.OWNER[name], e)[0]}
+    c = C.contracts()
+    on_chain = {e for e in C.entries_known(c["settlement"]) if c["stakes"].call("holding", N.OWNER[name], e)[0]}
     return held == on_chain, {"held": sorted(held), "on_chain": sorted(on_chain)}
 
 
@@ -60,9 +71,8 @@ def still_delisted():
     out = {}
     for route, entry in (N.recall("entries") or {}).items():
         entry = entry.lower()
-        delists = [l["block"] for l in s.logs("EntryDelisted") if l["entryId"].lower() == entry]
-        lists = [l["block"] for l in s.logs("EntryListed") if l["entryId"].lower() == entry]
-        if delists and max(delists) > max(lists or [0]):
+        delisted = any(l["entryId"].lower() == entry for l in s.logs("EntryDelisted"))
+        if delisted and not s.call("entry", entry)[3]:
             out[entry] = N.recall(f"delisted-at:{entry}", 0)
     return out
 
@@ -75,6 +85,7 @@ def main():
             return
     except C.ChainError:
         pass
+    relisted()
     start = time.time()
     for name in N.CALLERS:
         ok = N.wait(lambda: finds(name), max(1, DEADLINE - (time.time() - start)), every=5)

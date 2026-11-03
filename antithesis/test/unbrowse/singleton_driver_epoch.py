@@ -11,7 +11,7 @@ count of 14 passed), at most sixty days in all, so the agents' year-long keys ne
 
 import time
 
-from antithesis.assertions import reachable
+from antithesis.assertions import always, reachable
 from antithesis.random import random_choice
 
 import helper_chain as C
@@ -32,9 +32,15 @@ def main():
         if moved + step > MOST_DAYS:
             break
         try:
+            s = C.contracts()["settlement"]
+            before = s.call("epoch")[0]
             C.advance_time(step * length)
+            after = s.call("epoch")[0]
         except C.ChainError:
             continue
+        # epochs-are-counted-in-blocks (spec R1.28, R0.7): one block mined after a clock jump is one block, so the
+        # epoch must not move. A contract that counts epochs from the timestamp moves it here.
+        always(after == before, "a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)", {"before": before, "after": after, "seconds": step * length})
         moved += step
         reachable("the chain's clock moved epochs on while the nodes worked", {"epochs": step})
 
