@@ -562,7 +562,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     // ---- the recovery phrase ----
     OwnerCommand {
         name: "wallet_phrase",
-        description: "The root key as 24 words, for the owner to write down and keep off this machine.",
+        description: "The node's recovery phrase, for the owner to write down and keep off this machine. 12 words are seed words: they open this node's wallet, the same address, in any wallet app, and bring the node back. 24 words are an older node's key: they bring back this node only, and its wallet goes into a wallet app through wallet_export.",
         input: none,
         returns: s,
         web: Web::Asked("Show your recovery phrase in the window?"),
@@ -572,7 +572,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "wallet_restore",
-        description: "Brings back the root key its 24 words write out, keeping the key it replaces.",
+        description: "Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words.",
         input: || args(json!({ "words": s() }), &["words"]),
         returns: || r("Restored"),
         web: Web::Asked("Replace this node's key with the one from these words?"),
