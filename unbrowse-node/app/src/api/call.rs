@@ -154,7 +154,8 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             return Err((StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
         }
         Err(share::NoBody { why, dark, .. }) => {
-            // Only providers that were asked and served nothing set the entry aside; the caller's own failure doesn't.
+            // An entry none of whose providers serves its body is set aside (R7.11, R7.20); the caller's own failure
+            // isn't the entry's and doesn't.
             if dark {
                 share::tried(node, entry, epoch, false);
             }

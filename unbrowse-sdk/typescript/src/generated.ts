@@ -1764,7 +1764,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"settings">>("settings");
   }
 
-  /** Shares one route, even one delisted before, or keeps it off the network, delisting it if it is listed. */
+  /** Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route. */
   shareRoute(id: string, on: boolean): Promise<KeptRoute> {
     return this.command<OwnerResult<"share_route">>("share_route", { id, on });
   }

@@ -11,7 +11,7 @@
 //!   is kept for a newcomer, a peer that hasn't paid, and it goes round them, the one whose turn was longest ago
 //!   first, as BitTorrent's optimistic unchoke gives a peer it knows nothing of a turn. An ask waits for a slot a
 //!   moment at most, then is refused.
-//! - `Payers`: who paid this node for a body lately, and how often.
+//! - `Payers`: who paid this node for a body, and how many times within the hour.
 //! - `KadGate`: Kademlia answers its own queries, so its budget is held where its streams open: one a peer opens past
 //!   its budget is closed unread, and the asker's query moves on to another peer at once.
 
@@ -63,6 +63,8 @@ pub const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// How long a body paid for counts towards a peer being served first, and payers remembered, at most.
 pub const PAID_FOR: Duration = Duration::from_secs(3600);
 const MAX_PAYERS: usize = 1024;
+/// Payment times kept per peer, at most: a rank past it is a tie among the peers that pay most.
+const MAX_PAID_TIMES: usize = 256;
 
 /// Each peer's allowance, as a bucket refilled at `per_second` up to `burst`.
 pub(crate) struct PerPeer {
@@ -136,35 +138,46 @@ impl Budget {
     }
 }
 
-/// Who paid this node for a body lately, how many times, and when last.
+/// Who paid this node for a body within the hour (R7.29, `serving.slots`): each peer's payment times, the newest last.
 #[derive(Default)]
 pub(crate) struct Payers {
-    paid: HashMap<PeerId, (u32, Instant)>,
+    paid: HashMap<PeerId, VecDeque<Instant>>,
 }
 
 impl Payers {
     /// `peer` paid for a body it was served.
     pub(crate) fn paid(&mut self, peer: PeerId, now: Instant) {
         if !self.paid.contains_key(&peer) && self.paid.len() >= MAX_PAYERS {
-            self.paid.retain(|_, (_, at)| now.saturating_duration_since(*at) < PAID_FOR);
+            self.paid.retain(|_, at| {
+                forget_before(at, now);
+                !at.is_empty()
+            });
             if self.paid.len() >= MAX_PAYERS {
-                // The one that paid longest ago makes room.
-                if let Some(oldest) = self.paid.iter().min_by_key(|(_, (_, at))| *at).map(|(p, _)| *p) {
+                // The one whose newest payment is oldest makes room.
+                if let Some(oldest) = self.paid.iter().min_by_key(|(_, at)| at.back().copied()).map(|(p, _)| *p) {
                     self.paid.remove(&oldest);
                 }
             }
         }
-        let e = self.paid.entry(peer).or_insert((0, now));
-        if now.saturating_duration_since(e.1) >= PAID_FOR {
-            *e = (0, now);
+        let at = self.paid.entry(peer).or_default();
+        forget_before(at, now);
+        if at.len() >= MAX_PAID_TIMES {
+            at.pop_front();
         }
-        e.0 = e.0.saturating_add(1);
-        e.1 = now;
+        at.push_back(now);
     }
 
-    /// How many bodies `peer` paid for within `PAID_FOR`; 0 for a peer that hasn't.
+    /// How many bodies `peer` paid for within `PAID_FOR` of `now`, never a running count of older ones; 0 for a peer
+    /// that hasn't.
     pub(crate) fn rank(&self, peer: &PeerId, now: Instant) -> u32 {
-        self.paid.get(peer).filter(|(_, at)| now.saturating_duration_since(*at) < PAID_FOR).map_or(0, |(n, _)| *n)
+        self.paid.get(peer).map_or(0, |at| at.iter().filter(|t| now.saturating_duration_since(**t) < PAID_FOR).count() as u32)
+    }
+}
+
+/// Drops the payment times `PAID_FOR` or more before `now`.
+fn forget_before(at: &mut VecDeque<Instant>, now: Instant) {
+    while at.front().is_some_and(|t| now.saturating_duration_since(*t) >= PAID_FOR) {
+        at.pop_front();
     }
 }
 
@@ -549,5 +562,22 @@ mod tests {
         payers.paid(b, t);
         assert_eq!((payers.rank(&a, t), payers.rank(&b, t), payers.rank(&PeerId::random(), t)), (2, 1, 0));
         assert_eq!(payers.rank(&a, t + PAID_FOR), 0, "a payment long ago no longer ranks");
+    }
+
+    /// A free slot goes to the peer that paid for the most bodies within the hour (R7.29): one paying once every 59
+    /// minutes all day has paid for one or two within any hour, never a running count of the day.
+    #[test]
+    fn a_payer_ranks_by_bodies_paid_for_within_the_hour_only() {
+        let mut payers = Payers::default();
+        let a = PeerId::random();
+        let t = Instant::now();
+        let gap = Duration::from_secs(59 * 60);
+        for k in 0..24u32 {
+            payers.paid(a, t + gap * k);
+        }
+        let last = t + gap * 23;
+        assert_eq!(payers.rank(&a, last), 2, "the payment 59 minutes ago and this one");
+        assert_eq!(payers.rank(&a, last + Duration::from_secs(60)), 1, "an hour on from the one before, only the last");
+        assert!(payers.paid[&a].len() <= 2, "older payments are forgotten");
     }
 }

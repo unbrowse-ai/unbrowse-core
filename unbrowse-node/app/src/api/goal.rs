@@ -326,7 +326,12 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said);
     let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
-    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
+    let of = |v: &crate::listing::Verified| rank::reputation::Candidate {
+        entry: v.entry(),
+        contributor: v.contributor,
+        site: unbrowse_learn::identity::site_of(&v.proven.listing.site),
+        fee: v.fee,
+    };
     // Exploration only for a payer whose next failed line is still free (R3.4, R4.20): a failed exploration then costs
     // it nothing. Unknown (the chain didn't answer) is no exploration.
     let fail_free = match chain::payer_of(node.keys.as_ref(), a.index, epoch) {

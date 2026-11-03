@@ -382,18 +382,26 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let key = identity_key(chain, &p.listing.agent_id).await?;
-    // The identity's wallet signed it, or a key the wallet granted that is live now (R2.14, spec §76.2 item 1).
     let signer = p.listing.signer(&domain)?;
-    if signer != key && !chain::grant_of(chain, key, signer).await?.is_some_and(|(_, e)| e == 0 || e > store::now()) {
-        return Err("the listing isn't signed by its contributor's key or a key its wallet granted".into());
+    let contributor = key;
+    let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
+    // The identity's wallet signed it, or a key the wallet granted (R2.14). The grant must be authorised, unexpired
+    // and unrevoked when the listing's first claim shows it (spec §76.2 item 1): the chain judged that when it credited
+    // the entry, so a listing already credited to this contributor stands on any key the wallet ever granted, and only
+    // a listing no claim has shown yet needs a grant live now, which its first claim will need.
+    if signer != key {
+        let credited = entry.as_ref().is_some_and(|(by, _)| *by == contributor);
+        let grant = chain::agent_terms(chain, key, signer).await?.map(|(_, expiry, revoked, _)| (expiry, revoked));
+        if !signer_grant_stands(credited, grant, store::now()) {
+            return Err("the listing isn't signed by its contributor's key or a key its wallet granted".into());
+        }
     }
     p.check(&domain, signer)?;
-    let contributor = key;
     let root_block = chain::root_block(chain, p.root).await?;
     if root_block == 0 {
         return Err("the listing is in no posted root".into());
     }
-    let credited = match chain::entry_by_hash(chain, p.listing.entry()).await? {
+    let credited = match entry {
         None => false,
         Some((by, entry)) => {
             if by != contributor {
@@ -414,6 +422,19 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     }
     let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
+}
+
+/// Whether an agent key's grant lets a listing it signed stand (R2.14, spec §76.2 item 1), given whether the chain
+/// already credits the listing's entry to the granting wallet and the grant as the chain holds it (expiry in unix
+/// seconds, 0 for none, and whether revoked; `None` for a key the wallet never granted). The grant must be live when
+/// the listing's first claim shows it: once credited, the chain judged that, so a later expiry or revocation never
+/// takes the listing away; before then, only a grant live at `now` stands, since only it will pass that first claim.
+fn signer_grant_stands(credited: bool, grant: Option<(u64, bool)>, now: u64) -> bool {
+    match grant {
+        None => false,
+        Some(_) if credited => true,
+        Some((expiry, revoked)) => !revoked && (expiry == 0 || expiry > now),
+    }
 }
 
 /// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
@@ -682,6 +703,20 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent key's grant is judged live at the listing's first claim (R2.14): a credited listing keeps standing when
+    /// its signer's grant later expires or is revoked; an unclaimed one needs the grant live now; a key the wallet never
+    /// granted never stands.
+    #[test]
+    fn a_grant_is_judged_live_at_the_first_claim_not_at_every_read() {
+        let now = 1_000;
+        assert!(signer_grant_stands(true, Some((500, false)), now), "credited, since expired");
+        assert!(signer_grant_stands(true, Some((0, true)), now), "credited, since revoked");
+        assert!(!signer_grant_stands(false, Some((500, false)), now), "unclaimed, expired");
+        assert!(!signer_grant_stands(false, Some((0, true)), now), "unclaimed, revoked");
+        assert!(signer_grant_stands(false, Some((2_000, false)), now) && signer_grant_stands(false, Some((0, false)), now), "unclaimed, live");
+        assert!(!signer_grant_stands(true, None, now) && !signer_grant_stands(false, None, now), "never granted");
+    }
 
     /// A withdrawal recovers to the key that signed it, and only for the entry, body and time it names.
     #[test]

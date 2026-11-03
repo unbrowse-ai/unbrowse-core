@@ -1,0 +1,1241 @@
+{
+  "about": "Where unbrowse-core states each papers/params.toml value. Checked by `python3 -I papers/params_check.py`. code_value = params_v * scale. Text params use `nth`: the nth number in the text v. `implied` is the code value of a site with no literal (the pattern has no capture group). Every params key is in `mapped` or `unmapped`, never both; `open_in_code` annotates unmapped keys whose value core already fixes; `retired_in_code` lists parameters papers retired that code still defines (each site fails the check).",
+  "mapped": [
+    {
+      "key": "supply.decimals",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/chain/amounts.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const UNB_DECIMALS: u8 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "time.epoch",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployLean.s.sol",
+          "pattern": "uint64 constant EPOCH_LENGTH = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 3600,
+          "note": "seconds; passed to every contract's constructor"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const EPOCH: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 3600,
+          "note": "seconds"
+        }
+      ]
+    },
+    {
+      "key": "time.withdrawal_delay",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHDRAW_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fees.contributor",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant CONTRIB_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/wallet.rs",
+          "pattern": "pub const SPLIT: Split = Split \\{ contributor: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 100,
+          "note": "percent"
+        }
+      ]
+    },
+    {
+      "key": "fees.website",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant SITE_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/wallet.rs",
+          "pattern": "pub const SPLIT: Split = Split \\{ contributor: [0-9]+, site: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 100,
+          "note": "percent"
+        }
+      ]
+    },
+    {
+      "key": "fees.server",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant HOLDERS_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent; 'the holders that served'"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/wallet.rs",
+          "pattern": "pub const SPLIT: Split = Split \\{[^}]*serving: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 100,
+          "note": "percent"
+        }
+      ]
+    },
+    {
+      "key": "fees.burn",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/chain/wallet.rs",
+          "pattern": "pub const SPLIT: Split = Split \\{[^}]*burn: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\};",
+          "scale": 100,
+          "note": "percent; LeanSettlement states no burn constant: the burn takes the remainder"
+        }
+      ]
+    },
+    {
+      "key": "fees.platform",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent; shared with fees.skill_platform"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/wallet.rs",
+          "pattern": "pub const SPLIT: Split = Split \\{[^}]*platform: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 100,
+          "note": "percent"
+        }
+      ]
+    },
+    {
+      "key": "fees.skill_author",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant SKILL_AUTHOR_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent"
+        }
+      ]
+    },
+    {
+      "key": "fees.skill_platform",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_PCT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 100,
+          "note": "percent; the same constant as fees.platform"
+        }
+      ]
+    },
+    {
+      "key": "fees.burn_batch_max_share",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant BURN_BATCH_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "fees.batch_margin",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant BATCH_MARGIN_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "refund.min_lines",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_MIN_LINES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_LINES: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "'a payer with a record'; its comment cites refund.min_lines"
+        }
+      ]
+    },
+    {
+      "key": "refund.max_fail_rate",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_RATE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "refund.window",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "epochs a payer's record counts lines over ('a payer with a record', \u00a75 terms)"
+        }
+      ]
+    },
+    {
+      "key": "rating.complaints_per_day",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const COMPLAINTS_PER_DAY: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "rating.local_demotion",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "pub const LOCAL_DEMOTION: Duration = Duration::from_secs\\(([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\* 3600\\);",
+          "scale": 1,
+          "note": "hours"
+        }
+      ]
+    },
+    {
+      "key": "ranking.switch_margin",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SWITCH_MARGIN: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.switch_confidence",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SWITCH_CONFIDENCE: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.prior_a",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const PRIOR_A: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.prior_b",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const PRIOR_B: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.exploration_share",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const EXPLORATION_SHARE: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.unverified_uses",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const UNVERIFIED_USES: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "ranking.link_hops",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const LINK_HOPS: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "bond.withheld_share",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHELD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        },
+        {
+          "file": "unbrowse-settlement/src/lean/Bond.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHOLD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "route_pool.entry_share",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bond.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant ENTRY_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "route_pool.check_every",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/RoutePool.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant CHECK_EVERY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/stake.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CHECK_EVERY: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "claims.vest",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant VEST_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant VEST_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "a builder's part beyond its bond vests as a claim does"
+        }
+      ]
+    },
+    {
+      "key": "claims.unbond",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployLean.s.sol",
+          "pattern": "uint64 constant UNBOND_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "constructor arg unbondEpochs"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "const UNBOND: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "liveness.penalty_cap",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/providers.rs",
+          "pattern": "pub const MAX_EXCLUSION: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "R7.12's P: the doubling set-aside of a provider; params now puts the schedule on entries"
+        }
+      ]
+    },
+    {
+      "key": "serving.provider_record",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "provider_ttl: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\* minute,",
+          "scale": 60,
+          "note": "minutes"
+        }
+      ]
+    },
+    {
+      "key": "serving.provider_refresh",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "provider_refresh: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\* minute,",
+          "scale": 1,
+          "note": "minutes"
+        }
+      ]
+    },
+    {
+      "key": "serving.max_providers",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/body.rs",
+          "pattern": "pub const MAX_BODY_PROVIDERS: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "serving.listings_rate",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const LISTINGS_RATE: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const LISTINGS_RATE: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 1
+        }
+      ]
+    },
+    {
+      "key": "serving.body_rate",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const BODY_RATE: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const BODY_RATE: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 1
+        }
+      ]
+    },
+    {
+      "key": "serving.strangers_rate",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_LISTINGS: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_LISTINGS: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 1
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_BODIES: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_BODIES: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 1
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_KAD: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 2
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const STRANGERS_KAD: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 3
+        }
+      ]
+    },
+    {
+      "key": "serving.slots",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "pub const SLOTS: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "'one kept for a newcomer' is behaviour, not checked",
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "pub const SLOTS_PER_PEER: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "nth": 1
+        }
+      ]
+    },
+    {
+      "key": "serving.slot_wait",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "pub const SLOT_WAIT: Duration = Duration::from_secs\\(([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?)\\);",
+          "scale": 1,
+          "note": "seconds",
+          "nth": 0
+        }
+      ]
+    },
+    {
+      "key": "dht.k",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "\\n\\s+k: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "Config::new"
+        }
+      ]
+    },
+    {
+      "key": "dht.alpha",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "\\n\\s+alpha: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "Config::new"
+        }
+      ]
+    },
+    {
+      "key": "dht.position_bits",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "rules: Rules \\{ position_bits: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "Config::new"
+        }
+      ]
+    },
+    {
+      "key": "dht.nodes_per_identity",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "rules: Rules \\{ position_bits: [0-9]+, nodes_per_identity: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?) \\}",
+          "scale": 1,
+          "note": "Config::new"
+        }
+      ]
+    },
+    {
+      "key": "dht.query_rate",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const KAD_RATE: Rate = Rate \\{ burst: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 0
+        },
+        {
+          "file": "unbrowse-node/crates/net/src/budget.rs",
+          "pattern": "const KAD_RATE: Rate = Rate \\{ burst: [0-9.]+, per_second: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "nth": 1
+        }
+      ]
+    },
+    {
+      "key": "dht.listing_sources",
+      "sites": [
+        {
+          "file": "unbrowse-node/crates/net/src/node.rs",
+          "pattern": "\\n\\s+listing_sources: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "Config::new"
+        }
+      ]
+    },
+    {
+      "key": "bounty.builder_share",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant BUILDER_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "bounty.burn",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant BURN_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "bounty.platform",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant PLATFORM_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "bounty.minimum",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant UNIT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1000000000000000000,
+          "note": "wei of UNB (18 decimals)"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/bounty.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOUNTY_UNIT: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "whole UNB"
+        }
+      ]
+    },
+    {
+      "key": "bounty.respond_window",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant RESPOND_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-node/app/src/chain/bounty.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RESPOND_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.reporter_share",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        },
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        },
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps; the challenger's share of an overturned binding's witness stakes"
+        }
+      ]
+    },
+    {
+      "key": "fraud.mark_epochs",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant MARK_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.backing_cap",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant BACKING_CAP = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.reveal_delay",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant REVEAL_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.vote_epochs",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant VOTE_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.juror_epochs",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant JUROR_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "fraud.juror_payers",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant JUROR_PAYERS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        },
+        {
+          "file": "unbrowse-settlement/src/lean/RouteStakes.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant PAYERS_COUNTED = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "distinct payers counted per contributor, as the juror rule needs"
+        }
+      ]
+    },
+    {
+      "key": "fraud.quorum",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant QUORUM = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "pool.fee",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Pool.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FEE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps; the devnet stand-in pool. The live pool's fee is its own (V4UnbPool reads it, immutable)"
+        }
+      ]
+    },
+    {
+      "key": "agent.max_fetch",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const MAX_FETCH_USDC: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "agent.auto_stake",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "\\n\\s+auto_stake_unb: ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "Settings::default"
+        }
+      ]
+    },
+    {
+      "key": "agent.check_budget",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CHECK_BUDGET_USDC: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "agent.key_cap",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/agents.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const AUTO_CAP_USDC: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "sharing.days",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/autolist.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const DAYS_EARNED: u32 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "sharing.runs",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/autolist.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RUNS_EARNED: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "sharing.list_per_day",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "ShareMode::Used => ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "ShareMode::per_day"
+        }
+      ]
+    },
+    {
+      "key": "sharing.list_per_day_all",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/store.rs",
+          "pattern": "ShareMode::All => ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?),",
+          "scale": 1,
+          "note": "ShareMode::per_day"
+        }
+      ]
+    },
+    {
+      "key": "listing.reserve_root_interval",
+      "sites": [
+        {
+          "file": "unbrowse-node/app/src/reserve.rs",
+          "pattern": "\\.filter\\(\\|s\\| \\*s > 0\\)\\.unwrap_or\\(([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?)\\)",
+          "scale": 3600,
+          "note": "seconds; UNBROWSE_RESERVE_INTERVAL overrides"
+        }
+      ]
+    },
+    {
+      "key": "listing.credit_final",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Listings.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant CREDIT_FINAL_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "params is OPEN (candidate 14 = claims.vest); contract fixes 7"
+        }
+      ]
+    },
+    {
+      "key": "routes.site_hosts_max",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant HOSTS_MAX = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "escrow.wait",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployLean.s.sol",
+          "pattern": "uint64 constant ESCROW_WAIT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "constructor arg of Domains"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const ESCROW_WAIT: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.witnesses",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITNESSES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.majority",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAJORITY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.commit_window",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "r\\.commitEnd = uint64\\(block\\.timestamp\\) \\+ epochLength;",
+          "scale": 1,
+          "note": "no literal: the window is one epochLength",
+          "implied": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.reveal_window",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "r\\.revealEnd = r\\.commitEnd \\+ epochLength;",
+          "scale": 1,
+          "note": "no literal: the window is one epochLength",
+          "implied": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.seasoning",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEASONING = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.seed_delay",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEED_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.max_probes",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAX_PROBES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "domain.draw_history",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant HISTORY_BLOCKS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    }
+  ],
+  "retired_in_code": [
+    {
+      "key": "bond.open",
+      "was": 250000,
+      "why": "\u00a785 (2 Nov 2026): the priced bond is retired; LeanSettlement still takes and stores bondOpen",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployLean.s.sol",
+          "pattern": "uint256 constant BOND_OPEN = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1000000000000000000,
+          "note": "wei of UNB"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOND_OPEN: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "whole UNB"
+        }
+      ]
+    },
+    {
+      "key": "bond.floor",
+      "was": 50000,
+      "why": "\u00a785: retired; LeanSettlement stores bondFloor and Domains prices its deposits off it",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/script/DeployLean.s.sol",
+          "pattern": "uint256 constant BOND_FLOOR = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1000000000000000000,
+          "note": "wei of UNB"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOND_FLOOR: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "whole UNB"
+        }
+      ]
+    },
+    {
+      "key": "bond.alpha",
+      "was": 0.125,
+      "why": "\u00a785: retired",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant ALPHA_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "bond.max_daily_fall",
+      "was": 0.125,
+      "why": "\u00a785: retired",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FALL_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "bps"
+        }
+      ]
+    },
+    {
+      "key": "bond.join_window",
+      "was": 30,
+      "why": "\u00a785: retired",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant JOIN_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "bond.min_mean_joins",
+      "was": 20,
+      "why": "\u00a785: retired",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant MIN_MEAN_JOINS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    },
+    {
+      "key": "bond.fraud_weight",
+      "was": 10,
+      "why": "\u00a785: retired",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FRAUD_WEIGHT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1
+        }
+      ]
+    }
+  ],
+  "open_in_code": {
+    "fees.suggested_detail": [
+      {
+        "file": "unbrowse-node/app/src/main.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const STARTING_FEE: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "USDC; spec: core uses the old 0.01 until the owner decides"
+      }
+    ],
+    "rating.canary_penalty": [
+      {
+        "file": "unbrowse-node/app/src/rank/reputation.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CANARY_PENALTY: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "epochs ('the refund window')"
+      }
+    ],
+    "rating.decay": [
+      {
+        "file": "unbrowse-node/app/src/rank/reputation.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const HALF_LIFE: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "half-life in epochs: delta = 0.5^(1/7)"
+      }
+    ],
+    "rating.payer_weight": [
+      {
+        "file": "unbrowse-node/app/src/rank/reputation.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const AGE_HALF: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "epochs"
+      },
+      {
+        "file": "unbrowse-node/app/src/rank/reputation.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SPEND_HALF: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "USDC"
+      },
+      {
+        "file": "unbrowse-node/app/src/rank/reputation.rs",
+        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SPREAD_HALF: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "distinct routes and sites paid for (R5.2)"
+      }
+    ],
+    "fraud.detector": [
+      {
+        "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
+        "pattern": "uint32 (?:public|private|internal) constant DETECTOR = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1,
+        "note": "pins unbrowse-detector/1"
+      },
+      {
+        "file": "unbrowse-node/crates/detector/src/lib.rs",
+        "pattern": "pub const VERSION_NUMBER: u32 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "scale": 1
+      }
+    ]
+  },
+  "unmapped": {
+    "allocation.airdrop": "launch allocation: not in core code",
+    "allocation.public_pool": "launch allocation: not in core code",
+    "allocation.reserve": "launch allocation: not in core code",
+    "allocation.team": "launch allocation: not in core code",
+    "allocation.team_launch_buy_max": "launch intent, not an allocation: not in core code",
+    "allocation.treasury_1": "launch allocation: not in core code",
+    "allocation.treasury_2": "launch allocation: not in core code",
+    "bond.per_wallet": "structural: one bond per wallet by mapping key, no number in code",
+    "capacity.base": "Bond.capacity(k0, gamma, clean) takes it as an argument; no caller and no value in code",
+    "capacity.clean_share": "Bond.capacity(k0, gamma, clean) takes it as an argument; no caller and no value in code",
+    "escrow.unclaimed": "open: no value in code",
+    "fees.skill_burn": "no own constant: LeanSettlement burns the remainder (100 - SKILL_AUTHOR_PCT - PLATFORM_PCT)",
+    "fees.smallest_unit": "USDC's own decimals, read from the token at runtime",
+    "fees.suggested_detail": "open (text): core still uses 0.01, see open_in_code",
+    "fraud.detector": "open (text): code pins detector version 1, see open_in_code",
+    "fraud.juror_stake": "open: no value in code",
+    "fraud.proof_system": "open (text): code pins SP1 Groth16 (ISP1Verifier); not a number",
+    "launch.pilot_agents": "pilot size: not in code",
+    "launch.pilot_length": "open: not in code",
+    "liveness.detection_lag": "client: model assumption, not in code",
+    "liveness.reports": "open: no value in code",
+    "pool.own_lp": "open: no value in code",
+    "pool.seed_lock": "open: launchpad term, not in code",
+    "pool.seeding": "text: deploy-time choice (setPool), not a number",
+    "pool.trade_tax": "proposed: no trade tax in core code (OPEN whether it is pool.fee)",
+    "pool.trade_tax_to": "text: not in code",
+    "privacy.relay": "open: no value in code",
+    "ranking.evidence_cap": "open: no value in code",
+    "ranking.link_recall_min": "proposed: pilot measurement rule, not in code",
+    "rating.canary_penalty": "open (text): code fixes 30 epochs, see open_in_code",
+    "rating.canary_share": "launch: no value in code (update.rs canary_share is the release channel, unrelated)",
+    "rating.decay": "open (text): code fixes a 7-epoch half-life, see open_in_code",
+    "rating.declared_fault": "open: no value in code",
+    "rating.escalation_start": "open: no value in code",
+    "rating.payer_weight": "open (text): code fixes the half-points, see open_in_code",
+    "rating.rebuttal_window": "open: no value in code",
+    "refund.false_fail_gate": "client default not in code",
+    "routes.binding_window": "proposed: no value in code",
+    "routes.description_max": "open: no value in code",
+    "routes.optout_recheck": "proposed: no value in code",
+    "supply.minted_after_launch": "live token on Arc mainnet; not stated in core code",
+    "supply.total": "live token on Arc mainnet; core's UNB.sol is a faucet test token with no supply constant",
+    "vesting.lock_long": "launch lock: not in core code",
+    "vesting.lock_short": "launch lock: not in core code"
+  },
+  "stale_in_code": [
+    {
+      "key": "domain.deposit",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant DEPOSIT_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "code prices it as bps of the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
+        }
+      ],
+      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a bondFloor share."
+    },
+    {
+      "key": "domain.witness_fee",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant FEE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "code prices it as bps of the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
+        }
+      ],
+      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a bondFloor share."
+    },
+    {
+      "key": "domain.stake",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant STAKE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "code base is the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
+        }
+      ],
+      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses settlement.bondFloor."
+    },
+    {
+      "key": "domain.recheck",
+      "sites": [
+        {
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint(?:64|256) (?:public|private|internal) constant RECHECK_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 10000,
+          "note": "code base is the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
+        }
+      ],
+      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses settlement.bondFloor."
+    }
+  ]
+}
