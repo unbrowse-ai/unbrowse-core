@@ -22,7 +22,7 @@ unbrowse-core main e96f00c1 (#68). Not launched: there is no Antithesis account 
 | `antithesis/site/site.py` | The fixture shop at the alias `shop.example.com`: its API over HTTPS on :443 under the harness CA; plain HTTP on :8080 only for `/_seen` (who called, with which cookie) and the healthcheck. |
 | `antithesis/workload/entrypoint.py` | Roles (node-1 prices and lists, with no opening bond: spec §85; callers deposit and make agent keys), then `setup-complete.sh`, then idles. |
 | `antithesis/test/unbrowse/` | The test template (below). |
-| `antithesis/local/` | Local runs with no tenant: `soak.sh` (the run), `nemesis.sh` (faults: partition, slow, pause, crash), `override.yaml` (SDK output to files), `summarise.py`. Never read by snouty. |
+| `antithesis/local/` | Local runs with no tenant: `soak.sh` (one seeded run, replayable from its seed), `explore.sh` (coverage-guided search over fault profiles), `nemesis.sh` (faults: partition, split, slow, lossy, pause, stall, crash, chain), `known-violations.txt`, `override.yaml` (SDK output to files), `summarise.py`. Never read by snouty. |
 | `antithesis/setup-complete.sh` | From the skill: writes `setup_complete` to `$ANTITHESIS_OUTPUT_DIR/sdk.jsonl`. |
 
 node-1 and node-2 name their own container address (`NODE_ANNOUNCE=self` → `UNBROWSE_ANNOUNCE`); node-3 is left

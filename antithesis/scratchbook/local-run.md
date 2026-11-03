@@ -284,3 +284,33 @@ node-3 3; 5 partitions; 3 pauses; 3 slowdowns), 68 assertions.
   failed (16); and the write goal (62, the `Share::saw` defect in `properties/listings-of-one-body-all-count.md`).
 - The driver loop must wait on the drivers' own pids: a bare `wait` also waits on the nemesis, so the first attempt ran
   one round in 2 h.
+
+## Without Antithesis at all: replay and exploration locally
+
+What a tenant adds over the soak is a replayable run and a search for rare states. `antithesis/local/` now does a
+version of both on one machine.
+
+- **Replay from one seed.** `SOAK_SEED` seeds the nemesis (bash `RANDOM`) and every test command. Each command runs
+  under `random.seed(SEED * 1000003 + its place in the run)`, and outside Antithesis the SDK's `antithesis.random` falls
+  back on Python's `random`. So one seed and one profile (`NEMESIS_GAP`, `NEMESIS_KINDS`) give the same faults, in the
+  same order and of the same lengths, and the same driver decisions. A failed run prints its `replay:` command;
+  `OUT/run.env` and `OUT/schedule.tsv` record it. What a seed does not fix is the interleaving: thread and network
+  timing are the machine's. A replay is close, and a timing-only bug may need several. Antithesis's hypervisor makes
+  that exact; nothing here does.
+- **Exploration.** `explore.sh` makes many short seeded runs.
+  - Half take a fresh profile: each fault kind is in with even odds (swarm testing).
+  - Half mutate a profile that once made a new Sometimes or Reachable come true: a new seed, the gap moved, one kind
+    added or dropped.
+  - `explore/seen.txt` collects everything that has come true; `explore/frontier.txt` lists what never has, which is
+    where the search is still blind. Violations go to `explore/failures.tsv` with the replay command.
+  - Antithesis branches from the middle of a run; this restarts from setup each time. It is coarser and slower, and
+    it is the same idea.
+- **Faults added for the frontier.**
+  - `split`: two nodes stop reaching each other while both still reach the chain and the shop (prio + u32 + netem in
+    each node's namespace).
+  - `stall`: the chain is frozen for 120–200 s, past the two-minute wait a node's background pass has.
+  - `lossy`: some loss, duplication and reordering.
+- **Known violations** (`known-violations.txt`) print as KNOWN and do not fail a run, so a search does not stop on
+  R1.28. Remove a line once its fix lands.
+- The nemesis runs under docker too (nsenter under sudo), so the same scripts can run on a Linux CI runner. That is not
+  wired into CI yet.

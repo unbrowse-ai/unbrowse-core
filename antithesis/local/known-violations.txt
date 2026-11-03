@@ -1,0 +1,3 @@
+# Violations already filed. A run lists these as KNOWN and does not fail on them; remove a line once its fix lands.
+# R1.28: LeanSettlement.epoch() reads block.timestamp (LeanSettlement.sol:538); the spec counts epochs in blocks.
+a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)
