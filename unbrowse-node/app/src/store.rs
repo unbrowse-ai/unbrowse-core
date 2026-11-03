@@ -447,10 +447,20 @@ pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
     unbrowse_learn::ledger::writes(step)
 }
 
+/// Whether a call of `r` changes state on the site: its target does. A route made from another contributor's body is
+/// someone else's code, and every step of it runs on this node's session, so it writes when any step does: a body
+/// can't hide an account-changing request in front of a read target and run it for a goal that only reads.
+pub fn route_writes(r: &Route) -> bool {
+    match r.fetched {
+        Some(_) => r.graph.steps.iter().any(changes_state),
+        None => r.graph.steps.last().is_some_and(changes_state),
+    }
+}
+
 /// Routes saved before a labelling rule changed carry the old label; read them with the current one.
 fn relabel(mut r: Route) -> Route {
-    if let Some(last) = r.graph.steps.last() {
-        r.write = changes_state(last);
+    if !r.graph.steps.is_empty() {
+        r.write = route_writes(&r);
     }
     // What an agent saw change the site is a write, whatever the rule reads of its request (R1.25).
     r.write |= r.judged.writes;
