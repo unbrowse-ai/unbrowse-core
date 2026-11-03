@@ -334,7 +334,7 @@ JPEG. An unknown command is refused.
 | `link_status` | | The linked owner, and whether a sign-in is waited on |
 | `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
-| `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
+| `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
 | `unlink` | | Forgets the owner's signature |
 | `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB points). Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
