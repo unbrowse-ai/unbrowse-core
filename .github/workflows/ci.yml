@@ -16,6 +16,16 @@ permissions:
   contents: read
 
 jobs:
+  papers:
+    # papers/ is a byte copy of unbrowse-papers' built files; this fails on a hand edit or a file it doesn't map.
+    name: Papers are copies
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -I papers/sync.py check
+
   sdk-typescript:
     name: SDK (TypeScript)
     runs-on: blacksmith-2vcpu-ubuntu-2404
