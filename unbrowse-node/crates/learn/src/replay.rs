@@ -122,6 +122,15 @@ pub trait Fetch {
         None
     }
 
+    /// The jar's copy of a cookie for a step whose recorded source no longer sets it, as a browser would send it to
+    /// `host`: only where the jar's cookies go. A runner that keeps a session for one host answers for that host
+    /// alone, so a step sent to another host never draws the owner's cookie by naming it (`host` is `None` when the
+    /// step builds its host at call time, which is never the jar's). The default answers from [`Fetch::minted`].
+    fn minted_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
+        host?;
+        self.minted(name)
+    }
+
     /// Re-mints the runner's session by running the route's root step (given as the
     /// request the replay is about to make of it) somewhere stronger than plain HTTP,
     /// such as the node's browser: the site's front door sees a real session again,
@@ -569,7 +578,7 @@ fn realize(
                         None => v,
                     },
                     None => match &f.loc {
-                        Loc::Cookie(name) => match fetch.minted(name) {
+                        Loc::Cookie(name) => match fetch.minted_cookie(name, step_host(&step.url).as_deref()) {
                             Some(v) => v,
                             None => continue,
                         },
@@ -593,6 +602,15 @@ fn realize(
         out.push((f.loc.clone(), value));
     }
     Ok(out)
+}
+
+/// The host a step's URL template names, lowercased; `None` when the template builds its host at call time.
+pub fn step_host(template: &str) -> Option<String> {
+    let authority = template.split_once("://")?.1.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains(['{', '}']) {
+        return None;
+    }
+    url::Url::parse(&template.replace('{', "%7B").replace('}', "%7D")).ok()?.host_str().map(str::to_ascii_lowercase)
 }
 
 /// What a path segment escapes: everything but the characters an address carries as themselves (RFC 3986's
