@@ -1559,7 +1559,10 @@ const signin = (n = 5) => tries(n, async (signal) => {
         let chrome = Chrome::launch("e2e-empty");
         enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
 
-        let probe = "(async () => { for (let i = 0; i < 50 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+        // The node's page guard arrives over CDP after the tab opens; on a loaded runner that can take seconds, and a
+        // request made before it isn't the node's to report, so each probe waits for it and says so if it never came.
+        let probe = "(async () => { for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            if (!navigator.credentials.__unbrowse) throw new Error('the node never put its passkey guard in the page'); \
             const t0 = performance.now(); try { await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: 'localhost', userVerification: 'required' } }); return 'answered'; } \
             catch (e) { return e.name + ' ' + Math.round(performance.now() - t0); } })()";
         let answer = run_on_page(&rt, &chrome.ws, &page, probe).expect("the page runs");
@@ -1567,7 +1570,8 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert_eq!(name, "NotAllowedError", "{answer}");
         assert!(ms.parse::<u64>().unwrap_or(u64::MAX) < 2000, "refused at once, not after a wait: {answer}");
 
-        let after_guard = "(async () => { for (let i = 0; i < 50 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); return register(); })()";
+        let after_guard = "(async () => { for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            if (!navigator.credentials.__unbrowse) throw new Error('the node never put its passkey guard in the page'); return register(); })()";
         let registered = run_on_page(&rt, &chrome.ws, &page, after_guard).expect("the site still registers a passkey");
         wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
         wait_for("both requests reported", || {
