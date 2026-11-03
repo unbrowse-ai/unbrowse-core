@@ -216,6 +216,58 @@ pub struct Erc8004Registry {
     pub registry: Address,
     /// Where to start reading registrations for first contact: the devnet's first block, or the protocol's on Arc.
     pub from_block: u64,
+    /// The identities that have said where a node of theirs is, as far as the registry's logs have been read.
+    scanned: tokio::sync::Mutex<Scanned>,
+}
+
+/// How far the seeds read has got: the next block to read from, and every identity found before it.
+#[derive(Default)]
+struct Scanned {
+    next: u64,
+    ids: std::collections::BTreeSet<U256>,
+}
+
+/// How many blocks the seeds read takes at a time before it marks how far it got (a few of `chain::logs`' windows).
+const SEED_STEP: u64 = 100_000;
+
+impl Erc8004Registry {
+    pub fn new(registry: Address, from_block: u64) -> Self {
+        Self { registry, from_block, scanned: Default::default() }
+    }
+
+    /// Every identity whose nodes the registry has named, reading on from where the last read stopped. The first read on
+    /// Arc covers hundreds of thousands of blocks, about a hundred requests; a node that meets no one reads the seeds
+    /// again every round, and reading them all again each time ran into the RPC's rate limit and came back with
+    /// nothing, so the node never met anyone. Each step it completes is kept, and a step that fails is read again next
+    /// round, from where it stopped.
+    async fn seed_ids(&self, p: &impl Provider) -> Vec<U256> {
+        let mut s = self.scanned.lock().await;
+        let filter = Filter::new()
+            .address(self.registry)
+            .event_signature(IdentityRegistry::MetadataSet::SIGNATURE_HASH)
+            .topic2(keccak256(PEER_ID));
+        match p.get_block_number().await {
+            Err(e) => eprintln!("peers: couldn't read the chain's head for the registry's nodes, read again next round: {e}"),
+            Ok(head) => {
+                let mut from = s.next.max(self.from_block);
+                while from <= head {
+                    let to = from.saturating_add(SEED_STEP - 1).min(head);
+                    match chain::logs(p, filter.clone(), from, Some(to)).await {
+                        Ok(logs) => {
+                            s.ids.extend(logs.iter().filter_map(|l| l.topics().get(1).map(|t| U256::from_be_bytes(t.0))));
+                            from = to + 1;
+                            s.next = from;
+                        }
+                        Err(e) => {
+                            eprintln!("peers: read the registry's nodes up to block {from}, read on from there next round: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        s.ids.iter().copied().collect()
+    }
 }
 
 fn provider() -> impl alloy::providers::Provider + Clone {
@@ -273,18 +325,10 @@ impl Registry for Erc8004Registry {
         self.read(id).await
     }
 
-    /// Every identity that said where a node of its is, since `from_block`. One that can't be read now is left out:
-    /// a node that finds nobody reads the seeds again.
+    /// Every identity that said where a node of its is, since `from_block` (`seed_ids`). One that can't be read now is
+    /// left out: a node that finds nobody reads the seeds again.
     async fn seeds(&self) -> Vec<(PeerId, Multiaddr)> {
-        let p = provider();
-        let filter = Filter::new()
-            .address(self.registry)
-            .event_signature(IdentityRegistry::MetadataSet::SIGNATURE_HASH)
-            .topic2(keccak256(PEER_ID));
-        let logs = chain::logs(&p, filter, self.from_block, None).await.unwrap_or_default();
-        let mut ids: Vec<U256> = logs.iter().filter_map(|l| l.topics().get(1).map(|t| U256::from_be_bytes(t.0))).collect();
-        ids.sort();
-        ids.dedup();
+        let ids = self.seed_ids(&provider()).await;
         let mut out = Vec::new();
         for id in ids {
             if let Ok(Some(identity)) = self.read(id).await {
@@ -301,6 +345,35 @@ impl Registry for Erc8004Registry {
 mod tests {
     use super::*;
     use crate::testchain;
+
+    /// The seeds read goes on from where it stopped: a step the RPC refused is read again next round from its first
+    /// block, and what was found before it is kept, so a node never starts its read of the whole registry over.
+    #[tokio::test]
+    async fn the_seeds_read_goes_on_from_where_it_stopped() {
+        let sig = IdentityRegistry::MetadataSet::SIGNATURE_HASH;
+        let key = keccak256(PEER_ID);
+        let head = |n: u64| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":"{n:#x}"}}"#));
+        let found = |id: u64| {
+            let log = format!(
+                r#"{{"address":"0x8004a818bfb912233c491871b3d84c89a494bd9e","topics":["{sig}","{:#066x}","{key}"],"data":"0x","blockNumber":"0x60","blockHash":"{:#066x}","transactionHash":"{:#066x}","transactionIndex":"0x0","logIndex":"0x0","removed":false}}"#,
+                id, 1, 2
+            );
+            (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":[{log}]}}"#))
+        };
+        let refused = (200, r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"query failed"}}"#.to_string());
+        let (url, taken) = crate::rpc::tests::scripted_rpc(vec![head(100), found(7), head(102), refused, head(102), found(9), head(102)]).await;
+        let p = crate::rpc::ProviderBuilder::new().connect_http(url);
+        let reg = Erc8004Registry::new(Address::repeat_byte(0x80), 95);
+
+        assert_eq!(reg.seed_ids(&p).await, vec![U256::from(7)], "blocks 95 to 100");
+        assert_eq!(reg.scanned.lock().await.next, 101);
+        assert_eq!(reg.seed_ids(&p).await, vec![U256::from(7)], "the step that failed keeps what was found before it");
+        assert_eq!(reg.scanned.lock().await.next, 101, "and is read again from its first block");
+        assert_eq!(reg.seed_ids(&p).await, vec![U256::from(7), U256::from(9)]);
+        assert_eq!(reg.scanned.lock().await.next, 103);
+        assert_eq!(reg.seed_ids(&p).await, vec![U256::from(7), U256::from(9)], "nothing new: only the head is read");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 7);
+    }
 
     /// The `Registered` events the registry holds for `owner`.
     async fn registrations(registry: Address, owner: Address) -> usize {

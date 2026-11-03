@@ -73,6 +73,10 @@ function answer(req, body) {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
       }
+      if (body.goal === "find python libraries") {
+        const offers = { entries: [{ entry_id: "0x" + "d".repeat(64), what: "search PyPI packages", fee_usdc: 0.01 }], next: "If one does what you asked, call it with unbrowse_call and its entry_id" };
+        return [200, { how: "learned", picked_by: "the rule", route: { ...hn, id: "pypi", what: body.goal }, result: call, network_offers: offers }];
+      }
       if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
       // No route does it, so the page is walked: a node without its browser says so, and so does one told never.
       if (body.goal === "list new arrivals") {
@@ -206,6 +210,15 @@ test("do answers with another contributor's route the node paid for itself", asy
   assert.equal(r.result.ok, true);
   assert.equal(r.result.paidUsdc, 0.02);
   assert.equal(r.result.paidUnb, 0.02, "the old name still reads the same amount");
+});
+
+test("do offers the site's routes listed in other words", async () => {
+  const r = await node().do("find python libraries", { url: "https://pypi.org/search/?q=numpy" });
+  assert.equal(r.how, "learned");
+  assert.deepEqual(r.networkOffers.entries, [{ entryId: "0x" + "d".repeat(64), what: "search PyPI packages", feeUsdc: 0.01 }]);
+  assert.match(r.networkOffers.next, /unbrowse_call/);
+  const none = await node().do("search hotels", { url: "https://hotels.example/" });
+  assert.equal(none.networkOffers, null);
 });
 
 test("do says which routes it passed over for costing more than the owner's maximum", async () => {

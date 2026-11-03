@@ -21,7 +21,6 @@
 use std::sync::{Arc, Mutex};
 
 use alloy::primitives::U256;
-use alloy::providers::Provider;
 use unbrowse_net::{PeerId, Standing, Towers};
 
 use crate::chain::{self, PaidLine, EPOCH};
@@ -128,8 +127,23 @@ impl Towers for Watch {
             return Err("a node in light mode watches for no one".into());
         }
         let lines: Vec<PaidLine> = serde_json::from_slice(handed).map_err(|e| format!("the hand-over doesn't read: {e}"))?;
-        hold(&self.0.chain, lines).await
+        // A line paying one of this node's own listings is its receipt, handed over by a payer on another machine
+        // (`network::hand_receipt`): it is kept to claim as the node's own, checked as a receipt is. The rest it
+        // watches for its peers.
+        let (own, others) = mine(lines, |entry| crate::listing::load_book(&self.0.chain).of_entry(entry).is_some());
+        for paid in &own {
+            crate::network::accept_receipt(&self.0.chain, self.0.keys.as_ref(), paid).await?;
+        }
+        if others.is_empty() {
+            return Ok(());
+        }
+        hold(&self.0.chain, others).await
     }
+}
+
+/// The lines that pay one of this node's own listings (`is_mine`, by entry), and the rest.
+fn mine(lines: Vec<PaidLine>, is_mine: impl Fn(alloy::primitives::FixedBytes<32>) -> bool) -> (Vec<PaidLine>, Vec<PaidLine>) {
+    lines.into_iter().partition(|p| is_mine(p.line().entryId))
 }
 
 /// Whether claiming `lines` costs no more in gas, at `price` wei a unit, than they pay out: by the claim gas model,
@@ -157,7 +171,7 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         return Ok(None);
     }
     if let chain::ClaimWhen::Worth(_) = when {
-        let price = ProviderBuilder::new().connect_http(chain::url()).get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&ProviderBuilder::new().connect_http(chain::url())).await?;
         if !worth(&due, price, |x| d.usdc_f(x)) {
             return Ok(None);
         }
@@ -262,6 +276,7 @@ async fn towers(net: &unbrowse_net::Net) -> Vec<PeerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::providers::Provider;
     use alloy::primitives::{Address, Bytes, FixedBytes};
 
     fn line(payer: u8, epoch: u64, index: u64, cumulative: u64) -> PaidLine {
@@ -294,6 +309,17 @@ mod tests {
         assert!(!due(e, (e + 1) * EPOCH + EPOCH / 2), "nor when the serving node's does");
         assert!(due(e, closes - TOWER_LEAD), "but in the last stretch");
         const { assert!(TOWER_LEAD >= EPOCH / 8, "with hours left to get the claim in") };
+    }
+
+    /// A hand-over's lines that pay one of this node's own listings are its receipts, kept as its own; the rest are
+    /// watched for its peers.
+    #[test]
+    fn a_handed_line_paying_this_nodes_listing_is_its_receipt() {
+        let ours = FixedBytes::repeat_byte(1);
+        let theirs = PaidLine { entry_id: FixedBytes::repeat_byte(2), ..line(1, 7, 1, 5) };
+        let (own, others) = mine(vec![line(1, 7, 0, 5), theirs], |e| e == ours);
+        assert_eq!(own.iter().map(|p| p.line().entryId).collect::<Vec<_>>(), [ours]);
+        assert_eq!(others.iter().map(|p| p.line().entryId).collect::<Vec<_>>(), [FixedBytes::repeat_byte(2)]);
     }
 
     /// A tower's store is bounded in all and for each payer; a line handed again under a newer voucher replaces the

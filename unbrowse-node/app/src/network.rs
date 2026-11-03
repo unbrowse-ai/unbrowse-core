@@ -301,25 +301,34 @@ pub fn check_body_voucher(v: &BodyVoucher, d: &chain::Deployment, entry_id: Fixe
     Ok(v.agent)
 }
 
-/// The vouchers this process has released a body for, by agent and nonce, with the epoch each was for. Kept while the
-/// epoch is still accepted, so a voucher pays for one body, not for every ask it is resent with.
-static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
+/// The vouchers this process has released a body for, by agent and nonce, with the epoch each was for and its amount.
+/// Kept while the epoch is still accepted, so a voucher pays for one body, not for every ask it is resent with, and the
+/// bodies released to one key in an epoch stay within what its cap can still pay.
+static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64, U256)>> = Mutex::new(Vec::new());
 
-/// Marks a voucher spent, unless it already was. Entries for epochs no longer accepted are dropped.
-fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) -> Result<(), String> {
+/// Marks a voucher spent, unless it already was, or unless the bodies this server has released to its agent in its
+/// epoch and this one would come to more than `room`, what the key's cap can still pay that epoch (R1.22): the
+/// contract would pay no line past it, so the body would be served for nothing. Entries for epochs no longer accepted
+/// are dropped.
+fn spend(v: &BodyVoucher, epoch: u64, room: U256) -> Result<(), String> {
     let mut spent = SPENT.locked();
-    spent.retain(|(_, _, e)| e + 1 >= epoch);
-    if spent.iter().any(|(a, n, _)| *a == agent && *n == nonce) {
+    spent.retain(|(_, _, e, _)| e + 1 >= epoch);
+    if spent.iter().any(|(a, n, _, _)| *a == v.agent && *n == v.nonce) {
         return Err("this voucher has already paid for a body".into());
     }
-    spent.push((agent, nonce, voucher_epoch));
+    let released = spent.iter().filter(|(a, _, e, _)| *a == v.agent && *e == v.epoch).fold(U256::ZERO, |sum, s| sum.saturating_add(s.3));
+    if released.saturating_add(v.amount) > room {
+        return Err("this voucher would take its agent past its cap for the epoch, so the contract wouldn't pay for the body".into());
+    }
+    spent.push((v.agent, v.nonce, v.epoch, v.amount));
     Ok(())
 }
 
-/// Checks a body voucher as a server must before it releases the body (R3.11, R7.5): what it says (`check_body_voucher`),
-/// that the payer authorised the agent and the key is neither revoked nor expired, that the payer's deposit, less any
-/// withdrawal it asked for, covers the fee, that its epoch is this one or the last, and that it hasn't paid for a body
-/// already. Then it is spent.
+/// Checks a body voucher as a server must before it releases the body (R1.22, R3.11, R7.5): what it says
+/// (`check_body_voucher`), that the payer authorised the agent and the key is neither revoked nor expired, that the
+/// payer's deposit, less any withdrawal it asked for, covers the fee, that its epoch is this one or the last, that the
+/// key's cap can still pay it with the other bodies this server released to it that epoch, and that it hasn't paid for
+/// a body already. Then it is spent.
 pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
@@ -342,7 +351,8 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     if !claimable(v.epoch, epoch) {
         return Err("the voucher's epoch is over".into());
     }
-    spend(v.agent, v.nonce, v.epoch, epoch)
+    let room = chain::agent_room(chain, v.payer, v.agent, v.epoch).await?;
+    spend(v, epoch, room)
 }
 
 /// The bodies this process released and that a line may yet pay for, by the serving node, the payer, its agent and
@@ -506,6 +516,17 @@ pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ag
     Ok(())
 }
 
+/// Hands the line paying for a use to `peer`, the node that served its body, over the peer network
+/// (`/unbrowse/tower/1`), for a node with no endpoint on this machine (`send_receipt`). The peer keeps a line paying
+/// one of its listings to claim as its own, and holds any other as a watchtower; either way the contract checks the
+/// signature and the proof, so the peer can't change what the line pays.
+pub async fn hand_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), net: &unbrowse_net::Net, peer: unbrowse_net::PeerId, agent_index: u32, epoch: u64, line: u64) -> Result<(), String> {
+    let run = chain::running_voucher(chain, keys, agent_index, epoch).await?.ok_or("no receipt lines to send")?;
+    let paid = chain::PaidLine::of(&run, line as usize).ok_or("no such receipt line")?;
+    let handed = serde_json::to_vec(&vec![paid]).map_err(|e| e.to_string())?;
+    net.hand_over(peer, handed).await.map_err(|e| format!("handing the receipt to {peer}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,10 +621,30 @@ mod tests {
     fn a_body_voucher_pays_for_one_body() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        spend(v.agent, v.nonce, v.epoch, 3).unwrap();
-        assert!(spend(v.agent, v.nonce, v.epoch, 3).unwrap_err().contains("already paid"), "replayed");
+        spend(&v, 3, U256::MAX).unwrap();
+        assert!(spend(&v, 3, U256::MAX).unwrap_err().contains("already paid"), "replayed");
         let fresh = signed(&d);
-        assert!(spend(fresh.agent, fresh.nonce, fresh.epoch, 3).is_ok(), "a fresh voucher from the same agent");
+        assert!(spend(&fresh, 3, U256::MAX).is_ok(), "a fresh voucher from the same agent");
+    }
+
+    /// A server releases no body its agent's cap can't pay (R1.22): the bodies it released to one key in an epoch, and
+    /// this one, stay within what the cap can still pay; another epoch's bodies don't count against it.
+    #[test]
+    fn a_server_releases_no_body_past_the_keys_cap() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let n = std::cell::Cell::new(0u8);
+        let at = |amount: u64, epoch: u64| {
+            n.set(n.get() + 1);
+            BodyVoucher { amount: U256::from(amount), epoch, nonce: FixedBytes::repeat_byte(n.get()), ..signed(&d) }
+        };
+        let first = at(6, 40);
+        let agent = first.agent;
+        let mine = |v: BodyVoucher| BodyVoucher { agent, ..v };
+        spend(&first, 40, U256::from(10)).unwrap();
+        assert!(spend(&mine(at(5, 40)), 40, U256::from(10)).unwrap_err().contains("past its cap"), "6 + 5 over a room of 10");
+        assert!(spend(&mine(at(4, 40)), 40, U256::from(10)).is_ok(), "6 + 4 fits");
+        assert!(spend(&mine(at(5, 41)), 41, U256::from(10)).is_ok(), "another epoch starts again");
+        assert!(spend(&mine(at(1, 40)), 41, U256::ZERO).unwrap_err().contains("past its cap"), "a cap already claimed in full pays nothing more");
     }
 
     #[test]

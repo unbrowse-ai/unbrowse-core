@@ -106,6 +106,56 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
 
 pub async fn current_epoch(chain: &Chain) -> Result<u64, String> {
     let d = chain.deployed()?;
+    if live().is_some() {
+        if let Some(e) = EPOCH_SEEN.locked().as_ref().filter(|s| s.settlement == d.settlement && std::time::Instant::now() < s.until) {
+            return Ok(e.epoch);
+        }
+    }
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())
+    let s = LeanSettlement::new(d.settlement, &p);
+    let epoch = s.epoch().call().await.map_err(|e| e.to_string())?;
+    if live().is_some() {
+        let length = s.epochLength().call().await.map_err(|e| e.to_string())?;
+        if let Ok(Some(b)) = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await {
+            let hold = epoch_hold(epoch, length, b.header.timestamp);
+            *EPOCH_SEEN.locked() = Some(EpochSeen { settlement: d.settlement, epoch, until: std::time::Instant::now() + hold });
+        }
+    }
+    Ok(epoch)
+}
+
+/// The epoch last read from a live chain's Settlement, and until when it holds. `epoch()` is the block time over the
+/// epoch's length, the same until the next boundary, and the node asked for it on nearly every pass of every loop:
+/// about a quarter of an idle node's RPC requests, which a public RPC's rate limit spends on nothing. A devnet's time
+/// is moved by hand, so its epoch is always read.
+struct EpochSeen {
+    settlement: Address,
+    epoch: u64,
+    until: std::time::Instant,
+}
+
+static EPOCH_SEEN: std::sync::Mutex<Option<EpochSeen>> = std::sync::Mutex::new(None);
+
+/// How long an epoch read at chain time `now` holds: until `EPOCH_MARGIN` before the next boundary, and never more than
+/// `EPOCH_HOLD_MAX`, so a chain whose clock jumps is read again soon.
+fn epoch_hold(epoch: u64, length: u64, now: u64) -> std::time::Duration {
+    const EPOCH_MARGIN: u64 = 5;
+    const EPOCH_HOLD_MAX: u64 = 300;
+    let next = epoch.saturating_add(1).saturating_mul(length);
+    std::time::Duration::from_secs(next.saturating_sub(now).saturating_sub(EPOCH_MARGIN).min(EPOCH_HOLD_MAX))
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    /// An epoch read holds until a little before the next boundary, five minutes at most, and not at all at a boundary.
+    #[test]
+    fn an_epoch_read_holds_until_just_before_its_boundary() {
+        let length = 3600;
+        assert_eq!(epoch_hold(10, length, 10 * length + 100), std::time::Duration::from_secs(300), "far from the boundary: the cap");
+        assert_eq!(epoch_hold(10, length, 11 * length - 65), std::time::Duration::from_secs(60), "a minute and five seconds left");
+        assert_eq!(epoch_hold(10, length, 11 * length - 3), std::time::Duration::ZERO, "inside the margin: read every time");
+        assert_eq!(epoch_hold(10, length, 11 * length + 10), std::time::Duration::ZERO, "past it");
+    }
 }

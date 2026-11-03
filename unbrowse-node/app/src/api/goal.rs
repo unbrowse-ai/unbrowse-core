@@ -124,6 +124,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             f
         });
     }
+    let offers = skipped.offers();
     let skipped = skipped.said();
     if !store::load_settings().map_while_browsing {
         let mut why = "no route does that, and the owner has turned learning off".to_string();
@@ -203,6 +204,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if let Some(s) = skipped {
         reply["network_skipped"] = s;
     }
+    if let Some(o) = offers {
+        reply["network_offers"] = o;
+    }
     if let Some(u) = unpaid {
         reply["payment_refused"] = u;
     }
@@ -235,7 +239,13 @@ pub(super) fn over_max(fee: f64, max: f64) -> Option<String> {
 pub(super) struct Skipped {
     pub(super) max: f64,
     pub(super) entries: Vec<(String, f64)>,
+    /// Listings for the site that other contributors describe in other words than the goal's: the node doesn't take
+    /// one for the goal by guessing, the agent reads them and calls one that does it. Entry, description and fee.
+    pub(super) others: Vec<(String, String, f64)>,
 }
+
+/// The most listings in other words the agent is shown at once.
+const MOST_OFFERS: usize = 10;
 
 impl Skipped {
     /// What the agent is told about them, if there were any: which, at what fee, and what the owner can do.
@@ -251,6 +261,19 @@ impl Skipped {
         );
         Some(json!({ "entries": self.entries.iter().map(|(id, fee)| json!({ "entry_id": id, "fee_usdc": fee })).collect::<Vec<_>>(), "max_fetch_usdc": self.max, "why": why }))
     }
+
+    /// The site's listings in other words, for the agent to judge (R3.2): the node takes a listing for a goal only when
+    /// it names the goal's words, and leaves the rest to the agent, who knows what it asked for.
+    pub(super) fn offers(&self) -> Option<Value> {
+        if self.others.is_empty() {
+            return None;
+        }
+        let entries: Vec<Value> = self.others.iter().take(MOST_OFFERS).map(|(id, what, fee)| json!({ "entry_id": id, "what": what, "fee_usdc": fee })).collect();
+        Some(json!({
+            "entries": entries,
+            "next": "Other contributors list these routes for this site in other words, so the node didn't take one for your goal. If one does what you asked, call it with unbrowse_call and its entry_id as the route_id: it is paid like any route, its fee only if the call passes, and from then on it answers here.",
+        }))
+    }
 }
 
 /// Tries the entries other contributors listed for `url`'s site that do `goal`, the route's default first
@@ -262,6 +285,12 @@ impl Skipped {
 /// (`tried`) or off the ranking is skipped, and one whose fee is over the owner's per-fetch maximum is passed over as if
 /// it weren't offered (it comes back in `Skipped`). The failures come back so the agent hears what was tried before the
 /// browser.
+/// Whether a pick may explore an unverified entry (R3.4): never for a goal that changes state, and only while the payer's
+/// next failed line is free under its free-failure cap, so a failed exploration costs it nothing.
+pub(super) fn explores(writes: bool, fail_free: bool) -> bool {
+    !writes && fail_free
+}
+
 pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>, Skipped), Fail> {
     let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
         Ok(Some((found, _))) => found,
@@ -287,20 +316,25 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     // are never called.
     let sites: Vec<String> = found.iter().map(|v| v.proven.listing.site.clone()).collect();
     crate::sitepolicy::refresh_all(&node.chain, sites).await;
-    let candidates: Vec<_> = found
-        .into_iter()
-        .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
-        .filter(|v| {
-            let entry = v.entry();
-            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
-                && node.share.off_until(entry, epoch).is_none()
-                && node.share.refused(&v.proven.listing.content_id).is_none()
-        })
-        .collect();
+    let usable = |v: &crate::listing::Verified| {
+        let entry = v.entry();
+        !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
+            && node.share.off_until(entry, epoch).is_none()
+            && node.share.refused(&v.proven.listing.content_id).is_none()
+    };
+    let (candidates, others): (Vec<_>, Vec<_>) =
+        found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said);
+    let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, !writes_goal(goal), rank::reputation::draws(), rank::reputation::demoted);
-    let mut skipped = Skipped { max: store::load_settings().max_fetch(), ..Skipped::default() };
+    // Exploration only for a payer whose next failed line is still free (R3.4, R4.20): a failed exploration then costs
+    // it nothing. Unknown (the chain didn't answer) is no exploration.
+    let fail_free = match chain::payer_of(node.keys.as_ref(), a.index, epoch) {
+        Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
+        Err(_) => false,
+    };
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
+    let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
         let id = v.entry();
