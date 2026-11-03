@@ -71,7 +71,7 @@ nothing (R6.1).
 
 ## Bounties
 
-A bounty is a **dibs stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
+A bounty is a **bounty stake**: UNB a holder locks on a route that doesn't exist yet, for an intent it wants answered
 ("index facebook"). This is the one bounty kind of spec §80 (papers PR lekt9/unbrowse-papers#46, merged); the reserve bounties, launch sponsorship and USDC bounties before it are retired.
 
 - **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
@@ -89,7 +89,7 @@ A bounty is a **dibs stake**: UNB a holder locks on a route that doesn't exist y
   comes back to the bounty and moves on to the next reported route the poster verifies by use (R8.5). That is a release
   of what remains: the next builder nets 40% of it, 5% burns, 5% to the platform, the rest stays staked on the new
   route. A 20,000 UNB stake leaves 10,000, then 5,000, 2,500, 1,250.
-- **Fraud.** A verified builder's conviction burns none of the poster's dibs stake (R8.30, owner, 2 November 2026).
+- **Fraud.** A verified builder's conviction burns none of the poster's bounty stake (R8.30, owner, 2 November 2026).
 - **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
 - **Respond window** (R8.28, `bounty.respond_window` 30 epochs): a poster must verify or decline (free, public) each
   report within 30 epochs, or its whole stake burns; anyone may call the burn.
@@ -160,7 +160,7 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 - A moved identity leaving (R6.21), skill calls and execute prices (§4.3). Pay on fetch (R4.30) and the relayer
   (R1.7) are retired by spec §79, not missing.
 - Bounties ship in no deployment by default: `Bounties.sol` is built and tested, but the node deploys Settlement
-  without it until the owner decides (R8.11 OPEN). `DeployLean` deploys it with `DIBS_BOUNTIES=true`.
+  without it until the owner decides (R8.11 OPEN). `DeployLean` deploys it with `BOUNTIES=true`.
 - DNSSEC domain proofs: escrow is paid to whoever the admin binds a domain to (`bindDomain`, `claimEscrow`).
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
   UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time

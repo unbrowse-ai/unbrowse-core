@@ -278,9 +278,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         alone writes to it, in claims. Its `failFree` and `chargeableFailures` say whether a payer's failed line
     ///         is free.
     FailureCap public immutable failures;
-    /// @notice The dibs bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
-    ///         none. Their one power here is `dibs`: filling a wallet's bond with UNB they pay in, and assigning it to a
-    ///         route as dibs stake.
+    /// @notice the bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
+    ///         none. Their one power here is `bounty`: filling a wallet's bond with UNB they pay in, and assigning it to a
+    ///         route as bounty stake.
     address public immutable bounties;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
@@ -419,7 +419,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///        other is refused (`WrongStakes`).
     /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
     ///        is refused (`WrongStakes`).
-    /// @param bounties_ The dibs bounties, deployed just before naming this contract, or zero for none; ones naming
+    /// @param bounties_ the bounties, deployed just before naming this contract, or zero for none; ones naming
     ///        another are refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
@@ -743,13 +743,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice Only `bounties`: fills `who`'s bond with `amount` UNB drawn from them (a builder's part, R8.10, or the
-    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as dibs stake.
-    ///         With `from` set instead, `from` failed: `who`'s dibs stake still on it comes off, out of its bond, back to
-    ///         the bounties as a dibs stake again (R8.5). Returns the stake put on `to`, or the UNB sent back.
-    function dibs(address who, uint256 amount, bytes32 from, bytes32 to) external returns (uint256) {
+    ///         stake a poster keeps on the route, R8.27), then, when `to` is set, assigns it to route `to` as bounty stake.
+    ///         With `from` set instead, `from` failed: `who`'s bounty stake still on it comes off, out of its bond, back to
+    ///         the bounties as a bounty stake again (R8.5). Returns the stake put on `to`, or the UNB sent back.
+    function bounty(address who, uint256 amount, bytes32 from, bytes32 to) external returns (uint256) {
         if (msg.sender != bounties) revert NotAuthorized();
         if (from != 0) {
-            uint256 off = stakes.dibs(who, from, 0, 0, 0);
+            uint256 off = stakes.bounty(who, from, 0, 0, 0);
             _accrue();
             _foldBase(who);
             BondState storage b = _bond[who];
@@ -759,7 +759,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             return off;
         }
         if (amount != 0) _fill(who, msg.sender, amount);
-        return to == 0 ? 0 : stakes.dibs(who, 0, to, amount, _bond[who].filled);
+        return to == 0 ? 0 : stakes.bounty(who, 0, to, amount, _bond[who].filled);
     }
 
     /// @notice Starts taking bond above the base price out; it waits unbondEpochs (R6.14). Only bond over both the base

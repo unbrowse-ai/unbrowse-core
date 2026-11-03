@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {BountiesBase} from "./Bounties.t.sol";
 import {Bounties} from "../../src/lean/Bounties.sol";
 
-/// The attacks the 2026-11-02 audit found on the dibs bounties (B-1, B-2, B-3, S-1), each built from its PoC's walk and
+/// The attacks the 2026-11-02 audit found on the bounties (B-1, B-2, B-3, S-1), each built from its PoC's walk and
 /// named for the property that now stops it.
 contract BountiesAttacksTest is BountiesBase {
     // ─────────────────────────────────────────── B-1: a release is the poster's own act, bound to one report
@@ -25,7 +25,7 @@ contract BountiesAttacksTest is BountiesBase {
         vm.prank(poster);
         vm.expectRevert(Bounties.Answered.selector);
         b.release(id, rid, p.agent, p.epoch, p.line);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
         assertEq(b.nextGrant(), 1, "nothing paid to the builder");
     }
 
@@ -51,7 +51,7 @@ contract BountiesAttacksTest is BountiesBase {
             vm.prank(stranger);
             vm.expectRevert(Bounties.NotPoster.selector);
             b.release(ids[i], rids[i], p.agent, p.epoch, p.line);
-            assertEq(uint8(b.dibsOf(ids[i]).state), uint8(Bounties.State.Open));
+            assertEq(uint8(b.bountyOf(ids[i]).state), uint8(Bounties.State.Open));
         }
     }
 
@@ -62,7 +62,7 @@ contract BountiesAttacksTest is BountiesBase {
         uint256 rid = _report(builder, ENTRY_A);
         uint256 rid2 = _report(builder2, ENTRY_B);
         Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_A);
-        uint64 since = b.dibsOf(id).since;
+        uint64 since = b.bountyOf(id).since;
         bytes memory forOther = _sign(_ownerKeys[poster], b.verifyDigest(id, rid2, since));
         vm.expectRevert(Bounties.NotPoster.selector);
         b.releaseFor(id, rid, p.agent, p.epoch, p.line, forOther);
@@ -72,7 +72,7 @@ contract BountiesAttacksTest is BountiesBase {
         bytes memory good = _sign(_ownerKeys[poster], b.verifyDigest(id, rid, since));
         vm.prank(stranger);
         b.releaseFor(id, rid, p.agent, p.epoch, p.line, good);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Released));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
         // The route fails and the stake reopens: the old signature verifies nothing any more.
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
@@ -108,11 +108,11 @@ contract BountiesAttacksTest is BountiesBase {
         Paid memory q = _pay(poster, POSTER_AGENT, ENTRY_A);
         vm.expectRevert(Bounties.Failed.selector);
         _release(id, again, q);
-        assertEq(b.dibsOf(id).amount, 40 * K, "the poster keeps what came back");
+        assertEq(b.bountyOf(id).amount, 40 * K, "the poster keeps what came back");
         // Another builder's route is paid as any re-release.
         uint256 other = _report(builder2, ENTRY_B);
         _release(id, other, _pay(poster, POSTER_AGENT, ENTRY_B));
-        assertEq(b.dibsOf(id).builder, builder2);
+        assertEq(b.bountyOf(id).builder, builder2);
     }
 
     // ─────────────────────────────────────────── B-3: report spam
@@ -187,7 +187,7 @@ contract BountiesAttacksTest is BountiesBase {
         vm.expectRevert(Bounties.NotPaid.selector);
         _release(id, rid, dust);
         _release(id, rid, _payAmount(poster, POSTER_AGENT, ENTRY_A, _price()));
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Released));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
     // ─────────────────────────────────────────── helpers

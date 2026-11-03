@@ -26,7 +26,7 @@ Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 t
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
 (`sitepolicy.rs`), moved R3.32 and R4.17 on to built; R4.11 stays partly (no execute line pays the price).
 
-Dibs bounties (branch `feat/dibs-bounties`, 2 November 2026) rewrote §8 against the papers' dibs-stake chapter (papers
+Bounties (branch `feat/bounty-bounties`, 2 November 2026) rewrote §8 against the papers' bounty-stake chapter (papers
 PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rules where staging's had 25: 15 built,
 15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
 builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).

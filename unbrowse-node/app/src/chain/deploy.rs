@@ -157,7 +157,7 @@ pub(super) async fn deploy_as(
             identity,
             stakes,
             domains,
-            // No dibs bounties (spec §80): whether they ship in the first deployment is OPEN (R8.11).
+            // No bounties (spec §80): whether they ship in the first deployment is OPEN (R8.11).
             Address::ZERO
         ),
         "deploy Settlement"

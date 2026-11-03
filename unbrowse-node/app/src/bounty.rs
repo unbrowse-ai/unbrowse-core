@@ -1,14 +1,14 @@
-//! Dibs bounties from the owner's side (spec §80): the owner commands `dibs_*` and `unbrowse-node dibs …`, which sends
-//! them to the running node. The writes are signed by the node's own key (`chain::dibs`); nothing here writes calldata
+//! Bounties from the owner's side (spec §80): the owner commands `bounty_*` and `unbrowse-node bounty …`, which sends
+//! them to the running node. The writes are signed by the node's own key (`chain::bounty`); nothing here writes calldata
 //! by hand.
 //!
-//!   unbrowse-node dibs post <intent…> <amount>     stake UNB, a whole number of 1,000, on a route that doesn't exist yet
-//!   unbrowse-node dibs report <dibs id> <route>    report this node's listed route (or an entry id) for a stake
-//!   unbrowse-node dibs verify <dibs id> <report>   release it on that report, with your own passed paid call to its route
-//!   unbrowse-node dibs decline <dibs id> [report]  decline its reports, every one, or through the one named
-//!   unbrowse-node dibs withdraw <dibs id>          ask to withdraw it, then, once the wait is over, take it back
-//!   unbrowse-node dibs list [--mine] [--json]      every stake, newest first
-//!   unbrowse-node dibs show <dibs id> [--json]     one stake: amount, reports, silence deadline, withdrawal
+//!   unbrowse-node bounty post <intent…> <amount>     stake UNB, a whole number of 1,000, on a route that doesn't exist yet
+//!   unbrowse-node bounty report <bounty id> <route>    report this node's listed route (or an entry id) for a stake
+//!   unbrowse-node bounty verify <bounty id> <report>   release it on that report, with your own passed paid call to its route
+//!   unbrowse-node bounty decline <bounty id> [report]  decline its reports, every one, or through the one named
+//!   unbrowse-node bounty withdraw <bounty id>          ask to withdraw it, then, once the wait is over, take it back
+//!   unbrowse-node bounty list [--mine] [--json]      every stake, newest first
+//!   unbrowse-node bounty show <bounty id> [--json]     one stake: amount, reports, silence deadline, withdrawal
 
 use std::sync::Arc;
 
@@ -28,68 +28,68 @@ pub fn entry_of(route: &str, routes: &[store::Route]) -> Result<FixedBytes<32>, 
     listing.entry_id.parse().map_err(|_| format!("route: {route}'s entry id {} doesn't read", listing.entry_id))
 }
 
-pub async fn post(node: &Arc<Node>, intent: String, amount: f64) -> Result<chain::DibsDone, String> {
-    chain::dibs_units(amount)?;
-    let r = chain::dibs_post(&node.chain, node.key()?, &intent, amount).await;
+pub async fn post(node: &Arc<Node>, intent: String, amount: f64) -> Result<chain::BountyDone, String> {
+    chain::bounty_units(amount)?;
+    let r = chain::bounty_post(&node.chain, node.key()?, &intent, amount).await;
     node.events.emit("activity", ());
     r
 }
 
-pub async fn report(node: &Arc<Node>, id: u64, route: String) -> Result<chain::DibsDone, String> {
+pub async fn report(node: &Arc<Node>, id: u64, route: String) -> Result<chain::BountyDone, String> {
     let entry = entry_of(&route, &store::load_routes())?;
-    let r = chain::dibs_report(&node.chain, node.key()?, id, entry).await;
+    let r = chain::bounty_report(&node.chain, node.key()?, id, entry).await;
     node.events.emit("activity", ());
     r
 }
 
-pub async fn verify(node: &Arc<Node>, id: u64, report: u64) -> Result<chain::DibsDone, String> {
-    let r = chain::dibs_verify(&node.chain, node.key()?, id, report).await;
+pub async fn verify(node: &Arc<Node>, id: u64, report: u64) -> Result<chain::BountyDone, String> {
+    let r = chain::bounty_verify(&node.chain, node.key()?, id, report).await;
     node.events.emit("activity", ());
     r
 }
 
-pub async fn decline(node: &Arc<Node>, id: u64, report: Option<u64>) -> Result<chain::DibsDone, String> {
-    let r = chain::dibs_decline(&node.chain, node.key()?, id, report).await;
+pub async fn decline(node: &Arc<Node>, id: u64, report: Option<u64>) -> Result<chain::BountyDone, String> {
+    let r = chain::bounty_decline(&node.chain, node.key()?, id, report).await;
     node.events.emit("activity", ());
     r
 }
 
-pub async fn withdraw(node: &Arc<Node>, id: u64) -> Result<chain::DibsDone, String> {
-    let r = chain::dibs_withdraw(&node.chain, node.key()?, id).await;
+pub async fn withdraw(node: &Arc<Node>, id: u64) -> Result<chain::BountyDone, String> {
+    let r = chain::bounty_withdraw(&node.chain, node.key()?, id).await;
     node.events.emit("activity", ());
     r
 }
 
-pub async fn list(node: &Arc<Node>, mine: bool) -> Result<Vec<chain::DibsView>, String> {
-    chain::dibs_list(&node.chain, node.key()?, mine).await
+pub async fn list(node: &Arc<Node>, mine: bool) -> Result<Vec<chain::BountyView>, String> {
+    chain::bounty_list(&node.chain, node.key()?, mine).await
 }
 
-pub async fn show(node: &Arc<Node>, id: u64) -> Result<chain::DibsView, String> {
-    chain::dibs_show(&node.chain, node.key()?, id).await
+pub async fn show(node: &Arc<Node>, id: u64) -> Result<chain::BountyView, String> {
+    chain::bounty_show(&node.chain, node.key()?, id).await
 }
 
-const USAGE: &str = "usage: unbrowse-node dibs post <intent…> <amount> | dibs report <dibs id> <route> | dibs verify <dibs id> <report id> | dibs decline <dibs id> [report id] | dibs withdraw <dibs id> | dibs list [--mine] [--json] | dibs show <dibs id> [--json]";
+const USAGE: &str = "usage: unbrowse-node bounty post <intent…> <amount> | bounty report <bounty id> <route> | bounty verify <bounty id> <report id> | bounty decline <bounty id> [report id] | bounty withdraw <bounty id> | bounty list [--mine] [--json] | bounty show <bounty id> [--json]";
 
-/// What a `dibs` command line asks the node: the owner command and its arguments, and whether to print JSON. A usage
+/// What a `bounty` command line asks the node: the owner command and its arguments, and whether to print JSON. A usage
 /// error, or an amount the bounties would refuse, is said here, before anything reaches the node.
 pub fn request(args: &[String]) -> Result<(&'static str, Value, bool), String> {
     let json_out = args.iter().any(|a| a == "--json");
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-    let id = |w: &str| w.parse::<u64>().map_err(|_| format!("{w} isn't a dibs id (a whole number, as `dibs list` shows)"));
+    let id = |w: &str| w.parse::<u64>().map_err(|_| format!("{w} isn't a bounty id (a whole number, as `bounty list` shows)"));
     let (cmd, body) = match words.as_slice() {
         ["post", intent @ .., amount] if !intent.is_empty() => {
             let amount: f64 = amount.replace([',', '_'], "").parse().map_err(|_| format!("{amount} isn't an amount of UNB"))?;
-            chain::dibs_units(amount)?;
-            ("dibs_post", json!({ "intent": intent.join(" "), "amount": amount }))
+            chain::bounty_units(amount)?;
+            ("bounty_post", json!({ "intent": intent.join(" "), "amount": amount }))
         }
-        ["report", d, route] => ("dibs_report", json!({ "id": id(d)?, "route": route })),
-        ["verify", d, r] => ("dibs_verify", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
-        ["decline", d] => ("dibs_decline", json!({ "id": id(d)?, "report": null })),
-        ["decline", d, r] => ("dibs_decline", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
-        ["withdraw", d] => ("dibs_withdraw", json!({ "id": id(d)? })),
-        ["list"] => ("dibs_list", json!({ "mine": false })),
-        ["list", "--mine"] => ("dibs_list", json!({ "mine": true })),
-        ["show", d] => ("dibs_show", json!({ "id": id(d)? })),
+        ["report", d, route] => ("bounty_report", json!({ "id": id(d)?, "route": route })),
+        ["verify", d, r] => ("bounty_verify", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
+        ["decline", d] => ("bounty_decline", json!({ "id": id(d)?, "report": null })),
+        ["decline", d, r] => ("bounty_decline", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
+        ["withdraw", d] => ("bounty_withdraw", json!({ "id": id(d)? })),
+        ["list"] => ("bounty_list", json!({ "mine": false })),
+        ["list", "--mine"] => ("bounty_list", json!({ "mine": true })),
+        ["show", d] => ("bounty_show", json!({ "id": id(d)? })),
         _ => return Err(USAGE.into()),
     };
     Ok((cmd, body, json_out))
@@ -99,7 +99,7 @@ pub fn request(args: &[String]) -> Result<(&'static str, Value, bool), String> {
 pub fn describe(v: &Value) -> String {
     let n = |k: &str| v[k].as_u64().unwrap_or(0);
     let mut out = format!(
-        "dibs {} — {} UNB on \"{}\" ({}{})\n  poster {}{}; since epoch {}, now {}\n",
+        "bounty {} — {} UNB on \"{}\" ({}{})\n  poster {}{}; since epoch {}, now {}\n",
         n("id"),
         v["amount"].as_f64().unwrap_or(0.0),
         v["intent"].as_str().unwrap_or(""),
@@ -118,7 +118,7 @@ pub fn describe(v: &Value) -> String {
     match v["withdraw"].as_str().unwrap_or("") {
         "waiting" => out += &format!("  withdrawal asked: possible from epoch {}\n", n("exit_at")),
         "blocked" => out += &format!("  withdrawal due since epoch {}, blocked until every report is declined\n", n("exit_at")),
-        "ready" => out += "  withdrawal ready: `dibs withdraw` takes it back\n",
+        "ready" => out += "  withdrawal ready: `bounty withdraw` takes it back\n",
         _ => {}
     }
     if let Some(e) = v["entry"].as_str() {
@@ -152,9 +152,9 @@ pub fn cli(args: &[String]) -> i32 {
         }
         Ok(v) => {
             match cmd {
-                "dibs_list" if v.as_array().is_some_and(Vec::is_empty) => println!("No dibs stakes yet."),
-                "dibs_list" => v.as_array().into_iter().flatten().for_each(|d| print!("{}", describe(d))),
-                "dibs_show" => print!("{}", describe(&v)),
+                "bounty_list" if v.as_array().is_some_and(Vec::is_empty) => println!("No bounty stakes yet."),
+                "bounty_list" => v.as_array().into_iter().flatten().for_each(|d| print!("{}", describe(d))),
+                "bounty_show" => print!("{}", describe(&v)),
                 _ => {
                     println!("{}", v["note"].as_str().unwrap_or(""));
                     for t in v["txs"].as_array().into_iter().flatten() {
@@ -181,18 +181,18 @@ mod tests {
 
     /// Each command line becomes the owner command it names, with the arguments the registry says it takes.
     #[test]
-    fn each_dibs_line_is_its_owner_command() {
+    fn each_bounty_line_is_its_owner_command() {
         let cases = [
-            ("post index facebook 2000", "dibs_post", json!({ "intent": "index facebook", "amount": 2000.0 })),
-            ("post index facebook 20,000", "dibs_post", json!({ "intent": "index facebook", "amount": 20000.0 })),
-            ("report 3 kept-route", "dibs_report", json!({ "id": 3, "route": "kept-route" })),
-            ("verify 3 7", "dibs_verify", json!({ "id": 3, "report": 7 })),
-            ("decline 3", "dibs_decline", json!({ "id": 3, "report": null })),
-            ("decline 3 7", "dibs_decline", json!({ "id": 3, "report": 7 })),
-            ("withdraw 3", "dibs_withdraw", json!({ "id": 3 })),
-            ("list", "dibs_list", json!({ "mine": false })),
-            ("list --mine", "dibs_list", json!({ "mine": true })),
-            ("show 3 --json", "dibs_show", json!({ "id": 3 })),
+            ("post index facebook 2000", "bounty_post", json!({ "intent": "index facebook", "amount": 2000.0 })),
+            ("post index facebook 20,000", "bounty_post", json!({ "intent": "index facebook", "amount": 20000.0 })),
+            ("report 3 kept-route", "bounty_report", json!({ "id": 3, "route": "kept-route" })),
+            ("verify 3 7", "bounty_verify", json!({ "id": 3, "report": 7 })),
+            ("decline 3", "bounty_decline", json!({ "id": 3, "report": null })),
+            ("decline 3 7", "bounty_decline", json!({ "id": 3, "report": 7 })),
+            ("withdraw 3", "bounty_withdraw", json!({ "id": 3 })),
+            ("list", "bounty_list", json!({ "mine": false })),
+            ("list --mine", "bounty_list", json!({ "mine": true })),
+            ("show 3 --json", "bounty_show", json!({ "id": 3 })),
         ];
         for (line, cmd, body) in cases {
             let (c, b, _) = request(&words(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
@@ -211,7 +211,7 @@ mod tests {
             assert!(e.contains("whole number of 1,000 UNB"), "{line}: {e}");
         }
         assert!(request(&words("post 2000")).unwrap_err().starts_with("usage:"));
-        assert!(request(&words("verify three 7")).unwrap_err().contains("isn't a dibs id"));
+        assert!(request(&words("verify three 7")).unwrap_err().contains("isn't a bounty id"));
         assert!(request(&words("burn 3")).unwrap_err().starts_with("usage:"));
     }
 
@@ -238,7 +238,7 @@ mod tests {
         assert!(entry_of("gone", &routes).unwrap_err().contains("keeps no route"));
     }
 
-    /// What `dibs show` prints says the amount, who answers by when, and the withdrawal.
+    /// What `bounty show` prints says the amount, who answers by when, and the withdrawal.
     #[test]
     fn a_stake_reads_as_its_deadline_and_withdrawal() {
         let v = json!({

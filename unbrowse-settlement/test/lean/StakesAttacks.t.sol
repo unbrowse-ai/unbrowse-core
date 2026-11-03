@@ -8,11 +8,11 @@ import {RoutePool} from "../../src/lean/RoutePool.sol";
 /// The attacks the 2026-11-02 audit found on the route stakes, each built from its PoC's walk and named for the
 /// property that now stops it. Delegation (R-2) is in `Settlement.t.sol`, where its helpers are.
 ///
-/// R-5: the dibs part of a stake a proof froze comes back as dibs.
-contract DibsAfterFreezeTest is BountiesBase {
-    /// A poster that verified the builder by use is spared by the proof (R8.30), and its dibs stake goes back on the
-    /// route as dibs: once the proof unfreezes it, `reopen` pulls it back into the bounty, which opens again (R8.5).
-    function test_aSparedDibsStakeStillReturnsToTheBounty() public {
+/// R-5: the bounty part of a stake a proof froze comes back as bounty.
+contract BountyAfterFreezeTest is BountiesBase {
+    /// A poster that verified the builder by use is spared by the proof (R8.30), and its bounty stake goes back on the
+    /// route as bounty: once the proof unfreezes it, `reopen` pulls it back into the bounty, which opens again (R8.5).
+    function test_aSparedBountyStakeStillReturnsToTheBounty() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, ENTRY_A);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
@@ -32,11 +32,11 @@ contract DibsAfterFreezeTest is BountiesBase {
         vm.prank(address(st.court()));
         st.decide(ROUTE_A, k, false);
         st.unfreeze(ROUTE_A, k, poster);
-        assertEq(_staked(ROUTE_A, poster), 5 * K, "the spared dibs is back on the route");
+        assertEq(_staked(ROUTE_A, poster), 5 * K, "the spared bounty is back on the route");
 
         uint256 heldBefore = b.held();
         b.reopen(id);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open), "open again");
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "open again");
         assertEq(b.held(), heldBefore + 5 * K, "the stake is back in the bounty");
         assertEq(_staked(ROUTE_A, poster), 0);
     }
