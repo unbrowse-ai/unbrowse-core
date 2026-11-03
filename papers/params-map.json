@@ -983,19 +983,6 @@
   ],
   "retired_in_code": [
     {
-      "key": "bond.open",
-      "was": 250000,
-      "why": "\u00a785 (2 Nov 2026): the priced bond is retired and gone from the contracts and deploys; chain.rs keeps BOND_OPEN test-only (#[cfg(test)]) as a top-up amount for share.rs tests, which another change owns",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/chain.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOND_OPEN: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "whole UNB"
-        }
-      ]
-    },
-    {
       "key": "bond.floor",
       "was": 50000,
       "why": "\u00a785: retired and gone from LeanSettlement and the deploys; Domains keeps its 50,000 UNB as DEPOSIT_BASE, the interim base of its deposits, until \u00a785 item 6 prices them off stake",

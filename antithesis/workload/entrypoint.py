@@ -22,7 +22,6 @@ sys.path.insert(0, "/opt/antithesis/test/v1/unbrowse")
 import helper_nodes as N  # noqa: E402
 
 FEE = 0.5
-BOND_OPEN = 250_000
 DEPOSIT = 100.0
 CAP = 5.0
 
@@ -58,7 +57,7 @@ def main():
     # ERC-8004 metadata lands: a peer the registry doesn't list yet is asked again within seconds, so the callers
     # finding the listing below is a-site-listed-by-nodes-booting-together-is-found, not a wait.
     if not N.recall("roles"):
-        once("bond", lambda: must("node-1", "post_bond", {"amount": BOND_OPEN}))
+        # No bond is posted: it starts at zero and fills as stake from node-1's own claims (R6.8, spec §85).
         once("fee", lambda: must("node-1", "set_pricing", {"fee": FEE, "auto": False, "floor": 0.1, "ceiling": 1.0}))
         entries = N.recall("entries", {})
         for route in ("route-items", "route-cart", "route-lookup"):
