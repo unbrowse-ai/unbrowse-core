@@ -3,8 +3,9 @@
 # Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
 # machine's `@unbrowse/<platform>` go to npm, then `@unbrowse/updates`, the signed metadata nodes update from
 # (.github/scripts/updates.mjs): each release goes to canary first, and updates.yml promotes, halts and refreshes it. Run
-# it by hand to force a major, minor or patch release of main's head. A
-# pull request that changes the release builds and packs everything without publishing.
+# it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
+# signing keys, so it runs only for main, in the `release` environment (release-check.yml tests a pull request's
+# changes to the release scripts, with no secret in reach).
 name: Release
 
 on:
@@ -19,18 +20,10 @@ on:
         type: choice
         options: [auto, patch, minor, major]
         default: auto
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - .github/scripts/**
-      - unbrowse-node/window/build.zig
-      - unbrowse-sdk/typescript/src/cli.ts
-      - unbrowse-sdk/python/hatch_build.py
-      - unbrowse-node/updates/**
 
-# One release at a time, each reading the tags the last one made; a pull request's dry run apart from them.
+# One release at a time, each reading the tags the last one made.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('release-{0}', github.ref) || 'release' }}
+  group: release
   cancel-in-progress: false
 
 permissions:
@@ -39,12 +32,13 @@ permissions:
 jobs:
   version:
     name: Version
-    # A CI run on main that passed (not one for a pull request from a branch named main), a run by hand on main, or
-    # a pull request's dry run.
+    # A CI run on main that passed (not one for a pull request from a branch named main, nor a push from a fork), or
+    # a run by hand on main.
     if: >-
-      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
-      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -90,7 +84,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # A Mac build of main runs in the `release` environment, where the Developer ID and notary secrets live (when they
     # are set), as the release key does: a pull request's dry run and every other machine's build run outside it.
-    environment: ${{ github.event_name != 'pull_request' && startsWith(matrix.platform, 'darwin') && 'release' || '' }}
+    environment: ${{ startsWith(matrix.platform, 'darwin') && 'release' || '' }}
     defaults:
       run:
         shell: bash
@@ -105,28 +99,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       # A release builds from nothing but the commit and what its own steps fetch and check: no cache, since a cache's
       # key names its inputs, not what was saved under it, and other runs (a pull request's among them) write caches.
-      # A pull request's dry run keeps its caches, for speed: nothing it builds is signed.
-      - if: github.event_name == 'pull_request'
-        uses: actions/cache@v6
-        id: vendor
-        with:
-          path: unbrowse-node/vendor
-          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
-      # Without a cache the script fetches btls-sys and checks it against crates.io's checksum.
-      - if: steps.vendor.outputs.cache-hit != 'true'
-        working-directory: unbrowse-node
+      # The script fetches btls-sys and checks it against crates.io's checksum.
+      - working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - if: github.event_name == 'pull_request'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.platform }}
-          workspaces: |
-            unbrowse-node -> target
-            unbrowse-browser/cli -> target
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
-          use-cache: ${{ github.event_name == 'pull_request' }}
+          use-cache: false
 
       # The node reports its version from the workspace's; the tag is the only place it changes. The lockfile's
       # entries for the workspace's own crates follow it, so the build stays --locked to every other dependency.
@@ -174,7 +153,7 @@ jobs:
         run: zig build app -Doptimize=ReleaseSafe -Dversion="$VERSION"
       # The Developer ID Application certificate (MACOS_CERTIFICATE, a base64 .p12, and MACOS_CERTIFICATE_PASSWORD) in a
       # keychain of this run's own, for a release of main. Without them the app is signed ad hoc, as before.
-      - if: startsWith(matrix.platform, 'darwin') && github.event_name != 'pull_request'
+      - if: startsWith(matrix.platform, 'darwin')
         name: Load the Developer ID
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -198,9 +177,9 @@ jobs:
       - if: startsWith(matrix.platform, 'darwin')
         name: Pack the Mac app
         env:
-          APPLE_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_APP_PASSWORD || '' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: sh .github/scripts/package-macos.sh "$VERSION" dist
       # The disk image opens to the app, sealed, beside the link to drag it onto.
       - if: startsWith(matrix.platform, 'darwin')
@@ -243,9 +222,8 @@ jobs:
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The release key is a secret of the `release` environment, which GitHub hands only to a run of main (its
-    # deployment branch rule): a workflow edited on another branch can't sign with it, whatever its conditions say. A
-    # pull request's dry run signs nothing and runs outside it.
-    environment: ${{ github.event_name != 'pull_request' && 'release' || '' }}
+    # deployment branch rule): a workflow edited on another branch can't sign with it, whatever its conditions say.
+    environment: release
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -257,8 +235,6 @@ jobs:
         with:
           node-version: 22
           # No cache in a release, as with the programs.
-          cache: ${{ github.event_name == 'pull_request' && 'npm' || '' }}
-          cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -277,24 +253,21 @@ jobs:
             test -f "dist/unbrowse-browser-$p-$VERSION.tgz"
             if tar -tzf "dist/unbrowse-$p-$VERSION.tgz" | grep -q 'agent-browser'; then echo "::error::@unbrowse/$p carries the browser"; exit 1; fi
           done
-      # The release key is in this step alone, and only for a release of main: a pull request's run never sees it, and
-      # the environment keeps it from any other branch's run.
+      # The release key is in this step alone, and only for a release of main: the environment keeps it from any other
+      # branch's run.
+      - name: Refuse anything but main
+        run: |
+          test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
       - name: Sign the manifest
-        if: github.event_name != 'pull_request'
         env:
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
         run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
       - name: Pack unbrowse
         run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
-      # The metadata the release script writes is the metadata the node checks, with test keys (its fixture).
-      - if: github.event_name == 'pull_request'
-        name: Test the update metadata script
-        run: node --test .github/scripts/test/*.test.mjs
       # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
       # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against
       # the root nodes trust before anything is published. In this step alone, as with the manifest.
       - name: Sign the update metadata
-        if: github.event_name != 'pull_request'
         env:
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
           UNBROWSE_TARGETS_KEY: ${{ secrets.UNBROWSE_TARGETS_KEY }}
@@ -308,8 +281,7 @@ jobs:
           name: sdks
           path: dist/*
           if-no-files-found: error
-      - if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: updates
           path: updates/*.tgz
