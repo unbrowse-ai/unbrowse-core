@@ -21,6 +21,61 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use agent_browser_core::intercept::is_public_ip;
 
+/// The most an answer to someone else's route may be, and how long one request of it may take, connection to last
+/// byte. A route made from another contributor's body points the node at a host the body chose: without a bound, one
+/// that answers forever, or endlessly, holds the call and the node's memory. A route the node learned itself answers
+/// as its site does, unbounded as before.
+pub const FOREIGN_ANSWER_MAX: usize = 8 << 20;
+pub const FOREIGN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Egress {
+    /// The bound on one answer's size under this rule, if any.
+    pub fn answer_max(self) -> Option<usize> {
+        match self {
+            Egress::Foreign => Some(FOREIGN_ANSWER_MAX),
+            _ => None,
+        }
+    }
+
+    /// The bound on one request's time under this rule, if any.
+    pub fn timeout(self) -> Option<std::time::Duration> {
+        match self {
+            Egress::Foreign => Some(FOREIGN_TIMEOUT),
+            _ => None,
+        }
+    }
+}
+
+/// Reads an answer's body up to `max` bytes; more is refused, never kept.
+pub fn read_capped(mut body: impl std::io::Read, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    (&mut body).take(max as u64 + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if out.len() > max {
+        return Err(format!("the answer is larger than {max} bytes: someone else's route gets no more than that"));
+    }
+    Ok(out)
+}
+
+/// The same for an answer that arrives in chunks.
+pub async fn read_stream_capped<S, B, E>(mut body: S, max: usize) -> Result<Vec<u8>, String>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if out.len() + chunk.as_ref().len() > max {
+            return Err(format!("the answer is larger than {max} bytes: someone else's route gets no more than that"));
+        }
+        out.extend_from_slice(chunk.as_ref());
+    }
+    Ok(out)
+}
+
 /// Whose rule a call runs under: whose route it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Egress {
@@ -263,6 +318,23 @@ impl wreq::dns::Resolve for Resolver {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Someone else's route waits a bounded time and takes an answer of bounded size; the node's own route is
+    /// unbounded as before. An answer past the bound is refused, whether it arrives whole or in chunks, and one at the
+    /// bound is kept whole.
+    #[test]
+    fn someone_elses_route_gets_a_bounded_answer_in_bounded_time() {
+        assert_eq!(Egress::Foreign.answer_max(), Some(FOREIGN_ANSWER_MAX));
+        assert_eq!(Egress::Foreign.timeout(), Some(FOREIGN_TIMEOUT));
+        assert_eq!((Egress::Own.answer_max(), Egress::Own.timeout()), (None, None));
+        let endless = std::io::repeat(b'x');
+        assert!(read_capped(endless, 1024).unwrap_err().contains("larger than 1024"), "an endless answer is cut off");
+        assert_eq!(read_capped(&[b'y'; 1024][..], 1024).unwrap().len(), 1024);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let chunks = |n: usize| futures_util::stream::iter((0..n).map(|_| Ok::<_, std::io::Error>(vec![b'z'; 256])));
+        assert!(rt.block_on(read_stream_capped(chunks(5), 1024)).unwrap_err().contains("larger than 1024"));
+        assert_eq!(rt.block_on(read_stream_capped(chunks(4), 1024)).unwrap().len(), 1024);
+    }
 
     /// Names a test answers for itself, as a resolver pointed somewhere would: no DNS is asked for them.
     static ANSWERS: std::sync::Mutex<Vec<(String, Vec<SocketAddr>)>> = std::sync::Mutex::new(Vec::new());
