@@ -343,7 +343,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     // the owner typed by hand, to the page's address.
     let document = document_of(site, tab);
     let now = ask(&["get", "url"]).unwrap_or_default();
-    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d, &fields)) || holds_a_secret(site, &now, &fields);
+    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d, fields)) || holds_a_secret(site, &now, fields);
     if holds {
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
     }
