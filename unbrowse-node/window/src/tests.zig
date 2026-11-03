@@ -695,14 +695,14 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     a.go(.wallet);
     a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("This node's address"));
+    try std.testing.expect(t.hasText("This node's wallet"));
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
     // With the chain down the identity still shows.
     a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null}");
     t.settle(1);
     try std.testing.expect(t.hasText(me));
-    try std.testing.expect(t.hasText("This node's address"));
+    try std.testing.expect(t.hasText("This node's wallet"));
 }
 
 test "the price dialog quotes the split the node states, fees in USDC" {
@@ -776,7 +776,7 @@ test "a route call's payment has no page: the ask shows what the call sends, and
     try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false}", a.store.lastLog());
 }
 
-test "a node that isn't signed in offers Sign in, which opens the website's sign-in, and says while it waits" {
+test "a node with no linked wallet says it is on the network with its own, and offers linking one as optional" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -784,36 +784,35 @@ test "a node that isn't signed in offers Sign in, which opens the website's sign
     load(a);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2200 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("Sign in with email or Google"));
-    try t.clickText("Sign in");
+    // No sign-in step on the overview: the node joins on its own wallet (spec §86).
+    try std.testing.expect(!t.hasText("Sign in with email or Google"));
+    try std.testing.expect(!t.hasText("Link a wallet"));
+    // Money's Advanced names the node's own wallet, says no link is needed, and offers one.
+    a.go(.wallet);
+    a.money_advanced = true;
+    t.settle(1);
+    try std.testing.expect(t.hasText("This node's wallet"));
+    try std.testing.expect(t.hasText("None, and none is needed: your node uses its own wallet"));
+    try t.clickText("Link a wallet");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     // Waiting on the browser, with why the last one failed: the owner can start again.
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":true,\"error\":\"the sign-in wasn't finished in 15 minutes; start it again\"}");
     t.settle(1);
-    try std.testing.expect(t.hasText("Waiting for you to sign in in your browser…"));
+    try std.testing.expect(t.hasText("Waiting for you to finish in your browser…"));
     try std.testing.expect(t.hasText("the sign-in wasn't finished in 15 minutes; start it again"));
     try t.clickText("Start again");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
-    // On Settings, Your account, too, until signed in; then the account shows, with a way to sign out. Money's
-    // Advanced shows the account's address.
-    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
-    a.go(.wallet);
-    a.money_advanced = true;
-    t.settle(1);
-    try std.testing.expect(t.hasText("Not signed in: your node stays local until you sign in"));
-    try t.clickText("Sign in");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    // Linked: the wallet shows, with a way to unlink, on Settings too.
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
     t.settle(1);
-    try std.testing.expect(!t.hasText("Sign in"));
+    try std.testing.expect(!t.hasText("Link a wallet"));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
-    // Signing out is Settings' Your account.
     a.go(.settings);
     t.settle(1);
-    try t.clickText("Sign out");
+    try t.clickText("Unlink");
     try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
 }
 

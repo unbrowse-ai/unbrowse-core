@@ -322,11 +322,11 @@ struct NewAgent {
     setup: String,
 }
 
-/// Creates the key and, once the owner has signed in, sets its cap and expiry on the chain (authorizeAgent), so the
-/// contract enforces them too. A local node writes nothing to the chain: signing in grants it (`agents::keep_granted`).
+/// Creates the key and, once the node is on the network, sets its cap and expiry on the chain (authorizeAgent), so the
+/// contract enforces them too. A local node writes nothing to the chain: joining grants it (`agents::keep_granted`).
 async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
-    if link::signed_in(node).is_none() {
+    if link::on_network(node).is_none() {
         node.events.emit("activity", ());
         return Ok(NewAgent { agent, setup });
     }
@@ -662,10 +662,14 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
 
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
-    let mut out = vec![format!("this node's address: {me}"), "  it signs the node's writes and pays their gas: send gas here".into()];
+    let mut out = vec![
+        format!("this node's wallet: {me}"),
+        "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
+        "  with no sign-in. Send USDC on Arc here. `unbrowse-node wallet export` writes it out for another wallet app.".into(),
+    ];
     out.push(match link::load(me) {
-        Some(l) => format!("owner wallet (linked): {}", l.owner),
-        None => "owner wallet: not signed in (`unbrowse-node sign-in`, or Sign in in the window)".into(),
+        Some(l) => format!("linked wallet: {} (withdrawals go there)", l.owner),
+        None => "linked wallet: none; the node pays and earns with its own wallet (`unbrowse-node sign-in` links another)".into(),
     });
     let mode = match chain::chosen() {
         Ok(m) => m,
@@ -1108,12 +1112,12 @@ const STARTING_FEE: f64 = 0.01;
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    // Listing needs the owner's sign-in, and a route learned before it stays on this node for good (R1.35, R2.8).
-    let Some(link) = link::signed_in(node) else {
-        return Err("sign in first: until you do, routes stay on this node (`unbrowse-node sign-in`)".into());
+    // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
+    let Some(since) = link::on_network(node) else {
+        return Err("this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into());
     };
-    if route.local_since(Some(link.linked)) {
-        return Err("this route was learned before you signed in, so it stays on this node".into());
+    if route.local_since(Some(since)) {
+        return Err("this route was learned while the node was off the network, so it stays on this node".into());
     }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
@@ -1403,10 +1407,10 @@ fn agent_new(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: signing in grants the key
+    // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: joining grants the key
     // (`agents::keep_granted`).
-    if link::signed_in_now().is_none() {
-        eprintln!("this agent uses this node's own and free routes now; once you sign in and add funds it pays for other people's routes too, up to its daily limit");
+    if link::on_network_now().is_none() {
+        eprintln!("this agent uses this node's own and free routes now; once the node is on the network and its wallet holds USDC it pays for other people's routes too, up to its daily limit");
         println!("{setup}");
         return 0;
     }
@@ -2129,12 +2133,14 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `sign-in`: signs the owner in to the network (R1.35), on the website with Privy, or with a wallet of their own:
+/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own. Never needed
+/// to join: the node is on the network with its own wallet (spec §86). A linked wallet receives withdrawals, and its
+/// deposit can pay for several nodes.
 /// - `sign-in` opens the website's sign-in and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` signs in with what it signed.
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed.
 ///
-/// Then it says what signing in does and shows which routes the node will share, which the first listing waits for.
+/// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
 fn sign_in_cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
@@ -2154,7 +2160,7 @@ fn sign_in_cli(args: &[String]) -> i32 {
                         return Err(e.to_string());
                     }
                     if st["owner"].is_string() {
-                        println!("signed in as {}", st["owner"].as_str().unwrap_or_default());
+                        println!("linked {} to this node", st["owner"].as_str().unwrap_or_default());
                         linked = true;
                         break;
                     }
@@ -2171,7 +2177,7 @@ fn sign_in_cli(args: &[String]) -> i32 {
             }
             ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
                 let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
-                println!("signed in as {}", st["owner"].as_str().unwrap_or(owner));
+                println!("linked {} to this node", st["owner"].as_str().unwrap_or(owner));
             }
             _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
         }
@@ -2708,11 +2714,13 @@ async fn join_peers(n: Arc<Node>, port: u16) {
         match peers::start(n.clone()).await {
             Ok(net) => {
                 let _ = n.net.set(net);
+                *health::JOIN_ERROR.locked() = None;
                 return;
             }
             Err(e) => {
                 eprintln!("peers: couldn't join the peer network yet, trying again in {}s: {e}", wait.as_secs());
-                // A node that couldn't pay to register its identity tries again at its next retry, or at once on a sign-in.
+                *health::JOIN_ERROR.locked() = Some(e.to_string());
+                // A node that couldn't pay to register its identity tries again at its next retry, or at once when its wallet is funded or linked.
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,

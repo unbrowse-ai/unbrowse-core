@@ -32,8 +32,9 @@ A node touches three kinds of money. Keep them apart: each comes from somewhere 
 | **UNB** | the bond token named in the same deployment (`Deployment.unb`): Unbrowse's own UNB on Arc mainnet, a test UNB elsewhere (§6) | the one entry bond per wallet |
 
 All three sit at one address: the node's own key, the root key (`chain::owner_signer`). The code calls it the
-*owner* key because it signs as the node's owner. It is not the person's Privy wallet; that wallet only signs the link
-that signs the node in ([ONBOARDING.md](ONBOARDING.md) §2), and receives withdrawals.
+*owner* key because it signs as the node's owner. It is an ordinary Arc wallet, and the node joins the network with it
+with no sign-in (spec §86). A wallet the owner links (Privy, or their own) is a second one: it only signs the link
+([ONBOARDING.md](ONBOARDING.md) §2), and receives withdrawals.
 
 On Arc, Settlement USDC *is* Arc's own USDC (§6): its ERC-20 interface at `0x3600…0000` reads and moves the native
 balance, so the gas and the Settlement USDC in the wallet are one balance, and a deposit moves part of it into
@@ -68,7 +69,7 @@ plus a 5 gwei tip). 100,000 gas is 0.0025 USDC. "Measured" means a real transact
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Register the identity | `IdentityRegistry.register(agentURI)` | 338,938 | 0.0085 | Node, by itself, the first time it joins the peer network, which waits for the owner's sign-in (`erc8004::ensure`). Once per owner, ever |
+| Register the identity | `IdentityRegistry.register(agentURI)` | 338,938 | 0.0085 | Node, by itself, the first time it joins the peer network, from its own wallet (`erc8004::ensure`). Once per owner, ever |
 | Record where it was registered | `setMetadata("unbrowse.registeredAt")` | 57,708 | 0.0014 | Node, with the rest of its metadata on joining, in one batch (`erc8004::publish`) |
 | Publish the peer ID | `setMetadata("unbrowse.peerId")` | 103,066 | 0.0026 | Node, on joining (`erc8004::publish`) |
 | Publish its addresses (3) | `setMetadata("unbrowse.addrs")` | 148,954 | 0.0037 | Node, on joining |
@@ -104,8 +105,8 @@ Listing posts no bond up front. The body's first claim joins the network, which 
 | Allow Settlement to take USDC | none: a deposit is pulled under USDC's EIP-3009 authorisation (`depositWithAuthorization`), so no `approve` is sent | 0 | 0 | | |
 | Deposit | `depositWithAuthorization(from, to, amount, validBefore, salt, sig)`, one call under the key's EIP-3009 authorisation; `deposit(amount)`, which needs an approval, is the other way in | not yet measured; `deposit` is 83,130 first, 48,930 after | about 0.002 | the amount, Settlement USDC | Owner (window Wallet, `deposit`); the node, by itself, up to `deposit_floor_usdc` (`chain::deposit`, `chain::top_up`, §5) |
 | Ask to withdraw | `requestWithdraw` | 70,363 | 0.0018 | | Owner; it waits 2 epochs (`WITHDRAW_DELAY`) |
-| Withdraw | `withdraw`, then `USDC.transfer` to the owner's wallet once signed in, in one batch (`chain::withdraw_to`) | 47,131 for `withdraw` | 0.0012 | the amount, to the owner's wallet | Owner, 2 epochs later |
-| Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Node, by itself, from the owner's sign-in on: every live key, and its own first key renewed before it runs out (`agents::keep_granted`); a key made by hand after sign-in at once (`agent_create`) |
+| Withdraw | `withdraw`, then `USDC.transfer` to the linked wallet if one is linked, in one batch (`chain::withdraw_to`) | 47,131 for `withdraw` | 0.0012 | the amount, to the owner's wallet | Owner, 2 epochs later |
+| Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Node, by itself, from when it goes on the network: every live key, and its own first key renewed before it runs out (`agents::keep_granted`); a key made by hand after sign-in at once (`agent_create`) |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) |
 | Claim one line, the first ever for its contributor and server | `claimBatch` of one | 733,963 | 0.018 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
 | Claim one line, later | `claimBatch` of one | 299,127 (a contributor short of its bond, one server) | 0.0075 | the fee | the same |
@@ -154,7 +155,7 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 
 | Action | Call | Gas (measured) | ≈ USDC | Token | When |
 |---|---|---:|---:|---|---|
-| Withdraw vested earnings | `withdrawVested`, then `USDC.transfer` to the owner's wallet once signed in, in one batch (`chain::withdraw_vested_to`) | 92,506 for `withdrawVested` | 0.0023 | earnings, Settlement USDC, to the owner's wallet | Owner (window Wallet, `withdraw_vested`) |
+| Withdraw vested earnings | `withdrawVested`, then `USDC.transfer` to the linked wallet if one is linked, in one batch (`chain::withdraw_vested_to`) | 92,506 for `withdrawVested` | 0.0023 | earnings, Settlement USDC, to the owner's wallet | Owner (window Wallet, `withdraw_vested`) |
 | Allow Settlement to take UNB | `UNB.approve(max)` | 46,269 | 0.0012 | | Node, before the first `postBond` only |
 | Post UNB to the bond | `postBond(amount)` | 85,683 median; 264,206 measured | 0.0021–0.0066 | the amount, UNB | Owner (`post_bond`). Optional: the bond fills from claims by itself |
 | Ask to unbond | `requestUnbond(amount)` | 85,773 | 0.0021 | | Owner; only bond above the base price and the stake on routes can leave |
@@ -399,9 +400,9 @@ Arc's gas. Nobody is sent USDC to spend.
 
 - **A node that only earns** needs a few cents of USDC once, for its identity: the registration and the metadata saying
   where it is (§2). Listing needs no bond. `funding` says it (`identity_usdc`, 0.05, `link::IDENTITY_USDC`), and the
-  windows show it as "USDC for your node". When the node can't pay its gas as its owner signs in, it opens the sign-in
-  page with `fund=<chain id>` (`link::page`), and the page offers the owner one USDC transfer of that amount from their
-  own wallet, which they sign or skip.
+  windows show it as "USDC for your node", and the node's health says it while it waits to join. When the node can't
+  pay its gas as its owner links a wallet, it opens the link page with `fund=<chain id>` (`link::page`), and the page
+  offers the owner one USDC transfer of that amount from their own wallet, which they sign or skip.
 - **Gas:** send USDC on Arc to the node's address. On Arc testnet it comes free from Circle's faucet,
   https://faucet.circle.com (`arc::ARC_TESTNET.faucet`). USDC held on another chain arrives through Arc's own CCTP v2
   or Gateway: `funding` names Arc's CCTP domain, its TokenMessengerV2 and Gateway minter (`other_chains`).
@@ -409,7 +410,7 @@ Arc's gas. Nobody is sent USDC to spend.
   from its wallet by itself while it is below `deposit_floor_usdc` (`chain::top_up`), never moving USDC it doesn't
   have and always keeping `gas_reserve_usdc` for gas. A deposit is one call with no approval first: the key signs
   USDC's EIP-3009 authorisation for Settlement to pull it (`depositWithAuthorization`). `funding` says how much to send
-  (`fund_usdc`). Withdrawals and vested earnings go to the owner's wallet once signed in. Only a test USDC, on a devnet,
+  (`fund_usdc`). Withdrawals and vested earnings go to the linked wallet, if one is linked, else stay in the node's own. Only a test USDC, on a devnet,
   is minted by its deployer (`chain::faucet`).
 - **Not given at all:** the bond. It fills from withheld claims by itself, and listing needs none up front.
 

@@ -34,7 +34,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
     notice(a, c);
-    signInStep(a, c);
     startFunds(a, c);
     // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
     // what the node does, and what it learned across two; then what needs a look.
@@ -195,19 +194,10 @@ fn notice(a: *App, c: *ui.Context) void {
     if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
 }
 
-/// Step 2 of three (R1.35): signing in, while the owner hasn't. The same button as Money's (`wallet.signIn`).
-fn signInStep(a: *App, c: *ui.Context) void {
-    const l = a.store.get(.link_status) orelse return;
-    if (l.owner != null) return;
-    const p = look.panel(c, "Sign in with email or Google", if (l.waiting) "Waiting" else "Local");
-    defer p.end();
-    look.panelBody(c);
-    wallet.signIn(a, c);
-}
-
-/// Step 3 of three: one amount that starts the node, "Add $X to start" (`money`'s `needed_to_start`). The first top-up
-/// pays its registration and network fees too, so no breakdown is shown. Someone who already holds USDC gets the
-/// node's address behind "Already have USDC?".
+/// Step 2 of two: one amount that starts the node, "Add $X to start" (`money`'s `needed_to_start`), sent to its own
+/// wallet. There is no sign-in step: the node is on the network with that wallet (spec §86). The first top-up pays its
+/// registration and network fees too, so no breakdown is shown. Someone who already holds USDC gets the node's address
+/// behind "Already have USDC?".
 fn startFunds(a: *App, c: *ui.Context) void {
     const m = a.store.get(.money) orelse return;
     const need = std.fmt.parseFloat(f64, m.needed_to_start) catch 0;

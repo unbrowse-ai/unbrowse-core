@@ -308,9 +308,9 @@ pub struct Config {
     pub every: Duration,
     /// The longest a send may take, connecting included.
     pub timeout: Duration,
-    /// Sends nothing until the owner has signed in: before that the node is local and nothing leaves the machine
-    /// (R1.35). What is counted meanwhile is dropped, never sent later.
-    pub wait_for_sign_in: bool,
+    /// Sends nothing while the node is local (the owner keeps it off the network): nothing leaves the machine (R1.35).
+    /// What is counted meanwhile is dropped, never sent later.
+    pub wait_while_local: bool,
 }
 
 impl Default for Config {
@@ -319,7 +319,7 @@ impl Default for Config {
             endpoint: std::env::var("UNBROWSE_TELEMETRY_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| ENDPOINT.into()),
             every: Duration::from_secs(60),
             timeout: Duration::from_secs(3),
-            wait_for_sign_in: true,
+            wait_while_local: true,
         }
     }
 }
@@ -389,7 +389,7 @@ impl Telemetry {
 fn ship(rx: mpsc::Receiver<Event>, config: Config) {
     let Ok(client) = reqwest::blocking::Client::builder().timeout(config.timeout).connect_timeout(config.timeout).build() else { return };
     let send = |batch: &[Event]| {
-        if config.wait_for_sign_in && crate::link::signed_in_now().is_none() {
+        if config.wait_while_local && crate::link::on_network_now().is_none() {
             return;
         }
         let _ = client.post(&config.endpoint).json(&json!({ "events": batch })).send();
@@ -430,11 +430,11 @@ pub fn start(version: &str, dev: bool) {
     let t = Telemetry::new(on, &saved.install_id, version, Config::default());
     if t.on() {
         if first {
-            eprintln!("telemetry: once you sign in, this node sends Unbrowse usage counts: {WHAT}. Before that it sends nothing.");
-            eprintln!("telemetry: once you sign in, the node's start, link and unlink events also name your account, in place of an API key.");
+            eprintln!("telemetry: while the node is on the network, it sends Unbrowse usage counts: {WHAT}. Off the network it sends nothing.");
+            eprintln!("telemetry: once you link a wallet, the node's start, link and unlink events also name it, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
         } else {
-            eprintln!("telemetry: on (usage counts, and your account on start/link events once you sign in; {HOW_TO_STOP})");
+            eprintln!("telemetry: on (usage counts while on the network, and your linked wallet on start/link events; {HOW_TO_STOP})");
         }
         t.record("node_start", None, "ok", None, None);
     } else {
@@ -471,7 +471,7 @@ mod tests {
     }
 
     fn fast(endpoint: String) -> Config {
-        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500), wait_for_sign_in: false }
+        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500), wait_while_local: false }
     }
 
     /// A worker that takes every request and keeps its body.
