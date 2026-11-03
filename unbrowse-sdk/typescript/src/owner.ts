@@ -1,5 +1,5 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
-import { OwnerCommands, type DibsDone } from "./generated.js";
+import { OwnerCommands, type BountyDone } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
@@ -19,16 +19,16 @@ export type UnbrowseOwnerOptions = {
   fetch?: typeof globalThis.fetch;
 };
 
-/** `bounty.minimum`: a dibs stake is a whole number of this many UNB (spec §80, `Bounties.UNIT`). */
-export const DIBS_UNIT = 1000;
+/** `bounty.minimum`: a bounty stake is a whole number of this many UNB (spec §80, `Bounties.UNIT`). */
+export const BOUNTY_UNIT = 1000;
 
 /**
- * Throws a `BadRequestError` unless `amount` is a whole, positive number of `DIBS_UNIT` UNB (1,000, 2,000, …): the
- * stake the bounties take. `dibsPost` checks it before anything is sent.
+ * Throws a `BadRequestError` unless `amount` is a whole, positive number of `BOUNTY_UNIT` UNB (1,000, 2,000, …): the
+ * stake the bounties take. `bountyPost` checks it before anything is sent.
  */
-export function checkDibsAmount(amount: number): void {
-  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % DIBS_UNIT !== 0) {
-    throw errorFor(`a dibs stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
+export function checkBountyAmount(amount: number): void {
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % BOUNTY_UNIT !== 0) {
+    throw errorFor(`a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
   }
 }
 
@@ -274,13 +274,13 @@ export class UnbrowseOwner extends OwnerCommands {
   /**
    * Stake `amount` UNB from the wallet on `intent`, a route that doesn't exist yet ("index facebook"): a whole number of
    * 1,000 UNB, no fee, no deadline. Only you release it, naming the report that answered it, with your own passed paid
-   * call to that report's route (`dibsVerify(id, report)`); a declined report never releases. Answer each report within
-   * 30 epochs (`dibsVerify`, or `dibsDecline`, which declines through the report named), or anyone may burn it. An
+   * call to that report's route (`bountyVerify(id, report)`); a declined report never releases. Answer each report within
+   * 30 epochs (`bountyVerify`, or `bountyDecline`, which declines through the report named), or anyone may burn it. An
    * amount that isn't whole thousands is refused here, before anything reaches the node.
    */
-  async dibsPost(intent: string, amount: number): Promise<DibsDone> {
-    checkDibsAmount(amount);
-    return super.dibsPost(intent, amount);
+  async bountyPost(intent: string, amount: number): Promise<BountyDone> {
+    checkBountyAmount(amount);
+    return super.bountyPost(intent, amount);
   }
 
   /** Give the page back: `done` says the owner did what an agent asked, which hears it. */

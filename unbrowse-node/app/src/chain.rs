@@ -787,7 +787,7 @@ mod grants;
 mod served;
 mod discovery;
 mod reputation;
-mod dibs;
+mod bounty;
 pub use network::*;
 pub use amounts::*;
 pub use deploy::*;
@@ -801,7 +801,7 @@ pub use grants::*;
 pub use served::*;
 pub use discovery::*;
 pub use reputation::*;
-pub use dibs::*;
+pub use bounty::*;
 
 #[cfg(test)]
 mod tests;

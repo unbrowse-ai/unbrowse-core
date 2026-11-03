@@ -38,7 +38,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks and lapses, each route's pool, delegation vaults, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
-| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | dibs bounties (spec §80, papers PR lekt9/unbrowse-papers#46): UNB stakes on an intent, released only by the poster's own passed paid call to a reported entry, split to the builder's bond and the poster's route stake (§2b) | no: optional (`DeployLean` with `DIBS_BOUNTIES=true`); whether bounties ship in the first deployment is OPEN (R8.11) |
+| `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, papers PR lekt9/unbrowse-papers#46): UNB stakes on an intent, released only by the poster's own passed paid call to a reported entry, split to the builder's bond and the poster's route stake (§2b) | no: optional (`DeployLean` with `BOUNTIES=true`); whether bounties ship in the first deployment is OPEN (R8.11) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
@@ -94,8 +94,8 @@ it reads its `dnssec` from them. It makes `Listings`
 (`new Listings(this, identity)`), the one contract that may credit entries from signed listings. It takes the route
 stakes' books (`stakes`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its
 epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming the address its contract after them will
-have, then Settlement (§3a). `bounties` is zero for none, or the dibs bounties deployed just before Settlement and
-naming it (refused with `WrongStakes` otherwise); their one power is `dibs` (§2b).
+have, then Settlement (§3a). `bounties` is zero for none, or the bounties deployed just before Settlement and
+naming it (refused with `WrongStakes` otherwise); their one power is `bounty` (§2b).
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -507,7 +507,7 @@ creation code); `Listings` 8,005 / 8,212; `RouteStakes` 24,516 / 48,574 (60 byte
 
 ---
 
-## 2b. Bounties: dibs stakes (spec §80)
+## 2b. Bounties: bounty stakes (spec §80)
 
 As spec §80 and chapter 8 (R8.1 to R8.30) have it in lekt9/unbrowse-papers staging (6ab23ea, papers PR #46 merged).
 UNAUDITED. No owner, admin, reserve, founder path, oracle, price feed or swap.
@@ -522,19 +522,19 @@ withdrawal wait is Settlement's `unbondEpochs` (`claims.unbond`, 30).
 |---|---|---|
 | `post(text, amount)` | any UNB holder | locks `amount`, a multiple of `UNIT` (1,000 UNB), on intent `keccak256(text)`; no fee, no deadline; stakes stack, one id each (R8.1 to R8.3) |
 | `report(intent, entryId)` | the entry's builder | names its live entry against an intent; nobody checks it (R8.4). One live report per builder and intent: another only once the last one's respond window has passed (audit B-3) |
-| `release(id, rid, agent, epoch, line)`, `releaseFor(id, rid, agent, epoch, line, sig)` | the poster; anyone with the poster's EIP-712 `Verify(id, rid, since)` signature (`verifyDigest`) | the poster's explicit verify of report `rid` (audit B-1): a declined report never releases (`Answered`), a line for less than the entry's fee is `NotPaid` (S-1), and a builder whose route failed on this stake is never paid on it again, nor any report from before a reopen (B-2). `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.dibs`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.dibs`) |
+| `release(id, rid, agent, epoch, line)`, `releaseFor(id, rid, agent, epoch, line, sig)` | the poster; anyone with the poster's EIP-712 `Verify(id, rid, since)` signature (`verifyDigest`) | the poster's explicit verify of report `rid` (audit B-1): a declined report never releases (`Answered`), a line for less than the entry's fee is `NotPaid` (S-1), and a builder whose route failed on this stake is never paid on it again, nor any report from before a reopen (B-2). `line` must be passed, pay for the report's entry, and be spent in Settlement under the stake's **poster's** voucher key `(poster, agent, epoch, leaf)`, from an epoch at or after the stake was posted (R8.26). An open stake splits (`split`): β·x to the builder less 5% of x burned (`BURN_BPS`) and 5% to the platform (`PLATFORM_BPS`), filling its bond to its base first (`LeanSettlement.bounty`), the excess a 14-epoch `Grant`; the rest into the poster's bond, staked on the entry's route (`RouteStakes.bounty`) |
 | `requestWithdraw(id)`, `withdraw(id)` | the poster | an open stake comes back in full `unbondEpochs` (30) after the request, once every report counted against it when the withdrawal was asked is declined (`unanswered`); reports made after the request don't hold it (audit B-3); a release before then still pays (R8.6) |
-| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted): the poster's dibs stake still on that route comes off it uncooled, out of its bond, back to the bounty as an open stake. The next route the poster verifies is a release of what remains, paid as any (R8.5): a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
+| `reopen(id)` | anyone | a released stake whose route failed (`failureOf`: entry dark, moved to an earlier lister, taken down, builder convicted): the poster's bounty stake still on that route comes off it uncooled, out of its bond, back to the bounty as an open stake. The next route the poster verifies is a release of what remains, paid as any (R8.5): a 20,000 stake leaves 10,000, then 5,000, 2,500, 1,250, each next builder netting 40% of it (sim table 4) |
 | `collect(gid)` | anyone | a vested grant to its builder, or burned when a fraud against it was proven before it vested (R8.11) |
 | `decline(id, rid)`, `burnSilent(id, rid)` | the poster; anyone | a free, public decline (`Declined`) of `rid` and every report counted against the stake before it, one transaction however many (audit B-3); or the whole open stake burned when a report counted against it (made on its intent since it opened) got neither a verify nor a decline within `RESPOND_WINDOW` (30) epochs (R8.28). A requested withdrawal doesn't stop the clock (owner, option A) |
 
-Settlement's hook: `dibs(who, amount, from, to)`, only `bounties`, fills `who`'s bond with `amount` UNB drawn from them
-and, with `to` set, stakes it on `to`; with `from` set it takes `who`'s dibs stake off the failed route `from`, out of
+Settlement's hook: `bounty(who, amount, from, to)`, only `bounties`, fills `who`'s bond with `amount` UNB drawn from them
+and, with `to` set, stakes it on `to`; with `from` set it takes `who`'s bounty stake off the failed route `from`, out of
 its bond, and sends that UNB back to the bounties (R8.5). The route stakes
-keep `dibsOn[route][wallet]`, the dibs part of a wallet's stake: `unstakeFrom` takes it off first, and `unfreeze`
+keep `bountyOn[route][wallet]`, the bounty part of a wallet's stake: `unstakeFrom` takes it off first, and `unfreeze`
 burns none of it when a proof on the route stands (R8.30), so a poster is never burned for the builder it verified; it
-goes back on the route as dibs stake, so `reopen` still pulls it back to the bounty (audit R-5).
-Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.dibs_self_dealing_loses`).
+goes back on the route as bounty stake, so `reopen` still pulls it back to the bounty (audit R-5).
+Self-dealing only moves the poster's own UNB less the 10% burn and platform (R8.29, `Unb.bounty_self_dealing_loses`).
 
 ## 3. Bond, the bond arithmetic
 
@@ -859,7 +859,7 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 The node doesn't compile Solidity. It embeds the forge artifacts of the deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `Domains.json`,
 `UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool),
-`Bounties.json` (the node calls the dibs bounties its Settlement names, never deploys them) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
+`Bounties.json` (the node calls the bounties its Settlement names, never deploys them) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -924,7 +924,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   execute line, a site's own price, has no entry kind here yet.
 - Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76),
   and spec §79 retired the relayer and pay on fetch outright.
-- The node posts, reports, verifies, declines and withdraws dibs stakes (`unbrowse-node dibs …`), but nothing on it
+- The node posts, reports, verifies, declines and withdraws bounty stakes (`unbrowse-node bounty …`), but nothing on it
   calls `reopen`, `burnSilent` or `collect` yet: anyone may, by hand.
 - From the 2026-11-02 audit, still open: a listing's `site` is the contributor's word on chain (D-5). Nodes don't run
   a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
@@ -949,7 +949,7 @@ regression test built from its PoC's walk, named for the property that stops it.
 | S-1 | a passed line counts (spent, payer, renewal) only if it pays at least the entry's fee and not zero | `SettlementAttacks.t.sol`, `BountiesAttacks.t.sol` |
 | S-2 | a join presses on the price only once its bond is posted | `SettlementAttacks.t.sol` |
 | R-2 | `delegate(wallet, amount, routes)` splits first | `test_aLateDelegatorTakesNoneOfTheBacklog` |
-| R-5 | spared dibs goes back on the route as dibs | `StakesAttacks.t.sol` |
+| R-5 | spared bounty goes back on the route as bounty | `StakesAttacks.t.sol` |
 | R-7 | a granted key is evidence only if live at the commitment | `CourtAttacks.t.sol` |
 | R-8 | a check pays at least `MIN_CHECK_CENTS` | `test_aCheckPricedAtDustChecksNothing` |
 | D-1 | an HTTP binding's inception is its bind time | `test_aDnssecProofSignedBeforeTheBindingIsStale` |

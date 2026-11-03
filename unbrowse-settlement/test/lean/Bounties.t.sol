@@ -15,12 +15,12 @@ import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
 import {LEAK_PROGRAM} from "../utils/Stakes.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
-/// One Settlement with its dibs bounties, two builders' entries on two routes, and wallets that post, pay and check.
+/// One Settlement with its bounties, two builders' entries on two routes, and wallets that post, pay and check.
 abstract contract BountiesBase is Test {
     uint64 constant EPOCH = 1 days;
     uint256 constant BOND_FLOOR = 2 ether;
     uint256 constant BOND_OPEN = 10 ether; // a builder joins at this base, its bond empty
-    uint64 constant UNBOND = 30; // claims.unbond: the unstake period, and a dibs stake's withdrawal wait
+    uint64 constant UNBOND = 30; // claims.unbond: the unstake period, and a bounty stake's withdrawal wait
     uint256 constant SEED = 1_000_000 ether;
     uint64 constant ESCROW_WAIT = 14;
     uint256 constant K = 1_000 ether; // bounty.minimum
@@ -265,7 +265,7 @@ contract BountiesTest is BountiesBase {
         }
         vm.prank(poster);
         uint256 id = b.post(INTENT, 2 * K);
-        assertEq(b.dibsOf(id).amount, 2 * K);
+        assertEq(b.bountyOf(id).amount, 2 * K);
         assertEq(unb.balanceOf(address(b)), 2 * K, "the cost of posting is the UNB locked: no fee");
         assertEq(unb.balanceOf(poster), 8 * K);
     }
@@ -273,7 +273,7 @@ contract BountiesTest is BountiesBase {
     function testFuzz_anyMultipleOfAThousandPosts(uint256 n) public {
         n = bound(n, 1, 1_000_000);
         uint256 id = _post(poster, n * K);
-        assertEq(b.dibsOf(id).amount, n * K);
+        assertEq(b.bountyOf(id).amount, n * K);
     }
 
     function test_stakesStackEachKeepingItsPoster() public {
@@ -281,13 +281,13 @@ contract BountiesTest is BountiesBase {
         uint256 c = _post(stranger, 5 * K);
         assertTrue(a != c);
         assertEq(b.openOn(intent), 8 * K);
-        assertEq(b.dibsOf(a).poster, poster);
-        assertEq(b.dibsOf(c).poster, stranger);
+        assertEq(b.bountyOf(a).poster, poster);
+        assertEq(b.bountyOf(c).poster, stranger);
         // One is released on its own poster's call; the other stays open.
         uint256 rid = _report(builder, ENTRY_A);
         _release(a, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
-        assertEq(uint8(b.dibsOf(a).state), uint8(Bounties.State.Released));
-        assertEq(uint8(b.dibsOf(c).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.bountyOf(a).state), uint8(Bounties.State.Released));
+        assertEq(uint8(b.bountyOf(c).state), uint8(Bounties.State.Open));
         assertEq(b.openOn(intent), 5 * K);
     }
 
@@ -296,7 +296,7 @@ contract BountiesTest is BountiesBase {
         uint256 rid = _report(builder, ENTRY_A);
         _warp(3_650);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Released));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
     // ─────────────────────────────────────────── reporting (R8.4)
@@ -333,8 +333,8 @@ contract BountiesTest is BountiesBase {
         assertEq(g.amount, 40 * K - (BOND_OPEN - withheld), "the rest of its part vests");
         assertEq(_filled(poster), 50 * K, "the rest is in the poster's bond");
         assertEq(_staked(ROUTE_A, poster), 50 * K, "and staked on the reported entry's route");
-        assertEq(b.dibsOf(id).amount, 50 * K);
-        assertEq(b.dibsOf(id).route, ROUTE_A);
+        assertEq(b.bountyOf(id).amount, 50 * K);
+        assertEq(b.bountyOf(id).route, ROUTE_A);
         assertEq(unb.balanceOf(address(b)), g.amount, "the bounties hold only the vesting grant");
         assertEq(b.held(), g.amount);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = b.split(x);
@@ -375,7 +375,7 @@ contract BountiesTest is BountiesBase {
         p.agent = vm.addr(POSTER_AGENT);
         vm.expectRevert(Bounties.NotPaid.selector);
         _release(id, rid, p);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
     }
 
     function testFuzz_othersCallsNeverRelease(uint8 calls) public {
@@ -455,10 +455,10 @@ contract BountiesTest is BountiesBase {
         _release(id, rid, p);
     }
 
-    // ─────────────────────────────────────────── self-dealing (R8.29, `Unb.dibs_self_dealing_loses`)
+    // ─────────────────────────────────────────── self-dealing (R8.29, `Unb.bounty_self_dealing_loses`)
 
     /// A poster that builds and verifies its own bounty gets back its stake less the burn and platform shares, whatever
-    /// x is: it never profits, and loses strictly from 20 UNB-units up (`Unb.dibs_self_dealing_strict`).
+    /// x is: it never profits, and loses strictly from 20 UNB-units up (`Unb.bounty_self_dealing_strict`).
     function testFuzz_selfDealingNeverProfits(uint256 n) public {
         n = bound(n, 1, 100_000);
         uint256 share = b.BUILDER_SHARE_BPS();
@@ -475,7 +475,7 @@ contract BountiesTest is BountiesBase {
         uint256 grant = b.grantOf(1).amount;
         uint256 back = unb.balanceOf(builder) + _filled(builder) + grant;
         uint256 part = x * share / 10_000;
-        assertEq(back, before - x + (part - x / 20 - x / 20) + (x - part), "dibsSelfBack");
+        assertEq(back, before - x + (part - x / 20 - x / 20) + (x - part), "bountySelfBack");
         assertEq(before - back, 2 * (x / 20), "it loses exactly the burn and the platform shares");
         assertLt(back, before, "never a profit");
     }
@@ -492,7 +492,7 @@ contract BountiesTest is BountiesBase {
         b.requestWithdraw(id);
         vm.prank(poster);
         b.requestWithdraw(id);
-        assertEq(b.dibsOf(id).exitAt, s.epoch() + s.unbondEpochs());
+        assertEq(b.bountyOf(id).exitAt, s.epoch() + s.unbondEpochs());
         assertEq(s.unbondEpochs(), 30, "claims.unbond");
         _warp(UNBOND - 1);
         vm.prank(poster);
@@ -515,7 +515,7 @@ contract BountiesTest is BountiesBase {
         b.requestWithdraw(id);
         _warp(UNBOND - 1);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Released));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
         _warp(1);
         vm.prank(poster);
         vm.expectRevert(Bounties.NotOpen.selector);
@@ -548,8 +548,8 @@ contract BountiesTest is BountiesBase {
         assertEq(_filled(poster), posterBond - 5 * K, "out of the poster's bond");
         assertEq(b.held(), heldBefore + 5 * K, "back on the bounty");
         assertEq(b.openOn(intent), 5 * K);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
-        assertEq(b.dibsOf(id).amount, 5 * K);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(b.bountyOf(id).amount, 5 * K);
         uint256 rid2 = _report(builder2, ENTRY_B);
         vm.expectRevert(Bounties.TooEarly.selector);
         _release(id, rid2, early);
@@ -566,14 +566,14 @@ contract BountiesTest is BountiesBase {
         assertEq(_staked(ROUTE_B, poster), 2_500 ether, "the rest staked on the new route");
         assertEq(_filled(poster), posterBond - 5 * K + 2_500 ether);
         assertEq(b.held(), heldBefore + grant, "it holds only what vests");
-        Bounties.Dibs memory d = b.dibsOf(id);
+        Bounties.Bounty memory d = b.bountyOf(id);
         assertEq(d.route, ROUTE_B);
         assertEq(d.builder, builder2);
         assertEq(d.amount, 2_500 ether);
         assertEq(uint8(d.state), uint8(Bounties.State.Released));
     }
 
-    /// Sim table 4 (sim/dibs-2026-11-02, builder share 50%): a 20,000 UNB dibs stake released, its route failing and the
+    /// Sim table 4 (sim/bounty-2026-11-02, builder share 50%): a 20,000 UNB bounty stake released, its route failing and the
     /// stake moving on, four times. Each row is (stake, builder nets, burned cumulative, left for the poster).
     function test_rereleasesMatchSimTable4() public {
         uint256[4][4] memory rows = [
@@ -595,11 +595,11 @@ contract BountiesTest is BountiesBase {
             bytes32 route = s.entryRoute(entry);
             if (i != 0) {
                 // The last route fails and the stake comes back open.
-                Bounties.Dibs memory last = b.dibsOf(id);
+                Bounties.Bounty memory last = b.bountyOf(id);
                 vm.prank(last.builder);
                 s.delistEntry(last.entry);
                 b.reopen(id);
-                assertEq(b.dibsOf(id).amount, rows[i][0] * 1 ether, "stake");
+                assertEq(b.bountyOf(id).amount, rows[i][0] * 1 ether, "stake");
                 assertEq(_staked(failed, poster), 0);
             }
             uint256 rid = _report(bld, entry);
@@ -612,7 +612,7 @@ contract BountiesTest is BountiesBase {
             assertEq(supply - unb.totalSupply(), rows[i][2] * 1 ether, "burned (cumulative)");
             assertEq(unb.balanceOf(platform) - plat, rows[i][2] * 1 ether, "platform (cumulative), as much as burned");
             assertEq(_staked(route, poster), rows[i][3] * 1 ether, "left for the poster");
-            assertEq(b.dibsOf(id).amount, rows[i][3] * 1 ether);
+            assertEq(b.bountyOf(id).amount, rows[i][3] * 1 ether);
             failed = route;
         }
     }
@@ -626,7 +626,7 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         b.reopen(id);
-        assertEq(b.dibsOf(id).amount, 3 * K, "only the dibs stake still on the route comes back");
+        assertEq(b.bountyOf(id).amount, 3 * K, "only the bounty stake still on the route comes back");
         uint256 rid2 = _report(builder2, ENTRY_B);
         _release(id, rid2, _pay(poster, POSTER_AGENT, ENTRY_B));
         assertEq(_staked(ROUTE_B, poster), 1_500 ether, "half of the 3,000 left");
@@ -642,13 +642,13 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         b.reopen(id);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Withdrawn));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Withdrawn));
         assertEq(b.openOn(intent), 0);
         vm.expectRevert(Bounties.NotFailed.selector);
         b.reopen(id);
     }
 
-    /// A reopened stake is a dibs stake again: a report on it the poster leaves unanswered burns what remains (R8.5,
+    /// A reopened stake is a bounty stake again: a report on it the poster leaves unanswered burns what remains (R8.5,
     /// R8.28).
     function test_aReopenedStakeBurnsOnSilence() public {
         uint256 id = _post(poster, 10 * K);
@@ -664,7 +664,7 @@ contract BountiesTest is BountiesBase {
         uint256 supply = unb.totalSupply();
         b.burnSilent(id, rid2);
         assertEq(supply - unb.totalSupply(), 5 * K, "what remained, whole");
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Burned));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
     }
 
     function test_aConvictedOrTakenDownBuilderReopens() public {
@@ -676,7 +676,7 @@ contract BountiesTest is BountiesBase {
         // The forfeit also makes it leave, so its entry reads dark first.
         assertTrue(b.failureOf(id) != Bounties.Failure.None);
         b.reopen(id);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
     }
 
     // ─────────────────────────────────────────── vesting (R8.11)
@@ -730,10 +730,10 @@ contract BountiesTest is BountiesBase {
 
     // ─────────────────────────────────────────── a verified builder's fraud (R8.30)
 
-    /// The poster verifies by use and then checks the entry to keep its dibs stake earning (so it backs the entry), a
+    /// The poster verifies by use and then checks the entry to keep its bounty stake earning (so it backs the entry), a
     /// verifier with its own stake checks the entry too, then the builder is convicted of equivocation and the burn
-    /// stands: the verifier's stake is burned, none of the poster's dibs stake is.
-    function test_aConvictedBuilderBurnsNoneOfThePostersDibsStake() public {
+    /// stands: the verifier's stake is burned, none of the poster's bounty stake is.
+    function test_aConvictedBuilderBurnsNoneOfThePostersBountyStake() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, ENTRY_A);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
@@ -762,12 +762,12 @@ contract BountiesTest is BountiesBase {
         uint256 vBond = _filled(v);
         st.unfreeze(ROUTE_A, k, poster);
         st.unfreeze(ROUTE_A, k, v);
-        assertEq(_filled(poster), posterBond, "the poster's dibs stake is not backing a proof takes");
+        assertEq(_filled(poster), posterBond, "the poster's bounty stake is not backing a proof takes");
         assertLt(_filled(v), vBond, "the verifier's own stake is");
     }
 
-    /// Taking dibs stake off a route ends its shelter: stake put back later is ordinary backing.
-    function test_restakedOwnUnbIsntShelteredAsDibs() public {
+    /// Taking bounty stake off a route ends its shelter: stake put back later is ordinary backing.
+    function test_restakedOwnUnbIsntShelteredAsBounty() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, ENTRY_A);
         _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
@@ -805,7 +805,7 @@ contract BountiesTest is BountiesBase {
         vm.prank(stranger);
         b.burnSilent(id, rid);
         assertEq(supply - unb.totalSupply(), 7 * K, "all of it");
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Burned));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
         assertEq(b.openOn(intent), 0);
         assertEq(unb.balanceOf(address(b)), 0);
     }
@@ -821,7 +821,7 @@ contract BountiesTest is BountiesBase {
         vm.prank(poster);
         b.decline(id, rid);
         assertTrue(b.declined(id, rid));
-        assertEq(b.dibsOf(id).amount, 7 * K, "declining costs nothing");
+        assertEq(b.bountyOf(id).amount, 7 * K, "declining costs nothing");
         assertEq(b.unanswered(id), 0);
         vm.prank(poster);
         vm.expectRevert(Bounties.Answered.selector);
@@ -872,7 +872,7 @@ contract BountiesTest is BountiesBase {
         b.burnSilent(id, rid);
         assertEq(supply - unb.totalSupply(), 6 * K, "the takeback didn't dodge it");
         assertEq(unb.balanceOf(poster), 0);
-        assertEq(uint8(b.dibsOf(id).state), uint8(Bounties.State.Burned));
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
     }
 
     function test_aDeclinedReportLetsTheWithdrawalThrough() public {
@@ -906,13 +906,13 @@ contract BountiesTest is BountiesBase {
 
     // ─────────────────────────────────────────── wiring
 
-    function test_onlyTheBountiesFillBondsAsDibs() public {
+    function test_onlyTheBountiesFillBondsAsBounty() public {
         vm.prank(stranger);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.dibs(stranger, 0, 0, ROUTE_A);
+        s.bounty(stranger, 0, 0, ROUTE_A);
         vm.prank(stranger);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.dibs(stranger, 0, ROUTE_A, 1, 1);
+        st.bounty(stranger, 0, ROUTE_A, 1, 1);
     }
 
     function test_settlementRefusesBountiesNamingAnother() public {
@@ -988,7 +988,7 @@ contract BountiesHandler is BountiesBase {
 
     function requestWithdraw(uint256 i) external {
         if (ids.length == 0) return;
-        Bounties.Dibs memory d = b.dibsOf(ids[i % ids.length]);
+        Bounties.Bounty memory d = b.bountyOf(ids[i % ids.length]);
         if (d.state != Bounties.State.Open) return;
         vm.prank(d.poster);
         b.requestWithdraw(ids[i % ids.length]);
@@ -997,7 +997,7 @@ contract BountiesHandler is BountiesBase {
     function withdraw(uint256 i) external {
         if (ids.length == 0) return;
         uint256 id = ids[i % ids.length];
-        Bounties.Dibs memory d = b.dibsOf(id);
+        Bounties.Bounty memory d = b.bountyOf(id);
         if (d.state != Bounties.State.Open || d.exitAt == 0 || s.epoch() < d.exitAt) return;
         // Only the reports counted when the withdrawal was asked hold it up; a later one never does.
         vm.prank(d.poster);
@@ -1028,7 +1028,7 @@ contract BountiesHandler is BountiesBase {
         if (ids.length == 0 || rids.length == 0) return;
         uint256 id = ids[i % ids.length];
         uint256 rid = rids[r % rids.length];
-        Bounties.Dibs memory d = b.dibsOf(id);
+        Bounties.Bounty memory d = b.bountyOf(id);
         if (d.state != Bounties.State.Open || rid < d.firstRid || b.declined(id, rid)) return;
         vm.prank(d.poster);
         b.decline(id, rid);
@@ -1039,7 +1039,7 @@ contract BountiesHandler is BountiesBase {
         if (ids.length == 0 || rids.length == 0) return;
         uint256 id = ids[i % ids.length];
         uint256 rid = rids[r % rids.length];
-        Bounties.Dibs memory d = b.dibsOf(id);
+        Bounties.Bounty memory d = b.bountyOf(id);
         if (d.state != Bounties.State.Open || rid < d.firstRid) return;
         if (b.declined(id, rid)) {
             vm.expectRevert(Bounties.Answered.selector);
@@ -1066,7 +1066,7 @@ contract BountiesHandler is BountiesBase {
     function payAndRelease(uint256 i, bool onB, bool other) external {
         if (ids.length == 0) return;
         uint256 id = ids[i % ids.length];
-        Bounties.Dibs memory d = b.dibsOf(id);
+        Bounties.Bounty memory d = b.bountyOf(id);
         if (d.state != Bounties.State.Open) return;
         bytes32 entry = onB ? ENTRY_B : ENTRY_A;
         uint256 rid = onB ? ridB : ridA;

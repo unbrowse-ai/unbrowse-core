@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse import DIBS_UNIT, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_dibs_amount  # noqa: E402
+from unbrowse import BOUNTY_UNIT, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount  # noqa: E402
 from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
 
 TOKEN = "owner-token"
@@ -49,18 +49,18 @@ COMMANDS = {
     "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
     "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "0.00", "on_hold": "1.10", "security_hold": "0.00"}},
     "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
-    # Dibs bounties, as the node answers them (a DibsDone, a DibsView): no chain behind them.
-    "dibs_post": lambda a: {"id": 7, "did": "posted", "txs": ["0xpost"], "note": f'{a["amount"]} UNB on "{a["intent"]}"'},
-    "dibs_report": lambda a: {"id": a["id"], "did": "reported", "txs": ["0xreport"], "note": f'report 2: {a["route"]}'},
-    "dibs_verify": lambda a: {"id": a["id"], "did": "released", "txs": ["0xrelease"], "note": "released on report 2"},
-    "dibs_decline": lambda a: {"id": a["id"], "did": "declined", "txs": ["0xd1", "0xd2"], "note": "Declined"},
-    "dibs_withdraw": lambda a: {"id": a["id"], "did": "withdraw_requested", "txs": ["0xask"], "note": "Withdrawable from epoch 40"},
-    "dibs_show": lambda a: _dibs_view(a["id"]),
-    "dibs_list": lambda a: [_dibs_view(7)] if a.get("mine") else [_dibs_view(8), _dibs_view(7)],
+    # Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
+    "bounty_post": lambda a: {"id": 7, "did": "posted", "txs": ["0xpost"], "note": f'{a["amount"]} UNB on "{a["intent"]}"'},
+    "bounty_report": lambda a: {"id": a["id"], "did": "reported", "txs": ["0xreport"], "note": f'report 2: {a["route"]}'},
+    "bounty_verify": lambda a: {"id": a["id"], "did": "released", "txs": ["0xrelease"], "note": "released on report 2"},
+    "bounty_decline": lambda a: {"id": a["id"], "did": "declined", "txs": ["0xd1", "0xd2"], "note": "Declined"},
+    "bounty_withdraw": lambda a: {"id": a["id"], "did": "withdraw_requested", "txs": ["0xask"], "note": "Withdrawable from epoch 40"},
+    "bounty_show": lambda a: _bounty_view(a["id"]),
+    "bounty_list": lambda a: [_bounty_view(7)] if a.get("mine") else [_bounty_view(8), _bounty_view(7)],
 }
 
 
-def _dibs_view(i):
+def _bounty_view(i):
     return {
         "id": i, "intent": "index facebook", "intent_id": "0xi", "poster": "0xP", "mine": i == 7, "state": "open", "amount": 2000.0,
         "open_on_intent": 4000.0, "since": 3, "epoch": 10, "withdraw": "waiting", "exit_at": 33, "unanswered": 1, "silence_deadline": 39,
@@ -154,38 +154,38 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(last()["body"], {})
         self.assertEqual(self.owner().command("claim_now"), 2)
 
-    def test_each_dibs_method_posts_its_command_with_the_arguments_the_node_takes(self):
+    def test_each_bounty_method_posts_its_command_with_the_arguments_the_node_takes(self):
         o = self.owner()
-        self.assertEqual(o.dibs_post("index facebook", 2000)["id"], 7)
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/dibs_post", {"intent": "index facebook", "amount": 2000}))
-        o.dibs_report(7, "kept-route")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/dibs_report", {"id": 7, "route": "kept-route"}))
-        self.assertEqual(o.dibs_verify(7, 2)["did"], "released")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/dibs_verify", {"id": 7, "report": 2}))
-        self.assertEqual(o.dibs_decline(7)["txs"], ["0xd1", "0xd2"])
+        self.assertEqual(o.bounty_post("index facebook", 2000)["id"], 7)
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_post", {"intent": "index facebook", "amount": 2000}))
+        o.bounty_report(7, "kept-route")
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_report", {"id": 7, "route": "kept-route"}))
+        self.assertEqual(o.bounty_verify(7, 2)["did"], "released")
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_verify", {"id": 7, "report": 2}))
+        self.assertEqual(o.bounty_decline(7)["txs"], ["0xd1", "0xd2"])
         self.assertEqual(last()["body"]["id"], 7)
-        o.dibs_decline(7, 2)
+        o.bounty_decline(7, 2)
         self.assertEqual(last()["body"], {"id": 7, "report": 2})
-        self.assertEqual(o.dibs_withdraw(7)["did"], "withdraw_requested")
-        self.assertEqual((last()["url"], last()["body"]), ("/owner/dibs_withdraw", {"id": 7}))
-        one = o.dibs_show(7)
+        self.assertEqual(o.bounty_withdraw(7)["did"], "withdraw_requested")
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_withdraw", {"id": 7}))
+        one = o.bounty_show(7)
         self.assertEqual((one["amount"], one["silence_deadline"], one["withdraw"], one["reports"][0]["respond_by"]), (2000.0, 39, "waiting", 39))
-        self.assertEqual([d["id"] for d in o.dibs_list()], [8, 7])
-        self.assertEqual([d["id"] for d in o.dibs_list(True)], [7])
+        self.assertEqual([d["id"] for d in o.bounty_list()], [8, 7])
+        self.assertEqual([d["id"] for d in o.bounty_list(True)], [7])
         self.assertEqual(last()["body"], {"mine": True})
 
-    def test_a_dibs_stake_that_isnt_whole_thousands_is_refused_before_anything_is_sent(self):
-        self.assertEqual(DIBS_UNIT, 1000)
+    def test_a_bounty_stake_that_isnt_whole_thousands_is_refused_before_anything_is_sent(self):
+        self.assertEqual(BOUNTY_UNIT, 1000)
         sent = len(SEEN)
         for bad in (1500, 0, -1000, 999, 1000.5, float("nan"), float("inf"), True):
             with self.assertRaises(BadRequestError) as e:
-                self.owner().dibs_post("index facebook", bad)
+                self.owner().bounty_post("index facebook", bad)
             self.assertIn("whole number of 1,000 UNB", str(e.exception))
             with self.assertRaises(BadRequestError):
-                check_dibs_amount(bad)
+                check_bounty_amount(bad)
         self.assertEqual(len(SEEN), sent, "nothing reached the node")
-        check_dibs_amount(20_000)
-        check_dibs_amount(3000.0)
+        check_bounty_amount(20_000)
+        check_bounty_amount(3000.0)
 
     def test_reads_the_token_and_address_from_the_environment(self):
         env = {"UNBROWSE_NODE": self.base, "UNBROWSE_OWNER_TOKEN": TOKEN}

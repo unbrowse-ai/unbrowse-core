@@ -160,9 +160,9 @@ contract RouteStakes {
     ///         by both.
     mapping(bytes32 => bool) public takenDown;
 
-    /// @notice Stake on a route that came from a dibs bounty (R8.27), per route and wallet, as Settlement's bounties
+    /// @notice Stake on a route that came from a bounty (R8.27), per route and wallet, as Settlement's bounties
     ///         assigned it, less what the wallet took off the route since. A proof burns none of it (R8.30).
-    mapping(bytes32 => mapping(address => uint256)) internal dibsOn;
+    mapping(bytes32 => mapping(address => uint256)) internal bountyOn;
 
     /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under:
     ///         `keccak256(abi.encode(contributor, route))`.
@@ -211,35 +211,35 @@ contract RouteStakes {
     ///         (R6.31). What it earned until now stays to collect.
     function unstakeFrom(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
-        // Stake taken off a route leaves its dibs part first, so stake staked later can't shelter under it.
-        uint256 d = dibsOn[route][msg.sender];
-        dibsOn[route][msg.sender] = d > amount ? d - amount : 0;
+        // Stake taken off a route leaves its bounty part first, so stake staked later can't shelter under it.
+        uint256 d = bountyOn[route][msg.sender];
+        bountyOn[route][msg.sender] = d > amount ? d - amount : 0;
         _unstake(route, msg.sender, amount);
     }
 
-    /// @notice A dibs stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: assigns `amount`
-    ///         of `who`'s bond, which the bounty has just filled, to `to`. Otherwise `from` failed: `who`'s dibs stake
+    /// @notice A bounty stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: assigns `amount`
+    ///         of `who`'s bond, which the bounty has just filled, to `to`. Otherwise `from` failed: `who`'s bounty stake
     ///         still on it comes off at once, uncooled, back to the bounty (`amount` and `to` are ignored). `filled` is
     ///         `who`'s filled bond. Returns the stake put on `to`, or taken off `from`.
-    function dibs(address who, bytes32 from, bytes32 to, uint256 amount, uint256 filled)
+    function bounty(address who, bytes32 from, bytes32 to, uint256 amount, uint256 filled)
         external
         onlySettlement
         returns (uint256)
     {
         uint64 now_ = epoch();
         if (from != 0) {
-            // Stake a proof reaches must be judged first (`register`): what it froze stays frozen, still dibs (R8.30).
+            // Stake a proof reaches must be judged first (`register`): what it froze stays frozen, still bounty (R8.30).
             (uint256 staked,,) = _book.stakeOf(from, who, now_);
-            uint256 d = dibsOn[from][who];
+            uint256 d = bountyOn[from][who];
             amount = d < staked ? d : staked;
             if (amount == 0) return 0;
-            dibsOn[from][who] = d - amount;
+            bountyOn[from][who] = d - amount;
             _book.unstake(from, who, amount, now_, 0);
             _staked(who, from, -int256(amount));
             return amount;
         }
         _book.stake(to, who, amount, filled + _vaults[who].unb, now_);
-        dibsOn[to][who] += amount;
+        bountyOn[to][who] += amount;
         _staked(who, to, int256(amount));
         return amount;
     }
@@ -571,9 +571,9 @@ contract RouteStakes {
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
         (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
-        // The dibs part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
-        // on the route as dibs stake, so the bounty can still take it back when the route has failed (R8.5).
-        uint256 d = dibsOn[route][wallet];
+        // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
+        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5).
+        uint256 d = bountyOn[route][wallet];
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
         if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());

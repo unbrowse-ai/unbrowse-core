@@ -57,7 +57,7 @@ parameters, the code has already settled 10 (`fees.suggested_detail` at §77.1's
 4. **Fraud proofs forfeit the bond** (R6.15, R6.16): two conflicting listings, a leaked credential or a skill that
    calls a site, and each conviction raises the join price (R6.6). The bond is keyed by the node key's address, not by
    its ERC-8004 identity (R6.2), and Settlement doesn't notice an identity changing owner (R6.21).
-5. **Bounties are built but ship in no deployment by default** (§8). `Bounties.sol` holds dibs stakes; the node
+5. **Bounties are built but ship in no deployment by default** (§8). `Bounties.sol` holds bounty stakes; the node
    deploys Settlement without them until the owner decides (R8.11). **Nothing else of the token's side is in this
    repository** (§9): there is no rewards reserve, genesis allocation, team or treasury locks or trade tax. The mainnet UNB's source isn't here, so its supply
    and mint can't be checked (R9.1, R10.2).
@@ -95,7 +95,7 @@ parameters, the code has already settled 10 (`fees.suggested_detail` at §77.1's
 | R6.6 | Each fraud proof counts as 10 joins | contract | **built** | A conviction counts in the epoch's frauds (`LeanSettlement.forfeit` with a reporter, `_fraudsThisEpoch`), and `Bond.joinPressure` is `joins + 10·frauds` in both the join price and the close (`test_joinPressure_countsFraudAsTen`) |
 | R6.7 | Integer arithmetic in UNB's smallest unit, α and the fall as fixed-point; decimals OPEN | contract | **built** | Basis points: `ALPHA_BPS`, `FALL_BPS` 1,250; `testFuzz_closeEqualsNextWhenAlphaWithinFall`. The code fixes the decimals at 18 (R9.2) |
 | R6.20 | Whether to re-size the opening price and floor is OPEN; the values stand | owner | **n/a** | The code uses the spec's values (`chain::BOND_FLOOR`, `chain::BOND_OPEN`) |
-| R6.8 | No bond to list; fills from bounty UNB, then 50% of each claim withheld through the pool; stops at the base price; write fees from the first batch; top up any time | contract | **built** | Listing posts nothing (R2.15); the bounty fill is built (`Bounties` through `LeanSettlement.dibs`, R8.10); `_withhold` swaps up to half through `poolBuy` while below the base `B_a`; `postBond` tops up; `test_withholdingFillsOnlyToTheBase_whateverTheFees`. The write-fee clause takes nothing: spec §79 removed write fees (R6.19). When no swap can be made the claim is paid in full and nothing is withheld (`WithholdSkipped`) |
+| R6.8 | No bond to list; fills from bounty UNB, then 50% of each claim withheld through the pool; stops at the base price; write fees from the first batch; top up any time | contract | **built** | Listing posts nothing (R2.15); the bounty fill is built (`Bounties` through `LeanSettlement.bounty`, R8.10); `_withhold` swaps up to half through `poolBuy` while below the base `B_a`; `postBond` tops up; `test_withholdingFillsOnlyToTheBase_whateverTheFees`. The write-fee clause takes nothing: spec §79 removed write fees (R6.19). When no swap can be made the claim is paid in full and nothing is withheld (`WithholdSkipped`) |
 | R6.9 | `w = min(⌊s·c⌋, (B_a−S)⁺)`; shortfall read in USDC at the swap's quote; withheld UNB released after unbonding | contract | **built** | `_withhold` calls `poolBuy(half, base - filled)`, capped at `quoteUsdcIn(shortfall)`; `test_zeroStart_withholdsHalfIntoBond`, `test_theShortfallIsReadInUsdcAtTheSwapsQuote`, `test_aBatchFillsTheBondAtLeastAsFarAsLineByLineClaims`. Withheld UNB leaves with `leave` (R6.14) |
 | R6.10 | Joins in its first listing's epoch; base starts at the join price; `B_a ← min(B_a, B_t)` at each close | contract | **built** | `_join`, `_foldBase`, `Bond.basePrice`; `test_basePrice_foldsDownAsPriceFalls`. Past 120 unfolded closes the base snaps to the floor |
 | R6.11 | No role needs the bond in full; a short wallet has at stake only what it filled | contract | **built** | Listing at zero (`test_listing_needsNoBondUpFront`); serving paid by `_payHolders` with no bond or hold record (`test_servingShare_aReleasedHoldStillPaysTheNamedServer`). What is at stake is moot while nothing forfeits (R6.16) |
@@ -160,40 +160,40 @@ parameters, the code has already settled 10 (`fees.suggested_detail` at §77.1's
 
 ## §8. Bounties
 
-Checked against the dibs-stake chapter as merged (papers PR lekt9/unbrowse-papers#46; staging 6ab23ea:
+Checked against the bounty-stake chapter as merged (papers PR lekt9/unbrowse-papers#46; staging 6ab23ea:
 `protocol/spec/08-bounties.md`, `protocol/params.toml` [bounty], `formal/UnbEconomy.lean` §12,
-`sim/dibs-2026-11-02/results.md`). The code is
-`unbrowse-settlement/src/lean/Bounties.sol`, with two hooks: `LeanSettlement.dibs` (fills a wallet's bond with UNB the
-bounties pay in, and assigns it to a route; on a failed route, takes the poster's dibs stake back out to the bounty)
-and `RouteStakes.dibs` / `dibsOn` (the poster's stake on the route, taken off on failure, spared by fraud proofs). Tests:
+`sim/bounty-2026-11-02/results.md`). The code is
+`unbrowse-settlement/src/lean/Bounties.sol`, with two hooks: `LeanSettlement.bounty` (fills a wallet's bond with UNB the
+bounties pay in, and assigns it to a route; on a failed route, takes the poster's bounty stake back out to the bounty)
+and `RouteStakes.bounty` / `bountyOn` (the poster's stake on the route, taken off on failure, spared by fraud proofs). Tests:
 `test/lean/Bounties.t.sol` (39 unit and fuzz tests, 2 invariants). No
 deployment ships bounties by default: the node's `chain::deploy` passes none, and `DeployLean` deploys them only with
-`DIBS_BOUNTIES=true` (R8.11 leaves it OPEN). Where a Settlement names them, the owner posts, reports, verifies,
-declines, withdraws and reads stakes without calldata: `unbrowse-node dibs …`, the owner commands `dibs_*`
-(`app/src/dibs.rs`, `app/src/chain/dibs.rs`) and the SDKs' `dibsPost` … `dibsShow`; the node signs with its own key and
+`BOUNTIES=true` (R8.11 leaves it OPEN). Where a Settlement names them, the owner posts, reports, verifies,
+declines, withdraws and reads stakes without calldata: `unbrowse-node bounty …`, the owner commands `bounty_*`
+(`app/src/bounty.rs`, `app/src/chain/bounty.rs`) and the SDKs' `bountyPost` … `bountyShow`; the node signs with its own key and
 refuses an amount that isn't whole thousands before signing. Nothing on the node calls `reopen`, `burnSilent` or
 `collect` yet.
 
 | Rule | What it says | Binds | Status | Evidence, and the gap |
 |---|---|---|---|---|
-| R8.1 | Any UNB holder posts a dibs stake on an intent, locked in the contract; it never expires | contract | **built** | `Bounties.post`; no deadline anywhere (`test_aStakeNeverExpires`) |
+| R8.1 | Any UNB holder posts a bounty stake on an intent, locked in the contract; it never expires | contract | **built** | `Bounties.post`; no deadline anywhere (`test_aStakeNeverExpires`) |
 | R8.2 | Stakes on one intent stack, each with its own poster | contract | **built** | One id per post, released or withdrawn on its own (`test_stakesStackEachKeepingItsPoster`) |
 | R8.3 | A multiple of `bounty.minimum`; no fee, no deposit | contract | **built** | `UNIT` 1,000 UNB, `BadAmount` (`test_aStakeIsAWholeNumberOfThousands`, `testFuzz_anyMultipleOfAThousandPosts`) |
 | R8.4 | A builder reports its route; nobody judges it | contract | **built** | `Bounties.report`, the caller's own live entry (`test_onlyAnEntrysOwnLiveBuilderReportsIt`) |
-| R8.5 | A failed route's remaining stake moves back to the bounty and on to the next route the poster verifies, a release under R8.9 on what remains | contract | **built** | `failureOf` (dark, moved to an earlier lister, taken down, convicted); `reopen` takes the poster's dibs stake off the failed route uncooled, out of its bond, back to the bounty as an open stake (`LeanSettlement.dibs` / `RouteStakes.dibs` with `from`); the next `release` pays it as any: 50% of what remains to the next builder, 5% + 5% of it burned and to the platform out of that part (`test_aFailedRoutesStakeIsReleasedAgainToTheNextRouteThePosterVerifies`; `test_rereleasesMatchSimTable4`: 20,000 → 8,000 / 1,000 / 1,000, 10,000 left; then 4,000 / 500 / 500, 5,000 left; to 1,250 left after four). A reopened stake answers reports again and burns on silence (`test_aReopenedStakeBurnsOnSilence`) Audit 2026-11-02 (B-2): a (builder, route) that failed on a stake is never paid on it again, and a reopened stake takes only reports from after the reopen (`rid >= firstRid`); spared dibs stays dibs through a freeze so `reopen` can take it (R-5). Spec change pending in the papers. |
+| R8.5 | A failed route's remaining stake moves back to the bounty and on to the next route the poster verifies, a release under R8.9 on what remains | contract | **built** | `failureOf` (dark, moved to an earlier lister, taken down, convicted); `reopen` takes the poster's bounty stake off the failed route uncooled, out of its bond, back to the bounty as an open stake (`LeanSettlement.bounty` / `RouteStakes.bounty` with `from`); the next `release` pays it as any: 50% of what remains to the next builder, 5% + 5% of it burned and to the platform out of that part (`test_aFailedRoutesStakeIsReleasedAgainToTheNextRouteThePosterVerifies`; `test_rereleasesMatchSimTable4`: 20,000 → 8,000 / 1,000 / 1,000, 10,000 left; then 4,000 / 500 / 500, 5,000 left; to 1,250 left after four). A reopened stake answers reports again and burns on silence (`test_aReopenedStakeBurnsOnSilence`) Audit 2026-11-02 (B-2): a (builder, route) that failed on a stake is never paid on it again, and a reopened stake takes only reports from after the reopen (`rid >= firstRid`); spared bounty stays bounty through a freeze so `reopen` can take it (R-5). Spec change pending in the papers. |
 | R8.6 | Withdrawal waits the unstake period; a release due inside it still pays | contract | **built** | `requestWithdraw` / `withdraw` after `unbondEpochs` (30) (`test_withdrawWaitsTheUnstakePeriod`, `test_aReleaseDueInsideTheWithdrawWindowStillPays`). The respond window runs through the wait: `withdraw` waits until every counted report is declined (owner, option A; `test_silenceBurnsAStakeBeingWithdrawn`, `test_aDeclinedReportLetsTheWithdrawalThrough`) |
 | R8.7 | Retired: no posting fee | | **n/a** | Retired |
 | R8.8 | Retired: no USDC bounty and no swap | | **n/a** | Retired. Bounties hold and pay UNB only |
 | R8.9 | β of the stake to the builder, 5% burned and 5% platform out of it; the rest stays staked in the poster's name | contract | **built** | `split`, `BUILDER_SHARE_BPS` 5,000, `BURN_BPS` and `PLATFORM_BPS` 500, out of the builder's part (`test_releaseSplitsHalfToTheBuilderFillingItsBondFirst`, `test_theAdoptedParameters`) |
-| R8.10 | The builder's part fills its bond first | contract | **built** | Shortfall to the base (`track`, `bondOf`), filled through `LeanSettlement.dibs` |
+| R8.10 | The builder's part fills its bond first | contract | **built** | Shortfall to the base (`track`, `bondOf`), filled through `LeanSettlement.bounty` |
 | R8.11 | Beyond the bond, vests 14 epochs; a fraud before then burns it; never clawed back after | contract | **built** | `Grant`, `collect` (`test_theBuildersExcessVestsThenPays`, `test_aFraudBeforeVestingBurnsTheGrant`, `test_vestedBountyUnbIsNeverClawedBack`). Whether bounties ship in the first deployment is OPEN: none do by default |
 | R8.12 | The founder posts as any holder; no reserve pool, no founder path | contract | **built** | No owner, admin, reserve or founder role in `Bounties` |
 | R8.13 to R8.25 | Retired: reserve bounties, phases, daily budget, matches, submissions, review, reviewers | | **n/a** | Retired (13 rules); none of it was ever built |
 | R8.26 | Released only by the poster's own passed paid call to the reported entry | contract | **built** | `release` reads Settlement's `spentLine` under the poster's own voucher key and the pass mark (`test_othersCallsNeverRelease`, `testFuzz_othersCallsNeverRelease`, `test_aFailedLineNeverReleases`, `test_aCallBeforeThePostDoesntCount`) Audit 2026-11-02 (B-1): stricter than the rule as written: only the poster releases (`release`, or `releaseFor` with its EIP-712 `Verify(id, rid, since)`), naming the report; a declined report never releases; a line under the entry's fee is `NotPaid` (S-1). Spec change pending in the papers. |
-| R8.27 | The rest is the poster's ordinary route stake, in its bond; taken back with `unstakeFrom` | contract | **built** | `LeanSettlement.dibs` fills the bond, `RouteStakes.dibs` stakes it (`test_thePostersStakeIsOrdinaryRouteStake`) |
+| R8.27 | The rest is the poster's ordinary route stake, in its bond; taken back with `unstakeFrom` | contract | **built** | `LeanSettlement.bounty` fills the bond, `RouteStakes.bounty` stakes it (`test_thePostersStakeIsOrdinaryRouteStake`) |
 | R8.28 | After a report, 30 epochs to verify or decline (free, public); silence burns the whole stake; anyone may call the burn | contract | **built** | Always on: `RESPOND_WINDOW` 30, `decline`, `Declined`, `unanswered`, `burnSilent` (`test_silenceBurnsTheWholeStakeAfter30Epochs`, `test_declineIsFreePublicAndStopsTheBurn`, `test_verifyingStopsTheBurn`, `test_aReportBeforeThePostAsksNothing`, `test_eachStakeAnswersOnItsOwn`, `test_silenceBurnsAStakeBeingWithdrawn`; the invariant handler reports, declines and burns). Only reports made since the stake opened count Audit 2026-11-02 (B-3): `decline(id, rid)` declines through `rid` in one write; one live report per builder and intent; reports made after `requestWithdraw` don't hold the withdrawal. Spec change pending in the papers. |
-| R8.29 | Self-dealing never profits | contract | **built** | `testFuzz_selfDealingNeverProfits` (exactly `Unb.dibsSelfBack`), `invariant_selfDealingNeverProfits` |
-| R8.30 | A verified builder's fraud burns none of the poster's dibs stake | contract | **built** | `RouteStakes.unfreeze` spares the `dibsOn` part; unstaking ends it first (`test_aConvictedBuilderBurnsNoneOfThePostersDibsStake`, `test_restakedOwnUnbIsntShelteredAsDibs`) |
+| R8.29 | Self-dealing never profits | contract | **built** | `testFuzz_selfDealingNeverProfits` (exactly `Unb.bountySelfBack`), `invariant_selfDealingNeverProfits` |
+| R8.30 | A verified builder's fraud burns none of the poster's bounty stake | contract | **built** | `RouteStakes.unfreeze` spares the `bountyOn` part; unstaking ends it first (`test_aConvictedBuilderBurnsNoneOfThePostersBountyStake`, `test_restakedOwnUnbIsntShelteredAsBounty`) |
 
 ## §9. Supply, allocation and distribution
 
@@ -204,7 +204,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | R9.3 | Genesis allocates all supply: reserve 10%, treasury 5% and 10%, team 8%, airdrop 0, public pool 67% | contract | **not built** | No distribution contract |
 | R9.4 | The public launch pool on Argus; its LP lock and Unbrowse's own pool OPEN; no airdrop | | **n/a** | Launch |
 | R9.4a | The team buys up to 7% at launch, disclosed, never shown as outside demand | | **n/a** | Launch and disclosure |
-| R9.5 | Retired (spec §80): the reserve's builders part | | **n/a** | Retired by spec §80. Bounties are dibs stakes any holder posts (§8) |
+| R9.5 | Retired (spec §80): the reserve's builders part | | **n/a** | Retired by spec §80. Bounties are bounty stakes any holder posts (§8) |
 | R9.6 | Removed | | **n/a** | Removed |
 | R9.7 | Removed | | **n/a** | Removed |
 | R9.8 | Retired (spec §80): builders releases per UNB of reserve bounty reward | | **n/a** | Retired by spec §80 |
@@ -230,7 +230,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 | R9.27 | The pool is UNB's existing public pool, named in Settlement; a deploy seeds none; every protocol swap goes through it; call payments never do | contract | **partly** | `pool` (immutable, named at construction), `_checkPool`, `poolBuy` and `_tryBuy` for withholding and `burnBatch`; payments stay USDC (`_claim`). Over UNB's own v4 pool the adapter is `V4UnbPool` (`chain/deploy.rs`). Gap: a deploy whose network file names no pool deploys and seeds a stand-in `UnbPool` (`chain::deploy_as`); no bond buys (wallets post UNB they hold). Bounties swap nothing, as R8.8 says |
 | R9.28 | The public pool charges its own 4% fee to liquidity providers, not a protocol rule; D-fee3 OPEN | contract | **built** | The stand-in `UnbPool.FEE_BPS` 400 stays in the reserves for liquidity providers; over UNB's own v4 pool, `V4UnbPool` swaps at the pool key's fee and sets none |
 | R9.28a | A 4% trade tax to Unbrowse, PROPOSED | | **not built** | |
-| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) fills the burn buffer and is bought and burned once an epoch (`burnBatch`, `IBurnable.burn`; `test_burnBatchSwapsTheBufferForUnbAndBurnsIt`); a batch that can't swap reverts and the buffer waits. Dibs bounties burn their 5% share and silenced stakes themselves (`Bounties._burn`). Not built: the other sources |
+| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) fills the burn buffer and is bought and burned once an epoch (`burnBatch`, `IBurnable.burn`; `test_burnBatchSwapsTheBufferForUnbAndBurnsIt`); a batch that can't swap reverts and the buffer waits. Bounties burn their 5% share and silenced stakes themselves (`Bounties._burn`). Not built: the other sources |
 | R9.30 | Unburned supply only shrinks; the burn share is disclosed as a buyback | | **n/a** | Disclosure. `docs/MONEY.md` says the share buys UNB and burns it, without the word buyback |
 
 ## §10. What no version may change
@@ -261,7 +261,7 @@ refuses an amount that isn't whole thousands before signing. Nothing on the node
 |---|---|---|---|---|
 | R11.1 | Pilot, token, handover, in order | | **n/a** | Launch |
 | R11.2 | Removed | | **n/a** | Removed |
-| R11.3 | The pilot runs the whole protocol on Arc testnet with a test token | | **n/a** | Launch. Settlement is deployed on Arc testnet (`networks/arc-testnet.json`). Of its list, built: settlement, claims, the free-failure cap, serving and liveness (locally), listing roots, bonds, dibs bounties (deployed only when asked, R8.11), site escrow, ranking with fallback. Not built: reports reaching the chain (R5.1 to R5.15) |
+| R11.3 | The pilot runs the whole protocol on Arc testnet with a test token | | **n/a** | Launch. Settlement is deployed on Arc testnet (`networks/arc-testnet.json`). Of its list, built: settlement, claims, the free-failure cap, serving and liveness (locally), listing roots, bonds, bounties (deployed only when asked, R8.11), site escrow, ranking with fallback. Not built: reports reaching the chain (R5.1 to R5.15) |
 | R11.4 | The pilot is closed, named operators, about 1,000 agents, test token free | | **n/a** | Launch |
 | R11.5 | The token launches when R11.8's gates hold; Settlement active from deployment | | **n/a** | Launch |
 | R11.6 | What MUST be disclosed at token launch | | **n/a** | Disclosure |
