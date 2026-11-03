@@ -47,9 +47,10 @@ also serves other nodes and joins a peer network should not hold every account y
 **Built.**
 
 - The root key and everything derived from it: `unbrowse-node/crates/core/src/derive.rs` (`RootKey::agent`,
-  `vault_key`, `password`), the keystore and the file fallback in `keystore.rs`, the 24-word recovery phrase in
-  `recovery.rs`. [ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault), with the caveat that the phrase is not a
-  standard seed phrase.
+  `vault_key`, `password`), the keystore and the file fallback in `keystore.rs`, a new node's 12 seed words in
+  `seed.rs`, and the recovery phrase in `recovery.rs`: 12 seed words, which open the node's wallet in any wallet app,
+  or an older node's 24 words, which bring back that node only.
+  [ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault).
 - The ERC-8004 identity: the node registers one for its key and publishes its peer ID, addresses and version
   (`app/src/erc8004.rs` `ensure`, `publish`); peers are admitted against it
   ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
