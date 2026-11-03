@@ -804,14 +804,6 @@ async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
     Ok(tx.unwrap_or_default())
 }
 
-async fn post_bond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::post_bond(&node.chain, node.key()?, amount).await).await
-}
-
-async fn request_unbond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
-}
-
 async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
     done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
 }
@@ -1076,12 +1068,12 @@ async fn unbond(node: St<'_>) -> Result<String, String> {
 #[derive(Serialize)]
 struct LeftNetwork {
     tx: String,
-    /// The epoch the whole bond comes back in.
+    /// The epoch the stake has cooled off its routes by, and the node pays the UNB back.
     back_at: u64,
 }
 
 /// The owner stops listing for good: every route stops being shared and spread, every route stake is taken off, and the
-/// wallet leaves (R6.14), so its whole bond comes back `claims.unbond` epochs later, collected by the node then.
+/// wallet leaves (R6.14): the stake cools `claims.unbond` epochs off its routes, and the node pays it back then.
 async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
     let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
     for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
@@ -2785,7 +2777,7 @@ async fn claim_loop(n: &Arc<Node>) {
         autolist::tick(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
-        // A bond that finished unbonding (after leaving, R6.14) comes back with no word from the owner.
+        // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
         if let Ok(keys) = n.key() {
             match chain::unbond_due(&n.chain, keys).await {
                 Ok(Some(tx)) => eprintln!("bond: the unbonding was due and came back ({tx})"),

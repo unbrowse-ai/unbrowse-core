@@ -299,16 +299,10 @@
       "key": "bond.withheld_share",
       "sites": [
         {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHELD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        },
-        {
           "file": "unbrowse-settlement/src/lean/Bond.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHOLD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "bps"
+          "note": "bps; withheld from every claim of a listing wallet and staked on its routes (spec \u00a785)"
         }
       ]
     },
@@ -347,10 +341,16 @@
           "scale": 1
         },
         {
-          "file": "unbrowse-settlement/src/lean/Bounties.sol",
+          "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant VEST_EPOCHS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1,
-          "note": "a builder's part beyond its bond vests as a claim does"
+          "note": "a fraud commitment not revealed within it is void (R6.16)"
+        },
+        {
+          "file": "unbrowse-node/app/src/chain.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const VEST_EPOCHS: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "when the node closes a case's reporter share"
         }
       ]
     },
@@ -985,14 +985,8 @@
     {
       "key": "bond.open",
       "was": 250000,
-      "why": "\u00a785 (2 Nov 2026): the priced bond is retired; LeanSettlement still takes and stores bondOpen",
+      "why": "\u00a785 (2 Nov 2026): the priced bond is retired and gone from the contracts and deploys; chain.rs keeps BOND_OPEN test-only (#[cfg(test)]) as a top-up amount for share.rs tests, which another change owns",
       "sites": [
-        {
-          "file": "unbrowse-settlement/script/DeployLean.s.sol",
-          "pattern": "uint256 constant BOND_OPEN = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1000000000000000000,
-          "note": "wei of UNB"
-        },
         {
           "file": "unbrowse-node/app/src/chain.rs",
           "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOND_OPEN: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
@@ -1004,81 +998,13 @@
     {
       "key": "bond.floor",
       "was": 50000,
-      "why": "\u00a785: retired; LeanSettlement stores bondFloor and Domains prices its deposits off it",
+      "why": "\u00a785: retired and gone from LeanSettlement and the deploys; Domains keeps its 50,000 UNB as DEPOSIT_BASE, the interim base of its deposits, until \u00a785 item 6 prices them off stake",
       "sites": [
         {
-          "file": "unbrowse-settlement/script/DeployLean.s.sol",
-          "pattern": "uint256 constant BOND_FLOOR = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "file": "unbrowse-settlement/src/lean/Domains.sol",
+          "pattern": "uint256 public constant DEPOSIT_BASE = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1000000000000000000,
-          "note": "wei of UNB"
-        },
-        {
-          "file": "unbrowse-node/app/src/chain.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const BOND_FLOOR: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "whole UNB"
-        }
-      ]
-    },
-    {
-      "key": "bond.alpha",
-      "was": 0.125,
-      "why": "\u00a785: retired",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant ALPHA_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "bond.max_daily_fall",
-      "was": 0.125,
-      "why": "\u00a785: retired",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FALL_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "bond.join_window",
-      "was": 30,
-      "why": "\u00a785: retired",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant JOIN_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "bond.min_mean_joins",
-      "was": 20,
-      "why": "\u00a785: retired",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MIN_MEAN_JOINS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "bond.fraud_weight",
-      "was": 10,
-      "why": "\u00a785: retired",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/LeanSettlement.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FRAUD_WEIGHT = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
+          "note": "wei of UNB (written 50_000e18)"
         }
       ]
     }
@@ -1158,7 +1084,7 @@
     "fees.smallest_unit": "USDC's own decimals, read from the token at runtime",
     "fees.suggested_detail": "open (text): core still uses 0.01, see open_in_code",
     "fraud.detector": "open (text): code pins detector version 1, see open_in_code",
-    "fraud.juror_stake": "open: no value in code",
+    "fraud.juror_stake": "open (owner): RouteStakes takes it as a constructor argument (jurorStake_, passed to FraudCourt); deploys pass 0, unset (chain.rs JUROR_STAKE, DeployLean JUROR_STAKE env), so a juror needs only some own stake counted throughout",
     "fraud.proof_system": "open (text): code pins SP1 Groth16 (ISP1Verifier); not a number",
     "launch.pilot_agents": "pilot size: not in code",
     "launch.pilot_length": "open: not in code",
@@ -1196,10 +1122,10 @@
           "file": "unbrowse-settlement/src/lean/Domains.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant DEPOSIT_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "code prices it as bps of the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
+          "note": "code prices it as bps of Domains.DEPOSIT_BASE, the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
         }
       ],
-      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a bondFloor share."
+      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a share of Domains.DEPOSIT_BASE (the retired floor)."
     },
     {
       "key": "domain.witness_fee",
@@ -1208,10 +1134,10 @@
           "file": "unbrowse-settlement/src/lean/Domains.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant FEE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "code prices it as bps of the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
+          "note": "code prices it as bps of Domains.DEPOSIT_BASE, the retired bond.floor; since \u00a785 item 6 the papers set it in USDC, value open"
         }
       ],
-      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a bondFloor share."
+      "why": "\u00a785 item 6 (papers #52): no longer a share of bond.floor; an open USDC amount. Code still hard-codes a share of Domains.DEPOSIT_BASE (the retired floor)."
     },
     {
       "key": "domain.stake",
@@ -1220,10 +1146,10 @@
           "file": "unbrowse-settlement/src/lean/Domains.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant STAKE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "code base is the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
+          "note": "code base is Domains.DEPOSIT_BASE, the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
         }
       ],
-      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses settlement.bondFloor."
+      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses Domains.DEPOSIT_BASE (the retired floor)."
     },
     {
       "key": "domain.recheck",
@@ -1232,10 +1158,10 @@
           "file": "unbrowse-settlement/src/lean/Domains.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant RECHECK_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "code base is the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
+          "note": "code base is Domains.DEPOSIT_BASE, the retired settlement.bondFloor; papers (\u00a785 item 6) base it on the witness own counted stake / the largest held answer deposit. Same number does not mean same rule."
         }
       ],
-      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses settlement.bondFloor."
+      "why": "\u00a785 item 6 (papers #52): the base is no longer the retired bond.floor (stake: the witness own counted stake; recheck: x the largest held answer deposit). Code still uses Domains.DEPOSIT_BASE (the retired floor)."
     }
   ]
 }

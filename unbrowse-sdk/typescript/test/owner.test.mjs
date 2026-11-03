@@ -49,8 +49,7 @@ const COMMANDS = {
   request_withdraw: () => "0xask",
   withdraw: () => "0xwithdraw",
   withdraw_vested: () => "",
-  post_bond: () => "0xbond",
-  request_unbond: () => "0xunbond-ask",
+  stake_route: () => "0xstake",
   unbond: () => "0xunbond",
   set_pricing: (a) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
@@ -192,7 +191,7 @@ test("named methods send the node's own argument names", async () => {
   assert.deepEqual(last().body, { limit: 50 });
 });
 
-test("money moves by the node's current commands: the deposit in USDC, the bond in UNB, vested earnings out", async () => {
+test("money moves by the node's current commands: the deposit in USDC, the bond as stake on routes in UNB, vested earnings out", async () => {
   const o = owner();
   const sent = [];
   const note = () => sent.push([last().url, last().body]);
@@ -201,22 +200,21 @@ test("money moves by the node's current commands: the deposit in USDC, the bond 
   await o.withdraw(), note();
   assert.equal(await o.withdrawVested(), "", "nothing had vested");
   note();
-  await o.postBond(50_000), note();
-  await o.requestUnbond(10), note();
+  await o.stakeRoute("route-a", 50_000), note();
   await o.unbond(), note();
   assert.deepEqual(sent, [
     ["/owner/deposit", { amount: 2.5 }],
     ["/owner/request_withdraw", { amount: 1 }],
     ["/owner/withdraw", {}],
     ["/owner/withdraw_vested", {}],
-    ["/owner/post_bond", { amount: 50_000 }],
-    ["/owner/request_unbond", { amount: 10 }],
+    ["/owner/stake_route", { id: "route-a", amount: 50_000 }],
     ["/owner/unbond", {}],
   ]);
   const p = await o.setPricing({ fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.equal(p.auto, true);
   assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
+  assert.equal(typeof o.postBond, "undefined", "so is posting a bond: the bond is stake on routes (spec §85)");
 });
 
 test("money reads one balance in dollars, as decimal strings, with each agent's daily limit", async () => {
@@ -245,7 +243,7 @@ test("passkeys and updates read as the node keeps them", async () => {
 test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
   const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
   const answered = new Set(api.owner.map((c) => c.command));
-  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
+  assert.ok(answered.has("list_route") && answered.has("stake_route"), "the node's commands were read");
   // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js).
   const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../dist/${f}`, import.meta.url), "utf8")).join("\n");
   const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);

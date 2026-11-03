@@ -102,7 +102,7 @@ sol! {
         function commit(bytes32 c) external;
         function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
         function markBroken(string calldata routeId, uint64 version) external;
-        function commitVote(bytes32 pair, bytes32 c) external;
+        function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external;
         function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
         function close(bytes32 pair) external;
         function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
@@ -114,7 +114,7 @@ sol! {
         function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
         function cases(bytes32 pair) external view returns (
             address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
-            uint32 votes, uint32 accidental, bool closed, bytes32 broken
+            uint32 votes, uint32 accidental, bool decided, bool closed, bytes32 broken
         );
         function revealLeak(Listing calldata l, bytes calldata sig, bytes calldata publicValues, bytes calldata proof) external;
         function leakOf(bytes32 digest) external pure returns (bytes32);
@@ -252,12 +252,20 @@ sol! {
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26, protocol/params.toml [bond], [claims]): a 24-hour epoch, one entry bond per wallet with a
-/// 50,000 UNB floor and a 250,000 UNB opening price, unbonding over 30 epochs (it must outlast the 14-epoch vesting).
+/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling 30 epochs
+/// before it leaves the bond (it must outlast the 14-epoch vesting). The bond is stake on routes only, from zero, with
+/// no price (spec §85).
 pub const EPOCH: u64 = 86_400;
-pub const BOND_FLOOR: u64 = 50_000;
-pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
+/// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
+/// (R6.14, R6.16).
+pub const VEST_EPOCHS: u64 = 14;
+/// A stake the tests outside `chain` top up with before they stake on a route: a test amount, no protocol value.
+#[cfg(test)]
+pub const BOND_OPEN: u64 = 250_000;
+/// `fraud.juror_stake` (R6.34): OPEN (owner), so a deployment passes zero until it is set, and a juror then needs only
+/// some own stake counted in every epoch of the last 90.
+const JUROR_STAKE: u64 = 0;
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
 /// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.

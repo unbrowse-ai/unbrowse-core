@@ -4471,32 +4471,20 @@
         "withdraw_epoch": {
           "type": "integer"
         },
-        "bond_filled": {
+        "bond": {
           "type": "number"
         },
-        "bond_target": {
+        "bond_own": {
           "type": "number"
         },
-        "bond_assigned": {
+        "bond_cooling": {
           "type": "number"
         },
-        "bond_base": {
+        "bond_free": {
           "type": "number"
-        },
-        "bond_unbonding": {
-          "type": "number"
-        },
-        "bond_unbond_epoch": {
-          "type": "integer"
-        },
-        "bond_join_epoch": {
-          "type": "integer"
         },
         "bond_left": {
           "type": "boolean"
-        },
-        "join_price": {
-          "type": "number"
         },
         "bond_delegated": {
           "type": "number"
@@ -4580,15 +4568,11 @@
         "deposit",
         "pending_withdrawal",
         "withdraw_epoch",
-        "bond_filled",
-        "bond_target",
-        "bond_assigned",
-        "bond_base",
-        "bond_unbonding",
-        "bond_unbond_epoch",
-        "bond_join_epoch",
+        "bond",
+        "bond_own",
+        "bond_cooling",
+        "bond_free",
         "bond_left",
-        "join_price",
         "bond_delegated",
         "commission",
         "next_commission",
@@ -6219,7 +6203,7 @@
     },
     {
       "command": "fraud_close",
-      "description": "Closes a fraud case once its vote is over and settles the route's frozen backers, answering the transaction.",
+      "description": "Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share.",
       "input": {
         "type": "object",
         "properties": {
@@ -6516,7 +6500,7 @@
     },
     {
       "command": "leave",
-      "description": "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first.",
+      "description": "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6869,29 +6853,6 @@
       }
     },
     {
-      "command": "post_bond",
-      "description": "Posts UNB from the wallet to the wallet's one entry bond, answering the transaction.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "postBond",
-        "py": "post_bond"
-      }
-    },
-    {
       "command": "register_backers",
       "description": "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
       "input": {
@@ -6935,29 +6896,6 @@
       "sdk": {
         "ts": "releaseRoute",
         "py": "release_route"
-      }
-    },
-    {
-      "command": "request_unbond",
-      "description": "Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "requestUnbond",
-        "py": "request_unbond"
       }
     },
     {
@@ -7361,7 +7299,7 @@
     },
     {
       "command": "stake_route",
-      "description": "Assigns UNB of the bond, own and delegated, to any route, answering the transaction. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
+      "description": "Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
       "input": {
         "type": "object",
         "properties": {
@@ -7388,7 +7326,7 @@
     },
     {
       "command": "unbond",
-      "description": "Completes an unbonding whose period has passed: the UNB comes back to the wallet.",
+      "description": "Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it.",
       "input": {
         "type": "object",
         "properties": {},

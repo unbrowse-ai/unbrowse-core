@@ -181,8 +181,8 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
 /** The one earning switch (spec §74, §75.3, §76.1 item 3): "Earn from routes I use" turns on verifying by use. Sharing
  *  your own routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said
  *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
- *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only from bond that is
- *  free. */
+ *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only UNB it holds
+ *  unstaked, its own and delegated to it. */
 function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const w = useLive<WalletData>("wallet", undefined, 30000);
   const act = useAction();
@@ -190,7 +190,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   const on = budget > 0;
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState("");
-  const bond = Math.max(w.data?.bond_target ?? 0, w.data?.bond_filled ?? 0);
+  const bond = w.data?.bond ?? 0;
   const n = Number(typed.trim());
   const ok = typed.trim() !== "" && Number.isFinite(n) && n > 0;
   const turnOn = async () => {
@@ -236,7 +236,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void turnOn()}
-            hint={bond > 0 ? `Your security hold is ${amount(bond, { decimals: 0 })} UNB points. The node stakes up to your budget, from the part that is free.` : "Your security hold fills from your first payouts; the node stakes up to your budget from it as it fills."}
+            hint={bond > 0 ? `Your security hold is ${amount(bond, { decimals: 0 })} UNB points staked on routes. The node stakes up to your budget from UNB you hold unstaked.` : "Half of each payout is staked on the routes that earned it. The node stakes up to your budget on routes you use, from UNB you hold unstaked."}
           />
           <Button disabled={!ok} onClick={() => void turnOn()}>Turn on</Button>
         </div>
