@@ -422,14 +422,11 @@ fn view_of(routes: Vec<Route>) -> View {
     View { mode: s.share_routes, per_day, listed_today: day.listed, blocked: st.blocked.clone(), routes }
 }
 
-/// The owner's say on one route: on shares it (even one they delisted before, and in `used` mode before it has
-/// earned it), off keeps it off the network and delists it if it is listed.
+/// The owner's say on one route (R2.14a): on shares it (even one they delisted before, and in `used` mode before it
+/// has earned it), off keeps it off the network from now on. Turning sharing off delists nothing: a listing already
+/// made stays listed until the owner signs its withdrawal (`delist_route`, R2.16).
 pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> Result<Route, String> {
     let route = store::update_route(&id, |r| r.share = Some(on))?.ok_or("no such route")?;
-    let route = match (&route.listing, on) {
-        (Some(l), false) if l.live => crate::delist_route(node, id).await?,
-        _ => route,
-    };
     state().failed.remove(&route.id);
     node.events.emit("activity", ());
     Ok(route)
@@ -748,11 +745,12 @@ mod tests {
         assert_eq!(at("light"), Waiting::CapReached { per_day: 3 });
         assert!(matches!(at("new"), Waiting::BelowThreshold { .. }));
         assert_eq!(v.listed_today, 3);
-        // Delisting one keeps it off: it isn't listed again tomorrow.
+        // Turning one off keeps it off the network, and delists nothing (R2.14a): it stays listed.
         share_route(&node, "heavy".into(), false).await.unwrap();
         assert_eq!(store::load_route("heavy").unwrap().share, Some(false));
-        assert!(!store::load_route("heavy").unwrap().listing.unwrap().live);
-        assert_eq!(delist_all(&node).await.unwrap().len(), 2);
+        assert!(store::load_route("heavy").unwrap().listing.unwrap().live, "turning sharing off delists nothing");
+        // Delisting is its own signed withdrawal (R2.16).
+        assert_eq!(delist_all(&node).await.unwrap().len(), 3);
         assert!(plan(&store::load_routes(), &store::load_settings(), SIGNED_IN).0 == ["light"], "only the one never listed waits");
         *STATE.locked() = State::default();
     }

@@ -14,26 +14,32 @@
 //!   authorised it or paid through it. The use being judged runs from the payer to the contributor, the other way, so
 //!   paying a stranger never links a payer to it. A contributor's money or keys reaching the payer do.
 //! - **A payer's standing is earned only by paying strangers.** Its weight `w(j)` when it pays (R5.2) comes from its
-//!   independent lines before that epoch: lines on entries of contributors it isn't linked to. It is zero without a
-//!   record (`RECORD_LINES` lines, `RECORD_SITES` sites, `RECORD_EPOCHS` epochs since the first: the refund right's
-//!   counts). Otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h
-//!   `AGE_HALF`), its spend in USDC (h `SPEND_HALF`) and its spread in distinct sites (h `SPREAD_HALF`). Each is
-//!   increasing, and each must be there for any weight. A ring that pays only itself earns no standing.
-//! - **A use counts** when its payer has standing, isn't linked to the entry's contributor, isn't serving a canary
-//!   penalty, and the line wasn't a canary. An entry with fewer than `UNVERIFIED_USES` counted uses is unverified
-//!   (R3.36).
+//!   independent lines before that epoch: lines on entries of contributors it isn't linked to. It is zero for a payer
+//!   with no record (§5 terms): fewer than `RECORD_LINES` such lines in the `RECORD_WINDOW` epochs before the use's
+//!   epoch (`refund.min_lines`, `refund.window`; the old site and age counts were retired by spec §70). Otherwise it is
+//!   the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h `AGE_HALF`), its spend in USDC
+//!   (h `SPEND_HALF`) and its spread, the distinct routes and sites it paid for (h `SPREAD_HALF`). Each is increasing,
+//!   and each must be there for any weight; `g`'s shape is the client's default while `rating.payer_weight` is OPEN. A
+//!   ring that pays only itself earns no standing.
+//! - **A passed use counts in shared reputation from any payer with standing** (R5.3), weighted by `w(j)`, unless the
+//!   payer is serving a canary penalty or the line was a canary. Those sums are the entry's `P`, its pass rate and the
+//!   incumbent default's evidence. **Switch evidence** (R5.18) is the same uses less those by payers linked to the
+//!   entry's contributor: a challenger's `P_c` and `F_c`, and its counted uses. An entry with fewer than
+//!   `UNVERIFIED_USES` counted uses is unverified (R3.36).
 //! - **A failure counts only from a verified person** (R1.33, R5.4), at most once per person per route per epoch,
-//!   weighted the same way. No proof of personhood is chosen yet (R1.34), so the hook (`Personhood`) verifies nobody,
-//!   and failures reach shared reputation from nobody. A failure this node saw demotes the entry in this node only,
-//!   for `LOCAL_DEMOTION` (`demote`).
+//!   weighted the same way, and in switch evidence only from one not linked to the contributor. No proof of
+//!   personhood is chosen yet (R1.34), so the hook (`Personhood`) verifies nobody, and failures reach shared reputation
+//!   from nobody. A failure this node saw demotes the entry in this node only, for `LOCAL_DEMOTION` (`demote`).
 //! - **The pass rate** is `θ̂ = (a₀ + P) / (a₀ + b₀ + P + F)` (R5.16), with `P` and `F` each use's weight, decayed by
 //!   `δ` per epoch (`decay`, a half-life of `HALF_LIFE` epochs). Volume enters only as evidence, never as a term.
-//! - **The default** is the first entry to reach the evidence floor. It keeps the default until a challenger at the
-//!   floor shows `P(θ_c − θ_i > SWITCH_MARGIN) ≥ SWITCH_CONFIDENCE` under the Beta posteriors, tested at every epoch
-//!   (R5.17). Ties keep the earlier listing. An entry that stops being live loses the default to the best entry left
-//!   at the floor.
+//! - **The default** is a route's earliest live listing until a challenger shows `P(θ_c − θ_i > SWITCH_MARGIN) ≥
+//!   SWITCH_CONFIDENCE` under the Beta posteriors, tested at every epoch (R5.17): any live entry may challenge, with no
+//!   evidence floor, since the posterior already shrinks thin evidence. Ties keep the earlier listing. An entry that
+//!   stops being live loses the default to the live entry with the best switch evidence, the earlier listing on a tie.
 //! - **Exploration**: `EXPLORATION_SHARE` of read picks go to an unverified entry, chosen in proportion to its
-//!   contributor's pooled pass rate (R3.4).
+//!   contributor's travelling pass rate (R3.4, R5.5): only uses on domains whose escrow a wallet other than the
+//!   contributor claimed travel; uses on the contributor's own domain lift only its entries there, and uses on a
+//!   domain nobody claimed count for nobody.
 //! - **Canaries** are the disclosed operator's test calls (R5.8 to R5.10). A revealed set counts once its epoch has
 //!   closed, when the operator committed to it first. A payer that passed a known-bad canary or failed a known-good one
 //!   has no standing for `CANARY_PENALTY` epochs.
@@ -63,12 +69,12 @@ pub const UNVERIFIED_USES: u64 = 30;
 pub const EXPLORATION_SHARE: f64 = 0.05;
 /// Epochs over which a use's weight halves (`rating.decay`: δ = 0.5^(1/7) ≈ 0.906 an epoch).
 pub const HALF_LIFE: f64 = 7.0;
-/// A payer with a record (§5 terms; `refund.min_lines`, `refund.min_sites`, `refund.min_epochs`).
+/// A payer with a record (§5 terms): at least `RECORD_LINES` paid lines over the last `RECORD_WINDOW` epochs
+/// (`refund.min_lines`, `refund.window`).
 pub const RECORD_LINES: u64 = 20;
-pub const RECORD_SITES: usize = 3;
-pub const RECORD_EPOCHS: u64 = 2;
+pub const RECORD_WINDOW: u64 = 30;
 /// Where each part of a payer's standing reaches half (`rating.payer_weight`): age in epochs, spend in USDC, spread in
-/// sites.
+/// distinct routes and sites paid for (R5.2).
 pub const AGE_HALF: f64 = 7.0;
 pub const SPEND_HALF: f64 = 0.5;
 pub const SPREAD_HALF: f64 = 5.0;
@@ -101,6 +107,9 @@ pub struct History {
     pub canary_operator: Option<Address>,
     pub canary_commitments: Vec<CanaryCommitment>,
     pub canary_reveals: Vec<CanaryReveal>,
+    /// Each site whose domain's escrow was claimed (`Domains.EscrowClaimed`), and the wallet that claimed it: what
+    /// decides where a contributor's reputation travels (R5.5). A site missing here is unclaimed.
+    pub escrow_claimed: HashMap<String, Address>,
 }
 
 /// An entry as its listing put it on the chain.
@@ -249,8 +258,17 @@ pub struct Standings {
     pub epoch: u64,
     pub routes: Vec<Route>,
     by_entry: HashMap<B256, (usize, usize)>,
-    /// Each contributor's pooled passes and failures over all its entries.
-    contributors: HashMap<Address, (f64, f64)>,
+    /// Each contributor's pooled passes and failures that may lift its entries (R5.5).
+    contributors: HashMap<Address, Pooled>,
+}
+
+/// A contributor's reputation as it travels (R5.5): passes and failures on domains whose escrow another wallet
+/// claimed, which lift its entries anywhere, and those on domains it claimed itself, which lift only its entries
+/// there. Uses on a domain nobody claimed are in neither.
+#[derive(Clone, Debug, Default)]
+struct Pooled {
+    travels: (f64, f64),
+    own: HashMap<String, (f64, f64)>,
 }
 
 impl Standings {
@@ -268,11 +286,14 @@ impl Standings {
         self.by_entry.get(&entry).map(|&(r, _)| &self.routes[r])
     }
 
-    /// A contributor's pass rate over all its entries pooled: the prior's mean for one with no evidence, so a new
-    /// contributor still gets explored.
-    pub fn contributor_rate(&self, a: Address) -> f64 {
-        let (p, f) = self.contributors.get(&a).copied().unwrap_or_default();
-        rate(p, f)
+    /// Contributor `a`'s pass rate for an entry on `site` (R5.5): its passes and failures on domains whose escrow
+    /// another wallet claimed, with those on `site` too when `a` claimed `site` itself. The prior's mean for one with
+    /// no such evidence, so a new contributor still gets explored.
+    pub fn contributor_rate(&self, a: Address, site: &str) -> f64 {
+        let Some(c) = self.contributors.get(&a) else { return rate(0.0, 0.0) };
+        let (p, f) = c.travels;
+        let (op, of) = c.own.get(&site.to_lowercase()).copied().unwrap_or_default();
+        rate(p + op, f + of)
     }
 }
 
@@ -380,23 +401,33 @@ impl Links {
 /// A payer's independent lines so far.
 #[derive(Default)]
 struct Record {
-    lines: u64,
+    /// Lines by the epoch they were paid in: a record counts only the last `RECORD_WINDOW` epochs.
+    lines: BTreeMap<u64, u64>,
     spend: f64,
+    /// The distinct sites and routes it paid for (R5.2's spread).
     sites: HashSet<String>,
+    routes: HashSet<usize>,
     first: Option<u64>,
 }
 
 impl Record {
-    /// `w(j)` at `epoch` (R5.2): zero without a record, else the geometric mean of its age, spend and spread, each as
-    /// `x / (x + h)`.
+    /// Whether the payer has a record at `epoch` (§5 terms): at least `RECORD_LINES` lines in the `RECORD_WINDOW`
+    /// epochs before it.
+    fn has_record(&self, epoch: u64) -> bool {
+        self.lines.range(epoch.saturating_sub(RECORD_WINDOW)..epoch).map(|(_, n)| n).sum::<u64>() >= RECORD_LINES
+    }
+
+    /// `w(j)` at `epoch` (R5.2): zero without a record, else the geometric mean of its age, spend and spread (distinct
+    /// routes and sites paid for), each as `x / (x + h)`.
     fn weight(&self, epoch: u64) -> f64 {
         let Some(first) = self.first else { return 0.0 };
-        let age = epoch.saturating_sub(first);
-        if self.lines < RECORD_LINES || self.sites.len() < RECORD_SITES || age < RECORD_EPOCHS {
+        if !self.has_record(epoch) {
             return 0.0;
         }
+        let age = epoch.saturating_sub(first);
+        let spread = (self.routes.len() + self.sites.len()) as f64;
         let s = |x: f64, h: f64| x / (x + h);
-        (s(age as f64, AGE_HALF) * s(self.spend, SPEND_HALF) * s(self.sites.len() as f64, SPREAD_HALF)).cbrt()
+        (s(age as f64, AGE_HALF) * s(self.spend, SPEND_HALF) * s(spread, SPREAD_HALF)).cbrt()
     }
 }
 
@@ -459,9 +490,11 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
     let mut failures: Vec<&Failure> = h.failures.iter().filter(|f| index.contains_key(&f.entry)).collect();
     failures.sort_by_key(|f| (f.epoch, f.entry, f.payer));
     let mut records: HashMap<Address, Record> = HashMap::new();
-    // epoch => (entry, weight) for each counted use, and for each counted failure.
-    let mut passes_in: BTreeMap<u64, Vec<(usize, f64)>> = BTreeMap::new();
-    let mut fails_in: BTreeMap<u64, Vec<(usize, f64)>> = BTreeMap::new();
+    // epoch => (entry, weight, whether its payer isn't linked to the entry's contributor) for each use that counts in
+    // shared reputation (R5.3), and for each failure that does (R5.4). The unlinked ones are also switch evidence
+    // (R5.18).
+    let mut passes_in: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
+    let mut fails_in: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
     let (mut u, mut f) = (0, 0);
     let mut complained: HashSet<(Address, usize, u64)> = HashSet::new();
     while u < uses.len() || f < failures.len() {
@@ -478,32 +511,30 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
             let independent = !links.linked(x.payer, entries[i].contributor);
             let w = records.get(&x.payer).map_or(0.0, |r| r.weight(epoch));
             let canary = canary_lines.contains(&(x.payer, x.entry, epoch));
-            if independent && w > 0.0 && !canary && !penalised(x.payer, epoch) {
-                passes_in.entry(epoch).or_default().push((i, w));
+            if w > 0.0 && !canary && !penalised(x.payer, epoch) {
+                passes_in.entry(epoch).or_default().push((i, w, independent));
             }
             if independent && !canary {
-                joining.push((x.payer, x.amount, entries[i].site.clone()));
+                joining.push((x.payer, x.amount, entries[i].site.clone(), route_of[i]));
             }
             u += 1;
         }
         while let Some(x) = failures.get(f).filter(|x| x.epoch == epoch) {
             let i = index[&x.entry];
             let w = records.get(&x.payer).map_or(0.0, |r| r.weight(epoch));
-            let counts = people.verified(x.payer)
-                && !links.linked(x.payer, entries[i].contributor)
-                && w > 0.0
-                && !penalised(x.payer, epoch)
-                && complained.insert((x.payer, route_of[i], epoch));
+            let counts = people.verified(x.payer) && w > 0.0 && !penalised(x.payer, epoch) && complained.insert((x.payer, route_of[i], epoch));
             if counts {
-                fails_in.entry(epoch).or_default().push((i, w));
+                let independent = !links.linked(x.payer, entries[i].contributor);
+                fails_in.entry(epoch).or_default().push((i, w, independent));
             }
             f += 1;
         }
-        for (payer, amount, site) in joining {
+        for (payer, amount, site, route) in joining {
             let r = records.entry(payer).or_default();
-            r.lines += 1;
+            *r.lines.entry(epoch).or_default() += 1;
             r.spend += amount;
             r.sites.insert(site);
+            r.routes.insert(route);
             r.first.get_or_insert(epoch);
         }
     }
@@ -512,36 +543,50 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
     // the one before it enters, decayed with the rest, and the default is tested.
     let delta = decay();
     let n = entries.len();
-    let (mut p, mut fl, mut counted) = (vec![0.0f64; n], vec![0.0f64; n], vec![0u64; n]);
+    // Shared reputation from every payer (R5.3), and the switch evidence from payers not linked to the contributor
+    // (R5.18), with the uses it counts (R3.36).
+    let (mut p, mut fl) = (vec![0.0f64; n], vec![0.0f64; n]);
+    let (mut pu, mut fu, mut counted) = (vec![0.0f64; n], vec![0.0f64; n], vec![0u64; n]);
     let mut default: Vec<Option<usize>> = vec![None; keys.len()];
     let start = entries.iter().map(|e| e.listed_epoch).chain(uses.iter().map(|u| u.epoch)).chain(failures.iter().map(|f| f.epoch)).min();
     let live_at = |i: usize, e: u64| entries[i].listed_epoch <= e && entries[i].ended_epoch.is_none_or(|x| e < x);
     if let Some(start) = start.filter(|&s| s <= now) {
         for e in start..=now {
-            for x in p.iter_mut().chain(fl.iter_mut()) {
+            for x in p.iter_mut().chain(fl.iter_mut()).chain(pu.iter_mut()).chain(fu.iter_mut()) {
                 *x *= delta;
             }
             if let Some(closed) = e.checked_sub(1) {
-                for &(i, w) in passes_in.get(&closed).into_iter().flatten() {
+                for &(i, w, unlinked) in passes_in.get(&closed).into_iter().flatten() {
                     p[i] += w;
-                    counted[i] += 1;
+                    if unlinked {
+                        pu[i] += w;
+                        counted[i] += 1;
+                    }
                 }
-                for &(i, w) in fails_in.get(&closed).into_iter().flatten() {
+                for &(i, w, unlinked) in fails_in.get(&closed).into_iter().flatten() {
                     fl[i] += w;
+                    if unlinked {
+                        fu[i] += w;
+                    }
                 }
             }
             for (r, d) in default.iter_mut().enumerate() {
-                let floor: Vec<usize> = members[r].iter().copied().filter(|&i| live_at(i, e) && counted[i] >= UNVERIFIED_USES).collect();
-                *d = next_default(*d, &floor, &p, &fl);
+                let live: Vec<usize> = members[r].iter().copied().filter(|&i| live_at(i, e)).collect();
+                *d = next_default(*d, &live, (&p, &fl), (&pu, &fu));
             }
         }
     }
 
-    let mut contributors: HashMap<Address, (f64, f64)> = HashMap::new();
+    // Where each contributor's reputation travels (R5.5): from a domain another wallet claimed, to its entries on
+    // every site; from its own domain, to its entries there only; from an unclaimed domain, nowhere.
+    let mut contributors: HashMap<Address, Pooled> = HashMap::new();
     for (i, e) in entries.iter().enumerate() {
+        let site = e.site.to_lowercase();
+        let Some(&claimant) = h.escrow_claimed.get(&site) else { continue };
         let c = contributors.entry(e.contributor).or_default();
-        c.0 += p[i];
-        c.1 += fl[i];
+        let into = if claimant == e.contributor { c.own.entry(site).or_default() } else { &mut c.travels };
+        into.0 += p[i];
+        into.1 += fl[i];
     }
     let mut routes = Vec::with_capacity(keys.len());
     let mut by_entry = HashMap::new();
@@ -587,23 +632,28 @@ fn shown_order(a: &Standing, b: &Standing) -> std::cmp::Ordering {
         .then(a.listed_at.cmp(&b.listed_at))
 }
 
-/// The default after one epoch's test (R5.17), given the entries at the evidence floor in listing order. An incumbent
-/// at the floor keeps the default unless a challenger beats it by the margin at the test's confidence; the most
-/// confident such challenger takes it. With no incumbent at the floor, the best entry there takes it, the earlier
-/// listing on a tie.
-fn next_default(incumbent: Option<usize>, floor: &[usize], p: &[f64], f: &[f64]) -> Option<usize> {
-    let best_by_rate = || floor.iter().copied().fold(None, |best: Option<usize>, i| match best {
-        Some(b) if rate(p[b], f[b]) >= rate(p[i], f[i]) => Some(b),
+/// The default after one epoch's test (R5.17), given the route's live entries in listing order, each entry's shared
+/// evidence `all` (R5.3) and its switch evidence `unlinked` (R5.18). Any live entry may challenge: the incumbent keeps
+/// the default unless a challenger's switch evidence beats the incumbent's evidence by the margin at the test's
+/// confidence, and the most confident such challenger takes it. With no live incumbent (a new route, or a default that
+/// stopped being live), the live entry with the best switch evidence takes it, the earlier listing on a tie, so a new
+/// route's default is its earliest listing.
+fn next_default(incumbent: Option<usize>, live: &[usize], all: (&[f64], &[f64]), unlinked: (&[f64], &[f64])) -> Option<usize> {
+    let (pa, fa) = all;
+    let (pu, fu) = unlinked;
+    let best_by_rate = || live.iter().copied().fold(None, |best: Option<usize>, i| match best {
+        Some(b) if rate(pu[b], fu[b]) >= rate(pu[i], fu[i]) => Some(b),
         _ => Some(i),
     });
-    let Some(i) = incumbent.filter(|i| floor.contains(i)) else { return best_by_rate() };
+    let Some(i) = incumbent.filter(|i| live.contains(i)) else { return best_by_rate() };
+    let held = (pa[i], fa[i]);
     let mut winner: Option<(usize, f64)> = None;
-    for &c in floor {
+    for &c in live {
         // A challenger whose pass rate isn't above the default's can't be ahead of it by the margin.
-        if c == i || rate(p[c], f[c]) <= rate(p[i], f[i]) {
+        if c == i || rate(pu[c], fu[c]) <= rate(held.0, held.1) {
             continue;
         }
-        let sure = beats((p[c], f[c]), (p[i], f[i]));
+        let sure = beats((pu[c], fu[c]), held);
         if sure >= SWITCH_CONFIDENCE && winner.is_none_or(|(_, w)| sure > w) {
             winner = Some((c, sure));
         }
@@ -617,17 +667,18 @@ pub struct Pick<T> {
     pub explored: Option<B256>,
 }
 
-/// How a candidate is known to a pick: its entry, its contributor and its fee.
+/// How a candidate is known to a pick: its entry, its contributor, the registrable site it is on, and its fee.
 pub struct Candidate {
     pub entry: B256,
     pub contributor: Address,
+    pub site: String,
     pub fee: f64,
 }
 
 /// The order to try `found` in for one goal (R3.4, R3.8, R5.4): the route's default first, then the rest as they're
 /// shown. For a goal that only reads, `draws.0` below `EXPLORATION_SHARE` puts one unverified entry first instead,
-/// chosen by `draws.1` in proportion to its contributor's pass rate, when there is a verified entry to explore away
-/// from. An entry demoted here (`demoted`) goes last, whatever it is. An entry the chain doesn't show yet is
+/// chosen by `draws.1` in proportion to its contributor's pass rate for its site (R5.5, `contributor_rate`), when there
+/// is a verified entry to explore away from. An entry demoted here (`demoted`) goes last, whatever it is. An entry the chain doesn't show yet is
 /// unverified, with no evidence.
 pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, reads: bool, draws: (f64, f64), demoted: impl Fn(B256) -> bool) -> Pick<T> {
     let standing = |c: &Candidate| {
@@ -645,22 +696,22 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
             listed_at: (u64::MAX, u64::MAX),
         })
     };
-    let mut ranked: Vec<(Standing, T)> = found
+    let mut ranked: Vec<(Standing, String, T)> = found
         .into_iter()
         .map(|t| {
             let c = of(&t);
             let mut st = standing(&c);
             // The fee a candidate is offered at now is the one it costs.
             st.fee = c.fee;
-            (st, t)
+            (st, c.site, t)
         })
         .collect();
     ranked.sort_by(|a, b| shown_order(&a.0, &b.0));
     let mut explored = None;
-    let some_verified = ranked.iter().any(|(st, _)| !st.unverified);
+    let some_verified = ranked.iter().any(|(st, _, _)| !st.unverified);
     let unverified: Vec<usize> = (0..ranked.len()).filter(|&k| ranked[k].0.unverified).collect();
     if reads && draws.0 < EXPLORATION_SHARE && some_verified && !unverified.is_empty() {
-        let weights: Vec<f64> = unverified.iter().map(|&k| s.contributor_rate(ranked[k].0.contributor)).collect();
+        let weights: Vec<f64> = unverified.iter().map(|&k| s.contributor_rate(ranked[k].0.contributor, &ranked[k].1)).collect();
         let total: f64 = weights.iter().sum();
         let mut at = draws.1.clamp(0.0, 1.0) * total;
         let mut chosen = *unverified.last().unwrap();
@@ -675,11 +726,11 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
         explored = Some(picked.0.entry);
         ranked.insert(0, picked);
     }
-    let (fresh, failed): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|(st, _)| !demoted(st.entry));
+    let (fresh, failed): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|(st, _, _)| !demoted(st.entry));
     if explored.is_some_and(&demoted) {
         explored = None;
     }
-    Pick { order: fresh.into_iter().chain(failed).map(|(_, t)| t).collect(), explored }
+    Pick { order: fresh.into_iter().chain(failed).map(|(_, _, t)| t).collect(), explored }
 }
 
 /// Two numbers in [0, 1) for a pick: whether it explores, and which unverified entry.
@@ -713,7 +764,7 @@ fn demoted_at(entry: B256, now: Instant) -> bool {
 }
 
 /// Test only: a history in which `entries` of one route are listed in order at epoch 1, and forty payers with records
-/// use `default` in epochs 5 to 10, so it is the route's default from epoch 11.
+/// use `default` in epochs 5 to 10, so it takes the default from the earliest listing by epoch 11 (R5.17).
 #[cfg(test)]
 pub(crate) fn history_with_default(site: &str, what: &str, entries: &[(B256, Address)], default: B256) -> History {
     let at = |n: u64| Address::from_word(B256::from(alloy::primitives::U256::from(n)));
@@ -833,10 +884,10 @@ mod tests {
             }
         }
         let early = s.at(5);
-        assert_eq!(default_of(&early, x), None, "no entry is at the evidence floor yet");
+        assert_eq!(default_of(&early, x), Some(x), "the earliest listing is the default before any evidence (R5.17)");
         assert!(early.of(x).unwrap().unverified && early.of(y).unwrap().unverified);
         let s11 = s.at(11);
-        assert_eq!(default_of(&s11, x), Some(x), "the first entry to reach the floor is the default");
+        assert_eq!(default_of(&s11, x), Some(x), "and keeps it while it is used");
         assert_eq!(s11.route_of(x).unwrap().entries[0].entry, x, "and is shown first");
         assert!(!s11.of(x).unwrap().unverified && s11.of(y).unwrap().unverified);
         // X breaks: from epoch 11 the same payers use Y instead.
@@ -937,15 +988,132 @@ mod tests {
     fn a_payer_with_no_record_counts_for_nothing() {
         let mut s = Script::default();
         let x = s.list(1, 1, "shop.example", "search items", 0);
-        for e in 0..=20 {
+        // One line an epoch for 19 epochs: under 20 lines in the window, so no record yet.
+        for e in 0..19 {
             for j in PAYERS..PAYERS + 50 {
                 s.pay(j, x, e);
             }
         }
-        // Each payer has lines on one site only: no record however many lines.
-        let st = s.at(21);
+        let st = s.at(20);
         assert_eq!(st.of(x).unwrap().counted_uses, 0);
         assert_eq!(st.of(x).unwrap().pass_rate, rate(0.0, 0.0));
+    }
+
+    /// A payer with a record has at least 20 paid lines over the last 30 epochs (§5 terms, `refund.min_lines`,
+    /// `refund.window`), on one site or many and however recently it began: the old site and age counts are retired
+    /// (spec §70). Lines older than the window stop counting.
+    #[test]
+    fn a_record_is_twenty_paid_lines_in_the_last_thirty_epochs() {
+        let mut s = Script::default();
+        let a = s.list(901, 91, "a.example", "list news", 0);
+        let x = s.list(1, 1, "shop.example", "search items", 0);
+        // Twenty lines on one site in one epoch: a record from the next epoch on.
+        for j in PAYERS..PAYERS + 10 {
+            for _ in 0..RECORD_LINES {
+                s.pay(j, a, 0);
+            }
+            s.pay(j, x, 1);
+        }
+        assert_eq!(s.at(2).of(x).unwrap().counted_uses, 10, "one site and one epoch are enough");
+        // Thirty epochs on, those lines are out of the window: a use then counts for nothing.
+        let mut late = Script { h: s.h.clone(), next: s.next };
+        for j in PAYERS..PAYERS + 10 {
+            late.pay(j, x, RECORD_WINDOW + 1);
+        }
+        assert_eq!(late.at(RECORD_WINDOW + 2).of(x).unwrap().counted_uses, 10, "the late uses add nothing");
+        // Nineteen lines in the window are not a record.
+        let mut short = Script::default();
+        let a = short.list(901, 91, "a.example", "list news", 0);
+        let x = short.list(1, 1, "shop.example", "search items", 0);
+        for j in PAYERS..PAYERS + 10 {
+            for _ in 0..RECORD_LINES - 1 {
+                short.pay(j, a, 0);
+            }
+            short.pay(j, x, 1);
+        }
+        assert_eq!(short.at(2).of(x).unwrap().counted_uses, 0);
+    }
+
+    /// A payer's spread is the distinct routes and sites it paid for (R5.2): two routes on one site weigh more than
+    /// one.
+    #[test]
+    fn spread_counts_routes_as_well_as_sites() {
+        let one = Record { lines: [(0, 20)].into(), spend: 0.2, sites: ["a.example".to_string()].into(), routes: [0].into(), first: Some(0) };
+        let two = Record { routes: [0, 1].into(), ..Record { lines: [(0, 20)].into(), spend: 0.2, sites: ["a.example".to_string()].into(), routes: HashSet::new(), first: Some(0) } };
+        assert!(one.weight(1) > 0.0);
+        assert!(two.weight(1) > one.weight(1), "{} vs {}", two.weight(1), one.weight(1));
+    }
+
+    /// A passed line counts in shared reputation from any payer with a record (R5.3), linked or not; only switch
+    /// evidence leaves out payers linked to the challenger's contributor (R5.18), so their uses never move the default
+    /// nor count towards leaving unverified (R3.36).
+    #[test]
+    fn a_linked_payer_lifts_the_pass_rate_but_never_the_switch() {
+        let mut s = Script::default();
+        s.honest_payers(PAYERS, PAYERS + 40);
+        let x = s.list(1, 1, "shop.example", "search items", 1);
+        let y = s.list(2, 2, "shop.example", "search items", 1);
+        // Y's contributor funded every payer, so each is linked to Y, not to X; they use only Y.
+        for j in PAYERS..PAYERS + 40 {
+            s.h.links.push(Link::Sent { from: wallet(2), to: wallet(j) });
+        }
+        for e in 5..=20 {
+            for j in PAYERS..PAYERS + 40 {
+                s.pay(j, y, e);
+            }
+        }
+        let st = s.at(21);
+        let sy = st.of(y).unwrap();
+        assert!(sy.passes > 0.0 && sy.pass_rate > rate(0.0, 0.0), "linked payers' passes count in shared reputation");
+        assert_eq!(sy.counted_uses, 0, "but not as switch evidence");
+        assert!(sy.unverified);
+        assert_eq!(default_of(&st, x), Some(x), "so Y never takes the default");
+    }
+
+    /// Any live entry may challenge the default (R5.17): with no evidence floor, a challenger with fewer than 30
+    /// counted uses takes the default as soon as the test is sure, and a new route's default is its earliest listing.
+    #[test]
+    fn a_challenger_needs_no_evidence_floor_to_switch() {
+        let mut s = Script::default();
+        let x = s.list(1, 1, "shop.example", "search items", 1);
+        s.list(2, 2, "shop.example", "search items", 1);
+        assert_eq!(default_of(&s.at(1), x), Some(x), "the earliest listing, with no evidence at all");
+        // Twenty passes of weight one for the challenger, none for the incumbent: under the old floor of 30.
+        let (p, f) = (vec![0.0, 20.0], vec![0.0, 0.0]);
+        assert!(beats((20.0, 0.0), (0.0, 0.0)) >= SWITCH_CONFIDENCE);
+        assert_eq!(next_default(Some(0), &[0, 1], (&p, &f), (&p, &f)), Some(1), "the test alone decides");
+        // Switch evidence is the challenger's unlinked evidence only (R5.18): the same passes from linked payers move
+        // nothing.
+        let none = vec![0.0, 0.0];
+        assert_eq!(next_default(Some(0), &[0, 1], (&p, &f), (&none, &f)), Some(0));
+    }
+
+    /// Reputation travels (R5.5) only from domains whose escrow a wallet other than the contributor claimed. Uses on
+    /// its own domain lift only its entries there; uses on a domain nobody claimed lift none.
+    #[test]
+    fn reputation_travels_only_from_domains_another_wallet_claimed() {
+        let mut s = Script::default();
+        s.honest_payers(PAYERS, PAYERS + 40);
+        let claimed = s.list(1, 1, "claimed.example", "list a", 1);
+        let own = s.list(2, 1, "own.example", "list b", 1);
+        let open = s.list(3, 1, "open.example", "list c", 1);
+        for e in 5..=10 {
+            for j in PAYERS..PAYERS + 40 {
+                s.pay(j, claimed, e);
+                s.pay(j, own, e);
+                s.pay(j, open, e);
+            }
+        }
+        let prior = rate(0.0, 0.0);
+        assert_eq!(s.at(11).contributor_rate(wallet(1), "elsewhere.example"), prior, "no domain claimed: nothing travels");
+        s.h.escrow_claimed.insert("claimed.example".into(), wallet(77));
+        s.h.escrow_claimed.insert("own.example".into(), wallet(1));
+        let st = s.at(11);
+        let (p, f) = (st.of(claimed).unwrap().passes, st.of(claimed).unwrap().fails);
+        assert_eq!(st.contributor_rate(wallet(1), "elsewhere.example"), rate(p, f), "only the domain another wallet claimed travels");
+        let (op, of) = (st.of(own).unwrap().passes, st.of(own).unwrap().fails);
+        assert_eq!(st.contributor_rate(wallet(1), "own.example"), rate(p + op, f + of), "its own domain lifts its entries there");
+        assert!(st.of(open).unwrap().passes > 0.0, "the unclaimed domain's uses are real, and travel nowhere");
     }
 
     #[test]
@@ -963,7 +1131,7 @@ mod tests {
         let st = s.at(11);
         assert_eq!(default_of(&st, x), Some(x));
         let found = || vec![(z, wallet(3)), (y, wallet(2)), (x, wallet(1))];
-        let of = |t: &(B256, Address)| Candidate { entry: t.0, contributor: t.1, fee: FEE };
+        let of = |t: &(B256, Address)| Candidate { entry: t.0, contributor: t.1, site: "shop.example".into(), fee: FEE };
         // A fixed sequence of draws, so the test always sees the same picks.
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
@@ -999,11 +1167,13 @@ mod tests {
         let mut s = Script::default();
         let y = s.list(2, 2, "shop.example", "search items", 2);
         let z = s.list(3, 3, "shop.example", "search items", 1);
+        let w = s.list(4, 4, "shop.example", "search items", 2);
         let st = s.at(3);
-        let of = |t: &(B256, Address, f64)| Candidate { entry: t.0, contributor: t.1, fee: t.2 };
-        let p = order(&st, vec![(y, wallet(2), 0.01), (z, wallet(3), 0.02)], of, true, (0.0, 0.0), |_| false);
+        let of = |t: &(B256, Address, f64)| Candidate { entry: t.0, contributor: t.1, site: "shop.example".into(), fee: t.2 };
+        let p = order(&st, vec![(y, wallet(2), 0.01), (z, wallet(3), 0.02), (w, wallet(4), 0.005)], of, true, (0.0, 0.0), |_| false);
         assert!(p.explored.is_none(), "nothing to explore away from");
-        assert_eq!(p.order[0].0, y, "equal evidence: the cheaper first");
+        let firsts: Vec<B256> = p.order.iter().map(|t| t.0).collect();
+        assert_eq!(firsts, vec![z, w, y], "the earliest listing is the default (R5.17); then, with equal evidence, the cheaper first");
     }
 
     #[test]
@@ -1015,7 +1185,7 @@ mod tests {
         assert!(demoted_at(a, now + Duration::from_secs(3600)));
         assert!(!demoted_at(a, now + LOCAL_DEMOTION));
         assert!(!demoted_at(b, now));
-        let of = |t: &B256| Candidate { entry: *t, contributor: wallet(1), fee: FEE };
+        let of = |t: &B256| Candidate { entry: *t, contributor: wallet(1), site: "shop.example".into(), fee: FEE };
         let p = order(&st, vec![a, b], of, true, (1.0, 0.0), |e| demoted_at(e, now));
         assert_eq!(p.order, vec![b, a]);
     }
@@ -1037,7 +1207,7 @@ mod tests {
         }
         assert_eq!(standings(&s.h, 5, &NoProofYet).of(x).unwrap().fails, 0.0, "nobody is verified yet");
         let verified = standings(&s.h, 5, &Only(wallet(PAYERS)));
-        let one = Record { lines: 21, spend: 0.21, sites: ["a.example", "b.example", "c.example"].map(String::from).into(), first: Some(0) }.weight(4);
+        let one = Record { lines: [(0, 7), (1, 7), (2, 7)].into(), spend: 0.21, sites: ["a.example", "b.example", "c.example"].map(String::from).into(), routes: [0, 1, 2].into(), first: Some(0) }.weight(4);
         assert!((verified.of(x).unwrap().fails - one).abs() < 1e-12, "one complaint, from the verified person: {}", verified.of(x).unwrap().fails);
         assert!(verified.of(x).unwrap().pass_rate < rate(0.0, 0.0));
     }
@@ -1062,8 +1232,11 @@ mod tests {
         cheat.canary_reveals.push(reveal.clone());
         assert_eq!(standings(&cheat, 7, &NoProofYet).of(x).unwrap().counted_uses, 58, "the payer that passed a known-bad answer counts for nothing");
         assert_eq!(standings(&cheat, 4, &NoProofYet).of(x).unwrap().counted_uses, 0, "nothing yet: x's uses come later");
-        // Past the penalty, it counts again.
+        // Past the penalty, it counts again, once it has a record in the window again.
         let mut later = cheat.clone();
+        for k in 0..RECORD_LINES {
+            later.uses.push(Use { entry: id(901 + k % 3), payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: 4 + CANARY_PENALTY - 1 });
+        }
         for e in 4 + CANARY_PENALTY..4 + CANARY_PENALTY + 2 {
             later.uses.push(Use { entry: x, payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: e });
         }
