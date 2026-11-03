@@ -423,8 +423,8 @@ test("each dibs method posts its command with the arguments the node takes", asy
   assert.deepEqual([last().url, last().body], ["/owner/dibs_post", { intent: "index facebook", amount: 2000 }]);
   await o.dibsReport(7, "kept-route");
   assert.deepEqual([last().url, last().body], ["/owner/dibs_report", { id: 7, route: "kept-route" }]);
-  assert.equal((await o.dibsVerify(7)).did, "released");
-  assert.deepEqual([last().url, last().body], ["/owner/dibs_verify", { id: 7 }]);
+  assert.equal((await o.dibsVerify(7, 2)).did, "released");
+  assert.deepEqual([last().url, last().body], ["/owner/dibs_verify", { id: 7, report: 2 }]);
   assert.deepEqual((await o.dibsDecline(7)).txs, ["0xd1", "0xd2"]);
   assert.equal(last().body.id, 7);
   await o.dibsDecline(7, 2);

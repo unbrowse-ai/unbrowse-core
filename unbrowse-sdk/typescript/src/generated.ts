@@ -1001,7 +1001,7 @@ export interface OwnerCommandTypes {
     result: DibsView;
   };
   dibs_verify: {
-    args: { id: number };
+    args: { id: number; report: number };
     result: DibsDone;
   };
   dibs_withdraw: {
@@ -1489,7 +1489,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"deposit">>("deposit", { amount });
   }
 
-  /** Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn. */
+  /** Declines a report on one of the owner's open dibs stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn. */
   dibsDecline(id: number, report?: number | null): Promise<DibsDone> {
     return this.command<OwnerResult<"dibs_decline">>("dibs_decline", { id, report });
   }
@@ -1514,9 +1514,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"dibs_show">>("dibs_show", { id });
   }
 
-  /** Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count. */
-  dibsVerify(id: number): Promise<DibsDone> {
-    return this.command<OwnerResult<"dibs_verify">>("dibs_verify", { id });
+  /** Releases one of the owner's open dibs stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count. */
+  dibsVerify(id: number, report: number): Promise<DibsDone> {
+    return this.command<OwnerResult<"dibs_verify">>("dibs_verify", { id, report });
   }
 
   /** Withdraws one of the owner's open dibs stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays. */

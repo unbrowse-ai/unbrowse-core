@@ -273,8 +273,9 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /**
    * Stake `amount` UNB from the wallet on `intent`, a route that doesn't exist yet ("index facebook"): a whole number of
-   * 1,000 UNB, no fee, no deadline. Only your own passed paid call to a route a builder reports for it releases it
-   * (`dibsVerify`). Answer each report within 30 epochs (`dibsVerify` or `dibsDecline`), or anyone may burn it. An
+   * 1,000 UNB, no fee, no deadline. Only you release it, naming the report that answered it, with your own passed paid
+   * call to that report's route (`dibsVerify(id, report)`); a declined report never releases. Answer each report within
+   * 30 epochs (`dibsVerify`, or `dibsDecline`, which declines through the report named), or anyone may burn it. An
    * amount that isn't whole thousands is refused here, before anything reaches the node.
    */
   async dibsPost(intent: string, amount: number): Promise<DibsDone> {
