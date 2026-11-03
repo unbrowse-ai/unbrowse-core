@@ -188,7 +188,7 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | Settlement `0xcd64…94f8`, deployed 3 November 2026 at block 70,445,978 (the audit fixes, #162) | `null` |
+| `deployment` | Settlement `0x1f6b…2776`, deployed 3 November 2026 at block 70,452,126 (the audit fixes, #162, and the bounty names, #168) | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
