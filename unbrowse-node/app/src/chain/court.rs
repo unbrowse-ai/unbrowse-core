@@ -6,7 +6,12 @@ use super::*;
 
 /// The court of this deployment, made by its route stakes.
 pub(super) async fn court_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
-    RouteStakes::new(stakes_of(p, d).await?, p).court().call().await.map_err(|e| e.to_string())
+    if let Some(a) = fixed(d.settlement, "court") {
+        return Ok(a);
+    }
+    let a = RouteStakes::new(stakes_of(p, d).await?, p).court().call().await.map_err(|e| e.to_string())?;
+    keep_fixed(d.settlement, "court", a);
+    Ok(a)
 }
 
 /// Two listings and their signatures, as JSON: `{"a": Listing, "sig_a": "0x…", "b": Listing, "sig_b": "0x…"}`, each

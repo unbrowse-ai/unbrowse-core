@@ -345,7 +345,7 @@ pub async fn check_lines(
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let court = FraudCourt::new(st.court().call().await.map_err(|e| e.to_string())?, &p);
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
     let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
     let l = FraudCourt::Listing {
         routeId: listing.route_id.clone(),
@@ -701,7 +701,7 @@ pub fn claim_reserve(price: u128) -> U256 {
 /// saying where to get gas when it can't pay for one. The devnet's Anvil tops the signer up, so a full batch there.
 pub(super) async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
-    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let price = crate::chain::gas_price(&p).await?;
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     let first = |n: usize| earners(&lines[..n.min(lines.len())]);
     match claim_fits(have, price, first).min(lines.len()) {
@@ -786,7 +786,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     if let ClaimWhen::Worth(share) = when {
         let read = ProviderBuilder::new().connect_http(url());
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
-        let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
+        let price = crate::chain::gas_price(&read).await?;
         let owed: Vec<_> = open.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
         let worth = claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now);
         // Each payee claims its own lines (R3.22): the serving node claims the lines it served as soon as they are

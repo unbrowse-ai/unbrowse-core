@@ -21,11 +21,23 @@ pub(super) struct UseRecord {
     left: std::collections::HashMap<Address, Vec<u64>>,
     fees: std::collections::HashMap<Address, U256>,
     uses: Vec<crate::rank::reputation::Use>,
+    /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
+    failures: Vec<crate::rank::reputation::Failure>,
     keys: std::collections::BTreeSet<(Address, Address)>,
     sent: std::collections::BTreeSet<(Address, Address)>,
     /// Each wallet whose USDC sends have been read, and up to which block.
     sends_read: std::collections::HashMap<Address, u64>,
     stamps: std::collections::HashMap<u64, u64>,
+}
+
+/// One claimed line into the record: a use that passed, or, for a failed line claimed past its payer's free-failure
+/// cap (paid like a passed one, R4.22, and marked failed by its event), a failure of the entry, never a pass (R5.2).
+fn record_claim(r: &mut UseRecord, ev: &LeanSettlement::Claimed, amount: f64, epoch: u64) {
+    if ev.passed {
+        r.uses.push(crate::rank::reputation::Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount, epoch });
+    } else {
+        r.failures.push(crate::rank::reputation::Failure { entry: ev.entryId, payer: ev.payer, epoch });
+    }
 }
 
 pub(super) static RECORD: tokio::sync::Mutex<Option<UseRecord>> = tokio::sync::Mutex::const_new(None);
@@ -55,7 +67,7 @@ pub(super) async fn epoch_of_block(p: &impl Provider, r: &mut UseRecord, n: u64,
 /// Failure reports and canary sets have no place on the chain yet, so none are read.
 pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputation::History, String> {
     use alloy::sol_types::SolEvent;
-    use crate::rank::reputation::{History, Link, Listed, Use};
+    use crate::rank::reputation::{History, Link, Listed};
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     // The record is taken out while it is read into and put back only once the read is whole: a read that fails
@@ -98,7 +110,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
                 r.fees.insert(ev.contributor, ev.fee);
             } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
                 let epoch = epoch_of_block(&p, r, block, l.block_timestamp).await?;
-                r.uses.push(Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount: d.usdc_f(ev.amount), epoch });
+                record_claim(r, &ev, d.usdc_f(ev.amount), epoch);
             } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {
                 r.keys.insert((ev.payer, ev.agent));
             }
@@ -159,6 +171,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         });
     }
     h.uses = r.uses.clone();
+    h.failures = r.failures.clone();
     h.links = r.keys.iter().map(|&(wallet, agent)| Link::Key { wallet, agent }).chain(r.sent.iter().map(|&(from, to)| Link::Sent { from, to })).collect();
     *held = Some(kept);
     Ok(h)
@@ -172,4 +185,28 @@ pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standin
     let p = ProviderBuilder::new().connect_http(url());
     let now = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())?;
     Ok(crate::rank::reputation::standings(&h, now, &crate::rank::reputation::NoProofYet))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed line claimed past the cap pays like a passed one, but the ranking reads it as a failure of the entry,
+    /// never as a pass.
+    #[test]
+    fn a_claimed_failed_line_counts_as_a_failure_not_a_pass() {
+        let line = |passed: bool| LeanSettlement::Claimed {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            entryId: FixedBytes::repeat_byte(3),
+            amount: U256::from(10_000),
+            index: U256::from(0),
+            passed,
+        };
+        let mut r = UseRecord::default();
+        record_claim(&mut r, &line(true), 0.01, 5);
+        record_claim(&mut r, &line(false), 0.01, 5);
+        assert_eq!(r.uses.len(), 1, "one pass");
+        assert_eq!(r.failures, vec![crate::rank::reputation::Failure { entry: FixedBytes::repeat_byte(3), payer: Address::repeat_byte(1), epoch: 5 }]);
+    }
 }

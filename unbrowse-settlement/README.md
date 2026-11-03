@@ -408,7 +408,7 @@ pays out only through `payEscrow`.
 | `FeeSet(contributor, fee)` | `setFee` |
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always 0 |
 | `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId, releaseAt)` | the hold calls; `releaseAt` is always 0 |
-| `Claimed(payer, agent, entryId, amount, index)` | each line claimed |
+| `Claimed(payer, agent, entryId, amount, index, passed)` | each line claimed; `passed` false for a failed line claimed past its payer's free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2) |
 | `Vesting(who, epoch, amount)`, `VestedWithdrawn(who, amount)` | a share starts vesting; `withdrawVested` |
 | `PoolCollected(wallet, route, amount)` | `collectPool`; the amount then vests (`Vesting`) or is withheld (`BondWithheld`) like any claim |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
@@ -907,9 +907,6 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 
 ## 12. Not built
 
-- The credential-leak proof (R6.15 (b)): how the contract decides a body holds a live secret is OPEN. Only the
-  equivocation proof (R6.15 (a)) is built. When (b) lands it forfeits the leaker alone and opens no proof on its route
-  (§73.5 item 4).
 - The reserve never delegating (R10.9): the contract has no reserve address to refuse.
 - Moving a bond when its ERC-8004 identity changes owner (R6.21). `leave` is the same exit, asked for by the wallet.
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.

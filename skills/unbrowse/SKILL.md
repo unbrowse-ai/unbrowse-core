@@ -61,6 +61,9 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
                    url: "https://www.carousell.sg/search/iphone%2014%20pro"
                    why: "no listings: the page opened on the Certified tab"
    ```
+   If calling a route changed something on the site that its name doesn't say (a GET that unsubscribed, added to a
+   cart or sent a message), judge it with `writes: true`: it is held as a write from then on, and never called for a
+   goal that only reads.
 5. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
@@ -71,7 +74,9 @@ goal, the node asks for `url` to say which.
 Nothing waits for the owner. Another contributor's route costs its fetch fee, which the node pays by itself from its
 balance, once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
 `over_max` in a search) and calling it is refused, naming both. A fee your daily limit or the balance couldn't cover
-comes back in `payment_refused`, with what the owner can do. A write that fails is never retried for you: read
+comes back in `payment_refused`, with what the owner can do. Routes others list for the site in other words than
+your goal's come back in `network_offers`, each with what it does: if one does what you asked, `unbrowse_call` its
+`entry_id` (as the `route_id`). A write that fails is never retried for you: read
 `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
 ## Logins
