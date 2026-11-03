@@ -160,15 +160,15 @@ impl HttpFetch {
 
     /// Plain HTTP for a call under `egress`, its answers and requests checked as the Chrome-shaped transport's are.
     pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
-        Ok(Self {
-            egress,
-            client: crate::tls::blocking_for(egress)
-                // The client identifies itself (Phase 1 spec §12): sites such as
-                // Wikimedia answer 403 to callers with no user-agent at all.
-                .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        })
+        let mut client = crate::tls::blocking_for(egress)
+            // The client identifies itself (Phase 1 spec §12): sites such as
+            // Wikimedia answer 403 to callers with no user-agent at all.
+            .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(t) = egress.timeout() {
+            client = client.timeout(t);
+        }
+        Ok(Self { egress, client: client.build()? })
     }
 }
 
@@ -200,7 +200,11 @@ impl Fetch for HttpFetch {
         let response_headers: Vec<(String, String)> =
             res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
         let response_mime = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let body = res.text()?;
+        // Someone else's route gets an answer of bounded size; the node's own reads its site's as it comes.
+        let body = match self.egress.answer_max() {
+            Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+            None => res.text()?,
+        };
         Ok(Exchange {
             method: req.method.clone(),
             url: req.url.clone(),
