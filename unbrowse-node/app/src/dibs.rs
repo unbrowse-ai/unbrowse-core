@@ -4,8 +4,8 @@
 //!
 //!   unbrowse-node dibs post <intent…> <amount>     stake UNB, a whole number of 1,000, on a route that doesn't exist yet
 //!   unbrowse-node dibs report <dibs id> <route>    report this node's listed route (or an entry id) for a stake
-//!   unbrowse-node dibs verify <dibs id>            release it with your own passed paid call to a reported route
-//!   unbrowse-node dibs decline <dibs id> [report]  decline its reports (every one owed, or the one named)
+//!   unbrowse-node dibs verify <dibs id> <report>   release it on that report, with your own passed paid call to its route
+//!   unbrowse-node dibs decline <dibs id> [report]  decline its reports, every one, or through the one named
 //!   unbrowse-node dibs withdraw <dibs id>          ask to withdraw it, then, once the wait is over, take it back
 //!   unbrowse-node dibs list [--mine] [--json]      every stake, newest first
 //!   unbrowse-node dibs show <dibs id> [--json]     one stake: amount, reports, silence deadline, withdrawal
@@ -42,8 +42,8 @@ pub async fn report(node: &Arc<Node>, id: u64, route: String) -> Result<chain::D
     r
 }
 
-pub async fn verify(node: &Arc<Node>, id: u64) -> Result<chain::DibsDone, String> {
-    let r = chain::dibs_verify(&node.chain, node.key()?, id).await;
+pub async fn verify(node: &Arc<Node>, id: u64, report: u64) -> Result<chain::DibsDone, String> {
+    let r = chain::dibs_verify(&node.chain, node.key()?, id, report).await;
     node.events.emit("activity", ());
     r
 }
@@ -68,7 +68,7 @@ pub async fn show(node: &Arc<Node>, id: u64) -> Result<chain::DibsView, String> 
     chain::dibs_show(&node.chain, node.key()?, id).await
 }
 
-const USAGE: &str = "usage: unbrowse-node dibs post <intent…> <amount> | dibs report <dibs id> <route> | dibs verify <dibs id> | dibs decline <dibs id> [report id] | dibs withdraw <dibs id> | dibs list [--mine] [--json] | dibs show <dibs id> [--json]";
+const USAGE: &str = "usage: unbrowse-node dibs post <intent…> <amount> | dibs report <dibs id> <route> | dibs verify <dibs id> <report id> | dibs decline <dibs id> [report id] | dibs withdraw <dibs id> | dibs list [--mine] [--json] | dibs show <dibs id> [--json]";
 
 /// What a `dibs` command line asks the node: the owner command and its arguments, and whether to print JSON. A usage
 /// error, or an amount the bounties would refuse, is said here, before anything reaches the node.
@@ -83,7 +83,7 @@ pub fn request(args: &[String]) -> Result<(&'static str, Value, bool), String> {
             ("dibs_post", json!({ "intent": intent.join(" "), "amount": amount }))
         }
         ["report", d, route] => ("dibs_report", json!({ "id": id(d)?, "route": route })),
-        ["verify", d] => ("dibs_verify", json!({ "id": id(d)? })),
+        ["verify", d, r] => ("dibs_verify", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
         ["decline", d] => ("dibs_decline", json!({ "id": id(d)?, "report": null })),
         ["decline", d, r] => ("dibs_decline", json!({ "id": id(d)?, "report": r.parse::<u64>().map_err(|_| format!("{r} isn't a report id"))? })),
         ["withdraw", d] => ("dibs_withdraw", json!({ "id": id(d)? })),
@@ -186,7 +186,7 @@ mod tests {
             ("post index facebook 2000", "dibs_post", json!({ "intent": "index facebook", "amount": 2000.0 })),
             ("post index facebook 20,000", "dibs_post", json!({ "intent": "index facebook", "amount": 20000.0 })),
             ("report 3 kept-route", "dibs_report", json!({ "id": 3, "route": "kept-route" })),
-            ("verify 3", "dibs_verify", json!({ "id": 3 })),
+            ("verify 3 7", "dibs_verify", json!({ "id": 3, "report": 7 })),
             ("decline 3", "dibs_decline", json!({ "id": 3, "report": null })),
             ("decline 3 7", "dibs_decline", json!({ "id": 3, "report": 7 })),
             ("withdraw 3", "dibs_withdraw", json!({ "id": 3 })),
@@ -211,7 +211,7 @@ mod tests {
             assert!(e.contains("whole number of 1,000 UNB"), "{line}: {e}");
         }
         assert!(request(&words("post 2000")).unwrap_err().starts_with("usage:"));
-        assert!(request(&words("verify three")).unwrap_err().contains("isn't a dibs id"));
+        assert!(request(&words("verify three 7")).unwrap_err().contains("isn't a dibs id"));
         assert!(request(&words("burn 3")).unwrap_err().starts_with("usage:"));
     }
 

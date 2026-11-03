@@ -76,8 +76,8 @@ Settlement names no bounties (`LeanSettlement.bounties()` zero, the default depl
 |---|---|
 | `dibs post <intent…> <amount>` | Stakes `amount` UNB from the node's wallet on the intent (the words before it, `"index facebook"`), approving the bounties first when it must (`dibs_post`). The amount is a whole number of 1,000 UNB (`2000`, `20,000`); anything else is refused here, exit 2, before the node is asked. No fee, no deadline. Prints the stake's id, that each report must be answered within 30 epochs, and the transaction |
 | `dibs report <dibs id> <route>` | Reports a route this node lists (its id, or an entry id `0x…` of the wallet's) as the answer to the stake's intent (`dibs_report`). Refused for a route not listed yet. Prints the report's id |
-| `dibs verify <dibs id>` | Releases the owner's open stake with the owner's own passed paid call to an entry reported for it (`dibs_verify`): the node finds, in its agents' receipts from the epoch the stake opened, a passed line to a reported live entry that its builder has claimed, and submits it. Half goes to the builder (5% of the stake burned and 5% to the platform from that half); the rest stays the owner's stake on the route (`unstake_route` takes it off). Says what is missing when no such call exists yet, or it isn't claimed yet |
-| `dibs decline <dibs id> [report id]` | Declines every report the stake still owes an answer, or the one named (`dibs_decline`): free, public, and it stops that report's silence burn |
+| `dibs verify <dibs id> <report id>` | Releases the owner's open stake on the report the owner names as the answer to its intent (`dibs_verify`), with the owner's own passed paid call to that report's entry: the node finds, in its agents' receipts from the epoch the stake opened, a passed line to that report's live entry that its builder has claimed, and submits it. Only the poster releases, and a declined report never does. Half goes to the builder (5% of the stake burned and 5% to the platform from that half); the rest stays the owner's stake on the route (`unstake_route` takes it off). Says what is missing when no such call exists yet, or it isn't claimed yet |
+| `dibs decline <dibs id> [report id]` | Declines every report counted against the stake, or the one named and every one before it (`dibs_decline`): one transaction, free, public, and it stops those reports' silence burn |
 | `dibs withdraw <dibs id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a counted report isn't declined, saying so |
 | `dibs list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`dibs_list`) |
 | `dibs show <dibs id> [--json]` | One stake (`dibs_show`): `--json` prints the `DibsView` record |
@@ -420,8 +420,8 @@ JPEG. An unknown command is refused.
 | `board` | | The leaderboard |
 | `dibs_post` | `{intent, amount}` | Stakes UNB (a whole number of 1,000) on an intent no route answers yet; answers a `DibsDone` with the stake's id |
 | `dibs_report` | `{id, route}` | Reports a route this node lists, or an entry id of the wallet's, for a stake's intent |
-| `dibs_verify` | `{id}` | Releases one of the owner's open stakes with the owner's own claimed, passed paid call to a reported entry |
-| `dibs_decline` | `{id, report?}` | Declines one report, or every report still owed an answer |
+| `dibs_verify` | `{id, report}` | Releases one of the owner's open stakes on the report named, with the owner's own claimed, passed paid call to its entry |
+| `dibs_decline` | `{id, report?}` | Declines through one report (it and every one before it), or every report counted |
 | `dibs_withdraw` | `{id}` | Asks to withdraw an open stake, or takes it back once the 30 epochs have passed and no counted report is undeclined |
 | `dibs_list` | `{mine?}` | Every stake as a `DibsView`: amount, state, reports, `silence_deadline`, `burnable`, `withdraw` (`none`, `waiting`, `blocked`, `ready`, `closed`) and `exit_at` |
 | `dibs_show` | `{id}` | One `DibsView` |

@@ -90,7 +90,8 @@ pub async fn fraud_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &Proo
     let p = as_signer(owner_signer(keys)?).await?;
     let pair = pair_of(&p, &d, pr).await?;
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
-    let c = court.commitment(pair, me).call().await.map_err(|e| e.to_string())?;
+    let evidence = court.evidenceOf(sig_bytes(&pr.sig_a)?, sig_bytes(&pr.sig_b)?).call().await.map_err(|e| e.to_string())?;
+    let c = court.commitment(pair, me, evidence).call().await.map_err(|e| e.to_string())?;
     let tx = send!(court.commit(c), "committing to the fraud proof");
     log("Committed to a fraud proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
     Ok((tx, format!("{pair:#x}")))
@@ -193,14 +194,18 @@ pub async fn leak_verifier_is_mock(chain: &Chain) -> Result<bool, String> {
 }
 
 /// Commits to a leak proof of the body whose SHA-256 is `digest`: reveal it from the next epoch. The commitment names
-/// only the digest and this wallet, so it says nothing of the body.
-pub async fn leak_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), digest: FixedBytes<32>) -> Result<String, String> {
+/// the digest, this wallet and the proof it will reveal (`leakEvidenceOf`), so it says nothing of the body, and nobody
+/// without the proof can make one that takes the reporter's share.
+pub async fn leak_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), digest: FixedBytes<32>, public_values: &str, proof: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let values: Bytes = public_values.parse().map_err(|_| "public values are 0x and hex".to_string())?;
+    let proof: Bytes = proof.parse().map_err(|_| "a proof is 0x and hex".to_string())?;
     let key = court.leakOf(digest).call().await.map_err(|e| e.to_string())?;
-    let c = court.commitment(key, me).call().await.map_err(|e| e.to_string())?;
+    let evidence = court.leakEvidenceOf(values, proof).call().await.map_err(|e| e.to_string())?;
+    let c = court.commitment(key, me, evidence).call().await.map_err(|e| e.to_string())?;
     let tx = send!(court.commit(c), "committing to the leak proof");
     log("Committed to a leak proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
     Ok(tx)

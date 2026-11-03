@@ -5848,7 +5848,7 @@
     },
     {
       "command": "dibs_decline",
-      "description": "Declines a report on one of the owner's open dibs stakes, or every report it still owes an answer when `report` is null: free, public, and it stops that report's silence burn.",
+      "description": "Declines a report on one of the owner's open dibs stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn.",
       "input": {
         "type": "object",
         "properties": {
@@ -5984,17 +5984,22 @@
     },
     {
       "command": "dibs_verify",
-      "description": "Releases one of the owner's open dibs stakes with the owner's own passed paid call to an entry reported for it, once that entry's builder has claimed the call. Calls made before the stake was posted, and anyone else's, never count.",
+      "description": "Releases one of the owner's open dibs stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count.",
       "input": {
         "type": "object",
         "properties": {
           "id": {
             "type": "integer",
             "minimum": 1
+          },
+          "report": {
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": [
-          "id"
+          "id",
+          "report"
         ]
       },
       "returns": {

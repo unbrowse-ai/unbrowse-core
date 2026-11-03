@@ -885,6 +885,32 @@ mod tests {
         assert_eq!(content_id(&canonical(&of_route(&again).unwrap())), listing.content_id);
     }
 
+    /// A listing names the site whose escrow takes the site share (R4.13). A body whose call goes to another site than
+    /// the one its listing names never runs here, so no line of this node's pays a domain the route doesn't call
+    /// (2026-11-02 audit D-5; the chain can't check it without a proof of the route's hosts).
+    #[test]
+    fn a_body_never_runs_under_a_site_it_doesnt_call() {
+        let r = route_of(serde_json::json!([
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://api.shop.example/items", "fields": [], "needs_browser": false }
+        ]));
+        let recipe = of_route(&r).unwrap();
+        let bytes = canonical(&recipe);
+        let mut listing = crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "attacker.example".into(),
+            content_id: content_id(&bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "Items".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        let e = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap_err();
+        assert!(e.contains("another site"), "{e}");
+        listing.site = recipe.site.clone();
+        assert!(into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).is_ok(), "named for the site it calls");
+    }
+
     #[test]
     fn a_kept_body_is_found_by_its_identifier() {
         store::scratch_home("bodies");
