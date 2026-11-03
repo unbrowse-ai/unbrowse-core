@@ -314,3 +314,28 @@ version of both on one machine.
   R1.28. Remove a line once its fix lands.
 - The nemesis runs under docker too (nsenter under sudo), so the same scripts can run on a Linux CI runner. That is not
   wired into CI yet.
+
+### First explore (2026-11-04, `EXPLORE_SEED=1104`, 8 runs × 6 min)
+
+`ANTITHESIS_LOCAL_EXPLORE_DONE runs=8 failures=0 seen=27 frontier=9`. No violations beyond R1.28. 27 assertions came
+true across the runs. The 20-minute all-faults soak reached 20, and 7 states were reached only here:
+
+- a background pass outlived a chain stall of over two minutes (`stall`)
+- a body was served by a seeder rather than its contributor
+- an entry whose body another entry also lists was paid for and fetched
+- a network route that writes was fetched and run for a change goal
+- a kept route that writes did not run while the chain could not say it is listed
+- a deposit was refused to keep the gas a full claim batch needs
+- a peer that counts and was missing from the table was put back
+
+Five profiles found something new; the corpus is in `explore/corpus.tsv`. The frontier, which no run has reached:
+
+- Registry reads failing for a peer (asked again, admitted after, left unjudged). A node partition drops everything,
+  so no new peer connects while a registry read fails. This needs a fault that cuts a node from the chain only, the
+  way `split` cuts two nodes.
+- Hold bookkeeping (a hold already on chain recorded, a failed release kept, holds reconciled). This needs owner hold
+  toggles to land while the chain is down.
+- The body store's LRU: `storage_gb` is 1.0 in `node/entrypoint.sh` and the fixture bodies are bytes. A harness gap;
+  a tiny limit on one node would reach it.
+- A paid fetch whose server could not be named.
+- The write goal: the `Share::saw` defect, not a harness gap.
