@@ -269,7 +269,7 @@ pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64
 /// the chain (`authorizeAgent`) where the chain has none or an older one. A local node writes nothing to the chain.
 pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
     let Ok(keys) = node.key() else { return };
-    let online = crate::link::signed_in(node).is_some() && node.chain.deployed().is_ok();
+    let online = crate::link::on_network(node).is_some() && node.chain.deployed().is_ok();
     let all = list();
     let mut grants = std::collections::HashMap::new();
     if online {

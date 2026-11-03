@@ -48,8 +48,8 @@ fn the_address_prints_alone_with_no_node_running() {
     let _ = std::fs::remove_dir_all(&h);
 }
 
-/// Plain `wallet` names the address, the owner wallet (none linked here), the network, and the gas it couldn't read
-/// from a chain that isn't running, without waiting long on it.
+/// Plain `wallet` names the node's own wallet and says it is one, the linked wallet (none here, and none is needed), the
+/// network, and the gas it couldn't read from a chain that isn't running, without waiting long on it.
 #[test]
 fn the_wallet_says_the_address_owner_network_and_gas() {
     let h = home("full");
@@ -57,8 +57,9 @@ fn the_wallet_says_the_address_owner_network_and_gas() {
     let o = node(&h, &["wallet"], None);
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains(&format!("this node's address: {ADDRESS}")), "{s}");
-    assert!(s.contains("owner wallet: not signed in"), "{s}");
+    assert!(s.contains(&format!("this node's wallet: {ADDRESS}")), "{s}");
+    assert!(s.contains("an Arc wallet made from the node's own key") && s.contains("with no sign-in"), "{s}");
+    assert!(s.contains("linked wallet: none"), "{s}");
     assert!(s.contains("network: devnet"), "{s}");
     assert!(s.contains("gas: couldn't read it"), "{s}");
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
@@ -139,15 +140,17 @@ fn restore_takes_twelve_seed_words_from_stdin() {
     let _ = std::fs::remove_dir_all(&h);
 }
 
-/// `agent new` on a node whose owner hasn't signed in makes the key and prints its setup, and touches no chain: a local
-/// node writes nothing there (R1.35), and signing in grants the key.
+/// `agent new` on a node the owner keeps off the network makes the key and prints its setup, and touches no chain: a
+/// local node writes nothing there (R1.35), and joining grants the key.
 #[test]
 fn a_local_nodes_agent_key_is_made_without_the_chain() {
     let h = home("agent-local");
+    let off = node(&h, &["network", "off"], None);
+    assert!(off.status.success(), "{}", err(&off));
     let o = node(&h, &["agent", "new", "drive"], None);
     assert!(o.status.success(), "{}", err(&o));
     assert!(out(&o).contains("export UNBROWSE_AGENT_TOKEN="), "{}", out(&o));
-    assert!(err(&o).contains("once you sign in and add funds it pays for other people's routes too"), "{}", err(&o));
+    assert!(err(&o).contains("once the node is on the network and its wallet holds USDC it pays for other people's routes too"), "{}", err(&o));
     assert!(!err(&o).contains("authorising it to pay failed"), "it never tried: {}", err(&o));
     assert!(!h.join("devnet/deployment.json").exists() && !h.join("devnet/state.json").exists(), "no devnet was started or deployed");
     let _ = std::fs::remove_dir_all(&h);

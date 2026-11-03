@@ -9,8 +9,9 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 ## The short version
 
 The node runs on your machine. What it sends us is usage telemetry (which tools ran, whether they worked, how long
-they took), on by default in a release once you sign in, and off with one command. Before you sign in the node is
-local and sends us nothing: telemetry counted then is dropped, and bug reports wait. Once you sign in with Privy and link your wallet, the
+they took), on by default in a release while the node is on the network, and off with one command. The node joins the
+network with its own wallet; no sign-in is needed. A node you keep off the network is local and sends us nothing:
+telemetry counted then is dropped, and bug reports wait. If you link a wallet of yours (with Privy, or your own), the
 node's events also name that wallet: the wallet is your account with us, in place of an API key. Telemetry never
 carries what you browse, call or keep. Bug reports are the one exception, and they are public: when an agent reports a
 problem with Unbrowse, or the node notices one itself, a scrubbed report naming the site and the route's path
@@ -64,7 +65,7 @@ We never receive any of these. You can delete them by deleting the node's data f
   day's count under a hash of the id and the day, and for each problem only its issue and how often it was reported.
   Later reports of a problem add only a count to its issue.
   An agent is told never to put personal data in a report, and every reply shows the agent exactly what was filed.
-- **Unbrowse, as your account.** Once you sign in with Privy and link your wallet to the node, the node also sends the
+- **Unbrowse, as your account.** If you link a wallet of yours to the node, with Privy or your own, the node also sends the
   site three events while telemetry is on: it started, it was linked, it was unlinked. Each is signed by the node's key
   and names the node's address and your wallet, so we know a node really sent it and which wallet owns it. The wallet
   is how we know you, instead of an API key. These events never name a site, route or input. A node you haven't linked

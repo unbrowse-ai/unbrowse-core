@@ -492,8 +492,8 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned before the owner signed in, it stays on the node for good (R2.8); learned again after, it still does.
-    let since = crate::link::signed_in_now().map(|l| l.linked);
+    // Learned while the node was off the network, it stays on the node for good (R2.8); learned again after, it still does.
+    let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {

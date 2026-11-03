@@ -275,6 +275,7 @@ pub const PASSKEYS: Format = items("passkeys", "passkeys.json");
 // The owner's choices and the node's own bookkeeping.
 pub const TELEMETRY: Format = fields("telemetry", "telemetry.json");
 pub const LINK: Format = fields("link", "owner.json");
+pub const JOINED: Format = fields("joined", "joined.json");
 pub const BROWSER: Format = fields("browser", "browser.json");
 pub const REPORTS: Format = fields("reports", "reports.json");
 pub const REPORTS_STATE: Format = fields("reports-state", "reports-state.json");
@@ -332,6 +333,7 @@ pub const ALL: &[&Format] = &[
     &PASSKEYS,
     &TELEMETRY,
     &LINK,
+    &JOINED,
     &BROWSER,
     &REPORTS,
     &REPORTS_STATE,
