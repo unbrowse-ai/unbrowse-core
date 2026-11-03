@@ -1879,7 +1879,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"wallet_import">>("wallet_import", { backup, passphrase });
   }
 
-  /** The root key as 24 words, for the owner to write down and keep off this machine. */
+  /** The node's recovery phrase, for the owner to write down and keep off this machine. 12 words are seed words: they open this node's wallet, the same address, in any wallet app, and bring the node back. 24 words are an older node's key: they bring back this node only, and its wallet goes into a wallet app through wallet_export. */
   walletPhrase(): Promise<string> {
     return this.command<OwnerResult<"wallet_phrase">>("wallet_phrase");
   }
@@ -1889,7 +1889,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"wallet_renew">>("wallet_renew");
   }
 
-  /** Brings back the root key its 24 words write out, keeping the key it replaces. */
+  /** Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words. */
   walletRestore(words: string): Promise<Restored> {
     return this.command<OwnerResult<"wallet_restore">>("wallet_restore", { words });
   }
