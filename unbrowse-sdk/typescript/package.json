@@ -33,6 +33,10 @@
     "./openai-agents": {
       "types": "./dist/adapters/openai-agents.d.ts",
       "default": "./dist/adapters/openai-agents.js"
+    },
+    "./tools": {
+      "types": "./dist/adapters/core.d.ts",
+      "default": "./dist/adapters/core.js"
     }
   },
   "files": [
