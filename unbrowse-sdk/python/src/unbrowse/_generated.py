@@ -397,7 +397,7 @@ class DomainProof(TypedDict):
     file: str
     served: Optional[str]
     unreachable: Optional[str]
-    deposit_unb: float
+    deposit_usdc: float
     request: Optional[int]
     tx: Optional[str]
     next: str

@@ -699,15 +699,19 @@ A node is also a witness for domains that prove themselves by HTTP (R4.15; `app/
 runs over the chain and plain HTTPS, never the swarm: a witness learns of requests from `Domains.rounds` and
 `roundOf`, not from peers.
 
-- **Who.** A node whose wallet's bond is filled to its base enlists itself (`Domains.enlist`) and stays on the list
-  while the `witness` setting is on (the default); turned off (`unbrowse-node domain witness off`), it takes itself off
+- **Who.** A node whose wallet's own stake counts (R6.27) enlists itself (`Domains.enlist(pledge, routes)`), pledging
+  all of that stake on the routes it counts on, and stays on the list while the `witness` setting is on (the default).
+  The draw weighs a witness by its pledge and its answer deposit is 10% of it (spec §85 item 6). The pass enlists
+  again when it must or gains much: its pledge is more than counts, the stake it enlisted with is about to lapse and
+  its checks renewed it, or what counts has doubled; each enlisting passes it over for requests already made, so it
+  doesn't re-pledge on every change. Turned off (`unbrowse-node domain witness off`), it takes itself off
   (`unenlist`). Answers it already gave keep their deposits until they settle or season. Its answer deposits come
   from the wallet's own UNB, not its bond, so the pass keeps `Domains` allowed to take them (an `approve`, sent only when
   the allowance is short); a draw passes over a wallet that couldn't post one. Witnessing never touches the bond.
 - **Each pass** (`witness::pass`, in the background loop): it reads the rounds made since its last pass, at most 32, and
   each open round it is part of. For a round that drew its wallet it fetches the domain's file once, commits to the
-  wallet the file names (or to none) within the first epoch, posting its 5,000 UNB answer deposit, and reveals in the
-  second; once a binding has seasoned (90 epochs) it takes its answer deposit back (`release`). The requester's node draws its round once the seed block is mined and settles
+  wallet the file names (or to none) within the first epoch, posting its answer deposit and showing the routes its stake
+  counts on, and reveals in the second; once a binding has seasoned (90 epochs) it takes its answer deposit back (`release`). The requester's node draws its round once the seed block is mined and settles
   it once every answer is in or the reveal epoch is over; any other enlisted node does only once the round has stalled,
   64 blocks past its seed block or an hour past its reveal epoch, so the witnesses don't race to send one write. Each write is
   tried as a call first, so a round another node already moved on costs no gas. What it committed to is kept in

@@ -71,7 +71,17 @@ contract DeployLean is Script {
         // zero, and a juror then needs only some own stake counted in every epoch of the last 90.
         uint256 jurorStake = vm.envOr("JUROR_STAKE", uint256(0));
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, jurorStake);
-        Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
+        // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6) are OPEN (owner): DOMAIN_DEPOSIT and
+        // DOMAIN_WITNESS_FEE, in USDC's smallest unit, once they are set. Unset they are zero: a request then costs
+        // nothing and a witness is paid nothing.
+        Domains domains = new Domains(
+            next,
+            ROOT_ANCHORS,
+            ESCROW_WAIT,
+            EPOCH_LENGTH,
+            vm.envOr("DOMAIN_DEPOSIT", uint256(0)),
+            vm.envOr("DOMAIN_WITNESS_FEE", uint256(0))
+        );
         address bounties = bounty ? address(new Bounties(next, unb)) : address(0);
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, msg.sender, pool,

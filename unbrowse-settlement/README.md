@@ -443,26 +443,30 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
   proof replaces it when it names the bound wallet, or when it was signed after the binding, and its wait starts from
   it; an older proof naming another wallet is `StaleProof` (audit D-1).
 
-**HTTP witnesses (R4.15).** A round is a request (`requestDomain(domain, wallet)`, deposit `DEPOSIT_BPS` of the bond
-floor) or a re-check (`recheck(domain)`, deposit `RECHECK_BPS`):
+**HTTP witnesses (R4.15, spec §85 item 6).** A round is a request (`requestDomain(domain, wallet)`, a deposit of
+`deposit` USDC, `domain.deposit`, OPEN and fixed at deployment) or a re-check (`recheck(domain)`, a deposit of `RECHECK`
+(1) times the largest answer deposit the first witnesses still hold, in UNB, plus its witnesses' fees in USDC):
 
 | Step | Function | Who | What happens |
 |---|---|---|---|
-| enlist | `enlist()`, `unenlist()` | a wallet whose bond is filled to its base | joins the witness list (one slot per wallet, never moved, taken again when it comes back, so cycling adds no dead slots, audit D-2) or leaves it; the bond is only read, never moved |
-| request | `requestDomain`, `recheck` | anyone | takes the deposit in UNB; fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's length |
-| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks): enlisted then and still, bonded to base, holding and having allowed an answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
-| commit | `commit(id, commitment(id, witness, found, salt))` | a drawn witness, within an epoch of the draw | takes an answer deposit of `stake()` (`STAKE_BPS`, 10% of the floor) from the witness's own UNB into `Domains` (`locked`); its bond must still be filled, and is never touched |
+| enlist | `enlist(pledge, routes)`, `unenlist()` | a wallet whose own stake counts (R6.27) on `routes`, ascending, to at least `pledge` (`ownCounted`), not left or marked | joins the witness list pledging that stake, or changes its pledge, or leaves. The list is a run of tickets that only grows: a pledge above the wallet's largest adds a ticket for the rise, any other (and coming back) reuses its tickets, so cycling adds no dead weight (audit D-2). It records the epoch the stake it enlisted with lapses at (`until`). The bond is only read, never moved |
+| request | `requestDomain`, `recheck` | anyone | takes the deposit (USDC; a re-check's UNB and fees); fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's tickets and weight |
+| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake not lapsed, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
+| commit | `commit(id, commitment(id, witness, found, salt), routes)` | a drawn witness, within an epoch of the draw | takes an answer deposit of `answerDeposit(pledge)` (`STAKE_BPS`, 10% of the pledge it was drawn with) from the witness's own UNB into `Domains` (`locked`); its own stake must still count on `routes` to that pledge, and is never touched |
 | reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
-| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `FEE_BPS` (0.2% of the floor) from the deposit. Answer deposits come back, except those of the witnesses who named a bound wallet |
+| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet |
 | release | `release(id)` | anyone | returns the answer deposits a bound request still holds once its binding has seasoned (`SEASONING`, 90 epochs) with no re-check open, or the domain is no longer bound by it |
 
 A re-check may be asked for until the binding seasons, and a new request for an HTTP-bound domain only once it has
 (`InWindow` before). On `Overturned` the domain is unbound and its policy cleared; each first witness who named the
 wallet loses its answer deposit, held here; `REPORTER_BPS` (25%) of what they lose goes to the challenger and the rest
-is burned; the challenger has its deposit back less the fees. No bond is touched. Shares paid to the wallet before an
-overturn stay paid; later ones follow the new result. On `Stands` the challenger's deposit, less the fees, goes in
-equal parts to the first witnesses whose answer deposits are still held. A `Bound` or `Superseded` request returns its deposit less the fees;
-`Failed` and `Expired` burn the rest.
+is burned; the challenger has its UNB deposit back. No bond is touched. Shares paid to the wallet before an overturn
+stay paid; later ones follow the new result. On `Stands` the challenger's UNB deposit goes in equal parts to the first
+witnesses whose answer deposits are still held. Whatever the outcome, the fees a re-check's witnesses didn't take go
+back to the challenger. A `Bound` or `Superseded` request returns its deposit less the fees; `Failed` and `Expired` burn
+the rest: the USDC joins Settlement's burn buffer (`burnFromDomains`, R4.6). The constructor refuses a witness fee that
+five times over exceeds the deposit (`FeesOverDeposit`); deploys pass 0 for both until the owner sets them
+(`DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`).
 
 **Payment.** `payee(domainHash)` is the domain's wallet once `escrowWait` epochs have passed since its proof or binding
 and no re-check is open, else zero. `releaseEscrow(domain)` pays a DNSSEC-proven wallet the whole escrow, and an
@@ -474,14 +478,16 @@ HTTP-bound wallet sets an execute price or hosts only once `seasoned`: `SEASONIN
 no re-check open (`NotSeasoned`). `policyOf(domain)` reads it back; a change of wallet or an overturn clears it.
 
 **Views.** `siteOf(domain)` (wallet, release epoch, DNSSEC inception, zero for HTTP), `bindingOf(domain)` (`http`,
-the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `openOf(domainHash)`, `rounds`, `pool`,
-`poolSize`, `slotOf`, `locked`, `stake()`, `epoch()`, and the constants above.
+the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `depositsOf(id)` (pledges, answer deposits, USDC
+and UNB in), `openOf(domainHash)`, `rounds`, `tickets(i)`, `ticketCount`, `weight`, `witnessOf(wallet)` (pledge,
+capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `answerDeposit(pledge)`, `locked`,
+`deposit`, `witnessFee`, `epoch()`, and the constants above.
 
 | Event | When |
 |---|---|
 | `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have, or replacing an HTTP binding |
 | `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
-| `Enlisted(witness, slot)`, `Unenlisted(witness)` | the witness list |
+| `Enlisted(witness, pledge, capacity)`, `Unenlisted(witness)` | the witness list |
 | `Requested(id, domainHash, domain, wallet, by, seedBlock, recheck)` | `requestDomain`, `recheck` |
 | `Drawn(id, witnesses, commitEnd, revealEnd)`, `Committed(id, witness)`, `Revealed(id, witness, found)` | the round |
 | `Settled(id, domainHash, outcome)` | the round's end, whatever ended it |

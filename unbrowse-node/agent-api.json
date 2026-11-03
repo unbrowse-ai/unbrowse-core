@@ -1303,7 +1303,7 @@
             "null"
           ]
         },
-        "deposit_unb": {
+        "deposit_usdc": {
           "type": "number"
         },
         "request": {
@@ -1329,7 +1329,7 @@
         "file",
         "served",
         "unreachable",
-        "deposit_unb",
+        "deposit_usdc",
         "request",
         "tx",
         "next"

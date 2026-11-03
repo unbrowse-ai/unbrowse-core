@@ -275,7 +275,7 @@ pub fn types() -> Map<String, Value> {
         ("LeftNetwork", all(json!({ "tx": s(), "back_at": int() }))),
         (
             "DomainProof",
-            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_unb": num(),
+            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_usdc": num(),
                 "request": int_null(), "tx": s_null(), "next": s() })),
         ),
         (

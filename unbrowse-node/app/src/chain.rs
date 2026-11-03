@@ -263,6 +263,11 @@ pub const VEST_EPOCHS: u64 = 14;
 /// `fraud.juror_stake` (R6.34): OPEN (owner), so a deployment passes zero until it is set, and a juror then needs only
 /// some own stake counted in every epoch of the last 90.
 const JUROR_STAKE: u64 = 0;
+/// `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): an HTTP domain request's deposit and each
+/// revealing witness's fee, in USDC. Both OPEN (owner), so a deployment passes zero until they are set: a request then
+/// costs nothing and a witness is paid nothing.
+const DOMAIN_DEPOSIT: u64 = 0;
+const DOMAIN_WITNESS_FEE: u64 = 0;
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
 /// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.

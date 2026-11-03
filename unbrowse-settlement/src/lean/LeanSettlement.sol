@@ -1039,6 +1039,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         usdc.safeTransfer(to, amount);
     }
 
+    /// @notice Adds `amount` USDC, which `domains` has just sent here, to the burn buffer (R4.6): what is left of a
+    ///         failed or expired HTTP domain request's deposit, which burns (R4.15 items 2 and 4). Only for `domains`.
+    function burnFromDomains(uint256 amount) external {
+        if (msg.sender != address(domains)) revert NotAuthorized();
+        uint256 buffer = burnBuffer + amount;
+        burnBuffer = buffer;
+        emit BurnBuffered(amount, buffer);
+    }
+
     // ─────────────────────────────────────────────────────────────── claims
 
     /// @notice The EIP-712 digest the agent signs, for off-chain code to check its hashing.

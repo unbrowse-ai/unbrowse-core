@@ -319,17 +319,18 @@ Linux).
 
 ### Domain witnesses
 
-Every node with its bond filled to its base is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
-it enlists on `Domains`, and for each request that draws it it fetches the domain's file, commits and reveals its
-answer, posting a 5,000 UNB answer deposit (10% of the floor) from the wallet's own UNB with each, paid 100 UNB per
-answer. Its bond only makes it eligible and is never touched; keep 5,000 UNB a round outside the bond, or the draw
-passes the wallet over. Its gas is the node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
+Every node whose own stake counts (R6.27) is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
+it enlists on `Domains` pledging that stake, which weighs its draw, and for each request that draws it it fetches the
+domain's file, commits and reveals its answer, posting an answer deposit of 10% of its pledge from the wallet's own UNB
+with each, paid the deployment's witness fee in USDC per answer (`domain.witness_fee`, OPEN; 0 until the owner sets
+it). Its stake only makes it eligible and is never touched; keep 10% of the pledge a round outside the bond, or the
+draw passes the wallet over. Its gas is the node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
 
 - **Opt out:** `unbrowse-node domain witness off` (the `witness` setting). From its next pass the node takes itself
   off the list; answers it already gave keep their deposits until their rounds settle, or, for a bound domain it
   named, until the binding seasons. `domain witness on` puts it back.
 - **A site owner** proving a domain without DNSSEC: `unbrowse-node domain prove-http <domain>` prints the file to serve
-  at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the 1,000 UNB deposit and sends the
+  at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the deposit (USDC, `domain.deposit`) and sends the
   request, and `domain status <domain>` follows it. Keep the file served until the binding seasons (90 epochs): a
   re-check before then that doesn't find the wallet overturns it, though shares already paid stay paid.
 
