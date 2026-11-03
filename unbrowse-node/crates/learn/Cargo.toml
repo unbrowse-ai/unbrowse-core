@@ -28,6 +28,8 @@ dirs = "5"
 wreq = { version = "6.0.0-rc.31", features = ["gzip", "deflate", "brotli", "zstd"] }
 wreq-util = { version = "3.0.0-rc.14", features = ["emulation-compression"] }
 scraper = "0.20"
+# The bundled roots the test CA is added to (feature `test-roots` only).
+webpki-root-certs = { version = "1.0.11", optional = true }
 
 [dev-dependencies]
 webpki-roots = "1.0.11"
@@ -37,3 +39,8 @@ rand = "0.9"
 
 [lints]
 workspace = true
+
+[features]
+# Test harness only (antithesis/): the Chrome-shaped transport also trusts the PEM certificates named by
+# UNBROWSE_TEST_EXTRA_ROOTS, so a fixture site can serve HTTPS under a test CA (http.rs `test_roots`). Off by default.
+test-roots = ["dep:webpki-root-certs"]

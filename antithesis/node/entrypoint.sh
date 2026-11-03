@@ -42,7 +42,7 @@ EOF
   mkdir -p "$UNBROWSE_HOME/jars" "$UNBROWSE_HOME/routes"
   case "$NODE_ROLE" in
     contributor) cp /opt/unbrowse-antithesis/route-*.json "$UNBROWSE_HOME/routes/" ;;
-    caller) printf '{"sid":"%s-session"}' "$NODE_NAME" > "$UNBROWSE_HOME/jars/shop.example.com:8080.json" ;;
+    caller) printf '{"sid":"%s-session"}' "$NODE_NAME" > "$UNBROWSE_HOME/jars/shop.example.com.json" ;;
   esac
 fi
 

@@ -21,6 +21,8 @@ import helper_chain as C
 import helper_nodes as N
 
 USDC_UNITS = 10**6
+# bond.withheld_share in papers/params.toml (spec §85, R6.9): half of each claim of a wallet that lists.
+WITHHELD_SHARE_BPS = 5_000
 
 
 def check():
@@ -39,10 +41,10 @@ def _check():
     if C.rolled_back(at):
         print("settlement check skipped: the chain restarted from an older state", flush=True)
         return False
-    length = s.call("epochLength", block=at)[0]
 
-    listed = s.logs("EntryListed", at)
     claimed = s.logs("Claimed", at)
+    # contributor and domain of every entry known, as the chain has them at `at` (there is no listing event).
+    known = {e: s.call("entry", e, block=at) for e in C.entries_known(s, at)}
     wallets = {N.PLATFORM, *N.OWNER.values()}
     for ev, field in (("Deposited", "payer"), ("Vesting", "who"), ("BondWithheld", "identity"), ("BondFilled", "identity"), ("Joined", "identity")):
         wallets |= {l[field].lower() for l in s.logs(ev, at)}
@@ -59,15 +61,13 @@ def _check():
 
     # settlement-usdc-equals-its-liabilities
     deposits = sum(s.call("account", w, block=at)[0] for w in wallets)
-    domains = {l["domain"] for l in listed}
-    escrow = sum(s.call("escrow", "0x" + C.keccak256(d.encode()).hex(), block=at)[0] for d in domains)
+    domains = {v[1] for v in known.values() if int(v[1], 16)}
+    escrow = sum(s.call("escrow", d, block=at)[0] for d in domains)
     vesting = {w: s.call("vestingOf", w, block=at)[0] + s.call("vestedOf", w, block=at)[0] for w in wallets}
     burn_buffer = s.call("burnBuffer", block=at)[0]
     held_usdc = usdc.call("balanceOf", s.address, block=at)[0]
     owed = deposits + escrow + sum(vesting.values()) + burn_buffer
     always(held_usdc == owed, "Settlement's USDC equals its deposits, escrow, vesting and burn buffer", {"block": at, "held": held_usdc, "deposits": deposits, "escrow": escrow, "vesting": sum(vesting.values()), "burn_buffer": burn_buffer})
-    withheld = s.logs("BondWithheld", at)
-    sometimes(len(withheld) > 0, "a server's or contributor's earnings were withheld into its bond through the pool", {"withheld": len(withheld)})
 
     # Which payer each agent key is, from the workload's own record of the keys it made.
     payer_of = {a["address"]: N.OWNER[a["node"]] for a in agents}
@@ -87,7 +87,8 @@ def _check():
 
     def claimable_epochs(block):
         """The voucher epochs a claim mined in `block` can be for: the block's epoch and the one before (the window)."""
-        now = int(C.rpc("eth_getBlockByNumber", [hex(block), False])["timestamp"], 16) // length
+        # The contract's own epoch at that block, however it counts them (spec R0.7 counts in blocks; the code may not).
+        now = s.call("epoch", block=block)[0]
         return {now, now - 1}
 
     # each-line-is-paid-at-most-once
@@ -111,7 +112,7 @@ def _check():
             always_less_than_or_equal_to(got, cap, "the claims of an epoch never pass its agent key's cap", {"agent": agent, "epoch": epoch})
 
     # serving-share-pays-the-node-that-served
-    contributor_of = {l["entryId"].lower(): l["contributor"].lower() for l in listed}
+    contributor_of = {e: v[0].lower() for e, v in known.items()}
     for tx in sorted({ev["tx"] for ev in claimed}):
         r = C.receipt(tx)
         if not r:
@@ -141,6 +142,39 @@ def _check():
             if any(len(signed_lines(e["agent"].lower(), e["entryId"].lower(), e["index"], epochs)) != 1 for e in claimed if e["tx"] == tx):
                 break  # a line this claim paid isn't told apart on disk: who it names is unknown
             always_or_unreachable(w in may_earn, "nobody earns from a claim but its contributors and the servers its lines name", {"tx": tx, "earner": w})
+
+    # withholding-follows-the-stake-only-bond (spec §85): only a wallet that lists has earnings withheld (R6.8), and
+    # from each of its claims exactly ⌊s·c⌋ is withheld and the rest paid (R6.9), with s = bond.withheld_share. The
+    # claim `c` of a wallet in one claim transaction is what it was paid (Vesting) plus what was withheld; one unit of
+    # rounding per line the transaction claimed is allowed, since the spec floors per claim and a batch holds several.
+    listers = {v[0].lower() for v in known.values() if int(v[0], 16)}
+    vest_ev, withheld_ev = s.events["Vesting"], s.events["BondWithheld"]
+    for tx in sorted({ev["tx"] for ev in claimed}):
+        r = C.receipt(tx)
+        if not r:
+            continue
+        lines_in_tx = sum(1 for ev in claimed if ev["tx"] == tx)
+        paid, withheld = {}, {}
+        for l in r["logs"]:
+            if l["address"].lower() != s.address.lower():
+                continue
+            if l["topics"][0] == s.topic("Vesting"):
+                v = s.decode_log(vest_ev, l)
+                paid[v["who"].lower()] = paid.get(v["who"].lower(), 0) + v["amount"]
+            elif l["topics"][0] == s.topic("BondWithheld"):
+                v = s.decode_log(withheld_ev, l)
+                withheld[v["identity"].lower()] = withheld.get(v["identity"].lower(), 0) + v["usdcWithheld"]
+        for w, amount in withheld.items():
+            if w not in listers:
+                always(amount == 0, "a wallet that never listed has none of its earnings withheld (R6.8)", {"tx": tx, "wallet": w, "withheld": amount})
+        for w in listers:
+            c_ = paid.get(w, 0) + withheld.get(w, 0)
+            if c_ == 0:
+                continue
+            want = (c_ * WITHHELD_SHARE_BPS) // 10_000
+            got = withheld.get(w, 0)
+            always(abs(got - want) <= lines_in_tx, "a listing wallet's claim has exactly half withheld and the rest paid (R6.9)", {"tx": tx, "wallet": w, "claim": c_, "withheld": got, "want": want})
+            sometimes(got > 0, "a listing wallet's claim was withheld into stake on its routes", {"tx": tx})
 
     # vesting-stays-withdrawable
     limit = C.block_gas_limit()
