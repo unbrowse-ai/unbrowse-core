@@ -186,8 +186,9 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
-  that came over https and a field whose frame is on that page's site. The node asks the owner nothing first (R1.31):
-  what to ask its user before paying is the agent's call, and the activity log names the card and the page. The owner adds a card with
+  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the window,
+  showing the card and the site it goes to; one approval covers that card on that page's site, in the asking
+  session's tab, for 10 minutes. Every route call that pays with a card asks again. The owner adds a card with
   `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's

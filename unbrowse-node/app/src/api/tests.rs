@@ -92,6 +92,19 @@ fn a_node_without_its_browser_says_so() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The owner's token is readable by this user only, in a folder only this user can open.
+#[test]
+#[cfg(unix)]
+fn the_owners_token_is_this_users_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = store::scratch_home("owner-token-private");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_owner_token("tok").unwrap();
+    assert_eq!(std::fs::metadata(home.join("owner.token")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700, "the node's folder is private");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A node that can't take the port -- a supervisor restarting it while another node still serves -- leaves the
 /// running node's owner token alone, so the window keeps talking to the node that answers.
 #[tokio::test]
@@ -1252,4 +1265,59 @@ fn only_a_payer_within_its_free_failures_explores() {
     assert!(goal::explores(false, true), "a read, within the cap");
     assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
     assert!(!goal::explores(true, true), "a write");
+}
+
+/// An agent's call of a route that pays with a card from the vault waits for the owner, every time: the window is
+/// asked, showing the card, the site and what the route does, and a refusal comes back as the call's error with
+/// nothing filled or sent. Any agent key can name a card; only the owner can let it go.
+#[test]
+fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
+    let home = store::scratch_home("card-call-asks");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let keep = crate::vault_keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
+    assert!(keep.is_sealed(), "a test build seals the vault in its scratch home, never the system's keystore");
+    let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", "123", "Ada Lovelace").unwrap();
+    vault::add_card(&keep, "visa", &card, "You").unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "POST", "status": 200,
+        "url": "https://checkout.card-asks.example/charge", "needs_browser": false, "sets_cookie": false,
+        "fields": [{ "loc": { "in": "header", "key": "x-card" }, "class": "input", "name": "card", "secret": true, "default": null }] }], "provisional": false })).unwrap();
+    let route = store::Route::from_graph("buy".into(), "buy the ticket".into(), "https://checkout.card-asks.example/".into(), graph).unwrap();
+    let site = route.site.clone();
+    let inputs = HashMap::from([("card".to_string(), "vault:card:visa:number".to_string())]);
+    let (n, ag, r) = (node.clone(), a.clone(), route.clone());
+    let calling = rt.spawn(async move { call::run_route(&n, &ag, r, inputs, None, vec![]).await });
+    let asked = rt.block_on(async {
+        for _ in 0..1000 {
+            if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == site) {
+                return Some(ask);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    });
+    let asked = asked.expect("the owner is asked before a card is filled into a route call");
+    let pay = asked.pay.expect("the ask is a payment");
+    assert_eq!((pay.card.as_str(), pay.route.as_deref()), ("visa (card ending 4242)", Some("buy the ticket")));
+    crate::hands::answer(&asked.site, crate::hands::Answer::Declined);
+    let (status, why) = rt.block_on(calling).unwrap().expect_err("a declined payment never runs");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    assert!(why.contains("declined") && !why.contains("4242424242424242"), "{why}");
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&home);
 }

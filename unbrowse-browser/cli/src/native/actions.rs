@@ -3464,6 +3464,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "navigate" => handle_navigate(cmd, state).await,
         "read" => handle_read(cmd, state).await,
         "url" => handle_url(state).await,
+        "document" => handle_document(state).await,
         "cdp_url" => handle_cdp_url(state),
         "inspect" => handle_inspect(state).await,
         "title" => handle_title(state).await,
@@ -6022,6 +6023,17 @@ async fn navigate_active_page(
     Ok(result)
 }
 
+/// Which document the active tab shows: its main frame's loader id, which a new load (a navigation, a reload, a form
+/// sent) changes and nothing else does. A fragment, `history.pushState` or a page script can't change or fake it, so a
+/// node holding something a page may hold asks this, not the address, whether it is still the same page.
+async fn handle_document(state: &DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+    let tree = mgr.client.send_command_no_params("Page.getFrameTree", Some(&session_id)).await?;
+    let loader = tree["frameTree"]["frame"]["loaderId"].as_str().ok_or("the page has no document")?;
+    Ok(json!({ "document": loader }))
+}
+
 async fn handle_url(state: &DaemonState) -> Result<Value, String> {
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
@@ -6865,6 +6877,15 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'value' parameter")?;
     // The site the field's own frame must be on, for a value that belongs to one site (a login from a vault).
     let on_site = cmd.get("site").and_then(|v| v.as_str());
+    // The kind of secret it is, which decides the fields it may go into. A kind this engine doesn't know fills
+    // nothing: a secret is never written into a field nobody checked.
+    let kind = match cmd.get("field").and_then(|v| v.as_str()) {
+        Some(k) => Some(interaction::SecretField::parse(k).ok_or_else(|| format!("a secret of kind {k} goes into no field this browser knows: nothing was filled"))?),
+        None => None,
+    };
+    if kind.is_some() && on_site.is_none() {
+        return Err("a secret's field is checked only with the site it belongs to: nothing was filled".into());
+    }
 
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
@@ -6887,9 +6908,11 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         value,
         &state.iframe_sessions,
         on_site,
+        kind,
     )
     .await?;
-    Ok(json!({ "filled": selector }))
+    // Said back so a node that asked for the field's check knows this browser made it.
+    Ok(json!({ "filled": selector, "field_checked": kind.is_some() }))
 }
 
 async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -10704,6 +10727,7 @@ async fn execute_subaction(
                 selector,
                 value,
                 &state.iframe_sessions,
+                None,
                 None,
             )
             .await?;
