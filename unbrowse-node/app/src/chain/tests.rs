@@ -287,7 +287,7 @@ async fn usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor() {
     unbrowse_core::load_or_create(&operator).unwrap();
     anvil.fund(owner_address(&operator).unwrap()).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
-    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
     let d = file.deployment.unwrap();
     assert_eq!(d.usdc_decimals, 18);
 
@@ -343,7 +343,7 @@ async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() 
     unbrowse_core::load_or_create(&operator).unwrap();
     anvil.fund(owner_address(&operator).unwrap()).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
-    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
     let d = file.deployment.unwrap();
 
     let n = crate::testchain::node("own-deposit");
@@ -396,7 +396,7 @@ async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
     unbrowse_core::load_or_create(&operator).unwrap();
     anvil.fund(owner_address(&operator).unwrap()).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-mainnet") };
-    let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed on UNB's v4 pool");
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed on UNB's v4 pool");
     let d = file.deployment.unwrap();
     assert_eq!((d.usdc, d.usdc_decimals, d.unb), (net.usdc, 6, unb), "Arc's USDC and the live UNB");
     let s = LeanSettlement::new(d.settlement, &p);
@@ -443,7 +443,7 @@ async fn a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest()
     anvil.fund(owner_address(&operator).unwrap()).await;
     mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
-    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 }), &DEVNET_OPEN).await.expect("deployed");
     let d = file.deployment.unwrap();
     assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6));
     assert!(gas_is_usdc(net, &d));
@@ -491,7 +491,7 @@ async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_
     anvil.fund(owner_address(&operator).unwrap()).await;
     mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
-    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+    let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 }), &DEVNET_OPEN).await.expect("deployed");
     assert!(gas_is_usdc(net, &file.deployment.unwrap()));
 
     let n = crate::testchain::node("money-start");
@@ -696,7 +696,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     // Gas is the owner's own: with none, the deployment is refused before anything is sent, and no cheat pays it.
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
     let seed = PoolSeed { usdc: 1_000.0, unb: 1_000.0 };
-    let e = deploy_shared(&l, &keys, Some(seed)).await.unwrap_err();
+    let e = deploy_shared(&l, &keys, Some(seed), &DEVNET_OPEN).await.unwrap_err();
     assert!(e.contains(&format!("{owner:#x}")) && e.contains("faucet"), "{e}");
     assert_eq!(probe.get_balance(owner).await.unwrap(), U256::ZERO);
     assert_eq!(probe.get_transaction_count(owner).await.unwrap(), 0);
@@ -705,23 +705,23 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     // owner doesn't hold: both are refused before anything is sent.
     let funded = gas_units(10_000.0);
     let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, funded)).await.unwrap();
-    let e = deploy_shared(&l, &keys, None).await.unwrap_err();
+    let e = deploy_shared(&l, &keys, None, &DEVNET_OPEN).await.unwrap_err();
     assert!(e.contains("say how much USDC and UNB"), "{e}");
-    let e = deploy_shared(&l, &keys, Some(seed)).await.unwrap_err();
+    let e = deploy_shared(&l, &keys, Some(seed), &DEVNET_OPEN).await.unwrap_err();
     assert!(e.contains("holds 0 USDC and the pool's seed is 1000"), "{e}");
     assert_eq!(probe.get_transaction_count(owner).await.unwrap(), 0, "nothing sent");
 
     // The owner gets USDC from the network's faucet, as much as it has gas, and deploys: Settlement on the
     // network's own USDC, the test UNB, and a pool seeded from the owner's USDC and minted UNB.
     mint_stand_in(&rpc, &circle, net.usdc, owner, 10_000.0).await;
-    let (path, file) = deploy_shared(&l, &keys, Some(seed)).await.expect("the owner deploys");
+    let (path, file) = deploy_shared(&l, &keys, Some(seed), &DEVNET_OPEN).await.expect("the owner deploys");
     assert_eq!(path, scratch.join("networks").join("arc-testnet.json"));
     let d = file.deployment.clone().unwrap();
     assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
     assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6), "the network's own USDC, its decimals recorded");
     println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, gas_f(funded - probe.get_balance(owner).await.unwrap()));
     assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
-    assert!(deploy_shared(&l, &keys, Some(seed)).await.unwrap_err().contains("already deployed"), "never a second Settlement");
+    assert!(deploy_shared(&l, &keys, Some(seed), &DEVNET_OPEN).await.unwrap_err().contains("already deployed"), "never a second Settlement");
     assert!(chain.deployed().is_err(), "a running node takes the deployment at its next start");
     let usdc = USDC::new(net.usdc, &probe);
     assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the seed came from the owner's USDC");
@@ -820,12 +820,12 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
     store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
     let sent = probe.get_transaction_count(owner).await.unwrap();
-    let e = deploy_shared(&l, &keys, None).await.unwrap_err();
+    let e = deploy_shared(&l, &keys, None, &DEVNET_OPEN).await.unwrap_err();
     assert!(e.contains("its pool trades"), "{e}");
     assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent, "nothing sent");
     named.existing = Existing { pool: Some(d.pool), ..Default::default() };
     store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
-    let (_, on_pool) = deploy_shared(&l, &keys, None).await.expect("Settlement on the named pool");
+    let (_, on_pool) = deploy_shared(&l, &keys, None, &DEVNET_OPEN).await.expect("Settlement on the named pool");
     let d2 = on_pool.deployment.unwrap();
     assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
     assert_ne!(d2.settlement, d.settlement);
@@ -1088,6 +1088,28 @@ fn an_entry_is_its_bodys() {
 }
 
 /// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
+/// The open values (R10.11) have no default: each is checked before a deploy sends anything, as the contracts check it.
+#[test]
+fn the_open_values_are_the_deployers_and_never_zero() {
+    let ok = OpenValues { juror_stake: 500.0, domain_deposit: 10.0, witness_fee: 0.5, minority_loss: 0.25 };
+    let (juror, deposit, fee, bps) = ok.units(6).unwrap();
+    assert_eq!(juror, U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64)));
+    assert_eq!(deposit, U256::from(10_000_000u64));
+    assert_eq!(fee, U256::from(500_000u64));
+    assert_eq!(bps, U256::from(2_500u64));
+    for bad in [
+        OpenValues { juror_stake: 0.0, ..ok },
+        OpenValues { domain_deposit: 0.0, ..ok },
+        OpenValues { witness_fee: 0.0, ..ok },
+        OpenValues { witness_fee: 2.5, ..ok },
+        OpenValues { minority_loss: 0.0, ..ok },
+        OpenValues { minority_loss: 1.5, ..ok },
+        OpenValues { minority_loss: 0.00001, ..ok },
+    ] {
+        assert!(bad.units(6).is_err(), "{bad:?} is refused");
+    }
+}
+
 #[test]
 fn the_escrow_wait_is_the_deploys_choice() {
     assert_eq!(escrow_wait(Some(3)).unwrap(), 3);
