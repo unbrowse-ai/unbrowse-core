@@ -86,7 +86,7 @@ Settlement names no bounties (`LeanSettlement.bounties()` zero, the default depl
 
 | Command | What it does and prints |
 |---|---|
-| `domain prove-http <domain>` | **Running node:** a domain proof by HTTP witnesses (R4.15, `domain_prove_http`). Prints the file to serve at `https://<domain>/.well-known/unbrowse-escrow` (`wallet=0x…`, the node's wallet), whether the site serves it now, which wallet it serves or why it couldn't be read, and the request it would send with its deposit (1,000 UNB on the launch floor). Sends nothing |
+| `domain prove-http <domain>` | **Running node:** a domain proof by HTTP witnesses (R4.15, `domain_prove_http`). Prints the file to serve at `https://<domain>/.well-known/unbrowse-escrow` (`wallet=0x…`, the node's wallet), whether the site serves it now, which wallet it serves or why it couldn't be read, and the request it would send with its deposit (`deposit_usdc`: USDC, `domain.deposit`, OPEN; 0 until the owner sets it). Sends nothing |
 | `domain prove-http <domain> --send` | **Running node:** the same, then sends the request, paying the deposit, and prints its round id; refused while the site doesn't serve this wallet. The node's pass draws and settles the round |
 | `domain status <domain>` | **Running node:** the domain's wallet and how it was proven (`dnssec`, `http` or `none`), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether it is seasoned, and its open or binding round (`domain_status`), as JSON |
 | `domain witness` | Whether the node is a domain witness (the `witness` setting, on by default) |

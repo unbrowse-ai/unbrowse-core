@@ -250,7 +250,7 @@ export type DomainProof = {
   file: string;
   served: string | null;
   unreachable: string | null;
-  deposit_unb: number;
+  deposit_usdc: number;
   request: number | null;
   tx: string | null;
   next: string;

@@ -2,9 +2,10 @@
 //! nodes fetch a site's file at `https://<domain>/.well-known/unbrowse-escrow` and say on the chain what they found
 //! there; `Domains.sol` draws them, counts them, holds their answer deposits and pays them. This module is both sides of it:
 //!
-//! - **The witness duty**, in every node's background pass ([`pass`]): with its bond filled to its base it enlists as a
-//!   witness, and for each request that drew it, it fetches the file once, commits to the wallet it names (or to none)
-//!   within the round's first epoch, posting an answer deposit from the wallet's own UNB (never its bond), and reveals
+//! - **The witness duty**, in every node's background pass ([`pass`]): with own stake that counts (R6.27) it enlists as
+//!   a witness, pledging all of it (R4.15 item 2, spec §85 item 6): the draw weighs it by that pledge. For each request
+//!   that drew it, it fetches the file once, commits to the wallet it names (or to none) within the round's first epoch,
+//!   posting an answer deposit of `domain.stake` of its pledge from the wallet's own UNB (never its bond), and reveals
 //!   it in the second. The requester's node draws and settles the round;
 //!   any witness does once the requester has left it stalled (`STALLED_BLOCKS`, `STALLED_SECS`). The duty takes its
 //!   answer deposits back once a binding has seasoned, when nothing can overturn it any more. It fetches public hosts only, over HTTPS, with no redirect followed
@@ -192,14 +193,22 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     let mut writes = 0;
     let e = |e: alloy::contract::Error| e.to_string();
 
-    let enlisted = !dm.slotOf(me).call().await.map_err(e)?.is_zero();
-    if on && !enlisted {
-        // A witness needs own stake on routes, its bond (spec §85), and not to have left.
+    let w = dm.witnessOf(me).call().await.map_err(e)?;
+    let mut enlisted = w.on;
+    // The routes its own stake counts on (R6.27), ascending as Domains reads them: what it pledges, and what it shows
+    // when it commits.
+    let routes = if on { counting_routes(&p, d, me).await? } else { Vec::new() };
+    if on {
         let b = s.bondOf(me).call().await.map_err(e)?;
-        if !b.left && !b.own.is_zero() && try_send!(dm.enlist(), "enlisting as a domain witness") {
+        let counted = dm.ownCounted(me, routes.clone()).call().await.map_err(e)?;
+        let epoch = dm.epoch().call().await.map_err(e)?;
+        if !b.left && repledge(w.on, w.pledge, w.until, counted, epoch)
+            && try_send!(dm.enlist(counted, routes.clone()), "enlisting as a domain witness")
+        {
+            enlisted = true;
             writes += 1;
         }
-    } else if !on && enlisted && try_send!(dm.unenlist(), "leaving the domain witnesses") {
+    } else if enlisted && try_send!(dm.unenlist(), "leaving the domain witnesses") {
         writes += 1;
     }
 
@@ -248,7 +257,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                         match fetch(&r.domain).await {
                             Ok(found) => {
                                 let c = dm.commitment(rid, me, found.unwrap_or_default(), salt(&signer, d.domains, id)?).call().await.map_err(e)?;
-                                if try_send!(dm.commit(rid, c), "committing a domain witness's answer") {
+                                if try_send!(dm.commit(rid, c, routes.clone()), "committing a domain witness's answer") {
                                     duty.answers.insert(id, found.unwrap_or_default());
                                     writes += 1;
                                 }
@@ -290,6 +299,32 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     Ok(writes)
 }
 
+/// Whether the duty enlists again, pledging `counted`, its own stake that counts now: when it isn't on the list; when
+/// its pledge is more than counts, since a draw would pass over it and it couldn't commit; when the stake it enlisted
+/// with lapses within an epoch and its checks have renewed it; or when what counts has doubled. Each enlisting passes
+/// the wallet over for requests already made (R4.15 item 2), so the duty doesn't re-pledge on every change. A client
+/// choice, as every node's duty is.
+pub(crate) fn repledge(on: bool, pledge: U256, until: u64, counted: U256, epoch: u64) -> bool {
+    if counted.is_zero() {
+        return false;
+    }
+    !on || counted < pledge || (until <= epoch + 1 && counted >= pledge) || counted >= pledge * U256::from(2u8)
+}
+
+/// The routes `me`'s own stake counts on now (R6.27), ascending: every route it ever staked on whose stake counts.
+async fn counting_routes(p: &impl Provider, d: &Deployment, me: Address) -> Result<Vec<FixedBytes<32>>, String> {
+    let st_addr = chain::stakes_of(p, d).await?;
+    let st = chain::RouteStakes::new(st_addr, p);
+    let mut routes = Vec::new();
+    for r in chain::staked_routes(p, st_addr, d.block, me).await? {
+        if st.stakeOf(r, me).call().await.map_err(|e| e.to_string())?.counted {
+            routes.push(r);
+        }
+    }
+    routes.sort();
+    Ok(routes)
+}
+
 /// The background pass's part: the node's own wallet's duty, while its owner has it on.
 pub async fn pass(node: &Arc<Node>) {
     let (Ok(keys), Ok(d)) = (node.key(), node.chain.deployed()) else { return };
@@ -312,7 +347,8 @@ pub struct DomainProof {
     pub served: Option<String>,
     /// Why the site's file couldn't be read, when it couldn't.
     pub unreachable: Option<String>,
-    pub deposit_unb: f64,
+    /// The request's deposit, in USDC (`domain.deposit`): returned less the witnesses' fees once bound.
+    pub deposit_usdc: f64,
     pub request: Option<u64>,
     pub tx: Option<String>,
     pub next: String,
@@ -327,7 +363,9 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     let p = chain::as_signer(signer).await?;
     let dm = Domains::new(d.domains, &p);
     let deposit = deposit_units(&d).await?;
-    chain::approve(&p, d.domains, d.unb, me, deposit).await?;
+    if !deposit.is_zero() {
+        chain::approve(&p, d.domains, d.usdc, me, deposit).await?;
+    }
     let r = crate::rpc::mined!(dm.requestDomain(domain.to_string(), me), "asking for the domain by HTTP witnesses");
     if !r.status() {
         return Err("the domain request was reverted".into());
@@ -338,16 +376,14 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     duty.own.push(id);
     duty.open.push(id);
     keep(me, &duty)?;
-    chain::log("Asked for a domain by HTTP witnesses", "bond", Some(-chain::unb_f(deposit)), &tx, Some(format!("{domain}: five witnesses fetch its file; three naming this wallet bind it (R4.15)")));
+    chain::log("Asked for a domain by HTTP witnesses", "deposit", Some(-d.usdc_f(deposit)), &tx, Some(format!("{domain}: five witnesses fetch its file; three naming this wallet bind it (R4.15)")));
     Ok((id, tx))
 }
 
+/// A request's deposit, in USDC's smallest unit (`domain.deposit`, fixed at deployment).
 async fn deposit_units(d: &Deployment) -> Result<U256, String> {
     let read = ProviderBuilder::new().connect_http(chain::url());
-    let dm = Domains::new(d.domains, &read);
-    let base = dm.DEPOSIT_BASE().call().await.map_err(|e| e.to_string())?;
-    let bps = dm.DEPOSIT_BPS().call().await.map_err(|e| e.to_string())?;
-    Ok(base * bps / U256::from(10_000u64))
+    Domains::new(d.domains, &read).deposit().call().await.map_err(|e| e.to_string())
 }
 
 /// `domain prove-http <domain>`: what to serve, whether it is served, and, with `send`, the request.
@@ -363,7 +399,7 @@ async fn prove_on(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain: S
         Ok(w) => (w, None),
         Err(e) => (None, Some(e)),
     };
-    let deposit = chain::unb_f(deposit_units(&d).await?);
+    let deposit = d.usdc_f(deposit_units(&d).await?);
     let mut out = DomainProof {
         domain: domain.clone(),
         wallet: format!("{me:#x}"),
@@ -371,16 +407,16 @@ async fn prove_on(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain: S
         file: file_for(me),
         served: served.map(|w| format!("{w:#x}")),
         unreachable,
-        deposit_unb: deposit,
+        deposit_usdc: deposit,
         request: None,
         tx: None,
         next: String::new(),
     };
     if !send {
         out.next = if served == Some(me) {
-            format!("The site serves this wallet. Send the request with --send: {deposit} UNB, returned less the witnesses' fees once the domain is bound")
+            format!("The site serves this wallet. Send the request with --send: {deposit} USDC, returned less the witnesses' fees once the domain is bound")
         } else {
-            format!("Serve the file at {}, then send the request with --send ({deposit} UNB)", out.url)
+            format!("Serve the file at {}, then send the request with --send ({deposit} USDC)", out.url)
         };
         return Ok(out);
     }
@@ -499,7 +535,7 @@ pub fn cli(args: &[String]) -> i32 {
                         (None, Some(why)) => println!("It couldn't be read: {why}"),
                         (None, None) => println!("It serves no wallet now."),
                     }
-                    println!("The request: requestDomain(\"{}\", {}), with a deposit of {} UNB.", p.domain, p.wallet, p.deposit_unb);
+                    println!("The request: requestDomain(\"{}\", {}), with a deposit of {} USDC.", p.domain, p.wallet, p.deposit_usdc);
                     println!("{}", p.next);
                     0
                 }
@@ -593,8 +629,60 @@ pub(crate) mod tests {
         port
     }
 
+    /// The duty pledges again only when it must or when it gains much (a client choice): off the list, a pledge more
+    /// than counts, stake about to lapse, or what counts doubled; never with nothing counting.
+    #[test]
+    fn the_duty_repledges_only_when_it_must_or_gains_much() {
+        let u = |x: u64| U256::from(x);
+        assert!(repledge(false, u(0), 0, u(10), 5), "off the list, with stake that counts");
+        assert!(!repledge(false, u(0), 0, u(0), 5), "nothing counts: no witness");
+        assert!(repledge(true, u(10), 9, u(8), 5), "pledged more than counts");
+        assert!(!repledge(true, u(10), 9, u(12), 5), "a little more counts: kept, the draws already made still find it");
+        assert!(repledge(true, u(10), 9, u(20), 5), "doubled");
+        assert!(repledge(true, u(10), 6, u(10), 5), "about to lapse, and its checks renewed it");
+    }
+
+    /// Makes the own stake of `n` witnesses count (R6.27): a fresh payer pays one counting line on each witness's entry,
+    /// `route(i)`, and claims it, which serves the witness's route; then an epoch passes, so the stake is warm.
+    async fn serve_each(chain: &chain::Chain, d: &Deployment, n: usize, route: impl Fn(usize) -> String) {
+        use crate::chain::*;
+        let payer = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&payer).unwrap();
+        faucet(chain, &payer, 1_000.0).await.unwrap();
+        deposit(chain, &payer, 20.0).await.unwrap();
+        authorize(chain, &payer, 0, 100.0, 0).await.unwrap();
+        let epoch = current_epoch(chain).await.unwrap();
+        let payer_key = owner_signer(&payer).unwrap();
+        let agent = agent_signer(&payer, 0).unwrap();
+        let pp = as_signer(payer_key.clone()).await.unwrap();
+        let amount = d.fee_units(1.0);
+        for i in 0..n {
+            let line = LeanSettlement::Line { index: U256::from(1_000 + i), entryId: test_entry(&route(i)), amount, passed: true, holders: vec![] };
+            let v = LeanSettlement::Voucher {
+                payer: payer_key.address(),
+                agent: agent.address(),
+                epoch,
+                cumulative: amount * U256::from(i + 1),
+                lines: 0,
+                passedLines: 0,
+                receiptsRoot: line_leaf(&line),
+            };
+            let sig = agent.sign_hash_sync(&voucher_digest(d, &v)).unwrap();
+            async {
+                let r = crate::rpc::mined!(LeanSettlement::new(d.settlement, &pp).claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "serving a witness's route");
+                assert!(r.status(), "the line is claimed");
+                Ok::<(), String>(())
+            }
+            .await
+            .unwrap();
+        }
+        let p = ProviderBuilder::new().connect_http(url());
+        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.unwrap();
+        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    }
+
     /// One process, one Anvil: a site serves its file on loopback (the test's own origin, which no other build has),
-    /// five witness nodes enlist with their bonds, the site's owner sends its request, and the witnesses' passes draw,
+    /// five witness nodes enlist pledging their own counted stake (spec §85 item 6), the site's owner sends its request, and the witnesses' passes draw,
     /// fetch, commit, reveal and settle it. The domain is bound to the site's wallet; each witness is paid its fee and
     /// the owner its deposit less them; after the window a claimed line held in escrow pays the
     /// site's share to its wallet. `cargo test -p unbrowse-node-app witnesses_bind_a_site -- --ignored`
@@ -615,7 +703,6 @@ pub(crate) mod tests {
         };
         let read = ProviderBuilder::new().connect_http(url());
         let dm = Domains::new(d.domains, &read);
-        let unb = UNB::new(d.unb, &read);
         let s = LeanSettlement::new(d.settlement, &read);
 
         let site = wallet();
@@ -623,19 +710,27 @@ pub(crate) mod tests {
         let port = serve(file_for(site_addr));
         *ORIGIN.locked() = Some(format!("http://127.0.0.1:{port}"));
 
-        // Five witness nodes: each lists a route, stakes on it (its bond), and its first pass enlists it.
+        // Five witness nodes: each lists a route and stakes on it (its bond); a paid line makes the stake count, and its
+        // first pass enlists it, pledging all of it.
         let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
         for (i, w) in ws.iter().enumerate() {
             faucet(&chain, w, 2_000_000.0).await.unwrap();
             list_entry(&chain, w, &format!("witness-route-{i}"), "w.example", "a route").await.unwrap();
             stake_route(&chain, w, &format!("witness-route-{i}"), 50_000.0).await.unwrap();
-            tick(w, &d, true).await.unwrap();
         }
-        assert_eq!(dm.poolSize().call().await.unwrap(), U256::from(5));
+        serve_each(&chain, &d, ws.len(), |i| format!("witness-route-{i}")).await;
+        for w in &ws {
+            tick(w, &d, true).await.unwrap();
+            let me = owner_address(w).unwrap();
+            let on = dm.witnessOf(me).call().await.unwrap();
+            assert!(on.on && !on.pledge.is_zero(), "enlisted, pledging its own counted stake");
+        }
+        assert_eq!(dm.ticketCount().call().await.unwrap(), U256::from(5));
 
         // The site's owner asks, as `domain prove-http --send` does.
         faucet(&chain, &site, 10_000.0).await.unwrap();
-        let held_before = unb.balanceOf(site_addr).call().await.unwrap();
+        let usdc = USDC::new(d.usdc, &read);
+        let held_before = usdc.balanceOf(site_addr).call().await.unwrap();
         // What `domain prove-http` and `domain status` answer is what their schemas say.
         let types = crate::apischema::types();
         let schema = |name: &str| crate::apischema::r(name);
@@ -666,13 +761,14 @@ pub(crate) mod tests {
         crate::apischema::check(&schema("DomainStatus"), &serde_json::to_value(&status).unwrap(), &types).unwrap();
         assert_eq!((status.proven_by.as_str(), status.round.map(|r| r.id)), ("http", Some(id)));
         assert!(dm.bindingOf("shop.example".into()).call().await.unwrap().http);
-        let fee = dm.DEPOSIT_BASE().call().await.unwrap() * dm.FEE_BPS().call().await.unwrap() / U256::from(10_000u64);
-        assert_eq!(unb.balanceOf(site_addr).call().await.unwrap(), held_before - fee * U256::from(5), "the deposit back, less five fees");
-        let stake = dm.stake().call().await.unwrap();
+        let fee = dm.witnessFee().call().await.unwrap();
+        assert_eq!(usdc.balanceOf(site_addr).call().await.unwrap(), held_before - fee * U256::from(5), "the USDC deposit back, less five fees");
         let mut bonds = Vec::new();
         for w in &ws {
             let a = owner_address(w).unwrap();
-            assert_eq!(dm.locked(a).call().await.unwrap(), stake, "its answer deposit held until the binding seasons");
+            let stake = dm.answerDeposit(dm.witnessOf(a).call().await.unwrap().pledge).call().await.unwrap();
+            assert!(!stake.is_zero());
+            assert_eq!(dm.locked(a).call().await.unwrap(), stake, "its answer deposit, a share of its pledge, held until the binding seasons");
             bonds.push(s.bondOf(a).call().await.unwrap().filled);
         }
 
@@ -700,7 +796,6 @@ pub(crate) mod tests {
         }
         .await
         .unwrap();
-        let usdc = USDC::new(d.usdc, &read);
         let usdc_before = usdc.balanceOf(site_addr).call().await.unwrap();
         assert_eq!(s.escrow(keccak256(b"shop.example")).call().await.unwrap(), d.fee_units(0.3), "held through the window");
         let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * (d.escrow_wait + 1),)).await.unwrap();
@@ -744,6 +839,9 @@ pub(crate) mod tests {
             faucet(chain, w, 2_000_000.0).await.unwrap();
             list_entry(chain, w, &format!("policy-witness-{i}"), "w.example", "a route").await.unwrap();
             stake_route(chain, w, &format!("policy-witness-{i}"), 50_000.0).await.unwrap();
+        }
+        serve_each(chain, d, ws.len(), |i| format!("policy-witness-{i}")).await;
+        for w in &ws {
             tick(w, d, true).await.unwrap();
         }
         faucet(chain, &site, 10_000.0).await.unwrap();

@@ -212,11 +212,15 @@ USDC counts as an ERC-20.
 `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
 don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
 their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
-binding that seasons returns its deposits and may change hands after; a witness that left, or hasn't its answer deposit
+binding that seasons returns its deposits and may change hands after; a witness that unstaked, or hasn't its answer deposit
 at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
 backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
 block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
-a hash that is gone burns the deposit). `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
+a hash that is gone burns the deposit). Since spec §85 item 6 they also check the stake-weighted draw: dust-stake
+wallets are almost never drawn, so a majority of witnesses costs a majority of pledged stake; each answer deposit is
+10% of its witness's pledge and a re-check deposits the largest one held; a witness that pledges again after a request,
+or whose stake lapsed, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
+fees are USDC, a failed request's rest joining the burn buffer. `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
 that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
 still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
 `a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
