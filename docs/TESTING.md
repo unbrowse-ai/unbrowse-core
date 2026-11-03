@@ -154,8 +154,9 @@ Two of them print what they measure:
 
 - `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines and prints each receipt's gas beside the claim model
   (`chain::CLAIM_GAS`). It fails if a claim takes more than the model, or the model is 15% or more above it. On
-  1 November 2026, on Settlement v2: 274,292 gas for one line (model 278,800), 2,539,498 for 40 (model 2,572,000),
-  and 1,535,830 for 10 lines paying 11 wallets (model 1,564,000). It prints every shape before judging any.
+  3 November 2026, on the stake-only bond (every claim of a listing wallet withholds half and stakes it, R6.9):
+  302,795 gas for one line (model 314,500), 2,622,144 for 40 (model 2,674,000), and 1,933,241 for 10 lines paying 11
+  wallets (model 1,957,000). It prints every shape before judging any.
 - `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
   the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent
   key is granted on the chain.

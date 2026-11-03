@@ -128,7 +128,7 @@ batch costs a fifth of a claim of one. Its burn share joins the burn buffer with
 figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
 takes. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
 
-**When the node claims.** The claim model is `chain::CLAIM_GAS`: 52,000 gas a claim, 58,800 a line and 84,000 for each
+**When the node claims.** The claim model is `chain::CLAIM_GAS`: 10,000 gas a claim, 60,500 a line and 122,000 for each
 wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
 gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), once they fill a batch of 40, and
 whatever they pay on the first pass after their epoch ends (`chain::claim_due`). A finished epoch takes no more lines,
