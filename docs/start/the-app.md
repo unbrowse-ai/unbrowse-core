@@ -24,10 +24,10 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`; the web window's `a
 | **Agent access** | The agents that can reach this node, each key's daily limit and expiry, and how an agent connects, with example requests to copy | `screens/access.zig`; `Access.tsx` |
 | **Activity** | Every call, walk and payment, with its result and its reference. Export it as CSV | `screens/activity.zig`; `Activity.tsx` |
 | **Leaderboard** | Contributors ranked by the paid fetches their routes served, counted from the network's listings and the usage it collected | `screens/board.zig`; `Leaderboard.tsx` |
-| **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig`; `Settings.tsx` |
+| **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the linked wallet, the backup key, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig`; `Settings.tsx` |
 
-The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), in two steps: Your node is ready;
-Add $X to start. There is no sign-in: the node uses its own wallet (spec §86). The web window has no Live screen.
+The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), in two steps: Connect your agent
+(`unbrowse connect`, to copy); Add $X to start. There is no sign-in: the node uses its own wallet (spec §86). The web window has no Live screen.
 
 ## What the node asks you
 
