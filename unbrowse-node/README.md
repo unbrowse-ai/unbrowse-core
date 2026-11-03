@@ -117,9 +117,14 @@ unbrowse-node passkey import bitwarden.json                 # passkeys alone (un
 - **Passwords.** A CSV from Chrome, Edge, Brave, Firefox, Safari, Apple Passwords, 1Password, Bitwarden, LastPass,
   Dashlane, Proton Pass, KeePassXC and the like: the columns are found by what their names say, and a TOTP column
   comes along as the login's one-time code key. A JSON export from Bitwarden (unencrypted) or in the FIDO Credential
-  Exchange Format reads too. A login the vault already has keeps the vault's password. Where a password goes: the
-  system's keystore when the root key is there (the Keychain, Credential Manager, the Secret Service); on a node that
-  keeps its root key in a file (a Linux machine with no desktop session, or a dev build) it is sealed under that key in
+  Exchange Format reads too. A login the vault already has keeps the vault's password. A login saved in an Android
+  app (`android://…@<package>`, `androidapp://<package>`) comes in under the website that claims the app: the node
+  reads the app's Play Store listing for the sites it links to, and takes the one whose Digital Asset Links file
+  (`/.well-known/assetlinks.json`) names the app, and its signing certificate where the export kept it, as sharing its
+  logins (`get_login_creds`). Only those public pages are fetched, with no login in the request. An app no site claims
+  that way, or that two sites claim, is left out and counted. Where a password goes: the system's keystore when the
+  root key is there (the Keychain, Credential Manager, the Secret Service); on a node that keeps its root key in a
+  file (a Linux machine with no desktop session, or a dev build) it is sealed under that key in
   `~/.unbrowse/vault.sealed.json` (XChaCha20-Poly1305, bound to its login), so a headless node imports and signs in
   too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
 - **Cookies.** One host at a time, on your word. Without `--from`, the node reads the browser chosen in Settings: it
