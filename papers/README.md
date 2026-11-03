@@ -13,13 +13,20 @@ The design behind Unbrowse, as PDF and, for the papers written here, Markdown.
 | [*Mining the Machine Web*](mining-the-machine-web.pdf) | The academic version of the design |
 | [*Internal APIs Drift*](internal-apis-drift.pdf) | Keeping a shared map of first-party routes true as sites change (draft) |
 
-These are the papers as of 3 November 2026 (unbrowse-papers `staging` at faa967d), through spec §82: no sponsor or
-faucet (§76), no suggested price (§77), no ratings (§78), no relayer and no pay on fetch (§79), bounties as bounty
-stakes (§80), domains proven by HTTP witnesses (§81), and change notices and serving budgets (§82). The *Mining the
-Machine Web* PDF was built before the 29 October allocation change and still shows the earlier allocation; its source
-has the current one. Apart from *Internal APIs Are All You Need*, they describe a design, not
-what is live, and their values are proposals. Where they and this repository's code differ, the code is what runs;
-[the docs](../docs/README.md) describe the code.
+Every file here except *Internal APIs Are All You Need* is a byte copy of unbrowse-papers' built output, with the
+numbers filled in from its `protocol/params.toml` (copied here as [`params.toml`](params.toml)). [`SOURCE.json`](SOURCE.json)
+names the papers commit and each file's hash. Never edit a copy: change the papers, then run
+`python3 -I papers/sync.py sync <unbrowse-papers checkout>`. CI runs `python3 -I papers/sync.py check`, which fails on a
+hand edit; `check --upstream <checkout>` also fails when the copies are behind `staging`.
+
+The copies come from `staging` at the commit in `SOURCE.json` (c0119ce, 3 November 2026), through spec §85: no sponsor
+or faucet (§76), no suggested price (§77), no ratings (§78), no relayer and no pay on fetch (§79), bounties as bounty
+stakes (§80), domains proven by HTTP witnesses (§81), change notices and serving budgets (§82), an escrow wait of 14
+epochs (§83), bounty release by the poster's own named call (§84), and a bond that is stake only, from zero, with no
+global price (§85). The *Mining the Machine Web* PDF was built on 1 November, before §83 to §85.
+
+The papers are the design and the protocol is normative. [Spec status](../docs/SPEC-STATUS.md) records, rule by rule,
+what this repository's code does about each rule, and every place where it doesn't yet follow the protocol.
 
 ## Licence
 

@@ -1,0 +1,64 @@
+{
+  "repo": "lekt9/unbrowse-papers",
+  "ref": "origin/staging",
+  "commit": "c0119ce4508d20f31b8f80025ecfbbf9928d999f",
+  "files": {
+    "abstract.md": {
+      "from": "papers/build/abstract.md",
+      "sha256": "a7ce55809c98ce04b3957f3d59707c457348e366f15d4068a2a16522a905c597"
+    },
+    "abstract.pdf": {
+      "from": "papers/build/abstract.pdf",
+      "sha256": "e46e403582597b4b495761cb90af467688548bf3e7d6d344da681a0b892557b4"
+    },
+    "whitepaper.md": {
+      "from": "papers/build/whitepaper.md",
+      "sha256": "71f3dc5cc4cada408b8fad1343d8abeff9ec09b07504677754bb9c7e1032d39e"
+    },
+    "whitepaper.pdf": {
+      "from": "papers/build/whitepaper.pdf",
+      "sha256": "9fa7624f608ec6e2cf5e28331d70d03f4955ad17e009a7c8d771a7c12e0f2f54"
+    },
+    "economy.md": {
+      "from": "papers/build/economy.md",
+      "sha256": "cc57282497baffe87d6241f594a0043829d1a118eadea1078612b3f2425bab77"
+    },
+    "economy.pdf": {
+      "from": "papers/build/economy.pdf",
+      "sha256": "31c1b94fa97d233da21f408227a181e68403872b8c74e8848c74e39f062014f6"
+    },
+    "selection.md": {
+      "from": "papers/build/selection.md",
+      "sha256": "b329300576c5d6ff4469dab82d852512a93c8a78b4ab88f526712186130cd300"
+    },
+    "selection.pdf": {
+      "from": "papers/build/selection.pdf",
+      "sha256": "f69d47cf151536ed587cb7e91d583d7c076a56668e968e73a45b1da98e68342d"
+    },
+    "protocol.md": {
+      "from": "protocol/build/spec.md",
+      "sha256": "6167d47b182cedca60b79886c7f865b0f4fbe4e861f7ecbfb393f5b69942e4ba"
+    },
+    "protocol.pdf": {
+      "from": "protocol/build/spec.pdf",
+      "sha256": "fe10f8ae6c58a280ea288c8c804f1eff4c5e8d1bb9334baa40c4c6e51f8653bf"
+    },
+    "params.toml": {
+      "from": "protocol/params.toml",
+      "sha256": "4641b3ae984ebceae48f9d84fa2be80b9e964fa549ad2b108ea67fac3a412a07"
+    },
+    "mining-the-machine-web.pdf": {
+      "from": "arxiv/main.pdf",
+      "sha256": "e861c7f7708c82508913f10e4369dca2379befa1953d811fb3c707540be2460e"
+    },
+    "internal-apis-drift.pdf": {
+      "from": "paper/internal-apis-maintenance.pdf",
+      "sha256": "50a2db29414c305b0e9e169c19d3559229fdded68dfacda45f4486ad8967c25b"
+    },
+    "internal-apis-are-all-you-need.pdf": {
+      "from": null,
+      "frozen": "arXiv:2604.00694 as published",
+      "sha256": "f0e6f89c34b4666f8c87bcafb2c2bdeb6673ad454deed17411e1c1c1f2fca653"
+    }
+  }
+}
