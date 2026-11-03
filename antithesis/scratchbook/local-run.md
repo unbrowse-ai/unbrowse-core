@@ -202,3 +202,49 @@ Both findings are fixed in the node; see each property file's "fixed" section. I
   `parallel_driver_call.py` gains `call_lookup`, a paid call of that entry.
 
 Not re-run on the deck yet.
+
+## Rebased on the papers spec (2026-11-03)
+
+Run against core `origin/main` d35db2f with the design spec at unbrowse-papers `staging` 96562f9 (§76 to §86). As it
+stood, the harness reached no paid path on main:
+
+1. Setup stopped at the first listing: `400 "this route was learned while the node was off the network"`. Since §86 a
+   route learned before the node joined stays on it (R2.8); the fixtures carry `learned_at: 1`. They now say
+   `"local": false` (learned on the network).
+2. Every call was refused. A route fetched from another node goes only over HTTPS to a public internet address
+   (`egress.rs` `Egress::Foreign`, commit 083a240), and the shop was plain HTTP on a private address. The shop now
+   serves HTTPS under a test CA made at build (`harness-certs`), the compose network is the public-range subnet
+   `11.77.0.0/24`, and the nodes trust the CA: in the OS store for the OS-verified clients, and through
+   `UNBROWSE_TEST_EXTRA_ROOTS` for the Chrome-shaped transport, which keeps its own bundled roots. The latter is read
+   only by a build with the `antithesis` feature (learn feature `test-roots`, `http.rs` `test_roots`); the HTTPS and
+   public-address rule itself is unchanged, so the harness tests the production rule.
+3. The chain reads named an `EntryListed` event no ABI has (listings travel signed on the peer network; Settlement
+   holds only their roots) and called `holding` on Settlement, which lives in `RouteStakes`.
+   `anytime_settlement_invariants` died with `KeyError`, and "held routes match the holds the chain shows" reported a
+   false violation. Entries are now read back with `entry(id)` (contributor, domain hash, live), holds from
+   `RouteStakes`, and a claim's epoch from the contract's own `epoch()`.
+4. The setup modelled the retired priced bond: a 250,000 UNB opening bond and a 300,000 UNB faucet per owner. Both are
+   gone (§85 R6.4, R6.8; §76 R9.17).
+
+New checks taken from the spec:
+
+- `a wallet that never listed has none of its earnings withheld (R6.8)` and `a listing wallet's claim has exactly half
+  withheld and the rest paid (R6.9)`, per claim transaction from `Vesting` and `BondWithheld`.
+- `a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)`, in the epoch driver.
+  Main counts epochs from the timestamp (`LeanSettlement.sol` `epoch()`), so this fires there: a spec deviation, not a
+  harness defect.
+
+With these, `snouty validate antithesis/config` passes (setup-complete seen; 3 driver, 1 anytime, 2 eventually, 1
+finally commands), and a short local run reaches paid fetches, a write route run for a write goal, a read goal refused
+the write route, and 58 assertions with one violation, R1.28 above.
+
+A 12-minute local soak afterwards (60 rounds of two call drivers and the owner driver, the epoch driver every sixth
+round, the settlement invariants every third, then the eventually and finally commands): 21 lines claimed on chain,
+R6.9 held on all 20 claims of the listing wallet, and two violations. R1.28, as above, and "after faults stop every
+caller finds the contributor's listing" for node-2. That second one was the harness: the owner driver had delisted all
+of node-1's routes and nothing listed them again, so there was nothing to find. `eventually_network_recovers` now lists
+the contributor's routes again before it judges (all three relists answered 200, so all three had been delisted).
+A second soak (50 rounds): 17 claims, R6.9 held on 16, and R1.28 the only violation.
+
+Still open: write goals often fall back to a browser walk (`422 "no Chromium browser"`) instead of fetching the listed
+write route; an Antithesis tenant and API key are needed for `snouty launch`.

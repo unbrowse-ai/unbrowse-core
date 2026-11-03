@@ -139,11 +139,25 @@ def _decode(types, data):
 
 def contracts():
     d = deployment()
+    s = Contract("LeanSettlement", d["settlement"])
     return {
-        "settlement": Contract("LeanSettlement", d["settlement"]),
+        "settlement": s,
         "usdc": Contract("USDC", d["usdc"]),
         "unb": Contract("UNB", d["unb"]),
+        # Route stakes and holds live in their own contract, which Settlement names.
+        "stakes": Contract("RouteStakes", s.call("stakes")[0]),
     }
+
+
+def entries_known(s, to_block="latest"):
+    """Every entry id the harness can know of: the ones the workload listed and the ones a claim paid. The chain keeps
+    no listing event (listings travel signed on the peer network; Settlement holds only their roots), so an entry is
+    read back with `entry(id)` instead."""
+    import helper_nodes as N
+
+    ids = {e.lower() for e in (N.recall("entries") or {}).values()}
+    ids |= {l["entryId"].lower() for l in s.logs("Claimed", to_block)}
+    return ids
 
 
 def receipt(tx):
