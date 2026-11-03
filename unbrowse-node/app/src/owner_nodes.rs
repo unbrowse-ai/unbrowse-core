@@ -1,4 +1,5 @@
-//! One wallet, several nodes (spec §76.1 item 1.7, R1.20). Each node is signed in with the owner's wallet (`link`). Its
+//! One wallet, several nodes (spec §76.1 item 1.7, R1.20). Each node is linked to the owner's wallet (`link`), which is
+//! optional: a node joins and pays on its own wallet with no link (§86). Its
 //! agents pay from the node's own deposit until the owner's wallet grants their keys itself: then they pay from the
 //! wallet's deposit, each key with its own cap, so every node of the wallet shares one deposit and a stolen node spends
 //! at most its own key's cap.
@@ -48,11 +49,14 @@ pub struct Grant {
     pub calls: Vec<Call>,
 }
 
-/// The owner's wallet this node is signed in with.
+/// The owner's wallet linked to this node.
 fn wallet(node: St) -> Result<Address, String> {
-    let l = link::signed_in(node).ok_or("sign in first: the node pays from your wallet's deposit only once it is signed in with that wallet")?;
+    let l = link::signed_in(node).ok_or(NO_LINK)?;
     l.owner.parse().map_err(|_| format!("the sign-in names no wallet: {}", l.owner))
 }
+
+/// What `nodes` says on a node with no linked wallet: it isn't missing anything, since it pays from its own (§86).
+pub const NO_LINK: &str = "no linked wallet: this node pays from its own wallet, and needs none. To have several of your nodes pay from one deposit, link your wallet to each (`unbrowse-node sign-in`)";
 
 /// Whether `want` (cap, expiry) is granted by `have`: the same cap, and an expiry at least as late (0 is none).
 fn covers(have: Option<(f64, u64)>, cap: f64, expires: u64) -> bool {
@@ -241,6 +245,19 @@ pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node with no linked wallet isn't told to sign in: it pays from its own wallet, and only sharing one deposit
+    /// across several nodes needs a link (§86).
+    #[tokio::test]
+    async fn a_node_with_no_linked_wallet_is_told_it_pays_from_its_own() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let _home = crate::testchain::home("owner-nodes-no-link");
+        let node = crate::testchain::node("no-link");
+        let e = grant(&node).await.err().unwrap();
+        assert_eq!(e, NO_LINK);
+        let e = link::renew(&node).await.err().unwrap();
+        assert!(e.contains("pays from its own wallet") && !e.contains("sign in first"), "{e}");
+    }
 
     /// A grant covers what the node asks only at the same cap and an expiry as late or later.
     #[test]
