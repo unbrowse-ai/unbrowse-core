@@ -141,7 +141,10 @@ pub(super) async fn deploy_as(
     )?;
     let domains = made(
         "the domain proofs",
-        &crate::rpc::mined!(Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH), "deploy the domain proofs"),
+        &crate::rpc::mined!(
+            Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH, U256::from(DOMAIN_DEPOSIT), U256::from(DOMAIN_WITNESS_FEE)),
+            "deploy the domain proofs"
+        ),
     )?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
