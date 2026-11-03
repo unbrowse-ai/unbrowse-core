@@ -105,9 +105,7 @@ export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => voi
       </PanelHeader>
       <PanelBody className="min-h-0 flex-1 gap-3 p-4">
         {!walk ? (
-          <p className="type-body text-text-2">
-            When an agent asks this node to learn a page, you watch its browser here: every response as it lands, the calls it weighed, and the one it kept, with why.
-          </p>
+          <p className="type-body text-text-2">No walk yet.</p>
         ) : (
           <>
             <div className="flex flex-col gap-1">

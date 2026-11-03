@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
-import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/quartz/ui/breadcrumb";
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
@@ -59,7 +58,6 @@ export function App() {
   const unaccepted = node.settings.data !== null && node.settings.data.terms_accepted !== TERMS_VERSION;
   if (area === "welcome" || node.identity.data?.created || unaccepted) return <Welcome onDone={() => go("node")} />;
 
-  const current = areas.find((a) => a.id === area)!;
   const paused = node.settings.data?.paused ?? false;
   const pay = payments(node.chain.data);
   const mood = paused ? "sleepy" : pay === "offline" ? "nervous" : "neutral";
@@ -103,15 +101,6 @@ export function App() {
           <Button variant="ghost" size="icon-sm" className="md:hidden" aria-label="Open menu" onClick={() => setMenu(true)}>
             <Icon icon={List} />
           </Button>
-          <Breadcrumb className="min-w-0">
-            <BreadcrumbList>
-              <BreadcrumbItem className="hidden sm:inline-flex">{node.info.name}</BreadcrumbItem>
-              <BreadcrumbSeparator className="hidden sm:inline-flex" />
-              <BreadcrumbItem>
-                <BreadcrumbPage>{current.label}</BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
           <div className="ms-auto flex items-center gap-2">
             {chainBadge && <Badge status={pay === "offline" ? "warn" : undefined}>{chainBadge}</Badge>}
           </div>
@@ -122,8 +111,8 @@ export function App() {
             {!node.live && (
               <p className="type-body text-text-2">
                 {hasKey
-                  ? "Can't reach the node on this machine. Start the Unbrowse app; this window reconnects by itself."
-                  : "Open this window from the link its server printed (Window: …#key=…). The key in it is what lets this page reach your node."}
+                  ? "Can't reach the node on this machine. Start the Unbrowse app."
+                  : "Open this window from the link its server printed (Window: …#key=…)."}
               </p>
             )}
             <ShareNotice go={go} />
@@ -134,7 +123,7 @@ export function App() {
             {area === "vault" && <Vault />}
             {area === "access" && <Access />}
             {area === "activity" && <ActivityLog />}
-            {area === "board" && <Leaderboard go={go} />}
+            {area === "board" && <Leaderboard />}
             {area === "settings" && <Settings />}
           </div>
         </main>
@@ -166,10 +155,8 @@ function ShareNotice({ go }: { go: (a: AreaId) => void }) {
   return (
     <div className="flex flex-col gap-3 rounded-xl bg-well p-4 sm:flex-row sm:items-center">
       <p className="type-body text-text-1">
-        {s.share_routes === "all"
-          ? "Sharing is on for every route: each route your node learns is listed on the network once it has run, so other agents can fetch it and you earn its fee."
-          : "Sharing is on: once your agents keep using a route, your node lists it on the network, so other agents can fetch it and you earn its fee."}{" "}
-        <span className="text-text-2">Nothing of your session goes with it. Turn it off, or keep one route off, in Settings and Routes.</span>
+        {s.share_routes === "all" ? "Sharing is on: every route your node learns is listed, and you earn its fee." : "Sharing is on: routes your agents keep using are listed, and you earn their fee."}{" "}
+        <span className="text-text-2">Your sessions never go with them.</span>
       </p>
       <div className="flex shrink-0 gap-2">
         <Button size="sm" variant="secondary" onClick={() => { seen(); go("settings"); }}>Settings</Button>
