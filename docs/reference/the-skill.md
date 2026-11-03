@@ -11,6 +11,7 @@ file itself is the source.
 | `npm install -g unbrowse` | copied into `~/.claude/skills/unbrowse` when `~/.claude` exists (`unbrowse-sdk/typescript/src/cli.ts`, `postinstall`); never fails the install |
 | A release wheel (`pip install unbrowse-<v>-…whl`) | carried in the package, not placed: run `unbrowse skill` |
 | The Mac app or a release archive | not carried: copy `skills/unbrowse` from the repository |
+| An agent plugin ([integrations/](../../integrations/README.md)) | Claude Code's plugin links `skills/unbrowse`; Codex's, OpenClaw's and Hermes's carry copies, written by `python3 integrations/sync-skills.py` (CI fails on a stale copy) |
 
 ```sh
 unbrowse skill          # into ~/.claude/skills/unbrowse, replacing what was there

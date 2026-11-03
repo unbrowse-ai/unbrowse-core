@@ -48,6 +48,28 @@ jobs:
           cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
       - run: npm ci
       - run: npm test
+      # The OpenClaw and ElizaOS plugins build their tools from this SDK's unbrowse/tools, against the dist just built.
+      - name: OpenClaw plugin
+        working-directory: integrations/openclaw
+        run: npm ci && npm test
+      - name: ElizaOS plugin
+        working-directory: integrations/elizaos
+        run: npm ci && npm test
+
+  integrations:
+    # The agent plugins (integrations/) and the marketplaces at the root: every manifest parses, the paths and links
+    # they name resolve, each declares the tools agent-api.json lists, and the skill's copies match skills/unbrowse.
+    # Then the Hermes plugin's tests, against the Python SDK in this checkout. Python's standard library only.
+    name: Agent plugins
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -I integrations/check.py
+      - name: Hermes plugin
+        working-directory: integrations/hermes
+        run: python3 -m unittest discover -s tests -v
 
   sdk-python:
     name: SDK (Python ${{ matrix.python }})

@@ -119,6 +119,9 @@ export UNBROWSE_AGENT_TOKEN=<token>
 unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 
+Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS also take the node as a plugin, with the skill:
+[integrations/](integrations/README.md).
+
 The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:7788`
 ([unbrowse-node/README.md](unbrowse-node/README.md#the-agent-api)). A global `npm install` also puts the agent skill in
 `~/.claude/skills/unbrowse`.
@@ -142,6 +145,7 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
 | [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
+| [`integrations/`](integrations) | The node as a plugin for Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS | TypeScript, Python | [README](integrations/README.md) |
 | [`papers/`](papers) | The design: the whitepaper, the economy, selection and the protocol specification, as Markdown and PDF | Markdown, PDF | [README](papers/README.md) |
 | [`docs/`](docs) | The docs: concepts, getting started, guides, reference, and the system docs | Markdown | [README](docs/README.md) |
 

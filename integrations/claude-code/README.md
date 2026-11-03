@@ -1,0 +1,81 @@
+# Unbrowse for Claude Code
+
+A Claude Code plugin that connects Claude to the Unbrowse node on your machine. It brings:
+
+- the node's MCP server, at `<node address>/mcp`: every agent tool the node serves (`unbrowse_do`, `unbrowse_browse`,
+  `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_report` and the rest, as
+  [CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) lists them)
+- the skill [`unbrowse`](../../skills/unbrowse/SKILL.md), linked from the repository's `skills/` so there is one copy
+  (`unbrowse-map` isn't included: it works only from a checkout of this repository)
+
+It needs a running node ([docs/start/install.md](../../docs/start/install.md)). The node needs no account and no
+sign-in: it joins the network with its own wallet (spec §86), and linking a wallet of yours is optional, only for
+cashing out ([ONBOARDING.md](../../docs/ONBOARDING.md#2-linking-a-wallet-optional)).
+
+## Install
+
+```
+/plugin marketplace add unbrowse-ai/unbrowse-core
+/plugin install unbrowse@unbrowse
+```
+
+Claude Code asks for two values when the plugin is enabled:
+
+| Value | What to give |
+|---|---|
+| Agent token | `unbrowse agent token` prints the token of the agent key the node made on its first run. For a key of its own, `unbrowse agent new <name>` (or the window's Money, Add agent) makes one and prints its setup once; the token is the one after `Bearer`. Kept in the system's secure storage, not in `settings.json` |
+| Node address | Where the node listens. Defaults to `http://127.0.0.1:7788` |
+
+Change them later in `/config`, or with `/plugin` on the plugin's page.
+
+To try it from a checkout without installing: `claude --plugin-dir ./integrations/claude-code`.
+
+### Or without the plugin
+
+`npm install -g unbrowse && unbrowse connect` does the same in two parts: `connect` starts the node if it isn't
+running and adds its MCP server for the agent the node made (`claude mcp add --scope user … unbrowse …/mcp`), and the
+npm install puts the skill in `~/.claude/skills/unbrowse`. Use one route, not both: with the server added by
+`connect` (or `claude mcp add … unbrowse`) and the skill in `~/.claude/skills/unbrowse`, the plugin makes Claude see
+each tool and the skill twice. `claude mcp remove unbrowse --scope user` and removing `~/.claude/skills/unbrowse`
+undo the other route.
+
+## Use
+
+Ask for something a website does, with the page that does it:
+
+```
+search Carousell Singapore for 2x32GB DDR4 SODIMM kits: https://www.carousell.sg/search/sodimm%20ddr4%2064gb
+```
+
+Claude calls `unbrowse_do`. The node calls the route that does it, or learns one from the page and calls that. When the
+page needs clicks or typing, Claude drives the node's browser with `unbrowse_browse`, and the node learns a route from
+those steps. The skill covers the rest: logins and cards from the vault, pages only the owner can get past
+(`ask_owner`), judging a wrong answer, and failed writes.
+
+Another contributor's route costs its fee, which the node pays by itself from its balance, up to the owner's per-fetch
+maximum; nothing waits for you. Add funds in the window (Money, Add funds) for that
+([MONEY.md](../../docs/MONEY.md)).
+
+A call can take minutes when the node walks a page, so the server's tool timeout is 330 seconds, the same as the SDKs.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `.claude-plugin/plugin.json` | The manifest, and the two values Claude Code asks for |
+| `.mcp.json` | The node's MCP server, at `<node address>/mcp` with the agent token as a bearer token |
+| `skills/unbrowse` | A link to `skills/unbrowse` at the repository root |
+
+The marketplace is [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json) at the repository root.
+Installed from git, Claude Code copies the linked skill into the plugin's cache. Check a change with
+`claude plugin validate ./integrations/claude-code` and `claude plugin validate .`; CI checks the manifests and the
+link with `python3 integrations/check.py`.
+
+Docs: [plugin manifest](https://code.claude.com/docs/en/plugins-reference),
+[marketplaces](https://code.claude.com/docs/en/plugin-marketplaces),
+[symlinks in a marketplace](https://code.claude.com/docs/en/plugins/host-marketplace.md),
+[MCP servers](https://code.claude.com/docs/en/mcp.md).
+
+## Licence
+
+[Apache-2.0](../../LICENSE).
