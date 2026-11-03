@@ -549,13 +549,14 @@ fn known_path(d: &chain::Deployment) -> std::path::PathBuf {
 
 static KNOWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Keeps a listing this node read and checked, the newest version for its entry.
+/// Keeps a listing this node read and checked, the newest version of its contributor's listing of its route: listings
+/// of one body are one entry and only accumulate (R2.16), so each is kept beside the others of its entry.
 pub fn remember(chain: &chain::Chain, p: &Proven) {
     let Ok(d) = chain.deployed() else { return };
     let _one = KNOWN.locked();
     let path = known_path(&d);
     let mut all: std::collections::BTreeMap<String, Proven> = store::read_json(&path, &unbrowse_files::KNOWN_LISTINGS);
-    let key = format!("{:#x}", p.listing.entry());
+    let key = format!("{:#x}/{}/{}", p.listing.entry(), p.listing.agent_id, p.listing.route_id);
     if all.get(&key).is_none_or(|k| k.listing.version <= p.listing.version) {
         all.insert(key, p.clone());
         let _ = store::write_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
@@ -580,7 +581,7 @@ pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<P
     let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
     book.of_entry(entry).or_else(|| {
         let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
-        all.get(&format!("{entry:#x}")).cloned()
+        all.into_values().filter(|p| p.listing.entry() == entry).max_by_key(|p| p.listing.version)
     })
 }
 
