@@ -368,8 +368,8 @@ trusted for a score and two nodes on one chain pick the same default (R5.20; the
 - The default is tried first, then the rest by pass rate, counted uses, fee and listing.
 - 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
   contributor's travelling pass rate (R5.5): its uses on domains whose escrow another wallet claimed, plus, for an
-  entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. The chain reader
-  doesn't fill the escrow claims yet, so every contributor gets the prior's rate. The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. A domain's escrow
+  claimant is the wallet its latest DNSSEC proof or HTTP binding names (`Domains`), none once a binding is undone. The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
   so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
 - An entry demoted here goes last.
 - An entry the chain doesn't show yet is unverified, with no evidence.
