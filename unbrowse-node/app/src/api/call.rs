@@ -262,8 +262,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
-        // No confirmation from the node (R1.31): the agent decided to call with a card, within what its key may do.
         vault::check_cards(&route, &inputs).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        // Every call that pays with a card waits for the owner; no approval carries over to the next call.
+        approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
     let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty())
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -367,4 +368,19 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     let events = node.events.clone();
     let walk = format!("heal-{}-{}", route.chars().take(8).collect::<String>(), store::now());
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
+}
+
+/// A route call that pays with a card waits for the owner every time: the window shows the card, the site, what the
+/// route does and the other values the call sends. No approval carries over to the next call.
+async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
+    let shown = cards.iter().map(|c| c.shown()).collect::<Result<Vec<_>, _>>().map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let mut sent: Vec<String> = route
+        .inputs
+        .iter()
+        .filter(|i| !i.secret)
+        .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
+        .collect();
+    sent.sort();
+    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent };
+    super::browse::ask_to_pay(node, a, &route.site, None, pay).await
 }

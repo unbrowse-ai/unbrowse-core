@@ -176,6 +176,7 @@ fn sweep(site: &str, tab: &str) {
             let session = tabs.iter().find(|h| h.site == site && h.tab == t).map(|h| h.session.clone()).unwrap_or_default();
             tabs.retain(|h| !(h.site == site && h.tab == t));
             drop(tabs);
+            scripts_closed(site, Some(t.as_str()));
             if !session.is_empty() {
                 forget_session(site, &session);
             }
@@ -243,11 +244,85 @@ const READS_KEPT: usize = 40;
 /// what the browser says back (a field's value, a snapshot) never shows one to the agent, and no script runs on
 /// that page while it may hold one. Kept in memory only.
 static FILLED: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
-const FILLED_KEPT: usize = 16;
+/// How many values one name on one site keeps (a code is a new value every half minute; a card's number is said two
+/// ways). The count is per name, never across them: filling other logins, here or on other sites, never pushes a
+/// secret out while its page may still show it.
+const FILLED_PER_NAME: usize = 8;
 
-/// `text` from `site`'s browser, with every password the node filled there from the vault said as its login's name.
+/// Keeps the newest [`FILLED_PER_NAME`] values of each (site, name), whatever else was filled since.
+fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
+    let mut seen: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut keep = vec![false; filled.len()];
+    for (i, (site, _, name, _)) in filled.iter().enumerate().rev() {
+        let n = seen.entry((site.clone(), name.clone())).or_default();
+        *n += 1;
+        keep[i] = *n <= FILLED_PER_NAME;
+    }
+    let mut i = 0;
+    filled.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+}
+
+/// The ways a page may say back a value the node typed: as itself, and as an address carries it (percent-encoded, or
+/// form-encoded with `+` for a space), which is how a form sent by GET or a fragment shows it in `get url`.
+fn said_forms(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_string()];
+    for f in [
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string(),
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
+    ] {
+        if !forms.contains(&f) {
+            forms.push(f);
+        }
+    }
+    forms
+}
+
+/// `text` from `site`'s browser, with every password the node filled there from the vault said as its login's name,
+/// whether the page says it as itself or as an address carries it.
 fn unsaid(site: &str, text: String) -> String {
-    FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| t.replace(password.as_str(), name))
+    FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
+}
+
+/// A page's address as the place a secret was typed: without its fragment, which the page or a link can change
+/// without loading another document.
+fn place_of(url: &str) -> String {
+    url.split('#').next().unwrap_or_default().to_string()
+}
+
+/// The document `tab` of `site`'s browser shows, as the browser names it (`document`: its main frame's loader id),
+/// which only a new load changes. `None` for a browser that can't say.
+fn document_of(site: &str, tab: &str) -> Option<String> {
+    let said = send(site, serde_json::json!({ "id": format!("document-{}", store::now()), "action": "document", "tab": tab })).ok()?;
+    said.get("document").and_then(|d| d.as_str()).filter(|d| !d.is_empty()).map(|d| format!("document:{d}"))
+}
+
+/// The tabs of each site's browser an agent's script ran in, (site, tab), since they opened: a script can leave a
+/// listener behind that hears whatever the node types next (the page sees a field's value change), so no vault
+/// secret goes into such a tab until it is closed. Kept in memory only; a restarted node's browser starts afresh.
+static SCRIPTED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Notes that an agent's script runs in `tab` on `site`, before it runs.
+pub(crate) fn mark_scripted(site: &str, tab: &str) {
+    let mut s = SCRIPTED.locked();
+    if !s.iter().any(|(a, b)| a == site && b == tab) {
+        s.push((site.to_string(), tab.to_string()));
+    }
+}
+
+/// Forgets the scripts of `tab` on `site` (every tab, for `None`): the tab closed, and what they left went with it.
+fn scripts_closed(site: &str, tab: Option<&str>) {
+    SCRIPTED.locked().retain(|(a, b)| !(a == site && tab.is_none_or(|t| t == b)));
+}
+
+/// Refuses a vault secret in a tab an agent's script ran in since it opened.
+fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
+    if SCRIPTED.locked().iter().any(|(a, b)| a == site && b == tab) {
+        return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script".into());
+    }
+    Ok(())
 }
 
 /// Refuses a script on a page the node filled a vault password into: a script can read the field and send it
@@ -255,18 +330,30 @@ fn unsaid(site: &str, text: String) -> String {
 /// went through, or the agent opened something else), or the page holds no password field any more (an app that
 /// signs in without changing its address takes the form away), scripts run again.
 fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
-    if !runs_script(args) {
+    if !held_near_a_secret(args) {
         return Ok(());
     }
     if !FILLED.locked().iter().any(|(s, ..)| s == site) {
         return Ok(());
     }
     let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let count = std::cell::OnceCell::new();
+    let fields = || count.get_or_init(|| ask(&["get", "count", "input[type=password]"])).clone();
+    // The node's fills are held to the document they went into, which a fragment or pushState doesn't change; what
+    // the owner typed by hand, to the page's address.
+    let document = document_of(site, tab);
     let now = ask(&["get", "url"]).unwrap_or_default();
-    if holds_a_secret(site, &now, || ask(&["get", "count", "input[type=password]"])) {
-        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it: a script could read it. Submit the form or open another page first".into());
+    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d, &fields)) || holds_a_secret(site, &now, &fields);
+    if holds {
+        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
     }
     Ok(())
+}
+
+/// Whether a command waits while a page may hold a secret: one that runs the agent's script (it could read the
+/// field), and one that makes a picture of the page (a picture can't be said back with references).
+fn held_near_a_secret(args: &[String]) -> bool {
+    runs_script(args) || matches!(args.first().map(String::as_str), Some("screenshot"))
 }
 
 /// Whether the page at `now` in `site`'s browser may still hold a secret the node typed. `password_fields` counts the
@@ -275,7 +362,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
 /// into holds it for as long as the agent is on it.
 fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Option<String>) -> bool {
     let filled = FILLED.locked();
-    let here: Vec<&String> = filled.iter().filter(|(s, ..)| s == site).filter(|(.., page)| now.is_empty() || page == now).map(|(_, _, name, _)| name).collect();
+    let here: Vec<&String> = filled.iter().filter(|(s, ..)| s == site).filter(|(.., page)| now.is_empty() || place_of(page) == place_of(now)).map(|(_, _, name, _)| name).collect();
     if here.is_empty() {
         return false;
     }
@@ -298,10 +385,7 @@ pub fn owner_typed(site: &str, secret: &str, page: &str) {
     }
     filled.retain(|(s, p, ..)| !(s == site && p == secret));
     filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
-    let n = filled.len();
-    if n > FILLED_KEPT {
-        filled.drain(..n - FILLED_KEPT);
-    }
+    keep_filled(&mut filled);
 }
 
 /// What the agent read on `site`, with when.
@@ -588,6 +672,9 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     excluded(&settings, &site)?;
     let tab = tab_of(session);
     no_script_near_a_login(&site, &tab, args)?;
+    if runs_script(args) {
+        mark_scripted(&site, &tab);
+    }
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
         // The page it is on, for the learner: its log grows with every answer the page loads, and the part of it a
@@ -708,12 +795,14 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
             let out = Said::of(run(site, None, &["tab", "close", tab])?);
             if out.ok {
                 TABS.locked().retain(|h| !(h.site == site && h.tab == tab));
+                scripts_closed(site, Some(tab));
                 return Ok(Said { out: format!("Closed this session's tab. {site}'s browser stays open for the other sessions browsing it."), ..out });
             }
             Ok(out)
         }
         Closing::Nothing => {
             TABS.locked().retain(|h| !(h.site == site && h.tab == tab));
+            scripts_closed(site, Some(tab));
             Ok(Said { ok: true, out: format!("This session has no tab open in {site}'s browser, so nothing was closed: other sessions' tabs stay open."), err: String::new() })
         }
         Closing::Browser => {
@@ -721,6 +810,7 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
             closed(&sockets(), site);
             OPENED.locked().retain(|s| s != site);
             TABS.locked().retain(|h| h.site != site);
+            scripts_closed(site, None);
             Ok(out)
         }
     }
@@ -779,6 +869,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         return Err(why);
     }
     excluded(&settings, &site)?;
+    no_secret_after_a_script(&site, &tab)?;
     let target = &args[1];
     let page = run(&site, Some(&tab), &["get", "url"])?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
@@ -795,7 +886,11 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
     let on = frame_site(&r);
-    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "tab": tab }));
+    // A password goes only into a password field, a code only into a field made for one: the browser checks the
+    // field it writes into, so a comment box on the right site never takes the login and posts it.
+    let field = if r.code { "code" } else { "password" };
+    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
+        .and_then(|said| checked_field(&said));
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -811,13 +906,12 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     sent?;
     crate::vault::keep_new(&keep, &r, who)?;
     {
+        // Held to the document it went into, which the address alone can't tell (a fragment, pushState).
+        let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
         let mut filled = FILLED.locked();
         filled.retain(|(s, p, ..)| !(s == &site && p == &password));
-        filled.push((site.clone(), password, r.name(), page.clone()));
-        let n = filled.len();
-        if n > FILLED_KEPT {
-            filled.drain(..n - FILLED_KEPT);
-        }
+        filled.push((site.clone(), password, r.name(), held));
+        keep_filled(&mut filled);
     }
     browsed(session, &site);
     in_front(&site, session);
@@ -831,9 +925,43 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     Ok(format!("Filled {target} with {}", r.name()))
 }
 
+/// The browser's answer to a fill whose field it was asked to check: Ok only when it says it checked it. A browser
+/// too old to check a field says nothing of it, and the fill counts as failed.
+fn checked_field(said: &serde_json::Value) -> Result<serde_json::Value, String> {
+    match said.get("field_checked").and_then(|c| c.as_bool()) {
+        Some(true) => Ok(said.clone()),
+        _ => Err("the node's browser didn't say it checked the field the secret went into: update the browser (unbrowse browser install) before filling from the vault".into()),
+    }
+}
+
 /// The card field a command fills, if it is `fill <target> vault:card:…`.
 pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
+}
+
+/// How long the owner's approval of one checkout lasts: long enough to fill the number, expiry, code and name and
+/// send the form, short enough that a later purchase asks again.
+pub const CARD_GRANT_SECS: u64 = 600;
+
+/// The checkouts the owner approved: (the page's site, the card's label, the browsing session whose checkout they
+/// saw, until when). Kept in memory only, so a node that restarts asks again.
+static GRANTS: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
+
+/// Records the owner's approval of paying with `label` on `site`'s page, in `session`'s tab, for [`CARD_GRANT_SECS`].
+/// The approval is for the checkout the owner saw: another session's checkout on the same site, in a tab of its own,
+/// is another purchase and asks again.
+pub fn grant_card(site: &str, label: &str, session: &str) {
+    let now = store::now();
+    let mut g = GRANTS.lock().unwrap();
+    g.retain(|(s, l, w, until)| *until > now && !(s == site && l == label && w == session));
+    g.push((site.to_string(), label.to_string(), session.to_string(), now + CARD_GRANT_SECS));
+}
+
+/// Whether the owner approved paying with `label` on `site`'s page in `session`'s tab, and the approval hasn't run
+/// out.
+pub fn card_granted(site: &str, label: &str, session: &str) -> bool {
+    let now = store::now();
+    GRANTS.lock().unwrap().iter().any(|(s, l, w, until)| s == site && l == label && w == session && *until > now)
 }
 
 /// The site of the page `session`'s tab of `site`'s browser shows, if it came over https: the only page a card goes
@@ -849,8 +977,8 @@ pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), Stri
     Ok((site_of(host), page))
 }
 
-/// Fills a card field from the vault into `target`, for `who`, with no confirmation from the node (R1.31: what to ask
-/// its user before paying is the agent's call). Only into a page that came over https (`checkout_site`). The node types the value itself, and only into a field
+/// Fills a card field from the vault into `target`, for `who`, once the owner approved paying with that card on this
+/// page's site ([`grant_card`]; the agent API asks them first). The node types the value itself, and only into a field
 /// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
 /// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
 /// browser says back says the reference where the page shows the number, the expiry or the code.
@@ -866,8 +994,12 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         return Err(why);
     }
     excluded(&settings, &site)?;
+    no_secret_after_a_script(&site, &tab)?;
     let target = &args[1];
     let (on, page) = checkout_site(&site, session)?;
+    if !card_granted(&on, &r.label, session) {
+        return Err(format!("the owner hasn't approved paying with {} on {on}: fill it through the node's agent API, which asks them", r.shown()?));
+    }
     let keep = crate::vault_keep(Ok(keys))?;
     let value = crate::vault::card_value(&keep, &r)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
@@ -875,8 +1007,11 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": value.as_str(), "site": on, "tab": tab });
     if r.field.is_secret() {
         cmd["as"] = serde_json::json!(r.name());
+        // The number, code and expiry go only into an input, never free text or editable content.
+        cmd["field"] = serde_json::json!("card");
     }
-    let sent = send(&site, cmd);
+    let checks = r.field.is_secret();
+    let sent = send(&site, cmd).and_then(|said| if checks { checked_field(&said) } else { Ok(said) });
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -896,15 +1031,13 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         if r.field == unbrowse_core::CardField::Number {
             said.push(value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "));
         }
+        let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
         let mut filled = FILLED.locked();
         for v in said {
             filled.retain(|(s, p, ..)| !(s == &site && p == &v));
-            filled.push((site.clone(), v, r.name(), page.clone()));
+            filled.push((site.clone(), v, r.name(), held.clone()));
         }
-        let n = filled.len();
-        if n > FILLED_KEPT {
-            filled.drain(..n - FILLED_KEPT);
-        }
+        keep_filled(&mut filled);
     }
     browsed(session, &site);
     in_front(&site, session);
@@ -1756,6 +1889,29 @@ mod tests {
         assert_eq!(unsaid("f.example", "Card 4242 4242 4242 4242 (4242424242424242)".into()), "Card vault:card:visa:number (vault:card:visa:number)");
     }
 
+    /// One approval covers one card on one site, in the session whose checkout the owner saw, and runs out.
+    #[test]
+    fn a_checkout_approval_is_for_one_card_on_one_site() {
+        assert!(!card_granted("g.example", "visa", "1:a"));
+        grant_card("g.example", "visa", "1:a");
+        assert!(card_granted("g.example", "visa", "1:a"));
+        assert!(!card_granted("g.example", "amex", "1:a"), "another card asks again");
+        assert!(!card_granted("h.example", "visa", "1:a"), "another site asks again");
+        GRANTS.lock().unwrap().iter_mut().filter(|(s, ..)| s == "g.example").for_each(|g| g.3 = store::now() - 1);
+        assert!(!card_granted("g.example", "visa", "1:a"), "a later purchase asks again");
+    }
+
+    /// The owner approves the checkout they were shown: another session's checkout on the same site, with the same
+    /// card, is in a tab of its own and asks them again, whichever key it runs under.
+    #[test]
+    fn a_checkout_approval_never_covers_another_sessions_checkout() {
+        grant_card("pay.example", "visa", "1:mcp:shown");
+        assert!(card_granted("pay.example", "visa", "1:mcp:shown"));
+        assert!(!card_granted("pay.example", "visa", "1:mcp:other"), "another session on the same key asks again");
+        assert!(!card_granted("pay.example", "visa", "2:mcp:shown"), "the same session name on another key asks again");
+        assert!(!card_granted("pay.example", "visa", "1:"), "a key's unnamed session asks again");
+    }
+
     /// A card reference goes in only as `fill <target> <ref>`: anywhere else its name would go to the page as text.
     #[test]
     fn a_card_reference_goes_in_only_by_fill() {
@@ -1806,6 +1962,84 @@ mod tests {
         let _ = act(&args(&["open", "https://closed.example/"]), Some("closed.example"), "agent", "1:");
         assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
         assert!(crate::hands::busy("closed.example").is_none());
+    }
+
+    /// A secret is held by the document it went into, not by the address the page shows: a fragment a link or the
+    /// page adds is the same document, with the same field still holding it.
+    #[test]
+    fn a_fragment_never_lets_scripts_back_onto_a_filled_page() {
+        FILLED.locked().push(("frag.example".into(), "Frag-Pass-31".into(), "vault:frag.example:me".into(), "https://frag.example/login".into()));
+        assert!(holds_a_secret("frag.example", "https://frag.example/login#done", || Some("1".into())), "the same page, its field still there");
+        assert!(holds_a_secret("frag.example", "https://frag.example/login#", || Some("1".into())));
+        assert!(!holds_a_secret("frag.example", "https://frag.example/home", || Some("0".into())), "another page");
+        // The node's own fills are held to the browser's name for the document, which no fragment or pushState moves.
+        FILLED.locked().push(("doc.example".into(), "Doc-Pass-32".into(), "vault:doc.example:me".into(), "document:A1".into()));
+        assert!(holds_a_secret("doc.example", "document:A1", || Some("1".into())));
+        assert!(!holds_a_secret("doc.example", "document:B2", || Some("0".into())), "a new load");
+    }
+
+    /// The redaction of a secret never runs out while other things are filled: filling other logins, here or on
+    /// other sites, and the owner typing by hand, never push a password out of what the agent is told.
+    #[test]
+    fn other_fills_never_push_a_password_out_of_what_comes_back() {
+        FILLED.locked().push(("keep.example".into(), "Keep-Pass-41".into(), "vault:keep.example:me".into(), "https://keep.example/login".into()));
+        for n in 0..40 {
+            owner_typed("keep.example", &format!("owner-typed-{n:02}"), "https://keep.example/login");
+            owner_typed(&format!("other{n}.example"), &format!("elsewhere-{n:02}"), "https://other.example/");
+        }
+        assert_eq!(unsaid("keep.example", "value: Keep-Pass-41".into()), "value: vault:keep.example:me");
+        assert_eq!(unsaid("keep.example", "owner-typed-39".into()), crate::hands::BY_OWNER, "the newest of a name stay");
+    }
+
+    /// A password the page says back inside an address (a form sent by GET, a fragment) is said as its login's name
+    /// too, however the address encodes it.
+    #[test]
+    fn a_password_in_an_address_still_comes_back_as_its_name() {
+        FILLED.locked().push(("addr.example".into(), "p@ss w0rd!&x".into(), "vault:addr.example:me".into(), "https://addr.example/login".into()));
+        assert_eq!(unsaid("addr.example", "https://addr.example/in?pw=p%40ss+w0rd%21%26x".into()), "https://addr.example/in?pw=vault:addr.example:me");
+        assert_eq!(unsaid("addr.example", "https://addr.example/in#p%40ss%20w0rd%21%26x".into()), "https://addr.example/in#vault:addr.example:me");
+        assert_eq!(unsaid("addr.example", "p@ss w0rd!&x".into()), "vault:addr.example:me");
+    }
+
+    /// A screenshot waits like a script while a page may hold a secret: a picture shows a card or a code as it is,
+    /// and can't be said back with references.
+    #[test]
+    fn no_picture_is_taken_where_a_secret_may_sit() {
+        assert!(held_near_a_secret(&args(&["screenshot"])));
+        assert!(held_near_a_secret(&args(&["screenshot", "--full"])));
+        assert!(held_near_a_secret(&args(&["eval", "1"])));
+        assert!(!held_near_a_secret(&args(&["snapshot", "-i"])), "a snapshot is said back with references");
+        assert!(!held_near_a_secret(&args(&["click", "@e1"])));
+    }
+
+    /// No vault secret goes into a tab an agent's script ran in since it opened: the script could have left a listener
+    /// that hears the value the node types. Closing the tab ends it; another tab on the site is unaffected.
+    #[test]
+    fn no_secret_goes_into_a_tab_a_script_ran_in() {
+        let keys = unbrowse_core::MemoryStore::default();
+        store::scratch_home("scripted-tab");
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let session = "1:scripted";
+        let tab = tab_of(session);
+        mark_scripted("scripted.example", &tab);
+        let refused = fill_from_vault(&args(&["fill", "@e1", "vault:scripted.example:me"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
+        assert!(refused.contains("script ran in this tab"), "{refused}");
+        let refused = fill_card(&args(&["fill", "@e1", "vault:card:visa:number"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
+        assert!(refused.contains("script ran in this tab"), "{refused}");
+        assert!(no_secret_after_a_script("scripted.example", &tab_of("1:other")).is_ok(), "another session's tab");
+        scripts_closed("scripted.example", Some(&tab));
+        assert!(no_secret_after_a_script("scripted.example", &tab).is_ok(), "closed, and what it left went with it");
+        mark_scripted("scripted.example", &tab);
+        scripts_closed("scripted.example", None);
+        assert!(no_secret_after_a_script("scripted.example", &tab).is_ok(), "the site's browser closed");
+    }
+
+    /// A fill the browser was asked to check counts only when the browser says it checked the field.
+    #[test]
+    fn a_secret_fill_counts_only_when_the_browser_checked_its_field() {
+        assert!(checked_field(&serde_json::json!({ "filled": "@e1", "field_checked": true })).is_ok());
+        assert!(checked_field(&serde_json::json!({ "filled": "@e1" })).is_err(), "a browser too old to check");
+        assert!(checked_field(&serde_json::json!({ "filled": "@e1", "field_checked": false })).is_err());
     }
 
     #[test]
