@@ -88,7 +88,7 @@ and fetching are [SHARING.md](../SHARING.md).
 |---|---|---|---|---|
 | R0.1 | This document is normative and wins | — | **n/a** | How the papers relate to each other |
 | R0.2 | RFC 2119 words; *client* and *contract* markings | — | **n/a** | Convention |
-| R0.3 | Parameters named by key, values from `protocol/params.toml` | — | **differs** | No `params.toml` exists; values are constants in `LeanSettlement.sol` (`WITHDRAW_DELAY`, `VEST_EPOCHS`, the split) and `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`). Part 2 compares them with Annex A |
+| R0.3 | Parameters named by key, values from `protocol/params.toml` | — | **differs** | No `params.toml` exists; values are constants in `LeanSettlement.sol` (`WITHDRAW_DELAY`, `VEST_EPOCHS`, the split) and `chain.rs` (`EPOCH`, `UNBOND`, `VEST_EPOCHS`). Part 2 compares them with Annex A |
 | R0.4 | Rule identifiers are stable | — | **n/a** | Convention |
 | R0.5 | Informative text adds no rule | — | **n/a** | Convention |
 | R0.6 | Payments in USDC; bonds, bounties and burns in UNB; no conversion, no price feed (the onboarding clause retired, spec §76) | — | **partly** | Fees, deposits, caps and claims are USDC and the bond is UNB (`LeanSettlement.sol` `usdc`, `unb`); no price feed is read (`poolBuy` compares two quotes of the same pool). Gap: the contract does convert, through the pool, for withholding and the burn |

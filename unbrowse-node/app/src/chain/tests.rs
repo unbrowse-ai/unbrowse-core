@@ -537,6 +537,8 @@ fn link_identity() -> f64 {
 
 /// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.
 const ARC_PRICE: u128 = 25_000_000_000;
+/// A top-up staked on a route in the tests: a test amount, no protocol value (the bond starts at zero, spec §85).
+const STAKE: f64 = 250_000.0;
 
 #[test]
 fn a_line_too_small_to_pay_for_its_claim_waits() {
@@ -732,7 +734,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     faucet(&chain, &keys, 300_000.0).await.unwrap();
     assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the faucet minted UNB alone");
     deposit(&chain, &keys, 1_000.0).await.unwrap();
-    stake_route(&chain, &keys, "route-a", BOND_OPEN as f64).await.unwrap();
+    stake_route(&chain, &keys, "route-a", STAKE).await.unwrap();
     set_fee(&chain, &keys, 0.5, None).await.unwrap();
     // A listing is signed under the owner's ERC-8004 identity (spec §76.1), registered the first time: the stand-in
     // registry goes where Arc testnet's is, as on Arc, and the owner pays its gas.
@@ -740,7 +742,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let _: serde_json::Value = probe.raw_request("anvil_setCode".into(), (net.identity, registry)).await.unwrap();
     list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
     let w = wallet(&chain, &keys).await.unwrap();
-    assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, BOND_OPEN as f64, 8_000.0));
+    assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, STAKE, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
     assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
@@ -1379,8 +1381,11 @@ async fn pays_and_claims(decimals: u8) {
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.pool().call().await.unwrap(), d.pool);
         assert_eq!(d.usdc_f(s.burnBuffer().call().await.unwrap()), 0.1, "the burn share is in the buffer");
+        // The pool took only the withheld half of the contributor's share, swapped for the UNB staked (R6.9): no claim
+        // swapped to burn.
         let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
-        assert_eq!(reserve, d.usdc_units(POOL_SEED as f64), "and no claim swapped to burn");
+        let withheld = d.fee_units(0.5) * U256::from(55u8) / U256::from(100u8);
+        assert_eq!(reserve, d.usdc_units(POOL_SEED as f64) + withheld, "and no claim swapped to burn");
         // The node runs this epoch's burn batch: the buffer, less the caller's repayment, buys UNB through the pool
         // and burns it, and the batch can't run again until the next epoch.
         let unb = UNB::new(d.unb, &p);
@@ -1439,11 +1444,11 @@ async fn pays_and_claims(decimals: u8) {
         advance_day(&chain).await.unwrap();
     }
     let before = wallet(&chain, &server).await.unwrap();
-    assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
+    assert!((before.vested - 0.075).abs() < 1e-9, "all of the unwithheld half vested after the window: {}", before.vested);
     assert_eq!(before.vesting, 0.0, "none left vesting");
     withdraw_vested_to(&chain, &server, None).await.unwrap().expect("vested earnings to withdraw");
     let drawn = wallet(&chain, &server).await.unwrap();
-    assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
+    assert!((drawn.held - (s_held + 0.075)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
     assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
     assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
     assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
@@ -1797,11 +1802,12 @@ async fn a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again() 
 }
 
 /// What claims take in gas, read from the receipts of claims the node sends, against `CLAIM_GAS`, which the node
-/// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for an entry whose contributor's bond
-/// is short, so every swap a claim makes is made, each naming a server other than the payer; then lines paying ten
-/// contributors, each short of its bond. No claim takes more than the model says, and the model is never far
-/// above what one took. An earner's very first claim, which writes its storage fresh, is shown apart: the model
-/// leaves it out, and the write's own estimate guards it. `cargo test -p unbrowse-node-app claim_gas -- --ignored
+/// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for an entry whose contributor lists, so
+/// every claim withholds half, swaps it and stakes it on the route (R6.9), each naming a server other than the payer;
+/// then lines paying ten contributors, each withheld from. No claim takes more than the model says, and the model is
+/// never far above what one took. An earner's very first claim, which writes its storage fresh, and the next, the
+/// first to renew the stake the first withheld, are shown apart: the model leaves them out, and the write's own
+/// estimate guards them. `cargo test -p unbrowse-node-app claim_gas -- --ignored
 /// --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
@@ -1832,11 +1838,17 @@ async fn claim_gas_is_a_call_plus_its_lines() {
     };
     let first = claimed(vec![entries[0]]).await;
     println!("the first claim ever for its contributor and server, 1 line: {first} gas");
+    // The first claim stakes the withheld half on the route (R6.9) after its line was judged, so the next one is the
+    // first to renew that stake as a serve (R6.27) and writes the record's lapse and its juror clock fresh: once ever
+    // for a route's stake, like the first claim.
+    let renew = claimed(vec![entries[0]]).await;
+    println!("its next, the first to renew the stake withheld onto its route, 1 line: {renew} gas");
     let mut shapes: Vec<(usize, usize, u64)> = Vec::new();
     for n in [1usize, 2, 5, 10, 20, 40] {
         shapes.push((n, 2, claimed(vec![entries[0]; n]).await));
     }
     claimed(entries[1..].to_vec()).await; // each of the other contributors' first claim
+    claimed(entries[1..].to_vec()).await; // and the first to renew the stake it withheld
     shapes.push((10, 11, claimed(entries.clone()).await));
     // Every shape is printed before any is judged, so a model that drifts shows all it is off by at once.
     for &(n, earners, used) in &shapes {

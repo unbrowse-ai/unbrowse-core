@@ -7,19 +7,6 @@
 
 use super::*;
 
-/// Lets Settlement take up to `amount` UNB of the owner's for top-ups. Nothing is posted: since spec §85 the bond is
-/// stake on routes only, and `stake_route` sends a top-up with the stake it names. Kept only for tests outside this
-/// module that still call it before `stake_route`.
-#[cfg(test)]
-pub async fn post_bond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
-    let d = chain.deployed()?;
-    let signer = owner_signer(keys)?;
-    let me = signer.address();
-    let p = as_signer(signer).await?;
-    approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
-    Ok(String::new())
-}
-
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
 pub(crate) async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
     if let Some(a) = fixed(d.settlement, "stakes") {
@@ -431,11 +418,18 @@ pub async fn unbond_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
     if cooled.is_empty() && b.filled <= b.own {
         return Ok(None);
     }
+    let mut freed = None;
     if !cooled.is_empty() {
         let p = as_signer(owner_signer(keys)?).await?;
         let st = RouteStakes::new(st_addr, &p);
         for route in cooled {
-            send!(st.release(route), "freeing cooled stake");
+            freed = Some(send!(st.release(route), "freeing cooled stake"));
+        }
+        // Stake that cooled may have stood on UNB delegated to this wallet, which goes back to its vault, not to the
+        // wallet: then nothing of its own is free, and freeing was the whole of it.
+        let b = LeanSettlement::new(d.settlement, &read).bondOf(me).call().await.map_err(|e| e.to_string())?;
+        if b.filled <= b.own {
+            return Ok(freed);
         }
     }
     unbond(chain, keys).await.map(Some)

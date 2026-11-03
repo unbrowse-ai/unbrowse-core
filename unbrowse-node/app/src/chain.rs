@@ -260,9 +260,6 @@ const UNBOND: u64 = 30;
 /// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
 /// (R6.14, R6.16).
 pub const VEST_EPOCHS: u64 = 14;
-/// A stake the tests outside `chain` top up with before they stake on a route: a test amount, no protocol value.
-#[cfg(test)]
-pub const BOND_OPEN: u64 = 250_000;
 /// `fraud.juror_stake` (R6.34): OPEN (owner), so a deployment passes zero until it is set, and a juror then needs only
 /// some own stake counted in every epoch of the last 90.
 const JUROR_STAKE: u64 = 0;
