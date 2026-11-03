@@ -2025,7 +2025,7 @@ fn max_fetch_cli(args: &[String]) -> i32 {
 ///
 ///   unbrowse-node share [status]            the mode, today's listings against the cap, and where each route stands
 ///   unbrowse-node share used|all|off        list the routes agents keep using (the default), every route, or none
-///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (delisting it if listed)
+///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (what is listed stays listed)
 ///   unbrowse-node share per-day <n>         the most routes the node lists by itself in a day
 ///   unbrowse-node share delist              delist every route this node lists, and keep each off until shared again
 ///
@@ -2110,23 +2110,19 @@ fn share_show() -> Result<(), String> {
     Ok(())
 }
 
-/// One route's sharing. Turning a listed route off delists it, which the running node does; anything else is the
-/// route's record, which a stopped node keeps until it starts.
+/// One route's sharing: the route's record, which the running node changes, or a stopped node keeps until it starts.
+/// Turning a route off delists nothing (R2.14a): a listing already made stays listed until the owner delists it (R2.16).
 fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let live = route.listing.as_ref().is_some_and(|l| l.live);
-    match owner_call("share_route", serde_json::json!({ "id": id, "on": on })) {
-        Ok(_) => {}
-        Err(e) if live && !on => return Err(format!("delisting needs the running node: {e}")),
-        Err(_) => {
-            store::update_route(id, |r| r.share = Some(on))?;
-        }
+    if owner_call("share_route", serde_json::json!({ "id": id, "on": on })).is_err() {
+        store::update_route(id, |r| r.share = Some(on))?;
     }
     println!(
         "{id}: {}",
         match (on, live) {
             (true, _) => "shared: the node lists it by itself, even before it has earned it",
-            (false, true) => "delisted, and kept off the network",
+            (false, true) => "kept off the network from now on; it stays listed until you delist it (`unbrowse-node share delist`)",
             (false, false) => "kept off the network",
         }
     );

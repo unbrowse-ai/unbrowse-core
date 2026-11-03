@@ -195,6 +195,12 @@
           "file": "unbrowse-settlement/src/lean/FailureCap.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1
+        },
+        {
+          "file": "unbrowse-node/app/src/rank/reputation.rs",
+          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+          "scale": 1,
+          "note": "epochs a payer's record counts lines over ('a payer with a record', \u00a75 terms)"
         }
       ]
     },
@@ -1119,7 +1125,7 @@
         "file": "unbrowse-node/app/src/rank/reputation.rs",
         "pattern": "(?:pub(?:\\([a-z]+\\))? )?const SPREAD_HALF: f64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
         "scale": 1,
-        "note": "sites"
+        "note": "distinct routes and sites paid for (R5.2)"
       }
     ],
     "fraud.detector": [
