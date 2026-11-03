@@ -175,7 +175,7 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 |---|---|
 | `share` \| `share status` | The mode, today's listings against the cap, what stops listing now, and each route's standing (`shared`, `not yet: used on 1 of 3 days, 2 of 5 runs`, `kept off by you` and so on). From the running node, or from the files when it isn't running |
 | `share used` \| `share all` \| `share off` | Sets the mode; at once. `off` delists nothing |
-| `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network, delisting it if listed (delisting needs the running node) |
+| `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network from now on; what is listed stays listed until delisted (R2.14a) |
 | `share per-day <n>` | The most routes the node lists by itself in a day |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
@@ -340,7 +340,7 @@ JPEG. An unknown command is refused.
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
 | `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
-| `share_route` | `{id, on}` | One route shared or kept off, delisting it if listed |
+| `share_route` | `{id, on}` | One route shared or kept off; turning it off delists nothing (R2.14a) |
 | `delist_all` | | Delists every route this node lists |
 | `node_info` | | Name, version, API port, whether a dev build |
 | `sites` | | Sites the node has a browser profile or session for |

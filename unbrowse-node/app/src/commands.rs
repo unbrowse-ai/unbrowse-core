@@ -217,7 +217,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "share_route",
-        description: "Shares one route, even one delisted before, or keeps it off the network, delisting it if it is listed.",
+        description: "Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route.",
         input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
         returns: || r("KeptRoute"),
         web: Web::Sent,
