@@ -246,5 +246,10 @@ of node-1's routes and nothing listed them again, so there was nothing to find. 
 the contributor's routes again before it judges (all three relists answered 200, so all three had been delisted).
 A second soak (50 rounds): 17 claims, R6.9 held on 16, and R1.28 the only violation.
 
-Still open: write goals often fall back to a browser walk (`422 "no Chromium browser"`) instead of fetching the listed
-write route; an Antithesis tenant and API key are needed for `snouty launch`.
+Write goals falling back to a browser walk (`422 "no Chromium browser"`) turned out to be a node defect against the
+spec, not the harness: `Share::saw` keeps one listing per entry, so of route-cart and route-lookup (one body, so one
+entry, R2.4) a client knows only the listing it saw last, "Look up items". "add an item to the cart" then matches no
+listing. With no owner driver running: 0 of 6 write goals served, 6 of 6 searches served. See
+`properties/listings-of-one-body-all-count.md`; the new Sometimes for it was hit 11 times and never true.
+
+Still open: an Antithesis tenant and API key are needed for `snouty launch`.
