@@ -1,6 +1,7 @@
 # Listings of one body all count
 
-**Status:** open; found 2026-11-03, a node defect against the spec.
+**Status:** fixed 2026-11-04 (PR #192, `fix(node): every listing of a shared body counts`); found 2026-11-03, a node
+defect against the spec.
 
 **Spec:** R2.16: listings only accumulate, and nothing is overwritten. R2.21: an identical copy is the same entry, and
 only its first publisher sets its price. R2.22: descriptions are what clients find candidates by. R2.4: an entry is
@@ -31,3 +32,19 @@ original listing's terms in every client that reads the copy later.
 
 **Fix direction:** key the known listings by listing (entry, contributor, route id), not by entry, and match goals
 against every live listing of an entry. Credit and price stay with the first publisher (R2.18, R2.21).
+
+**Fix (2026-11-04):** it was three places, not one.
+
+- `kept` in `crates/net/src/node.rs` deduplicated a providers' answer by entry id, so the second listing of a body
+  never reached the asker.
+- `Share::saw` kept one listing per entry.
+- The held-routes answer (`peers.rs`) skipped a second held listing of the same entry.
+
+All three now key by listing: entry, contributor, and the words or route. `listing::remember`, the copy kept across
+restarts, is keyed per listing too.
+
+Proof:
+- Unit tests `node::tests::listings_that_share_a_body_are_each_kept` (net) and
+  `share::tests::listings_that_share_a_body_are_each_known` (node) pass, as do the other net tests (43) and node
+  tests (457, plus 5 passkey tests that need Chrome, absent from the test container).
+- The harness Sometimes, which was 0 true of 62 hits before, came true 45 of 45 in a 12-minute soak (seed 2026).

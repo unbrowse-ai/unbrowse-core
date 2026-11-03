@@ -339,3 +339,15 @@ Five profiles found something new; the corpus is in `explore/corpus.tsv`. The fr
   a tiny limit on one node would reach it.
 - A paid fetch whose server could not be named.
 - The write goal: the `Share::saw` defect, not a harness gap.
+
+### Frontier follow-up (2026-11-04)
+
+- **Write goal:** fixed in the node (`properties/listings-of-one-body-all-count.md`), and reached: 45 of 45 true.
+- **`cut` fault** (nemesis): a node loses the chain while it still reaches its peers and the shop. It is for the
+  registry-read and hold-bookkeeping assertions, which need a chain failure under live peer traffic. It fired once in
+  the 12-minute soak; the explore below measures it.
+- **Body-store LRU:** not reachable in a harness run of any length short of a week. A body whose route was used
+  within `PINNED_FOR` (7 days, `share.rs`) is pinned, and every body in a run is used within minutes. A tiny
+  `storage_gb` on one node was tried and taken out again: it only cost that node coverage. Reaching it needs the node
+  clock moved forward (Antithesis can't either without that). `store::over_bound` has no unit test by name: a gap.
+- **R1.28:** filed as issue #199, to land after #197 and #198, which both rewrite `LeanSettlement.sol`.
