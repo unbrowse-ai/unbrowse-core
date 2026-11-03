@@ -20,7 +20,7 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///           1. `requestDomain(domain, wallet)`, by anyone, with a deposit in UNB. The request names a seed block a few
 ///              blocks ahead, so nobody sending it can know or pick the seed.
 ///           2. `draw`, by anyone once that block is mined: `WITNESSES` wallets are drawn from the enlisted witnesses
-///              by the seed block's hash, each with its own filled bond, none the caller, the wallet claimed, or an
+///              by the seed block's hash, each with own stake on routes (its bond), none the caller, the wallet claimed, or an
 ///              agent key of either.
 ///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
 ///              found there (or none) within one epoch (`commit`), posting an answer deposit of `stake()` UNB with it,
@@ -59,10 +59,10 @@ contract Domains is ReentrancyGuard {
     /// @notice Epochs an HTTP binding must stand, with no re-check open, before its owner may set an execute price or
     ///         declare hosts (`domain.seasoning`).
     uint64 public constant SEASONING = 90;
-    /// @notice The deposit a witness posts with each answer, in basis points of the bond floor (`domain.stake`, 10%:
-    ///         5,000 UNB at the launch floor of 50,000). It is held here, never taken from the bond.
+    /// @notice The deposit a witness posts with each answer, in basis points of `DEPOSIT_BASE` (`domain.stake`, 10%:
+    ///         5,000 UNB of 50,000). It is held here, never taken from the bond.
     uint256 public constant STAKE_BPS = 1_000;
-    /// @notice A request's deposit (`domain.deposit`, 2%: 1,000 UNB at the launch floor).
+    /// @notice A request's deposit (`domain.deposit`, 2%: 1,000 UNB).
     uint256 public constant DEPOSIT_BPS = 200;
     /// @notice What each witness that answers is paid from its round's deposit (`domain.witness_fee`, 0.2%: 100 UNB).
     uint256 public constant FEE_BPS = 20;
@@ -77,6 +77,11 @@ contract Domains is ReentrancyGuard {
     /// @notice Hosts a site policy may list (`routes.site_hosts_max`, R4.17).
     uint256 public constant HOSTS_MAX = 64;
     uint256 private constant BPS = 10_000;
+    /// @notice INTERIM: the UNB the deposits below are shares of. It was Settlement's `bondFloor`, which spec §85 retired
+    ///         with the priced bond; this keeps §81's amounts until §85 item 6 prices the answer deposit off the witness's
+    ///         own counted stake, draws witnesses weighed by stake, and moves the request deposit and the witness fee to
+    ///         USDC (not built here).
+    uint256 public constant DEPOSIT_BASE = 50_000e18;
     /// @dev EIP-2935's history of block hashes, on chains that have it (Arc does): it keeps 8,191 blocks where
     ///      `blockhash` keeps 256, so a draw can be made for about an hour on Arc rather than two minutes.
     address private constant HISTORY = 0x0000F90827F1C53a10cb7A02335B175320002935;
@@ -244,13 +249,13 @@ contract Domains is ReentrancyGuard {
         return settlement.unb();
     }
 
-    /// @dev `bps` of the bond floor, in UNB: every amount here scales with the bond it is measured against.
-    function _ofFloor(uint256 bps) private view returns (uint256) {
-        return settlement.bondFloor() * bps / BPS;
+    /// @dev `bps` of `DEPOSIT_BASE`, in UNB (interim, see there).
+    function _ofFloor(uint256 bps) private pure returns (uint256) {
+        return DEPOSIT_BASE * bps / BPS;
     }
 
     /// @notice The deposit a witness posts with one answer, in UNB.
-    function stake() public view returns (uint256) {
+    function stake() public pure returns (uint256) {
         return _ofFloor(STAKE_BPS);
     }
 
@@ -417,9 +422,9 @@ contract Domains is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── the witnesses
 
-    /// @notice Puts the caller on the witness list. Its bond must be filled to its base price: a wallet that has
-    ///         listed and posted or earned its bond (R6.8), as a juror's must be (R6.34). One bond is one witness,
-    ///         however many identities or nodes the wallet runs.
+    /// @notice Puts the caller on the witness list. It must have own stake on routes, its bond (R6.3, spec §85), and
+    ///         not have left or be marked. One bond is one witness, however many identities or nodes the wallet runs.
+    ///         INTERIM: §85 item 6 asks for own counted stake and a draw weighed by it, not built here.
     function enlist() external {
         if (slotOf[msg.sender] != 0) revert Answered();
         if (!_bonded(msg.sender)) revert NotEligible();
@@ -444,13 +449,12 @@ contract Domains is ReentrancyGuard {
         return pool.length;
     }
 
-    /// @dev Whether `w`'s bond is filled to its base and it hasn't left or been marked by a fraud proof: one bond is
-    ///      one witness. The bond is only read; witnessing never moves it.
+    /// @dev Whether `w` has own stake on routes and hasn't left or been marked by a fraud proof: one bond is one
+    ///      witness. The bond is only read; witnessing never moves it.
     function _bonded(address w) private view returns (bool) {
         LeanSettlement s = settlement;
-        (, uint256 base,,,,, bool left) = s.bondOf(w);
-        (uint64 atBase,) = s.jurorOf(w, 0);
-        return !left && base != 0 && atBase != 0 && !s.stakes().marked(w);
+        (, uint256 own,,,, bool left) = s.bondOf(w);
+        return !left && own != 0 && !s.stakes().marked(w);
     }
 
     /// @dev Whether `w` holds, and has let this contract take, an answer deposit of `amount`.

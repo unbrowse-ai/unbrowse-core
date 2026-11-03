@@ -732,7 +732,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     faucet(&chain, &keys, 300_000.0).await.unwrap();
     assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the faucet minted UNB alone");
     deposit(&chain, &keys, 1_000.0).await.unwrap();
-    post_bond(&chain, &keys, BOND_OPEN as f64).await.unwrap();
+    stake_route(&chain, &keys, "route-a", BOND_OPEN as f64).await.unwrap();
     set_fee(&chain, &keys, 0.5, None).await.unwrap();
     // A listing is signed under the owner's ERC-8004 identity (spec §76.1), registered the first time: the stand-in
     // registry goes where Arc testnet's is, as on Arc, and the owner pays its gas.
@@ -740,7 +740,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let _: serde_json::Value = probe.raw_request("anvil_setCode".into(), (net.identity, registry)).await.unwrap();
     list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
     let w = wallet(&chain, &keys).await.unwrap();
-    assert_eq!((w.chain_id, w.deposit, w.bond_filled, w.held), (net.chain_id, 1_000.0, BOND_OPEN as f64, 8_000.0));
+    assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, BOND_OPEN as f64, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
     assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
@@ -1312,21 +1312,18 @@ async fn pays_and_claims(decimals: u8) {
         assert_eq!(UnbPool::new(d.pool, &p).reserveUnb().call().await.unwrap(), unb_units(POOL_SEED as f64));
     }
 
-    // Enough UNB to fill the entry bond so claims aren't withheld; USDC for the deposit.
+    // UNB to stake with; USDC for the deposit.
     faucet(&chain, &keys, 300_000.0).await.unwrap();
     deposit(&chain, &keys, 20_000.0).await.unwrap();
     set_fee(&chain, &keys, 0.5, None).await.unwrap();
     list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
-    // Listing joined the node at the opening price; fill the bond to its target so earnings vest in full.
-    let target = wallet(&chain, &keys).await.unwrap().bond_target;
-    assert_eq!(target, BOND_OPEN as f64, "the node joins at the opening price on a fresh devnet");
-    post_bond(&chain, &keys, target).await.unwrap();
+    // Listing joined the node for nothing: its bond starts at zero (spec §85), and half of every claim is withheld.
+    assert_eq!(wallet(&chain, &keys).await.unwrap().bond, 0.0, "the node's bond starts at zero");
     hold(&chain, &keys, "route-a", true).await.unwrap();
     let w = wallet(&chain, &keys).await.unwrap();
-    println!("held {} deposit {} bond_filled {} target {}", w.held, w.deposit, w.bond_filled, w.bond_target);
+    println!("held {} deposit {} bond {}", w.held, w.deposit, w.bond);
     assert_eq!(w.deposit, 20_000.0);
-    assert_eq!(w.bond_filled, BOND_OPEN as f64, "bond filled to target");
 
     authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
     let epoch = current_epoch(&chain).await.unwrap();
@@ -1364,11 +1361,13 @@ async fn pays_and_claims(decimals: u8) {
     // the route, so it earns the whole contributor share, 0.55 USDC (with stake counting there, 30% of it would go
     // to the route's pool) —
     // but earnings vest (§33), so they sit in the contract, not the wallet. The lines name no server, so the
-    // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. The bond is full, so nothing is withheld; its UNB is
-    // apart from the USDC balance, which is just faucet − deposit.
+    // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. Half of the
+    // 0.55 is withheld and staked on the route as UNB (R6.9, no target); the UNB is apart from the USDC balance, which is
+    // just faucet − deposit.
     assert!((w.deposit - 19_999.0).abs() < 1e-9);
     assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
-    assert!((w.vesting - 0.55).abs() < 1e-9, "the contributor's share vesting, never the payer's own serving share: {}", w.vesting);
+    assert!((w.vesting - 0.275).abs() < 1e-9, "half the contributor's share vesting, never the payer's own serving share: {}", w.vesting);
+    assert!(w.bond > 0.0, "the other half staked on the route, the bond");
     assert_eq!(w.vested, 0.0, "nothing vested yet");
     assert_eq!(w.earned.lines, 2);
     assert!(w.earned.holding.abs() < 1e-9, "no serving share for lines that name no server: {}", w.earned.holding);
@@ -1403,7 +1402,6 @@ async fn pays_and_claims(decimals: u8) {
     faucet(&chain, &server, 300_000.0).await.unwrap();
     set_fee(&chain, &server, 0.25, None).await.unwrap();
     list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
-    post_bond(&chain, &server, wallet(&chain, &server).await.unwrap().bond_target).await.unwrap();
     hold(&chain, &server, "route-r", true).await.unwrap();
     let s_held = wallet(&chain, &server).await.unwrap().held;
     let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
@@ -1428,10 +1426,10 @@ async fn pays_and_claims(decimals: u8) {
     assert!(claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().is_none(), "a line is kept once and claimed once");
 
     let s_after = wallet(&chain, &server).await.unwrap();
-    // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node, vest (§33) rather than
-    // land in the wallet; 30% escrow, 5% platform, 5% burned.
+    // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node's: half is withheld and
+    // staked on the route (R6.9), half vests (§33) rather than land in the wallet; 30% escrow, 5% platform, 5% burned.
     assert!((s_after.held - s_held).abs() < 1e-9, "earnings vest, not in the wallet: {} then {}", s_held, s_after.held);
-    assert!((s_after.vesting - 0.15).abs() < 1e-9, "server's contributor + serving shares vesting: {}", s_after.vesting);
+    assert!((s_after.vesting - 0.075).abs() < 1e-9, "half the server's contributor + serving shares vesting: {}", s_after.vesting);
     assert!((s_after.earned.holding - 0.0125).abs() < 1e-9, "the serving share, read back: {}", s_after.earned.holding);
     assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
 
@@ -1816,7 +1814,7 @@ async fn claim_gas_is_a_call_plus_its_lines() {
         unbrowse_core::load_or_create(&c).unwrap();
         set_fee(&chain, &c, 0.01, None).await.unwrap();
         list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
-        assert!(wallet(&chain, &c).await.unwrap().bond_filled < BOND_OPEN as f64, "the contributor's bond is short");
+        assert_eq!(wallet(&chain, &c).await.unwrap().bond, 0.0, "a contributor's bond starts at zero");
         entries.push(test_entry(&format!("route-c{i}")));
     }
     let server = Address::repeat_byte(0x5e);

@@ -98,23 +98,27 @@ contract DomainsHandler is Test {
             address w = vm.addr(_witnessPks[i]);
             witnesses[i] = w;
             _list(_witnessPks[i], string.concat("dom-witness-", vm.toString(i)), "w.example");
-            (, uint256 base,,,,,) = s.bondOf(w);
-            unb.faucet(w, base);
+            // Its bond: stake on its own route (spec §85).
+            unb.faucet(w, 10 ether);
             vm.startPrank(w);
             unb.approve(address(s), type(uint256).max);
-            s.postBond(base);
+            s.stakes().stakeOn(_routeOf(i), 10 ether);
             dm.enlist();
             unb.approve(address(dm), type(uint256).max);
             vm.stopPrank();
             // UNB of its own for its answer deposits, apart from the bond.
-            unb.faucet(w, 100 ether);
+            unb.faucet(w, 10 * dm.stake());
         }
         _fund(requester);
         _fund(challenger);
     }
 
+    function _routeOf(uint256 i) private pure returns (bytes32) {
+        return keccak256(abi.encodePacked("unbrowse/entry/", string.concat("dom-witness-", vm.toString(i))));
+    }
+
     function _fund(address who) private {
-        unb.faucet(who, 1_000 ether);
+        unb.faucet(who, 1_000_000 ether);
         vm.prank(who);
         unb.approve(address(dm), type(uint256).max);
     }
@@ -128,11 +132,11 @@ contract DomainsHandler is Test {
         _sameBonds(bonds);
     }
 
-    /// Every witness's bond, filled and unbonding: what witnessing must never move.
+    /// Every witness's own UNB in Settlement, staked and free: what witnessing must never move.
     function _bonds() private view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
-            (uint256 filled,,,, uint256 unbonding,,) = s.bondOf(witnesses[i]);
-            sum += filled + unbonding;
+            (,, uint256 filled,,,) = s.bondOf(witnesses[i]);
+            sum += filled;
         }
     }
 
@@ -202,7 +206,7 @@ contract DomainsHandler is Test {
         // Half the requests are answered by every witness naming the wallet, so runs bind.
         if (uint8(seed[0]) % 2 == 0) (asked, answers) = (31, 31);
         address w = owners[owner % 2];
-        uint256 d = s.bondFloor() * dm.DEPOSIT_BPS() / 10_000;
+        uint256 d = dm.DEPOSIT_BASE() * dm.DEPOSIT_BPS() / 10_000;
         vm.prank(requester);
         try dm.requestDomain(names[which], w) returns (uint256 id) {
             openDeposits += d;
@@ -219,7 +223,7 @@ contract DomainsHandler is Test {
         which %= 2;
         // Half the re-checks find no wallet at all, so runs overturn.
         if (uint8(seed[0]) % 2 == 0) (asked, answers) = (0, 31);
-        uint256 d = s.bondFloor() * dm.RECHECK_BPS() / 10_000;
+        uint256 d = dm.DEPOSIT_BASE() * dm.RECHECK_BPS() / 10_000;
         vm.prank(challenger);
         try dm.recheck(names[which]) returns (uint256 id) {
             openDeposits += d;
@@ -268,12 +272,16 @@ contract DomainsHandler is Test {
         address w = witnesses[who % 12];
         vm.startPrank(w);
         // Leaving is rare, as it is for real wallets: a wallet that left is no witness again until it lists.
+        RouteStakes st = s.stakes();
+        bytes32 r = _routeOf(who % 12);
         if (leave && amount % 16 == 0) {
+            try st.unstakeFrom(r, 10 ether) {} catch {}
             try s.leave() {} catch {}
         } else {
-            try s.requestUnbond(bound(amount, 1, 10 ether)) {} catch {}
+            try st.unstakeFrom(r, bound(amount, 1, 10 ether)) {} catch {}
         }
-        try s.unbond() {} catch {}
+        try st.release(r) {} catch {}
+        try s.unbond(bound(amount, 1, 10 ether)) {} catch {}
         vm.stopPrank();
     }
 
@@ -323,7 +331,7 @@ contract DomainsInvariants is Test {
         usdc = new USDC(6);
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(
-            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("dom-platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), books, dm, address(0)
+            usdc, unb, 1 days, 30, makeAddr("dom-platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), books, dm, address(0)
         );
         h = new DomainsHandler(s, unb, usdc);
         unb.transferOwnership(address(h));

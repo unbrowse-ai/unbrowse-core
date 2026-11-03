@@ -137,7 +137,7 @@ pub(super) async fn deploy_as(
     let next = me.create(nonce + 2);
     let stakes = made(
         "the route stakes",
-        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program), "deploy the route stakes"),
+        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, U256::from(JUROR_STAKE)), "deploy the route stakes"),
     )?;
     let domains = made(
         "the domain proofs",
@@ -149,8 +149,6 @@ pub(super) async fn deploy_as(
             usdc,
             token,
             EPOCH,
-            unb_units(BOND_FLOOR as f64),
-            unb_units(BOND_OPEN as f64),
             UNBOND,
             platform,
             pool,

@@ -5,6 +5,7 @@ import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {Listings} from "../../src/lean/Listings.sol";
+import {routes2} from "../utils/Stakes.sol";
 import {ListingsBase} from "./Listings.t.sol";
 
 /// Leak proofs (R6.15 (b), R6.36; spec §73.7): a zero-knowledge proof, checked by the pinned verifier, that the body a
@@ -38,11 +39,10 @@ contract LeakTest is ListingsBase {
         court = st.court();
         // Alice's listing is credited and serves lines, so she has claims vesting.
         _claimWith(_one(_postOne(ALICE_PK, CONTENT)), _id(CONTENT), 10 ether);
-        // The payer verifies the route: it bonds, stakes there, and its lines through Alice's entry are its checks.
+        // The payer verifies the route: it stakes there, and its lines through Alice's entry are its checks.
         unb.faucet(payer, 10 ether);
         vm.startPrank(payer);
         unb.approve(address(s), type(uint256).max);
-        s.postBond(10 ether);
         st.stakeOn(route, 6 ether);
         vm.stopPrank();
         _claimN(_id(CONTENT), 1, 1 ether);
@@ -90,7 +90,7 @@ contract LeakTest is ListingsBase {
     }
 
     function _filled(address w) internal view returns (uint256 f) {
-        (f,,,,,,) = s.bondOf(w);
+        (,, f,,,) = s.bondOf(w);
     }
 
     // ── the penalty: the leaker's bond only (R6.16, R6.31, R6.33)
@@ -103,12 +103,13 @@ contract LeakTest is ListingsBase {
         unb.faucet(backer, b);
         vm.startPrank(backer);
         unb.approve(address(st), b);
-        st.delegate(alice, b, new bytes32[](0));
+        st.delegate(alice, _agentId(alice), b, routes2(route, HOME));
         vm.stopPrank();
         vm.prank(alice);
         st.stakeOn(route, 3 ether);
         assertGt(s.vestingOf(alice), 0);
         uint256 supply = unb.totalSupply();
+        uint256 own = _own(alice);
         (, bytes32 domainHash,,) = s.entry(_id(CONTENT));
         _commit(reporter);
         _warp(1);
@@ -118,8 +119,8 @@ contract LeakTest is ListingsBase {
         assertEq(_filled(alice), 0, "her bond is forfeited");
         assertEq(st.delegated(alice), 0, "and what was delegated to her");
         assertEq(s.vestingOf(alice), 0, "and her claims still vesting");
-        assertEq(unb.balanceOf(address(court)), BOND_OPEN / 4, "a quarter of her own bond, held for the reporter");
-        assertEq(supply - unb.totalSupply(), BOND_OPEN - BOND_OPEN / 4 + b, "the rest of hers and all delegated burned");
+        assertEq(unb.balanceOf(address(court)), own / 4, "a quarter of her own bond, held for the reporter");
+        assertEq(supply - unb.totalSupply(), own - own / 4 + b, "the rest of hers and all delegated burned");
         // The verifier that checked through her entry keeps its stake, and nobody is marked.
         (uint256 count,) = st.proofsOn(route, _id(CONTENT));
         assertEq(count, 0, "no proof is opened on the route, so there is none to register backers under");
@@ -128,25 +129,27 @@ contract LeakTest is ListingsBase {
         assertFalse(st.marked(payer), "the backer isn't marked");
         assertFalse(st.marked(alice), "nor the leaker");
         assertEq(st.frauds(alice), 1, "the proof stays on her identity");
-        _warp(court.VOTE_EPOCHS());
+        _warp(court.VEST_EPOCHS() + 1);
         court.close(court.leakOf(DIGEST));
-        assertEq(unb.balanceOf(reporter), BOND_OPEN / 4);
+        assertEq(unb.balanceOf(reporter), own / 4);
     }
 
     /// A revealed proof with no commitment still forfeits, and its share is burned.
     function test_leak_aRevealWithNoCommitmentForfeitsAndBurnsTheShare() public {
+        uint256 own = _own(alice);
         _reveal(reporter);
         assertEq(_filled(alice), 0);
         uint256 supply = unb.totalSupply();
-        _warp(court.VOTE_EPOCHS());
+        _warp(court.VEST_EPOCHS() + 1);
         court.close(court.leakOf(DIGEST));
         assertEq(unb.balanceOf(reporter), 0);
-        assertEq(supply - unb.totalSupply(), BOND_OPEN / 4, "the share is burned");
+        assertEq(supply - unb.totalSupply(), own / 4, "the share is burned");
     }
 
     /// The first valid commitment wins, as for an equivocation: a bot that copies the revealed proof takes nothing.
     function test_leak_theFirstValidCommitmentWinsTheShare() public {
         address bot = makeAddr("bot");
+        uint256 own = _own(alice);
         _commit(reporter);
         vm.roll(block.number + 1);
         _commit(bot);
@@ -157,9 +160,9 @@ contract LeakTest is ListingsBase {
         _warp(1);
         _reveal(bot);
         _reveal(reporter);
-        _warp(court.VOTE_EPOCHS());
+        _warp(court.VEST_EPOCHS() + 1);
         court.close(court.leakOf(DIGEST));
-        assertEq(unb.balanceOf(reporter), BOND_OPEN / 4);
+        assertEq(unb.balanceOf(reporter), own / 4);
         assertEq(unb.balanceOf(bot), 0);
     }
 
@@ -224,7 +227,7 @@ contract LeakTest is ListingsBase {
         (Listings.Listing memory l, bytes memory sig) = _signed(ALICE_PK, CONTENT);
         vm.expectRevert(SP1MockVerifier.NotAMockProof.selector);
         court.revealLeak(l, sig, _values(DIGEST, K, 1), hex"01");
-        assertEq(_filled(alice), BOND_OPEN);
+        assertGe(_filled(alice), OWN_STAKE, "nothing forfeited");
     }
 
     /// The listing must be signed by the key that speaks for its identity, and be of an entry of theirs.
@@ -243,10 +246,12 @@ contract LeakTest is ListingsBase {
     function test_leak_hasNoVote() public {
         _prove(reporter);
         bytes32 key = court.leakOf(DIGEST);
-        assertFalse(court.isJuror(key, payer));
+        bytes32[] memory rs = new bytes32[](1);
+        rs[0] = route;
+        assertFalse(court.isJuror(key, payer, rs));
         vm.prank(payer);
         vm.expectRevert(FraudCourt.NotAJuror.selector);
-        court.commitVote(key, bytes32(uint256(1)));
+        court.commitVote(key, bytes32(uint256(1)), rs);
     }
 
     /// What revealing a leak costs, beside the verifier's own check (the mock's is next to nothing).

@@ -18,19 +18,25 @@ interface IBurnableUnb {
 /// @title Stake on routes, verifiers' pools, delegation and backing forfeits (R6.24 to R6.33, spec §71, §73)
 /// @notice Every rule here moves money, so every rule here is in the contract (§73: no client rule is added).
 ///
-///         - **Stake (R6.24).** A wallet with a bond assigns it, own and delegated, to any route (`stakeOn`), entry or
-///           not, and takes it off (`unstakeFrom`), when it cools for `claims.unbond` epochs before it is free.
+///         - **Stake is the bond (R6.24, spec §85).** A wallet's bond is exactly its stake on routes, own and delegated,
+///           cooling included: `S_a = Σ_r σ_{a,r}` (`assigned`), from zero. A wallet stakes on any route, entry or not
+///           (`stakeOn`): UNB delegated to it and not yet staked, its own UNB out of the bond, then UNB it sends (a
+///           top-up, R6.23). Settlement stakes the withheld half of its claims on their routes and a builder's part of a
+///           bounty on the bounty's route (`stakeFor`, R6.8). It takes stake off (`unstakeFrom`), when it cools for
+///           `claims.unbond` epochs, still its bond, before it leaves the bond (`release`). Its own UNB counts as staked
+///           before UNB delegated to it.
 ///         - **Verifiers (R6.27, R6.29).** Stake counts on a route while the wallet keeps checking it: within the last
 ///           `route_pool.check_every` epochs, its entry served a claimed passed line there paid by another identity, or
 ///           it paid for one of another identity's entry at the price in that entry's signed listing, claimed by a claim
 ///           that carried the listing and its terms (the court's `check`, or `Listings.showAndClaim`). A payer can
 ///           always claim its own line, so a payee can't keep a verifier out by never claiming its check. `RoutePool`
 ///           keeps the lapses exact in O(1).
-///         - **Delegation (R6.30).** Any address delegates UNB to a bonded wallet for shares of the wallet's vault
-///           (`delegate`). Delegated UNB counts in the wallet's bond and may be staked. The wallet's pool earnings split
-///           when taken (`split`): `(1 − κ)·D/B` to the vault, where `κ` is the wallet's commission (a change takes
-///           effect `claims.unbond` epochs after it is set), `D` the UNB delegated and `B` the whole bond; the rest is
-///           the wallet's. Delegators earn nothing from the entry share. A forfeit shares into the vault pro rata
+///         - **Delegation (R6.30).** Any address delegates UNB to a wallet with an identity for shares of the wallet's
+///           vault (`delegate`). Delegated UNB counts in the wallet's bond once the wallet stakes it on a route; until
+///           then it earns nothing and backs nothing, and a fraud proof still forfeits it. The wallet's pool earnings
+///           split when taken (`split`): `(1 − κ)·D/S` to the vault, where `κ` is the wallet's commission (a change takes
+///           effect `claims.unbond` epochs after it is set), `D` the delegated UNB staked and `S` the whole bond; the rest
+///           is the wallet's. Delegators earn nothing from the entry share. A forfeit shares into the vault pro rata
 ///           without a loop: it lowers the UNB behind each share. `undelegate` waits `claims.unbond`.
 ///         - **Fraud (R6.16, R6.32).** Fraud proofs are judged by the court this contract makes (`court`, commit and
 ///           reveal, and the accident vote). On a proof the fraudster's whole bond is forfeited, with the UNB delegated
@@ -51,7 +57,7 @@ interface IBurnableUnb {
 ///           from a fresh payer wallet, linked to it only at the claim (the court's `check`).
 ///
 /// @dev   Deployed just before Settlement, with the address Settlement will have and its epoch length; Settlement's
-///         constructor refuses one that names another. Settlement holds the wallets' own bonds and the USDC; this
+///         constructor refuses one that names another. Settlement holds the wallets' own UNB and the USDC; this
 ///         contract holds the delegated UNB and the books. Settlement is the only caller of `line` and `collect`, and
 ///         this contract the only caller of Settlement's `forfeit`. There is no owner and no admin (R10.3).
 contract RouteStakes {
@@ -145,7 +151,7 @@ contract RouteStakes {
     error NotSettlement();
     error ZeroAmount();
     error Left();
-    error NotBonded();
+    error NoIdentity();
     error NoShares();
     error NotYet();
     error BadCommission();
@@ -172,10 +178,12 @@ contract RouteStakes {
 
     /// @param verifier_ The verifier of the leak proof's system (`fraud.proof_system`), and `leakProgram_` the pinned
     ///        leak program's verifying key, which pins the detector version (`fraud.detector`) it runs.
-    constructor(LeanSettlement settlement_, uint64 epochLength_, ISP1Verifier verifier_, bytes32 leakProgram_) {
+    /// @param jurorStake_ `fraud.juror_stake`, the least own counted stake a juror holds throughout (R6.34), passed to the
+    ///        court. OPEN (owner): a deployment passes the value the owner sets.
+    constructor(LeanSettlement settlement_, uint64 epochLength_, ISP1Verifier verifier_, bytes32 leakProgram_, uint256 jurorStake_) {
         settlement = settlement_;
         epochLength = epochLength_;
-        court = new FraudCourt(this, verifier_, leakProgram_);
+        court = new FraudCourt(this, verifier_, leakProgram_, jurorStake_);
     }
 
     modifier onlyCourt() {
@@ -195,15 +203,33 @@ contract RouteStakes {
 
     // ─────────────────────────────────────────────────────────────── the wallet's stake (R6.24)
 
-    /// @notice Assigns `amount` more of the caller's bond, own and delegated, to `route`, any route. What it has
-    ///         assigned, cooling stake included, stays within its bond. It counts from this epoch's close while the
-    ///         caller's checks keep it counting (R6.27): a wallet stakes, then checks.
+    /// @notice Stakes `amount` UNB of the caller's on `route`, any route (R6.24): UNB delegated to it and not yet staked,
+    ///         and its own UNB out of the bond, first; what they don't cover is a top-up, sent by the caller now (R6.23),
+    ///         which must have let Settlement take it. It counts from this epoch's close while the caller's checks keep
+    ///         it counting (R6.27): a wallet stakes, then checks.
     function stakeOn(bytes32 route, uint256 amount) external {
         if (amount == 0) revert ZeroAmount();
-        (uint256 filled,,,,,, bool left) = settlement.bondOf(msg.sender);
+        (,, uint256 filled,,, bool left) = settlement.bondOf(msg.sender);
         if (left) revert Left();
-        _book.stake(route, msg.sender, amount, filled + _vaults[msg.sender].unb, epoch());
+        uint256 over = _book.stake(route, msg.sender, amount, filled + _vaults[msg.sender].unb, epoch());
+        if (over != 0) settlement.topUp(msg.sender, over);
         _staked(msg.sender, route, int256(amount));
+    }
+
+    /// @notice Only Settlement: stakes `amount` UNB of `who`'s own, which Settlement has just taken in, on `route` (R6.8):
+    ///         the withheld half of a claim, on the routes its lines came from (R6.9), or a builder's part of a released
+    ///         bounty, on the bounty's route (R8.10). Ordinary stake, which a fraud proof forfeits with the bond. A record
+    ///         a fraud proof left void on the route is cleared first, what it had earned there burned, so no claim stops
+    ///         on it.
+    function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
+        _stakeAs(who, route, amount, epoch());
+        _staked(who, route, int256(amount));
+    }
+
+    /// @dev Stakes UNB Settlement has just taken in for `who` on `route`, clearing a record a fraud proof left void.
+    function _stakeAs(address who, bytes32 route, uint256 amount, uint64 now_) private {
+        if (_book.isVoid(route, who)) _burnUsdc += _book.clearVoid(route, who, now_);
+        _book.stake(route, who, amount, type(uint256).max, now_);
     }
 
     /// @notice Takes `amount` of the caller's stake off `route` at once: it stops counting now, the warm part first, and
@@ -217,11 +243,11 @@ contract RouteStakes {
         _unstake(route, msg.sender, amount);
     }
 
-    /// @notice A bounty stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: assigns `amount`
-    ///         of `who`'s bond, which the bounty has just filled, to `to`. Otherwise `from` failed: `who`'s bounty stake
-    ///         still on it comes off at once, uncooled, back to the bounty (`amount` and `to` are ignored). `filled` is
-    ///         `who`'s filled bond. Returns the stake put on `to`, or taken off `from`.
-    function bounty(address who, bytes32 from, bytes32 to, uint256 amount, uint256 filled)
+    /// @notice A poster's bounty stake (R8.27, R8.5), only through Settlement for its bounties. With `from` zero: stakes
+    ///         `amount` of `who`'s own UNB, which the bounty has just paid in, on `to`. Otherwise `from` failed: `who`'s
+    ///         bounty stake still on it comes off at once, uncooled, back to the bounty (`amount` and `to` are ignored).
+    ///         Returns the stake put on `to`, or taken off `from`.
+    function bounty(address who, bytes32 from, bytes32 to, uint256 amount)
         external
         onlySettlement
         returns (uint256)
@@ -238,13 +264,14 @@ contract RouteStakes {
             _staked(who, from, -int256(amount));
             return amount;
         }
-        _book.stake(to, who, amount, filled + _vaults[who].unb, now_);
+        _stakeAs(who, to, amount, now_);
         bountyOn[to][who] += amount;
         _staked(who, to, int256(amount));
         return amount;
     }
 
-    /// @notice Frees the caller's stake taken off `route` that has finished cooling.
+    /// @notice Frees the caller's stake taken off `route` that has finished cooling: it leaves the bond (R6.24), its own
+    ///         UNB free in Settlement to withdraw (`unbond`) or stake again, delegated UNB unstaked in its vault.
     function release(bytes32 route) external {
         _book.release(route, msg.sender, epoch());
         _staked(msg.sender, route, 0);
@@ -335,9 +362,15 @@ contract RouteStakes {
         Vault storage V = _vaults[wallet];
         uint256 toVault;
         if (V.shares != 0 && V.unb != 0) {
-            (uint256 filled,,,,,,) = settlement.bondOf(wallet);
-            toVault = e * (Bond.BPS - kappaOf(wallet)) / Bond.BPS * V.unb / (filled + V.unb);
-            V.acc += toVault * Bond.ACC_SCALE / V.shares;
+            // The delegators' part is the delegated UNB staked over the whole bond, cooling included (R6.30): the
+            // wallet's own UNB counts as staked first, so what is staked beyond it is delegated.
+            uint256 bond = _book.assigned[wallet];
+            uint256 d = _delegatedOn(wallet, bond);
+            if (d > V.unb) d = V.unb;
+            if (d != 0) {
+                toVault = e * (Bond.BPS - kappaOf(wallet)) / Bond.BPS * d / bond;
+                V.acc += toVault * Bond.ACC_SCALE / V.shares;
+            }
         }
         due[wallet] += e - toVault;
         emit Split(wallet, route, e, toVault, 0);
@@ -345,16 +378,18 @@ contract RouteStakes {
 
     // ─────────────────────────────────────────────────────────────── delegation (R6.30)
 
-    /// @notice Delegates `amount` UNB from the caller to `wallet`, a wallet that has posted bond or joined and hasn't
-    ///         left, for shares of its vault. The UNB counts in the wallet's bond, and the wallet may stake it. What the
-    ///         wallet's stake earned before now is split first, at the vault as it stood (R6.30): `routes`, in strictly
-    ///         ascending order, must hold all of its stake that counts, so a delegation made just before a split takes
-    ///         no share of earnings it didn't back.
-    function delegate(address wallet, uint256 amount, bytes32[] calldata routes) external {
+    /// @notice Delegates `amount` UNB from the caller to `wallet`, a wallet with an identity that hasn't left, for shares
+    ///         of its vault (R6.30). `agentId` is the identity, as a listing names it: `Listings.walletOf` must give
+    ///         `wallet` (its owner in the ERC-8004 registry, or, on a chain with none, the wallet itself). No bond is
+    ///         needed: the UNB counts in the wallet's bond once the wallet stakes it on a route. What the wallet's stake
+    ///         earned before now is split first, at the vault as it stood: `routes`, in strictly ascending order, must
+    ///         hold all of its stake that counts, so a delegation made just before a split takes no share of earnings
+    ///         it didn't back.
+    function delegate(address wallet, string calldata agentId, uint256 amount, bytes32[] calldata routes) external {
         if (amount == 0) revert ZeroAmount();
-        (uint256 filled, uint256 base,,,,, bool left) = settlement.bondOf(wallet);
+        (,,,,, bool left) = settlement.bondOf(wallet);
         if (left) revert Left();
-        if (filled == 0 && base == 0) revert NotBonded();
+        if (settlement.listings().walletOf(agentId) != wallet) revert NoIdentity();
         uint256 covered;
         bytes32 last;
         for (uint256 i; i < routes.length; ++i) {
@@ -369,15 +404,12 @@ contract RouteStakes {
         Vault storage V = _vaults[wallet];
         if (V.unb == 0 && V.shares != 0) _endVault(wallet, V);
         Position storage P = _syncPosition(wallet, msg.sender);
-        // The wallet's base folds before S_a moves, so a fall before now is judged by S_a as it stood (R6.34).
-        settlement.track(wallet);
         uint256 sh = V.shares == 0 ? amount : amount * V.shares / V.unb;
         if (sh == 0) revert ZeroAmount();
         V.unb += uint128(amount);
         V.shares += uint128(sh);
         P.shares += uint128(sh);
         settlement.unb().safeTransferFrom(msg.sender, address(this), amount);
-        settlement.track(wallet); // S_a moved (R6.34)
         emit Delegated(msg.sender, wallet, amount, sh);
     }
 
@@ -404,9 +436,8 @@ contract RouteStakes {
         P.exitAt = at;
         P.exitFraud = frauds[wallet];
         _exitsAt[wallet][at] += P.exit;
-        // The wallet's stake that counts stays within its bond: cooling stake earns nothing.
-        (uint256 filled,,,,,,) = settlement.bondOf(wallet);
-        uint256 bond = filled + V.unb;
+        // The wallet's stake that counts stays within the UNB it holds, own and delegated: cooling stake earns nothing.
+        uint256 bond = settlement.filledOf(wallet) + V.unb;
         for (uint256 i; i < routes.length; ++i) {
             uint256 live = _live(wallet);
             if (live <= bond) break;
@@ -415,8 +446,14 @@ contract RouteStakes {
             if (cut != 0) _unstake(routes[i], wallet, cut);
         }
         if (_live(wallet) > bond) revert RoutePool.OverBond();
-        settlement.track(wallet);
         emit Undelegated(msg.sender, wallet, u, shares, at);
+    }
+
+    /// @dev The delegated part of `wallet`'s stake `bond`: its own UNB counts as staked first, so what is staked beyond it
+    ///      is delegated (R6.30).
+    function _delegatedOn(address wallet, uint256 bond) private view returns (uint256) {
+        uint256 f = settlement.filledOf(wallet);
+        return bond > f ? bond - f : 0;
     }
 
     /// @dev The wallet's stake that is on routes, neither cooling nor frozen.
@@ -504,7 +541,7 @@ contract RouteStakes {
         (own, delegatedBurned) = _forfeit(w, now_);
         k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
         _mark(w, now_);
-        _settleForfeit(w, delegatedBurned);
+        _settleForfeit(w, own, delegatedBurned);
         emit Convicted(w, route, k, entry, own, delegatedBurned);
     }
 
@@ -516,18 +553,20 @@ contract RouteStakes {
         uint256 delegatedBurned;
         (own, delegatedBurned) = _forfeit(w, epoch());
         takenDown[takedownKey(w, route)] = true;
-        _settleForfeit(w, delegatedBurned);
+        _settleForfeit(w, own, delegatedBurned);
         emit Convicted(w, route, 0, entry, own, delegatedBurned);
     }
 
     /// @dev What every fraud proof forfeits of `w` (R6.16): it is recorded on `w`, its route stakes are void, and the UNB
-    ///      delegated to it, in its vault and on its way out, is counted to burn. Returns its own bond and that UNB.
+    ///      delegated to it, staked or not, in its vault and on its way out, is counted to burn. Returns its own bond, its
+    ///      own part of its stake on every route, cooling and frozen included, and that UNB. Its own UNB already cooled
+    ///      out of the bond is no part of it.
     function _forfeit(address w, uint64 now_) private returns (uint256 own, uint256 delegatedBurned) {
         uint32 n = frauds[w] + 1;
         frauds[w] = n;
         fraudEpoch[w][n] = now_;
-        (uint256 filled,,,, uint256 unbonding, uint64 unbondAt,) = settlement.bondOf(w);
-        own = filled + (now_ < unbondAt ? unbonding : 0);
+        uint256 bond = _book.assigned[w];
+        own = bond - _delegatedOn(w, bond);
         _book.forfeitWallet(w);
         Vault storage V = _vaults[w];
         delegatedBurned = V.unb;
@@ -542,14 +581,14 @@ contract RouteStakes {
         _endVault(w, V);
     }
 
-    /// @dev Has Settlement forfeit `w`'s bond, its claims still vesting and its pool earnings, the reporter's share going
-    ///      to the court, and burns the delegated UNB.
-    function _settleForfeit(address w, uint256 delegatedBurned) private {
+    /// @dev Has Settlement forfeit `w`'s own bond `own`, its claims still vesting and its pool earnings, the reporter's
+    ///      share going to the court, and burns the delegated UNB.
+    function _settleForfeit(address w, uint256 own, uint256 delegatedBurned) private {
         uint256 usdc = due[w] + _burnUsdc + _book.burnUsdc;
         due[w] = 0;
         _burnUsdc = 0;
         _book.burnUsdc = 0;
-        settlement.forfeit(w, 0, address(court), usdc);
+        settlement.forfeit(w, own, address(court), usdc);
         _burnUnb(delegatedBurned);
     }
 
@@ -570,6 +609,8 @@ contract RouteStakes {
     ///         collect on the route again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
+        uint256 bond = _book.assigned[wallet];
+        uint256 del0 = _delegatedOn(wallet, bond);
         (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
         // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
         // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5).
@@ -580,10 +621,9 @@ contract RouteStakes {
         uint256 del;
         uint64 markedUntil;
         if (burn != 0) {
+            // Shared between the wallet's own UNB and its delegators' pro rata to their parts of the bond (R6.30).
             Vault storage V = _vaults[wallet];
-            (uint256 filled,,,,,,) = settlement.bondOf(wallet);
-            uint256 bond = filled + V.unb;
-            del = bond == 0 ? 0 : burn * V.unb / bond;
+            del = bond == 0 ? 0 : burn * del0 / bond;
             if (del > V.unb) del = V.unb;
             V.unb -= uint128(del);
             if (V.unb == 0 && V.shares != 0) _endVault(wallet, V);
@@ -655,7 +695,7 @@ contract RouteStakes {
         return _book.cooling[wallet];
     }
 
-    /// @notice UNB delegated to `wallet`, counting in its bond (R6.30).
+    /// @notice UNB delegated to `wallet`, staked or not: it counts in the bond once staked (R6.30).
     function delegated(address wallet) external view returns (uint256) {
         return _vaults[wallet].unb;
     }
@@ -700,6 +740,12 @@ contract RouteStakes {
     function markOf(address wallet) external view returns (uint64 until, uint32 count) {
         Mark storage m = _marks[wallet];
         return (m.until, m.count);
+    }
+
+    /// @notice `wallet`'s stake on `route` that has counted (R6.27) in every epoch of the last `epochs` and counts now
+    ///         (R6.34): what the court sums for the juror's test.
+    function heldOn(bytes32 route, address wallet, uint64 epochs) external view returns (uint256) {
+        return _book.heldFor(route, wallet, epochs, epoch());
     }
 
     /// @notice `wallet`'s stake on `route`, warm or not; whether any of it counts now; and what taking would pay it.

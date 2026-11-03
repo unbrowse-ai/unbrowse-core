@@ -896,12 +896,15 @@ test "the security hold, verifying and delegating are explained where their cont
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
-    try std.testing.expect(!t.hasText("Add to the hold"));
+    try std.testing.expect(!t.hasText("Staked on routes"));
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Security hold"));
-    try std.testing.expect(t.containsText("Your security hold is UNB points held behind your identity."));
-    try std.testing.expect(t.containsText("It comes back 30 days after you stop sharing routes."));
+    try std.testing.expect(t.hasText("Staked on routes"));
+    try std.testing.expect(t.containsText("Your security hold is the UNB points you stake on routes, behind your identity."));
+    try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
+    try std.testing.expect(!t.hasText("Add to the hold"));
+    try std.testing.expect(!t.containsText("Join price"));
     try std.testing.expect(t.hasText("Delegate UNB points to a verifier"));
     try std.testing.expect(t.containsText("You share its route fees after its commission"));
     try std.testing.expect(t.containsText("a fraud proof that takes its stake takes delegated points with it"));

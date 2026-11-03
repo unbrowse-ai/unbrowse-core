@@ -302,14 +302,10 @@ contract V4UnbPoolForkTest is V4Fork {
     }
 }
 
-/// A Settlement built on the adapter, on the fork: a claim fills a short bond through the real pool, and the burn batch
-/// buys and burns through it, each swap at its quote.
+/// A Settlement built on the adapter, on the fork: a claim's withheld half buys UNB through the real pool, staked on
+/// the claim's route, and the burn batch buys and burns through it, each swap at its quote.
 contract SettlementOnV4ForkTest is V4Fork {
     uint64 constant EPOCH = 1 days;
-    // UNB trades at a small fraction of a cent, so the bond is counted in hundreds of thousands for the withheld half
-    // of a 10-USDC line to fall short of it.
-    uint256 constant BOND_FLOOR = 200_000 ether;
-    uint256 constant BOND_OPEN = 1_000_000 ether;
     uint64 constant UNBOND = 30;
     uint64 constant ESCROW_WAIT = 14;
     address constant BURN = 0x000000000000000000000000000000000000dEaD;
@@ -328,7 +324,7 @@ contract SettlementOnV4ForkTest is V4Fork {
         // The fork keeps its own clock: the hook refuses a swap timed before the pool launched.
         (RouteStakes books, Domains dm) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
-            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm, address(0)
+            usdc, unb, EPOCH, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm, address(0)
         );
         agent = vm.addr(agentPk);
         vm.startPrank(payer);
@@ -342,10 +338,9 @@ contract SettlementOnV4ForkTest is V4Fork {
         _list(pk);
     }
 
-    function test_aClaimFillsAShortBondThroughThePool() public {
-        (uint256 filled0, uint256 base,,,,,) = s.bondOf(earner);
-        assertEq(filled0, 0);
-        assertEq(base, BOND_OPEN);
+    function test_aClaimsWithheldHalfIsStakedThroughThePool() public {
+        (uint256 bond0,,,,,) = s.bondOf(earner);
+        assertEq(bond0, 0);
         // A 10-USDC line pays the contributor 55%; half of that, 2.75, is withheld and buys UNB for the bond.
         uint256 withheld = 2.75e6;
         uint256 bought = adapter.quoteUnbOut(withheld);
@@ -364,29 +359,10 @@ contract SettlementOnV4ForkTest is V4Fork {
             seen = true;
         }
         assertTrue(seen, "the claim withheld into the bond, through the pool");
-        (uint256 filled1,,,,,,) = s.bondOf(earner);
-        assertEq(filled1, bought, "the bond is the UNB the quote named");
+        (uint256 bond1,,,,,) = s.bondOf(earner);
+        assertEq(bond1, bought, "the bond is the UNB the quote named, staked");
         assertEq(unb.balanceOf(address(s)), bought, "Settlement holds it");
         assertEq(usdc.balanceOf(address(manager)) - kept, withheld - _cut(withheld), "the pool kept it less the hook's");
-    }
-
-    function test_aNearlyFullBondBuysOnlyWhatItLacks() public {
-        // Fill all but 10,000 UNB by hand; the claim withholds only what those cost at the pool.
-        deal(address(unb), earner, BOND_OPEN - 10_000 ether);
-        vm.startPrank(earner);
-        unb.approve(address(s), type(uint256).max);
-        s.postBond(BOND_OPEN - 10_000 ether);
-        vm.stopPrank();
-        uint256 cost = adapter.quoteUsdcIn(10_000 ether);
-        assertGt(cost, 1);
-        assertLt(cost, 2.75e6);
-        uint256 bought = adapter.quoteUnbOut(cost);
-        uint256 aUnit = adapter.quoteUnbOut(cost - 1);
-        _claim(0, 10e6, 10e6);
-        (uint256 filled,,,,,,) = s.bondOf(earner);
-        assertEq(filled, BOND_OPEN - 10_000 ether + bought, "the shortfall is filled at its quote");
-        assertGe(filled, BOND_OPEN);
-        assertLt(BOND_OPEN - 10_000 ether + aUnit, BOND_OPEN, "a unit of USDC less wouldn't have filled it");
     }
 
     function test_theBurnBatchBuysAndBurnsThroughThePool() public {

@@ -31,8 +31,8 @@ contract BookHarness {
         _bk.check(r, w, via, e);
     }
 
-    function stake(bytes32 r, address w, uint256 a, uint256 bond, uint64 e) external {
-        _bk.stake(r, w, a, bond, e);
+    function stake(bytes32 r, address w, uint256 a, uint256 bond, uint64 e) external returns (uint256 over) {
+        return _bk.stake(r, w, a, bond, e);
     }
 
     function unstake(bytes32 r, address w, uint256 a, uint64 e, uint64 coolUntil) external {
@@ -375,25 +375,24 @@ contract RoutePoolTest is Test {
         assertEq(counted, 1 ether, "stops counting at once");
         assertEq(b.assigned(w[0]), 4 ether, "still assigned while it cools");
         assertEq(b.cooling(w[0]), 3 ether);
-        vm.expectRevert(RoutePool.OverBond.selector);
-        b.stake(R2, w[0], 1, 4 ether, 3);
+        assertEq(b.stake(R2, w[0], 1, 4 ether, 3), 1, "cooling stake is still held against");
         b.release(R, w[0], 2 + UNBOND - 1);
-        assertEq(b.assigned(w[0]), 4 ether, "not before its wait is over");
+        assertEq(b.assigned(w[0]), 4 ether + 1, "not before its wait is over");
         b.release(R, w[0], 2 + UNBOND);
-        assertEq(b.assigned(w[0]), 1 ether);
+        assertEq(b.assigned(w[0]), 1 ether + 1);
         assertEq(b.cooling(w[0]), 0);
-        b.stake(R2, w[0], 3 ether, 4 ether, 2 + UNBOND);
+        assertEq(b.stake(R2, w[0], 3 ether - 1, 4 ether, 2 + UNBOND), 0, "freed, it stakes again with no top-up");
     }
 
     /// Assigned stake, cooling included, never exceeds the bond across routes (R6.24).
-    function test_assignedStaysWithinTheBondAcrossRoutes() public {
-        b.stake(R, w[0], 3 ether, 5 ether, 1);
-        b.stake(R2, w[0], 2 ether, 5 ether, 1);
-        vm.expectRevert(RoutePool.OverBond.selector);
-        b.stake(R2, w[0], 1, 5 ether, 1);
+    /// Stake past what the wallet holds, across routes, cooling included, is what its stakeOn takes in as a top-up
+    /// (R6.23): the books say exactly how much.
+    function test_stakePastWhatIsHeldIsTheTopUpAcrossRoutes() public {
+        assertEq(b.stake(R, w[0], 3 ether, 5 ether, 1), 0);
+        assertEq(b.stake(R2, w[0], 2 ether, 5 ether, 1), 0);
+        assertEq(b.stake(R2, w[0], 1, 5 ether, 1), 1, "one unit past what it holds");
         b.unstake(R2, w[0], 2 ether, 1, 31);
-        vm.expectRevert(RoutePool.OverBond.selector);
-        b.stake(R, w[0], 1, 5 ether, 2);
+        assertEq(b.stake(R, w[0], 1, 5 ether + 1, 2), 1, "cooling stake still counts against what it holds");
     }
 
     // ─────────────────────────────────────────── the forfeits (R6.16, R6.31)

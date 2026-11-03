@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 import {Bond} from "./Bond.sol";
 
 /// @title RoutePool, stake on routes, the verifiers' pools and the backing forfeit (R6.24 to R6.33, spec §71, §73)
-/// @notice A wallet assigns parts of its bond, own and delegated, to any route (R6.24). Each route keeps a pool: the
+/// @notice A wallet's bond is its stake on routes, own and delegated, cooling included (R6.24, spec §85): what it
+///         has staked on any route, summed (`assigned`). Each route keeps a pool: the
 ///         part of every claimed passed line's contributor share that isn't the serving entry's (R6.25). The pool is
 ///         paid to the stake counted on the route, pro rata, through one running sum per route (R6.26): a claim adds
 ///         `⌊p·K / Σ⌋` to it, and a staker's earnings are `⌊σ·(acc − d) / K⌋`, with `d` checkpointed whenever its
@@ -29,10 +30,15 @@ import {Bond} from "./Bond.sol";
 ///         `t` closes, which records the sum it was folded at (`warmAcc`). Every claim on the route touches it, so no
 ///         claim made in `t` pays stake added in `t`. Stake taken off stops counting at once, the warm part first.
 ///
-///         **Taking stake off cools it (R6.24, §73.5 item 7).** Stake taken off a route stays assigned, and so locked
-///         in the bond, for `claims.unbond` epochs (`cool`), earning nothing: a fraud proof about the route in that
-///         time still reaches it. A removal made while an earlier one cools restarts the wait for both. Once the wait
-///         is over the stake is free again.
+///         **Taking stake off cools it (R6.24, §73.5 item 7).** Stake taken off a route stays assigned, and so in the
+///         bond, for `claims.unbond` epochs (`cool`), earning nothing: a fraud proof about the route in that time still
+///         reaches it. A removal made while an earlier one cools restarts the wait for both. Once the wait is over the
+///         stake leaves the bond at its next release.
+///
+///         **The juror's clock (R6.34).** Each record keeps the epoch its stake began counting without a lapse (`run`)
+///         and the stake it had then, lowered by whatever is taken off since (`runStake`): stake that has counted at no
+///         less than `runStake` in every epoch from `run` on. Stake added during a run isn't credited until a run
+///         starts again, so the clock never credits stake that wasn't there throughout.
 ///
 ///         **Forfeits.** A fraud proof forfeits the fraudster's whole bond (R6.16): `forfeitWallet` moves it to a new
 ///         wallet generation, so every record of an older one is void and `clearVoid` takes it out of its route.
@@ -79,6 +85,8 @@ library RoutePool {
         uint128 cool; // stake taken off the route and still cooling: assigned, earning nothing, still forfeitable
         uint128 owed; // earned and not yet taken
         uint256 debt; // the route's running sum at this record's last checkpoint
+        uint32 run; // the epoch its stake has counted from without a lapse (R6.34); zero: not counting
+        uint128 runStake; // stake that has counted in every epoch since `run`
     }
 
     /// @notice One wallet's checks through one entry on one route (R6.31), in one slot, each kept as
@@ -211,6 +219,9 @@ library RoutePool {
             s.warmEpoch = now_;
             R.warming += uint128(x);
             R.warmEpoch = now_;
+            // A run of counting starts at this epoch's close (R6.34).
+            s.run = uint32(now_ + 1);
+            s.runStake = uint128(x);
         }
         bk.lapsing[r][to] += x;
         s.lapse = to;
@@ -218,14 +229,21 @@ library RoutePool {
 
     // ─────────────────────────────────────────────────────────────── the wallet's writes
 
-    /// @notice Assigns `amount` more of `who`'s bond to route `r` (R6.24). It counts from this epoch's close while the
-    ///         wallet's checks on the route keep it counting (R6.27). `bond` is the wallet's filled bond, own and
-    ///         delegated. Cooling stake on the route that has finished cooling is freed first.
-    function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 bond, uint64 now_) internal {
+    /// @notice Stakes `amount` more of `who`'s on route `r` (R6.24). It counts from this epoch's close while the
+    ///         wallet's checks on the route keep it counting (R6.27). `held` is the UNB the wallet holds unstaked or
+    ///         staked, its own and delegated to it; returns how far its stake now passes that, at most `amount`, which the
+    ///         caller takes in as a top-up (R6.23). Cooling stake on the route that has finished cooling is freed first.
+    function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 held, uint64 now_)
+        internal
+        returns (uint256 over)
+    {
         (Route storage R, Stake storage s) = _own(bk, r, who, now_);
         _release(bk, s, who, now_);
         uint256 a = bk.assigned[who] + amount;
-        if (a > bond || a > type(uint128).max) revert OverBond();
+        if (a > type(uint128).max) revert OverBond();
+        // Never more than `amount`: stake still cooling may stand on delegated UNB already on its way out of the vault,
+        // which a top-up doesn't owe (R6.30).
+        if (a > held) over = a - held > amount ? amount : a - held;
         bk.assigned[who] = a;
         uint128 x = uint128(amount);
         s.warm += x;
@@ -248,6 +266,8 @@ library RoutePool {
         if (rest > s.amount) revert OverStake();
         s.warm = w - fromWarm;
         s.amount -= uint128(rest);
+        uint128 left = s.amount + s.warm;
+        if (s.runStake > left) s.runStake = left;
         if (s.lapse > now_) {
             R.warming -= fromWarm;
             R.total -= uint128(rest);
@@ -367,6 +387,8 @@ library RoutePool {
         s.amount = 0;
         s.warm = 0;
         s.lapse = 0;
+        s.run = 0;
+        s.runStake = 0;
         bk.frozen[r][k][who] = Frozen(uint128(x), owed);
         bk.frozenTotal[who] += x;
         bk.proofs[r][k].frozen += uint128(x);
@@ -429,7 +451,14 @@ library RoutePool {
         s.cool = 0;
         s.coolUntil = 0;
         s.owed = 0;
+        s.run = 0;
+        s.runStake = 0;
         s.gen = bk.gen[who];
+    }
+
+    /// @notice Whether `who`'s record on `r` is void: an older generation's, left by a fraud proof against it.
+    function isVoid(Book storage bk, bytes32 r, address who) internal view returns (bool) {
+        return bk.stakes[r][who].gen != bk.gen[who];
     }
 
     // ─────────────────────────────────────────────────────────────── reading
@@ -456,6 +485,18 @@ library RoutePool {
             if (end > start) earned += Bond.accPay(s.warm, end - start);
         }
         counted = L > now_ && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
+    }
+
+    /// @notice Stake of `who`'s on `r` that has counted (R6.27) in every epoch of the last `epochs` and counts now: its
+    ///         run's stake once the run is that old, else zero (R6.34). A void record has none.
+    function heldFor(Book storage bk, bytes32 r, address who, uint64 epochs, uint64 now_)
+        internal
+        view
+        returns (uint256)
+    {
+        Stake storage s = bk.stakes[r][who];
+        if (s.gen != bk.gen[who] || s.lapse <= now_ || s.run == 0 || uint64(s.run) + epochs > now_) return 0;
+        return s.runStake;
     }
 
     /// @notice What proof `k` on `r` would freeze of `who`'s stake if it were judged now: zero once it was judged, when

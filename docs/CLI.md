@@ -385,9 +385,7 @@ JPEG. An unknown command is refused.
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
 | `withdraw` | | Withdraws what is due |
 | `withdraw_vested` | | Withdraws vested earnings |
-| `post_bond` | `{amount}` | Posts UNB to the bond |
-| `request_unbond` | `{amount}` | Asks to unbond bond above the base price and the stake on routes |
-| `stake_route` | `{id, amount}` | Stakes UNB of the bond, own and delegated, on any route; it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
+| `stake_route` | `{id, amount}` | Stakes UNB on any route: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
 | `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
 | `release_route` | `{id}` | Frees stake that has cooled |
 | `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
@@ -406,7 +404,7 @@ JPEG. An unknown command is refused.
 | `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
 | `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
 | `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
-| `unbond` | | Unbonds what is due, 30 epochs later |
+| `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
 | `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
 | `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |
 | `advance_day` | | Devnet only: moves its clock an epoch |

@@ -29,7 +29,7 @@ contract DepositWithAuthorizationTest is Test {
         UNB unb = new UNB();
         (RouteStakes st, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(
-            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), st, dm, address(0)
+            usdc, unb, 1 days, 30, makeAddr("platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), st, dm, address(0)
         );
         payer = vm.addr(PAYER_PK);
         usdc.faucet(payer, 100e6);

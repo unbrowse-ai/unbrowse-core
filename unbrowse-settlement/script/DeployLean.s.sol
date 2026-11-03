@@ -27,10 +27,8 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///     --private-key <anvil key>
 contract DeployLean is Script {
     uint64 constant EPOCH_LENGTH = 86400; // 24 hours (§26.1)
-    // The entry bond (protocol/params.toml [bond], [claims]): floor 50,000 UNB, opening price 250,000 UNB per wallet,
-    // and 30-epoch unbonding (it must outlast the 14-epoch vesting so a late fraud still finds the bond).
-    uint256 constant BOND_FLOOR = 50_000e18;
-    uint256 constant BOND_OPEN = 250_000e18;
+    // The bond is stake on routes only, from zero, with no price (spec §85). Stake taken off a route cools 30 epochs
+    // (`claims.unbond`), which must outlast the 14-epoch vesting so a late fraud still finds it.
     uint64 constant UNBOND_EPOCHS = 30;
     // The devnet's test USDC counts in 18 decimals, as the node's devnet does; Arc's own counts in 6.
     uint8 constant USDC_DECIMALS = 18;
@@ -69,11 +67,14 @@ contract DeployLean is Script {
         bool bounty = vm.envOr("BOUNTIES", false);
         LeanSettlement next =
             LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + (bounty ? 3 : 2)));
-        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program);
+        // `fraud.juror_stake` (R6.34) is OPEN (owner): JUROR_STAKE, in UNB's smallest unit, once it is set. Unset it is
+        // zero, and a juror then needs only some own stake counted in every epoch of the last 90.
+        uint256 jurorStake = vm.envOr("JUROR_STAKE", uint256(0));
+        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, jurorStake);
         Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
         address bounties = bounty ? address(new Bounties(next, unb)) : address(0);
         settlement = new LeanSettlement(
-            usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool,
+            usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, msg.sender, pool,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
         );
         vm.stopBroadcast();

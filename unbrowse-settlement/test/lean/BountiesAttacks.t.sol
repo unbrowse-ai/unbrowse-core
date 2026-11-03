@@ -26,7 +26,7 @@ contract BountiesAttacksTest is BountiesBase {
         vm.expectRevert(Bounties.Answered.selector);
         b.release(id, rid, p.agent, p.epoch, p.line);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-        assertEq(b.nextGrant(), 1, "nothing paid to the builder");
+        assertEq(b.openOn(intent), 100 * K, "nothing paid to the builder");
     }
 
     /// One routine call to an entry its builder reported against many intents releases none of them: only the poster,

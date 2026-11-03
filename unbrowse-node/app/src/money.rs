@@ -178,7 +178,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             signed: usdc(signed),
         },
         agents,
-        earnings: EarningsMoney { available: usdc(parts.vested), on_hold: usdc(parts.vesting), security_hold: points(parts.bond_filled) },
+        earnings: EarningsMoney { available: usdc(parts.vested), on_hold: usdc(parts.vesting), security_hold: points(parts.bond) },
     })
 }
 

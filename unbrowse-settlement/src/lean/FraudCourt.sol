@@ -19,17 +19,21 @@ interface IBurnableToken {
 /// @title The fraud court: committed proofs and the accident vote (R6.15, R6.16, R6.31, R6.34; spec §73.5 items 3 to 6)
 /// @notice **Proofs are committed, then revealed (§73.5 item 3).** A submitter commits `commitment(pair, submitter, evidenceOf(sigA, sigB))` and
 ///         reveals the proof (two listings of one route and one version with different bodies, both signed by the key
-///         that speaks for their identity, R6.15 (a)) at least `REVEAL_DELAY` epochs later. The first reveal convicts
-///         the fraudster at once (`RouteStakes.convict`): its whole bond is forfeited in every case. Later reveals of the
-///         same pair until the case closes may only name an earlier commitment. The reporter's share, held here, goes to
-///         the earliest commitment revealed; a proof revealed with none still convicts, and its share is burned.
+///         that speaks for their identity, R6.15 (a)) at least `REVEAL_DELAY` epochs later and within `claims.vest`
+///         (Settlement's `VEST_EPOCHS`) of committing: a commitment not revealed in that window is void, and its reveal
+///         counts as one with no commitment (R6.16). The first reveal convicts the fraudster at once
+///         (`RouteStakes.convict`): its whole bond is forfeited in every case. Later reveals of the same pair until the
+///         share is paid may only name an earlier commitment. The reporter's share, held here, goes to the earliest
+///         commitment revealed, once no earlier commitment can still be revealed: more than `VEST_EPOCHS` after the
+///         first reveal, since every earlier one was made by then. A proof revealed with none still convicts, and its share is burned.
 ///
 ///         **A vote can only lower a penalty (§73.5 items 4 and 6).** The proof freezes its backers' stake for
 ///         `VOTE_EPOCHS`. Jurors commit votes on whether the equivocation was accidental for the first `VOTE_EPOCHS − 1`
 ///         epochs and reveal them in the last. At `close`, the backers are spared when the contributor had marked the
 ///         version broken (`markBroken`, R5.14) before the earliest commitment revealed, or when at least `QUORUM` votes
 ///         were revealed and a majority found it accidental; otherwise the burn stands. A vote never convicts, never
-///         forfeits and never marks anyone a proof didn't.
+///         forfeits and never marks anyone a proof didn't. `close` decides the backers when the vote ends and pays the
+///         reporter's share when its window ends; called after both, it does both at once.
 ///
 ///         **Leaked credentials (R6.15 (b), R6.36).** `revealLeak` takes a zero-knowledge proof, checked by `verifier`
 ///         against the pinned leak program `leakProgram`, that the body whose SHA-256 is a listing's content identifier
@@ -39,12 +43,13 @@ interface IBurnableToken {
 ///         proof is opened on the route, so no backer is frozen or marked, and there is no vote. The entry is taken down
 ///         and `Leaked` names the site's domain hash, so its owner and the leaker know to rotate the credential.
 ///
-///         **Who may vote.** A wallet whose filled bond, own and delegated, has been at least its base price for
-///         `JUROR_EPOCHS` (Settlement starts and ends that time whenever `S_a` crosses `B_a`), with no mark, no stake on
-///         the route (staked, cooling or frozen), no live entry on it (Settlement counts each wallet's entries per route
-///         as they are listed and end), not the fraudster, and whose entries served passed lines claimed from at least
-///         `JUROR_PAYERS` distinct payers. One vote per wallet, which on a chain with an identity registry is one per
-///         identity owner (R6.21).
+///         **Who may vote (R6.34, spec §85).** A wallet whose own stake has counted (R6.27) on the routes it names, at
+///         no less than `jurorStake` (`fraud.juror_stake`, OPEN: set at deployment) in all and more than none, in every
+///         epoch of the last `JUROR_EPOCHS` (`RouteStakes.heldOn`), with no mark, no stake on the route (staked,
+///         cooling or frozen), no live entry on it (Settlement counts each wallet's entries per route as they are listed
+///         and end), not the fraudster, and whose entries served passed lines claimed from at least `JUROR_PAYERS`
+///         distinct payers. One vote per wallet, which on a chain with an identity registry is one per identity owner
+///         (R6.21).
 /// @dev   Made by RouteStakes in its constructor. Only RouteStakes may be told to convict or decide, and only by this.
 contract FraudCourt {
     using SafeERC20 for IERC20;
@@ -53,6 +58,8 @@ contract FraudCourt {
     uint64 public constant REVEAL_DELAY = 1;
     uint64 public constant VOTE_EPOCHS = 7;
     uint64 public constant JUROR_EPOCHS = 90;
+    /// @notice `claims.vest`: a commitment not revealed within this many epochs is void (R6.16): Settlement's `VEST_EPOCHS`, which a test holds it to.
+    uint64 public constant VEST_EPOCHS = 14;
     uint256 public constant JUROR_PAYERS = 10;
     uint256 public constant QUORUM = 20;
     /// @notice The reporter's share of the fraudster's own forfeited bond (`fraud.reporter_share`), as Settlement pays it.
@@ -63,6 +70,9 @@ contract FraudCourt {
     uint32 public constant DETECTOR = 1;
 
     RouteStakes public immutable stakes;
+    /// @notice `fraud.juror_stake`: the least own counted stake, in UNB, a juror has held in every epoch of the last
+    ///         `JUROR_EPOCHS` (R6.34). OPEN (owner): fixed at deployment to the value the owner sets.
+    uint256 public immutable jurorStake;
     /// @notice The verifier of the leak proof's system (`fraud.proof_system`: SP1, Groth16) and the leak program's key.
     ISP1Verifier public immutable verifier;
     bytes32 public immutable leakProgram;
@@ -83,7 +93,8 @@ contract FraudCourt {
         uint128 share; // the reporter's share, held here
         uint32 votes; // revealed
         uint32 accidental; // revealed votes finding it accidental
-        bool closed;
+        bool decided; // the backers were decided, at the vote's end
+        bool closed; // the reporter's share was paid or burned
         bytes32 broken; // the key `markBroken` writes for the listings' route and version
     }
 
@@ -102,7 +113,10 @@ contract FraudCourt {
     event MarkedBroken(address indexed wallet, string routeId, uint64 version);
     event VoteCommitted(bytes32 indexed pair, address indexed juror);
     event VoteRevealed(bytes32 indexed pair, address indexed juror, bool accidental);
-    event Closed(bytes32 indexed pair, bool spared, address reporter, uint256 share);
+    /// @notice The vote on `pair` ended: its backers are `spared`, or the burn stands.
+    event Decided(bytes32 indexed pair, bool spared);
+    /// @notice The reporter's share of `pair` was paid to `reporter`, or burned when it is zero.
+    event Closed(bytes32 indexed pair, address reporter, uint256 share);
     /// @notice The body `contentId` names, credited to `leaker` as `entry`, was proven to leak a credential of pattern
     ///         `pattern` (detector `version`); `domainHash` is its site's. Case `leakOf(digest)` holds the share.
     event Leaked(
@@ -136,10 +150,19 @@ contract FraudCourt {
     ///         contributor's terms list, so a staker can't keep its stake counting with checks priced at nothing.
     uint256 public constant MIN_CHECK_CENTS = 1;
 
-    constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_) {
+    constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_, uint256 jurorStake_) {
         stakes = stakes_;
         verifier = verifier_;
         leakProgram = leakProgram_;
+        jurorStake = jurorStake_;
+    }
+
+    /// @dev Whether commitment `c` stands for a reveal now: made, at least `REVEAL_DELAY` ago (else the reveal is too
+    ///      early), and no more than `claims.vest` ago, past which it is void (R6.16).
+    function _stands(Commit memory c, uint64 now_) private pure returns (bool) {
+        if (c.blockNumber == 0) return false;
+        if (now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        return now_ <= c.epoch + VEST_EPOCHS;
     }
 
     function _epoch() private view returns (uint64) {
@@ -210,9 +233,8 @@ contract FraudCourt {
         bytes32 db = L.digest(b);
         bytes32 pair = pairOf(da, db);
         Commit memory c = commits[commitment(pair, msg.sender, evidenceOf(sigA, sigB))];
-        bool committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
-        if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        bool committed = _stands(c, now_);
         // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
         if (!_evidence(w, da, sigA, committed ? c.epoch : now_) || !_evidence(w, db, sigB, committed ? c.epoch : now_)) {
             revert BadSignature();
@@ -284,9 +306,8 @@ contract FraudCourt {
         Listings L = s.listings();
         w = L.walletOf(l.agentId);
         Commit memory c = commits[commitment(key, msg.sender, evidence)];
-        committed = c.blockNumber != 0;
         uint64 now_ = _epoch();
-        if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        committed = _stands(c, now_);
         if (!_evidence(w, L.digest(l), sig, committed ? c.epoch : now_)) revert BadSignature();
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
@@ -590,15 +611,17 @@ contract FraudCourt {
 
     // ─────────────────────────────────────────────────────────────── the vote (R6.34)
 
-    /// @notice Whether `juror` may vote on case `pair` now.
-    function isJuror(bytes32 pair, address juror) public view returns (bool) {
+    /// @notice Whether `juror` may vote on case `pair` now, its own stake read on `routes`, strictly ascending: the
+    ///         routes its stake has counted on throughout (R6.34).
+    function isJuror(bytes32 pair, address juror, bytes32[] calldata routes) public view returns (bool) {
         Case storage C = cases[pair];
         // A leak case (no proof on the route) has no vote: it takes no backer's stake to spare.
         if (C.fraudster == address(0) || C.proof == 0 || juror == C.fraudster) return false;
         LeanSettlement s = stakes.settlement();
-        (,,,,,, bool left) = s.bondOf(juror);
-        (uint64 atBase, uint256 entries) = s.jurorOf(juror, C.route);
-        if (left || atBase == 0 || atBase - 1 + JUROR_EPOCHS > _epoch() || entries != 0) return false;
+        (,,,,, bool left) = s.bondOf(juror);
+        if (left || s.entriesOn(juror, C.route) != 0) return false;
+        uint256 held = _held(s, juror, routes);
+        if (held == 0 || held < jurorStake) return false;
         if (stakes.marked(juror) || stakes.payersOf(juror) < JUROR_PAYERS) return false;
         (uint256 staked,,) = stakes.stakeOf(C.route, juror);
         (,, uint256 cool,) = stakes.checkOf(C.route, juror);
@@ -606,17 +629,32 @@ contract FraudCourt {
         return staked == 0 && cool == 0 && frozen == 0 && !pending;
     }
 
+    /// @dev `juror`'s own stake that has counted in every epoch of the last `JUROR_EPOCHS` on `routes`, which must be
+    ///      strictly ascending so none counts twice, summed, and at most its own part of its bond (R6.34).
+    function _held(LeanSettlement s, address juror, bytes32[] calldata routes) private view returns (uint256 held) {
+        bytes32 last;
+        for (uint256 i; i < routes.length; ++i) {
+            bytes32 r = routes[i];
+            if (i != 0 && r <= last) return 0;
+            last = r;
+            held += stakes.heldOn(r, juror, JUROR_EPOCHS);
+        }
+        (, uint256 own,,,,) = s.bondOf(juror);
+        if (held > own) held = own;
+    }
+
     /// @notice What a juror commits to: its vote, a salt, and itself.
     function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) public pure returns (bytes32) {
         return keccak256(abi.encode(pair, accidental, salt, juror));
     }
 
-    /// @notice Commits a vote, in the first VOTE_EPOCHS − 1 epochs of the case.
-    function commitVote(bytes32 pair, bytes32 c) external {
+    /// @notice Commits a vote, in the first VOTE_EPOCHS − 1 epochs of the case, the caller's juror stake read on
+    ///         `routes` (`isJuror`).
+    function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external {
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) revert NoCase();
         if (_epoch() >= C.opened + VOTE_EPOCHS - 1) revert Closed_();
-        if (!isJuror(pair, msg.sender) || voteCommits[pair][msg.sender] != 0) revert NotAJuror();
+        if (!isJuror(pair, msg.sender, routes) || voteCommits[pair][msg.sender] != 0) revert NotAJuror();
         voteCommits[pair][msg.sender] = c;
         emit VoteCommitted(pair, msg.sender);
     }
@@ -626,7 +664,7 @@ contract FraudCourt {
         Case storage C = cases[pair];
         uint64 now_ = _epoch();
         if (now_ < C.opened + VOTE_EPOCHS - 1) revert TooEarly();
-        if (now_ >= C.opened + VOTE_EPOCHS || C.closed) revert Closed_();
+        if (now_ >= C.opened + VOTE_EPOCHS || C.decided) revert Closed_();
         if (voted[pair][msg.sender] || voteCommits[pair][msg.sender] != voteCommitment(pair, accidental, salt, msg.sender)) {
             revert BadVote();
         }
@@ -636,17 +674,27 @@ contract FraudCourt {
         emit VoteRevealed(pair, msg.sender, accidental);
     }
 
-    /// @notice Closes case `pair` once its vote is over, anyone may: decides whether the backers its proof froze are
-    ///         spared, and pays the reporter's share to the earliest commitment revealed, or burns it.
+    /// @notice Closes case `pair`, anyone may, in up to two steps. Once its vote is over (`VOTE_EPOCHS`), decides
+    ///         whether the backers its proof froze are spared. Once no commitment earlier than the earliest revealed can
+    ///         still be revealed (`VEST_EPOCHS` after the first reveal, R6.16), pays the reporter's share to the earliest
+    ///         commitment revealed, or burns it; until then a later reveal may still name an earlier commitment.
     function close(bytes32 pair) external {
         Case storage C = cases[pair];
         if (C.fraudster == address(0)) revert NoCase();
         if (C.closed) revert Closed_();
-        if (_epoch() < C.opened + VOTE_EPOCHS) revert TooEarly();
+        uint64 now_ = _epoch();
+        if (now_ < C.opened + VOTE_EPOCHS) revert TooEarly();
+        bool spared;
+        if (!C.decided) {
+            C.decided = true;
+            uint64 broken = brokenAt[C.broken];
+            spared = (broken != 0 && broken < C.since) || (C.votes >= QUORUM && 2 * uint256(C.accidental) > C.votes);
+            if (C.proof != 0) stakes.decide(C.route, C.proof, spared);
+            emit Decided(pair, spared);
+        }
+        // A commitment made by the first reveal's epoch may be revealed through `VEST_EPOCHS` after it (`_stands`).
+        if (now_ <= C.opened + VEST_EPOCHS) return;
         C.closed = true;
-        uint64 broken = brokenAt[C.broken];
-        bool spared = (broken != 0 && broken < C.since) || (C.votes >= QUORUM && 2 * uint256(C.accidental) > C.votes);
-        if (C.proof != 0) stakes.decide(C.route, C.proof, spared);
         IERC20 unb = stakes.settlement().unb();
         uint256 share = C.share;
         if (share != 0) {
@@ -659,6 +707,6 @@ contract FraudCourt {
                 }
             }
         }
-        emit Closed(pair, spared, C.reporter, share);
+        emit Closed(pair, C.reporter, share);
     }
 }

@@ -12,6 +12,10 @@ Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 // The leak program's key the tests' court pins: any constant, since their verifier is SP1's mock shape.
 bytes32 constant LEAK_PROGRAM = keccak256("unbrowse-leak-program, tests");
 
+// The tests' `fraud.juror_stake` (R6.34). The papers leave it OPEN (owner); any amount tests the rule, so this is a test
+// fixture, not a protocol value.
+uint256 constant JUROR_STAKE = 1_000e18;
+
 /// The route stakes for the next contract `deployer` (the calling contract, `address(this)`) creates after them: deploy
 /// Settlement straight after, as the node's `chain::deploy_as` does, and its constructor finds itself named.
 function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
@@ -22,7 +26,7 @@ function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
 // route stakes are still the deployer's next contract but one.
 function stakesWith(address deployer, uint64 epochLength, ISP1Verifier verifier, bytes32 program) returns (RouteStakes) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 1);
-    return new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
+    return new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
 }
 
 /// The route stakes and the domain proofs for the next contract `deployer` creates after them, as the node's
@@ -43,7 +47,7 @@ function booksWith(
     uint64 escrowWait
 ) returns (RouteStakes st, Domains dm) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 2);
-    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
+    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
     dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength);
 }
 
