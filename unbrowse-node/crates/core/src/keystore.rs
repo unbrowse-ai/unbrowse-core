@@ -217,11 +217,25 @@ pub fn keep_private(path: &std::path::Path) -> Result<(), KeystoreError> {
     Ok(())
 }
 
-/// The user this process runs as, where the system says so without a C call: `/proc/self` belongs to it on Linux.
+/// The user this process runs as, without a C call: `/proc/self` belongs to it on Linux; where there is no `/proc`
+/// (macOS, the BSDs) a file this process has just made belongs to it.
 #[cfg(unix)]
 fn this_user() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid()).or_else(made_file_owner)
+}
+
+/// The owner of a file this process makes and removes at once, which is the user it runs as.
+#[cfg(unix)]
+fn made_file_owner() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let nonce: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    let path = std::env::temp_dir().join(format!(".unbrowse-whoami-{}-{nonce}", std::process::id()));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+    let uid = file.metadata().ok().map(|m| m.uid());
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+    uid
 }
 
 /// Writes `secret` as hex to `path`, through a temporary file only its owner can read.
@@ -293,6 +307,19 @@ mod tests {
         store.set_seed(&[]).unwrap();
         assert!(store.seed().unwrap().is_none() && !dir.join("root.key.seed").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `/proc` (macOS) the node still knows which user it runs as, so the owner check and the folder
+    /// tightening still happen there.
+    #[test]
+    #[cfg(unix)]
+    fn the_user_is_known_without_proc() {
+        let made = made_file_owner().expect("a made file has an owner");
+        if let Ok(m) = std::fs::metadata("/proc/self") {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(made, m.uid());
+        }
+        assert_eq!(this_user(), Some(made));
     }
 
     /// A key file others may read, and its folder, are made private before the key is read: 0600 and 0700. A link
