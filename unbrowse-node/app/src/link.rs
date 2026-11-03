@@ -347,7 +347,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 /// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
 pub async fn renew(node: St<'_>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
-    let l = signed_in(node).ok_or("sign in first: there is no wallet grant to renew")?;
+    let l = signed_in(node).ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
     let owner: Address = address(&l.owner)?;
     let grants = crate::owner_nodes::page_grants(node, Some(owner)).await;
     let calls = crate::owner_nodes::grant(node).await?.calls;
