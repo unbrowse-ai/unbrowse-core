@@ -228,7 +228,7 @@ Modelled on assumed inputs, seeded; read the ordering of mechanisms, not the lev
 
 ## Appendix C. Formal statements
 
-Lean 4, part of the 427 theorems, with no unproved steps. They prove the rules' logic and arithmetic for every input, and take the switch test's bound, the payment-graph links, the Dawid–Skene estimate and the detection lag as inputs whose accuracy they don't prove.
+Lean 4, part of the 439 theorems, with no unproved steps. They prove the rules' logic and arithmetic for every input, and take the switch test's bound, the payment-graph links, the Dawid–Skene estimate and the detection lag as inputs whose accuracy they don't prove.
 
 **The switch rule.** A challenger's uses `us` each carry two flags: whether the use counts (its payer is unlinked, or, under the fallback, it was an exploration pick) and whether it passed. For an abstract lower bound `lcb`, the incumbent's rate `r` and margin `δ`:
 
