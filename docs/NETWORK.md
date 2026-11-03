@@ -543,7 +543,7 @@ isn't sent (`chain::short_of`).
 |---|---|
 | Start the chain (`start_chain`) | the chain's status carries the error; tried again |
 | Find Settlement (`claim_loop`) | tried again soon when the RPC didn't answer, every 600 s when it said there is none |
-| Join the peer network (`join_peers`) | waits for the owner's sign-in (`health::to_join`), then tried again; woken at once by a sign-in (`link::SIGNED_IN`) |
+| Join the peer network (`join_peers`) | waits while the owner keeps the node off the network (`health::to_join`; no sign-in is needed, spec §86), then tried again, the last failure said in health (`health::JOIN_ERROR`); woken at once by funds or a link (`link::SIGNED_IN`) |
 | Register the identity (`erc8004::ensure`) | one at a time (`ENSURING`); the chain is asked whether the owner already holds an identity before another is registered |
 | First address publish | the node is on the network anyway; tried at the next 30 s check |
 | Owner token's port | an update's new process tries 30 times for the port the old one held (`api::serve`) |

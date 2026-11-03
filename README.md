@@ -155,7 +155,7 @@ that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.
 ## Usage telemetry
 
 The node tells Unbrowse how it is used, so we can show the network is used and fix what breaks. It is on by default
-in a release once you sign in (before that the node is local and sends nothing; a build from source sends nothing
+in a release while the node is on the network (a node you keep off the network sends nothing; a build from source sends nothing
 unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one command turns it off:
 
 ```bash
@@ -180,8 +180,8 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
-**Your account.** Unbrowse uses no API keys. Once you sign in with email or Google and link your account to the
-node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
+**Your linked wallet.** Unbrowse uses no API keys, and needs no account: the node has its own wallet. If you link a
+wallet of yours to the node (with email or Google, or your own), the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
 `owner_unlinked`. Each is signed by the node's key and names the node's address and your account's address, so a
 count belongs to a node that really sent it and the account that owns it (`unbrowse-node/app/src/link.rs`,
 `link::tell`). They never name a site, route or input. A node you haven't linked sends none, and `telemetry off`

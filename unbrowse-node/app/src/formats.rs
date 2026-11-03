@@ -50,6 +50,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::PASSKEYS, at: "passkeys.json", round: round::<Vec<crate::passkey::Passkey>>, found: |v| v[0]["id"] == "0123456789ab" && v[0]["how"] == "manual" },
         Check { format: &f::TELEMETRY, at: "telemetry.json", round: round::<crate::telemetry::Saved>, found: |v| v["on"] == false },
         Check { format: &f::LINK, at: "owner.json", round: round::<crate::link::Link>, found: |v| v["nonce"] == "n-1" },
+        Check { format: &f::JOINED, at: "joined.json", round: round::<crate::link::Joined>, found: |v| v["since"] == 1_700_000_000 },
         Check { format: &f::BROWSER, at: "browser.json", round: round::<crate::browsers::Choice>, found: |v| v["path"].as_str().is_some_and(|p| p.ends_with("Chromium")) },
         Check { format: &f::REPORTS, at: "reports.json", round: round::<crate::report::Saved>, found: |v| v["on"] == false },
         Check { format: &f::REPORTS_STATE, at: "reports-state.json", round: round::<crate::report::State>, found: |v| v["agent"] == 2 && v["sent"]["a-problem"]["day"] == 19699 },
