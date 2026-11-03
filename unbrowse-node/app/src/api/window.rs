@@ -18,6 +18,17 @@ pub fn owner_token() -> std::io::Result<String> {
 pub(super) fn write_owner_token(token: &str) -> std::io::Result<()> {
     use std::io::Write;
     let path = store::home().join("owner.token");
+    // The node's folder holds this token and, on a node without a keystore, the root key: only this user may list or
+    // read it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(d) = std::fs::metadata(store::home()) {
+            if d.mode() & 0o077 != 0 {
+                std::fs::set_permissions(store::home(), std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
     let _ = std::fs::remove_file(&path);
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);
