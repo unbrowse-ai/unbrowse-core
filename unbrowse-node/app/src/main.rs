@@ -28,6 +28,7 @@ mod link;
 mod money;
 mod network;
 mod owner_dialog;
+mod tty;
 mod owner_nodes;
 mod earnings;
 mod passkey;
@@ -592,11 +593,11 @@ fn wallet_cli(args: &[String]) -> i32 {
 /// key the OS keystore keeps from other programs (the macOS Keychain lets this program read it, and no other) goes
 /// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`root_in_file`)
 /// is open to this user's programs already, and the dialog would guard nothing.
-fn shell_export_allowed(key_in_file: bool) -> Result<(), String> {
+fn shell_export_allowed(keys: &dyn KeyStore, key_in_file: bool) -> Result<(), String> {
     if key_in_file {
         return Ok(());
     }
-    owner_dialog::ask_blocking("Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+    owner_dialog::ask_blocking(keys, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
 }
 
 /// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
@@ -612,7 +613,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
     let pass = line.trim_end_matches(['\n', '\r']);
     let path = std::path::Path::new(file);
     if export {
-        if let Err(e) = shell_export_allowed(root_in_file()) {
+        if let Err(e) = root_store().and_then(|keys| shell_export_allowed(keys.as_ref(), root_in_file())) {
             eprintln!("{e}");
             return 1;
         }
@@ -1865,6 +1866,121 @@ fn restart_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `unbrowse-node passphrase`: sets the owner passphrase, or changes it, typed on this terminal. A node with no screen
+/// to show a dialog on takes it, typed on a terminal (`unbrowse-node confirm`), as the owner's yes for a command that
+/// hands out a secret (`owner_dialog`). Changing it takes the one set now. The node keeps only its slow hash, sealed
+/// with the root key, so this reads the key from its store (and makes it on a node that has never started).
+fn passphrase_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: unbrowse-node passphrase   set or change the owner passphrase, typed on this terminal");
+        return 2;
+    }
+    match root_store().and_then(|keys| set_passphrase(keys.as_ref())) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// The owner passphrase set or changed on this process's terminal, sealed with the key in `keys`.
+fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
+    if root_in_file() {
+        open_identity(keys)?;
+    }
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
+    let had = owner_dialog::passphrase(keys);
+    if let Ok(Some(record)) = &had {
+        let now = tty::read_secret("The owner passphrase set now: ")?;
+        if !owner_dialog::check(record, &now)? {
+            return Err("that isn't the owner passphrase set now: nothing was changed".into());
+        }
+    }
+    let min = unbrowse_core::owner_pass::MIN_CHARS;
+    let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
+    let again = tty::read_secret("The same again: ")?;
+    if *new != *again {
+        return Err("the two didn't match: nothing was changed".into());
+    }
+    let record = unbrowse_core::owner_pass::Record::new(&root, &new).map_err(|e| e.to_string())?;
+    owner_dialog::keep_passphrase(&record)?;
+    Ok(match had {
+        Ok(Some(_)) => "changed the owner passphrase".into(),
+        _ => "set the owner passphrase: on a node with no screen, answer its questions with `unbrowse-node confirm` on this machine's terminal".into(),
+    })
+}
+
+/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal, the questions a node with no screen waits on
+/// the owner's yes for: each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
+/// nothing waiting, it waits for a question (two minutes, or `--wait`).
+fn confirm_cli(args: &[String]) -> i32 {
+    let wait = match args {
+        [] => owner_dialog::WAIT_SECS,
+        [flag, secs] if flag == "--wait" => match secs.parse::<u64>() {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
+                return 2;
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
+            return 2;
+        }
+    };
+    match confirm_on_terminal(wait, &|cmd, body| owner_call_within(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30))) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
+fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
+    tty::say("")?;
+    let started = std::time::Instant::now();
+    let waiting: Vec<owner_dialog::Confirmation> = loop {
+        let v = call("confirmations", serde_json::json!({}))?;
+        let list: Vec<owner_dialog::Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !list.is_empty() {
+            break list;
+        }
+        if started.elapsed().as_secs() >= wait_secs {
+            return Ok("nothing is waiting on the owner's yes".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let mut said = Vec::new();
+    for q in waiting {
+        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
+        loop {
+            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
+            let passphrase = if typed.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(typed.to_string()) };
+            match call("confirm", serde_json::json!({ "id": q.id, "passphrase": passphrase })) {
+                Ok(v) => {
+                    said.push(v.as_str().unwrap_or("answered").to_string());
+                    break;
+                }
+                Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
+                Err(e) => {
+                    said.push(e);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(said.join("\n"))
+}
+
 /// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
@@ -2711,7 +2827,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
             // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
             // that reached here proves only that the caller runs as this user.
             if let Some(question) = commands::asks_the_owner(cmd, &a).filter(|_| c.has_its_arguments(&a)) {
-                owner_dialog::ask(question).await.map_err(OwnerError::Failed)?;
+                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
             c.run(node, &a).await
         }
@@ -2936,9 +3052,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 23] = [
+const NODE_COMMAND_WORDS: [&str; 25] = [
     "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain", "bounty",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "--help",
 ];
 
 fn main() {
@@ -3017,6 +3133,12 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("reports") {
         std::process::exit(report::cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("passphrase") {
+        std::process::exit(passphrase_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("confirm") {
+        std::process::exit(confirm_cli(&args[2..]));
     }
     // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
     // neither starts a node (a second one, behind the one already serving, fights it for the port).
@@ -3213,16 +3335,79 @@ mod tests {
     /// keystore keeps goes out of the shell only on the owner's yes in the node's own dialog.
     #[test]
     fn the_shell_writes_a_backup_of_a_keystore_key_only_on_the_owners_yes() {
+        let _home = store::scratch_home("shell-export");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
         owner_dialog::answer_in_test(None);
-        assert!(shell_export_allowed(false).unwrap_err().contains("dialog"), "no screen: no backup");
+        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("dialog"), "no screen: no backup");
         owner_dialog::answer_in_test(Some(false));
-        assert!(shell_export_allowed(false).is_err(), "the owner said no");
+        assert!(shell_export_allowed(&keys, false).is_err(), "the owner said no");
         owner_dialog::answer_in_test(Some(true));
-        assert!(shell_export_allowed(false).is_ok());
+        assert!(shell_export_allowed(&keys, false).is_ok());
         assert_eq!(owner_dialog::asked_in_test().len(), 3);
         owner_dialog::answer_in_test(None);
-        assert!(shell_export_allowed(true).is_ok(), "a key in a file is this user's to read already");
+        assert!(shell_export_allowed(&keys, true).is_ok(), "a key in a file is this user's to read already");
         assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell
+    /// with no screen takes the owner passphrase, typed on its own terminal, as the owner's yes for a backup of a
+    /// keystore key; a wrong one or none writes nothing, and with no terminal it is refused.
+    #[test]
+    fn a_shell_with_no_screen_takes_the_owner_passphrase_on_its_terminal() {
+        let home = store::scratch_home("shell-no-screen");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        owner_dialog::answer_in_test(None);
+        let owners = "the owner's own words";
+        owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(&keys).unwrap(), owners, 10).unwrap()).unwrap();
+        tty::test::type_in(&[owners]);
+        assert!(shell_export_allowed(&keys, false).is_ok(), "the owner's passphrase on the terminal");
+        assert!(tty::test::said().iter().any(|t| t.contains("write a backup of this node's key")), "the terminal showed the question");
+        tty::test::type_in(&["not them", "nor these", "nor those"]);
+        assert!(shell_export_allowed(&keys, false).is_err(), "three wrong ones");
+        tty::test::type_in(&[""]);
+        assert!(shell_export_allowed(&keys, false).is_err(), "Enter alone refuses");
+        tty::test::type_in(&[]);
+        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("terminal"), "no terminal: refused");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// `unbrowse-node passphrase` sets the passphrase typed twice on the terminal, sealed with the node's key; changing
+    /// it takes the one set now. `unbrowse-node confirm` shows each waiting question there and sends what the owner
+    /// types to the node, and Enter alone refuses.
+    #[test]
+    fn the_owner_sets_the_passphrase_and_answers_on_a_terminal() {
+        let home = store::scratch_home("shell-passphrase");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        tty::test::type_in(&["the owner's own words", "the owner's own wordz"]);
+        assert!(set_passphrase(&keys).unwrap_err().contains("didn't match"));
+        tty::test::type_in(&["short", "short"]);
+        assert!(set_passphrase(&keys).is_err(), "too short");
+        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        assert!(set_passphrase(&keys).unwrap().starts_with("set"));
+        let record = owner_dialog::passphrase(&keys).unwrap().expect("kept");
+        assert_eq!(record.log_n, unbrowse_core::owner_pass::LOG_N, "at the real cost");
+        tty::test::type_in(&["a guess at them"]);
+        assert!(set_passphrase(&keys).unwrap_err().contains("isn't the owner passphrase"), "changing it takes the one set now");
+        // confirm: what the node lists, answered with what is typed.
+        let sent = std::cell::RefCell::new(Vec::new());
+        let node = |cmd: &str, body: serde_json::Value| -> Result<serde_json::Value, String> {
+            sent.borrow_mut().push((cmd.to_string(), body.clone()));
+            match cmd {
+                "confirmations" => Ok(serde_json::json!([{ "id": "q1", "question": "Show the phrase?", "seconds_left": 99 }, { "id": "q2", "question": "Export the key?", "seconds_left": 98 }])),
+                _ if body["passphrase"] == "typo" => Err("that isn't the owner passphrase: 2 more tries for this question".into()),
+                _ if body["passphrase"].is_null() => Ok(serde_json::json!("refused")),
+                _ => Ok(serde_json::json!("allowed")),
+            }
+        };
+        tty::test::type_in(&["typo", "the owner's own words", ""]);
+        assert_eq!(confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
+        let sent = sent.into_inner();
+        assert_eq!(sent.iter().filter(|(c, _)| c == "confirm").map(|(_, b)| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["q1", "q1", "q2"]);
+        assert!(tty::test::said().iter().any(|t| t.contains("Export the key?")));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A backup exported on one machine restores on another (a second data dir): the same address, agent keys and

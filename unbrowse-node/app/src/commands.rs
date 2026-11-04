@@ -630,6 +630,27 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "wallet_import",
         run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
     },
+    // ---- the owner's yes on a node with no screen ----
+    OwnerCommand {
+        name: "confirmations",
+        description: "The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal.",
+        input: none,
+        returns: || list(json!({ "type": "object", "properties": { "id": s(), "question": s(), "seconds_left": { "type": "integer" } }, "required": ["id", "question", "seconds_left"], "additionalProperties": false })),
+        web: Web::Never,
+        sdk_ts: "confirmations",
+        sdk_py: "confirmations",
+        run: |_, _| Box::pin(async move { out(crate::owner_dialog::confirmations()) }),
+    },
+    OwnerCommand {
+        name: "confirm",
+        description: "Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it.",
+        input: || args(json!({ "id": s(), "passphrase": { "type": ["string", "null"] } }), &["id"]),
+        returns: s,
+        web: Web::Never,
+        sdk_ts: "confirm",
+        sdk_py: "confirm",
+        run: |_, a| Box::pin(async move { out(crate::owner_dialog::confirm(arg(a, "id")?, arg(a, "passphrase")?).await?) }),
+    },
     // ---- the chain and the wallet ----
     OwnerCommand {
         name: "chain_status",
@@ -1461,6 +1482,7 @@ mod tests {
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
             ("link_start", "opens the owner's browser and waits on the website"),
+            ("confirm", "answers a question the node waits on: a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal"),
             ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
             ("unlink", "tells the website, when telemetry is on"),
             ("call_route", "calls the route's site"),
@@ -1608,6 +1630,7 @@ mod tests {
             ("hands_give_back", json!({ "site": "a.example", "done": false })),
             ("browsers", json!({})),
             ("update_status", json!({})),
+            ("confirmations", json!({})),
         ];
         let t = types();
         for (name, a) in &exercised {
@@ -1725,6 +1748,89 @@ mod tests {
             assert!(rt.block_on(owner(&node, name, a.clone())).is_ok(), "{name} with the owner's yes");
         }
         assert_ne!(rt.block_on(owner(&node, "identity", json!({}))).ok().unwrap()["address"], before, "the owner's yes restored the words' key");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A node
+    /// with no screen waits on the owner passphrase instead of a dialog: typed on the owner's terminal (`confirm`), the
+    /// one the node sealed with its own key allows the command; a wrong one, or none, doesn't. A program that holds the
+    /// token but not the passphrase can't answer, and one that writes a passphrase of its own in the node's place,
+    /// without the node's key to seal it, gets a refusal, never a question it can answer.
+    #[test]
+    fn a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal() {
+        let home = store::scratch_home("owner-no-screen");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::answer_in_test(None);
+        // No passphrase set: refused at once, saying how to set one.
+        match rt.block_on(owner(&node, "wallet_phrase", json!({}))) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("unbrowse-node passphrase"), "{m}"),
+            _ => panic!("no screen and no passphrase: refused"),
+        }
+        let owners = "the owner's own words";
+        let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
+        crate::owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&root, owners, 10).unwrap()).unwrap();
+        // Asked with no screen, the command waits until the owner answers on a terminal.
+        let ask = |rt: &tokio::runtime::Runtime| {
+            let n = node.clone();
+            let task = rt.spawn(async move { owner(&n, "wallet_phrase", json!({})).await.map_err(|e| match e { OwnerError::Failed(m) => m, OwnerError::Unknown => "unknown".into() }) });
+            let since = std::time::Instant::now();
+            let id = loop {
+                if let Some(c) = crate::owner_dialog::confirmations().into_iter().find(|c| c.question.contains("recovery phrase")) {
+                    break c.id;
+                }
+                assert!(since.elapsed().as_secs() < 10, "the node with no screen never waited on the owner's passphrase");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            (task, id)
+        };
+        let confirm = |id: &str, p: Option<&str>| rt.block_on(owner(&node, "confirm", json!({ "id": id, "passphrase": p })));
+        let (task, id) = ask(&rt);
+        match confirm(&id, Some("an agent's guess here")) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("isn't the owner passphrase"), "{m}"),
+            _ => panic!("a wrong passphrase allows nothing"),
+        }
+        assert!(confirm(&id, Some(owners)).is_ok(), "the owner's passphrase allows it");
+        let phrase = rt.block_on(task).unwrap().expect("the phrase, on the owner's yes");
+        assert!(phrase.as_str().is_some_and(|p| p.split_whitespace().count() >= 12), "{phrase}");
+        // None refuses it, and three wrong ones do.
+        let (task, id) = ask(&rt);
+        assert!(confirm(&id, None).is_ok());
+        assert!(rt.block_on(task).unwrap().unwrap_err().contains("said no"));
+        let (task, id) = ask(&rt);
+        for _ in 0..crate::owner_dialog::TRIES_PER_QUESTION {
+            assert!(confirm(&id, Some("still not the words")).is_err());
+        }
+        assert!(rt.block_on(task).unwrap().is_err(), "three wrong passphrases refuse it");
+        assert!(confirm(&id, Some(owners)).is_err(), "and nothing waits under its id any more");
+        // A passphrase another key sealed (an agent's own, written in the node's place) is refused, never asked.
+        let theirs = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&theirs).unwrap();
+        let forged = unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(&theirs).unwrap(), "the agent's own words", 10).unwrap();
+        crate::owner_dialog::keep_passphrase(&forged).unwrap();
+        match rt.block_on(owner(&node, "wallet_phrase", json!({}))) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("isn't one this node wrote"), "{m}"),
+            _ => panic!("a passphrase the node didn't seal answers nothing"),
+        }
+        assert!(crate::owner_dialog::confirmations().iter().all(|c| !c.question.contains("recovery phrase")), "and nothing was left waiting");
+    }
+
+    /// Wrong owner passphrases in a row lock every question for a while, the right one included, and the count
+    /// outlives the node: a program guessing can't reset it by restarting the node.
+    #[test]
+    fn wrong_owner_passphrases_in_a_row_lock_the_door() {
+        let home = store::scratch_home("owner-lock");
+        let (_rt, node) = scratch_node(&home);
+        let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
+        let record = unbrowse_core::owner_pass::Record::new_with(&root, "the owner's own words", 10).unwrap();
+        for _ in 1..crate::owner_dialog::TRIES_BEFORE_LOCK {
+            assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
+        }
+        assert_eq!(crate::owner_dialog::check(&record, "the owner's own words"), Ok(true), "the right one before the lock resets the count");
+        for _ in 0..crate::owner_dialog::TRIES_BEFORE_LOCK {
+            assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
+        }
+        let locked = crate::owner_dialog::check(&record, "the owner's own words").unwrap_err();
+        assert!(locked.contains("too many wrong"), "{locked}");
+        assert!(home.join("owner.passphrase.tries").exists(), "the count is on disk");
     }
 
     /// A name the registry doesn't list is unknown, as it always was.
