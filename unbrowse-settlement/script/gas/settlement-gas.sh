@@ -193,7 +193,7 @@ claim_one "claim: a line on a route with counted stake (first of the epoch: warm
 claim_one "claim: a later line, counted stake" 1 $(entry r1) $CENT "[]" $((2 * CENT))
 claim_one "claim: a line on r2, one server (its withheld stake there)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 warp_days 5
-claim_one "claim: the first line after the stake lapsed (lapse bucket fold, the check warms it again)" 0 $(entry r1) $CENT "[]" $CENT
+claim_one "claim: a line after a long idle stretch (no lapse: the stake still counts)" 0 $(entry r1) $CENT "[]" $CENT
 send "collectPool (pool earnings, as a claim)" $K1 $SET "collectPool(bytes32)" $(route r1)
 send "unstakeFrom (the top-up; it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
 

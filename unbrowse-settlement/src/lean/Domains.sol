@@ -553,8 +553,9 @@ contract Domains is ReentrancyGuard {
             uint256 h = st.heldOn(r, w, 0);
             if (h == 0) continue;
             held += h;
-            (uint64 lapse,,,) = st.checkOf(r, w);
-            if (until == 0 || lapse < until) until = lapse;
+            // Checked stake counts until it is taken off (spec §91), so an enlistment has no epoch it ends at; a witness
+            // that unstakes has `heldOn` zero and is skipped by the draw.
+            until = type(uint64).max;
         }
     }
 

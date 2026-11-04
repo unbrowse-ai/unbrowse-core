@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {Bond} from "./Bond.sol";
 
-/// @title RoutePool, stake on routes, the verifiers' pools and the backing forfeit (R6.24 to R6.33, spec §71, §73)
+/// @title RoutePool, stake on routes, the verifiers' pools and the backing forfeit (R6.24 to R6.33, spec §71, §73, §91)
 /// @notice A wallet's bond is its own stake on routes, cooling included (R6.24, spec §85): what it
 ///         has staked on any route, summed (`assigned`). Each route keeps a pool: the
 ///         part of every claimed passed line's contributor share that isn't the serving entry's (R6.25). The pool is
@@ -11,22 +11,15 @@ import {Bond} from "./Bond.sol";
 ///         `⌊p·K / Σ⌋` to it, and a staker's earnings are `⌊σ·(acc − d) / K⌋`, with `d` checkpointed whenever its
 ///         counted stake changes.
 ///
-///         **Stake counts while the wallet verifies the route (R6.27, §73.1 item 3).** A claimed passed line on route
-///         `r` is a *check* for two wallets: the contributor of the entry that served it, and the payer who paid for it.
-///         Each check sets the wallet's lapse on `r` to `now + CHECK_EVERY`: its stake there counts through the epoch
-///         before that and leaves `Σ_r` at that epoch's close. A check on stake that wasn't counting (never checked, or
-///         lapsed) warms it: it counts from this epoch's close, as stake added does. A check counts for stake already on
-///         the route; a wallet stakes first and then checks.
+///         **Stake counts once checked, and does not lapse (R6.27, spec §91).** A claimed passed line on route `r` is a
+///         *check* for two wallets: the contributor of the entry that served it, and the payer who paid for it. A check
+///         makes the wallet's stake on `r` count in `Σ_r` from the next epoch's close, and it keeps counting until the
+///         wallet takes it off (`unstakeFrom`), a fraud proof takes it (R6.31) or its identity moves (R6.21). There is no
+///         timer and no refresh: ongoing checks on a working route are the side effect of use and serving (R6.35). Each
+///         check is recorded against its entry, so a proof about that entry can reach the stake (R6.31).
 ///
-///         **O(1) lapses.** The route keeps its counted stake bucketed by the epoch it lapses in (`lapsing`), and folds
-///         the buckets due at its first touch in a later epoch, recording the running sum they left at (`lapseAcc`).
-///         The running sum moves only at touches, so that is exactly the sum at the epoch close the stake lapsed at,
-///         and a staker's lapsed stake earns up to it and nothing after, however late the staker is next touched.
-///         Every bucket is at most `CHECK_EVERY` epochs past the route's last touch, so a fold reads at most
-///         `CHECK_EVERY` buckets however long the route sat idle: a claim never loops over the epochs it missed.
-///
-///         **The warm-up.** Stake added in epoch `t` (or warmed by a check in `t`) counts from the close of `t`. It
-///         waits as `warm` on the record and `warming` on the route, and is folded in at the route's first touch after
+///         **The warm-up.** Stake added in epoch `t` (or made to count by a check in `t`) counts from the close of `t`.
+///         It waits as `warm` on the record and `warming` on the route, and is folded in at the route's first touch after
 ///         `t` closes, which records the sum it was folded at (`warmAcc`). Every claim on the route touches it, so no
 ///         claim made in `t` pays stake added in `t`. Stake taken off stops counting at once, the warm part first.
 ///
@@ -35,23 +28,19 @@ import {Bond} from "./Bond.sol";
 ///         reaches it. A removal made while an earlier one cools restarts the wait for both. Once the wait is over the
 ///         stake leaves the bond at its next release.
 ///
-///         **The juror's clock (R6.34).** Each record keeps the epoch its stake began counting without a lapse (`run`)
-///         and the stake it had then, lowered by whatever is taken off since (`runStake`): stake that has counted at no
-///         less than `runStake` in every epoch from `run` on. Stake added during a run isn't credited until a run
-///         starts again, so the clock never credits stake that wasn't there throughout.
+///         **The juror's clock (R6.34).** Each record keeps the epoch its stake began counting (`run`) and the stake it
+///         had then, lowered by whatever is taken off since (`runStake`): stake that has counted at no less than
+///         `runStake` in every epoch from `run` on. Stake added while counting isn't credited until a run starts again,
+///         so the clock never credits stake that wasn't there throughout.
 ///
 ///         **Forfeits.** A fraud proof forfeits the fraudster's whole bond (R6.16): `forfeitWallet` moves it to a new
 ///         wallet generation, so every record of an older one is void and `clearVoid` takes it out of its route.
 ///
 ///         **Backers answer for what they reviewed (R6.31, §73.5 item 1).** A proof about entry `e` on route `r` opens
 ///         proof `k` on the route (`openProof`), with the fraud's epoch `F`. It reaches a wallet's stake on `r` only if
-///         one of the wallet's checks through `e` was in the `CHECK_EVERY` epochs up to `F`, whatever entries its later
-///         checks went through, and it takes the stake the wallet had on `r` at `F`: its stake, and what it took off and
-///         was still cooling at `F`. Each check is kept per wallet, route and entry (`checks`, one slot): the first and
-///         last epoch of the run of checks through the entry the last one ends (each within `CHECK_EVERY` of the one
-///         before), and of the run before it. A check in the window up to `F` is then read exactly while the wallet's
-///         checks through `e` after it broke off for longer than `CHECK_EVERY` at most once, which a wallet that later
-///         checks only other entries never does.
+///         the wallet checked `r` through `e` at or before `F` (`checkedAt[r][w][e] <= F`, spec §91 item 3), whatever
+///         entries its later checks went through, and it takes the stake the wallet had on `r` at `F`: its stake, and
+///         what it took off and was still cooling at `F`.
 ///
 ///         A proof judges a record once (`frozen[r][k][w]`), in O(1): `register(r, w, k)`, which anyone may call, judges
 ///         it against proof `k`; a wallet's own write judges it against the route's latest proof, and a check through
@@ -60,9 +49,6 @@ import {Bond} from "./Bond.sol";
 ///         (`Proof.until`); the court then decides the proof, and `unfreeze` returns each backer's frozen stake to be
 ///         burned, up to the cap pro rata, or released, and its held earnings burned or paid back to its record.
 library RoutePool {
-    /// @notice A check keeps stake counting for this many epochs (R6.27, `route_pool.check_every`).
-    uint64 internal constant CHECK_EVERY = 4;
-
     /// @notice One route's pool.
     struct Route {
         uint128 total; // Σ_r: counted stake
@@ -70,33 +56,24 @@ library RoutePool {
         uint256 acc; // pool earned per unit of counted stake since the route began, scaled by Bond.ACC_SCALE
         uint96 held; // USDC pooled and not yet taken by its stakers, rounding dust included
         uint64 warmEpoch;
-        uint64 folded; // the lapse buckets are folded through this epoch
         uint32 proofs; // fraud proofs opened on the route
     }
 
     /// @notice One wallet's stake on one route.
     struct Stake {
-        uint128 amount; // stake past the warm-up: counted while `lapse > now`
-        uint128 warm; // stake counting from the close of `warmEpoch` (when `lapse > warmEpoch`)
+        uint128 amount; // stake past the warm-up: counted once `checked`
+        uint128 warm; // stake counting from the close of `warmEpoch`
         uint64 warmEpoch;
-        uint64 lapse; // the epoch the stake leaves Σ_r at; zero means never checked. The last check was `lapse − 4`.
+        uint64 firstCheck; // the epoch of its first check on the route, plus one (zero: never checked)
+        uint64 lastCheck; // the epoch of its latest check on the route, plus one (zero: never)
+        bool checked; // whether its stake on the route counts (R6.27); it stops only by being taken off or forfeited
         uint32 gen; // the wallet's generation this record belongs to
         uint64 coolUntil; // the epoch the cooling stake is free from
         uint128 cool; // stake taken off the route and still cooling: assigned, earning nothing, still forfeitable
         uint128 owed; // earned and not yet taken
         uint256 debt; // the route's running sum at this record's last checkpoint
-        uint32 run; // the epoch its stake has counted from without a lapse (R6.34); zero: not counting
+        uint32 run; // the epoch its stake has counted from uninterrupted (R6.34); zero: not counting
         uint128 runStake; // stake that has counted in every epoch since `run`
-    }
-
-    /// @notice One wallet's checks through one entry on one route (R6.31), in one slot, each kept as
-    ///         `epoch + CHECK_EVERY`, so zero is none: the first and last of the run of checks the last one ends (each
-    ///         within CHECK_EVERY of the one before), and the first and last of the run before it.
-    struct Seen {
-        uint64 first;
-        uint64 last;
-        uint64 prevFirst;
-        uint64 prevLast;
     }
 
     /// @notice What a proof froze of one wallet's: its stake, and what it had earned on the route and not taken.
@@ -118,10 +95,6 @@ library RoutePool {
     struct Book {
         mapping(bytes32 => Route) routes;
         mapping(bytes32 => mapping(address => Stake)) stakes;
-        /// @dev route => epoch => the counted stake that lapses at that epoch's start.
-        mapping(bytes32 => mapping(uint64 => uint256)) lapsing;
-        /// @dev route => epoch => the running sum the stake lapsing at that epoch left at.
-        mapping(bytes32 => mapping(uint64 => uint256)) lapseAcc;
         /// @dev route => epoch => the running sum the stake warming in that epoch was folded in at.
         mapping(bytes32 => mapping(uint64 => uint256)) warmAcc;
         mapping(bytes32 => mapping(uint32 => Proof)) proofs;
@@ -129,8 +102,8 @@ library RoutePool {
         mapping(bytes32 => mapping(bytes32 => uint32)) proofOf;
         /// @dev route => proof => wallet => its stake the proof froze, and its earnings there, held.
         mapping(bytes32 => mapping(uint32 => mapping(address => Frozen))) frozen;
-        /// @dev route => wallet => entry => its checks through the entry (R6.31).
-        mapping(bytes32 => mapping(address => mapping(bytes32 => Seen))) checks;
+        /// @dev route => wallet => entry => the epoch of its first check through the entry, plus one (zero: never).
+        mapping(bytes32 => mapping(address => mapping(bytes32 => uint64))) checkedAt;
         /// @dev Σ frozen per wallet: part of `assigned`, neither counting nor free.
         mapping(address => uint256) frozenTotal;
         /// @dev USDC the books took to burn (a burned backer's held earnings), for the owner to hand on.
@@ -155,12 +128,12 @@ library RoutePool {
 
     // ─────────────────────────────────────────────────────────────── claims
 
-    /// @notice A claimed passed line on route `r` served by an entry of `contributor`'s, paid for by `payer`: adds its
+    /// @notice A claimed passed line on route `r` served by entry `e` of `contributor`'s, paid for by `payer`: adds its
     ///         pool part `p` to the pool and returns what went there, `p` when stake counts on the route, else zero, and
     ///         then the entry is paid it (R6.25). When another identity paid, the line is a check on `r` for the
     ///         contributor, by serving (R6.27). It is a check for its payer only through `check`, from a claim that
     ///         carried the entry's signed listing and paid its listed price (R6.29).
-    function line(Book storage bk, bytes32 r, uint256 p, address contributor, address payer, uint64 now_)
+    function line(Book storage bk, bytes32 r, uint256 p, address contributor, address payer, bytes32 e, uint64 now_)
         internal
         returns (uint256 took)
     {
@@ -173,12 +146,12 @@ library RoutePool {
         }
         if (payer == contributor) return took;
         Stake storage s = bk.stakes[r][contributor];
-        if ((s.amount != 0 || s.warm != 0) && s.gen == bk.gen[contributor]) _renew(bk, r, R, s, now_);
+        if (s.gen == bk.gen[contributor]) _check(bk, r, R, s, contributor, e, now_);
     }
 
-    /// @notice A check on `r` through entry `via` for `who` (R6.27, R6.29): a passed line it paid, or a payer wallet it
-    ///         linked to itself paid (§73.5 item 5), another identity's entry at its listed price. Recorded per entry
-    ///         (R6.31), after the proof about `via`, if any, has judged the record as it stood.
+    /// @notice A check on `r` through entry `via` for `who` (R6.27, R6.29, spec §91): a passed line it paid, or a payer
+    ///         wallet it linked to itself paid (§73.5 item 5), another identity's entry at its listed price. Recorded per
+    ///         entry (R6.31), after the proof about `via`, if any, has judged the record as it stood.
     function check(Book storage bk, bytes32 r, address who, bytes32 via, uint64 now_) internal {
         Route storage R = _fold(bk, r, now_);
         Stake storage s = bk.stakes[r][who];
@@ -186,15 +159,7 @@ library RoutePool {
         if ((s.amount == 0 && s.warm == 0) || s.gen != bk.gen[who]) return;
         uint32 k = bk.proofOf[r][via];
         if (k != 0 && _judge(bk, r, R, s, who, k, now_)) return;
-        Seen storage c = bk.checks[r][who][via];
-        uint64 u = now_ + CHECK_EVERY;
-        uint64 last = c.last;
-        if (last != u) {
-            // A check more than CHECK_EVERY after the last through the entry starts a new run.
-            if (last == 0 || u - last > CHECK_EVERY) (c.prevFirst, c.prevLast, c.first) = (c.first, last, u);
-            c.last = u;
-        }
-        _renew(bk, r, R, s, now_);
+        _check(bk, r, R, s, who, via, now_);
     }
 
     /// @notice Whether `who` has stake on `r`: a check for a wallet with none changes nothing.
@@ -203,36 +168,40 @@ library RoutePool {
         return s.amount != 0 || s.warm != 0;
     }
 
-    /// @dev A check on `r` for the record `s`: its stake there counts through `now + CHECK_EVERY − 1`; stake that wasn't
-    ///      counting warms, counting from this epoch's close.
-    function _renew(Book storage bk, bytes32 r, Route storage R, Stake storage s, uint64 now_) private {
-        uint64 to = now_ + CHECK_EVERY;
-        uint64 L = s.lapse;
-        if (L == to) return; // checked already this epoch
+    /// @dev Records a check through `via` and makes `who`'s stake on `r` count (R6.27, spec §91): it keeps counting until
+    ///      taken off, and counts from this epoch's close if it wasn't counting already. Each entry keeps the epoch of
+    ///      the wallet's first check through it, which is what a proof about that entry reads (R6.31).
+    function _check(Book storage bk, bytes32 r, Route storage R, Stake storage s, address who, bytes32 via, uint64 now_)
+        private
+    {
+        // A check for a wallet with nothing staked on the route changes nothing: it stakes first, then checks (R6.27).
+        if (s.amount == 0 && s.warm == 0) return;
+        uint64 u = now_ + 1;
+        if (bk.checkedAt[r][who][via] == 0) bk.checkedAt[r][who][via] = u;
+        s.lastCheck = u;
+        if (s.firstCheck == 0) s.firstCheck = u;
+        if (s.checked) return; // already counting: a check keeps it counting and records itself
         _sync(bk, r, R, s, now_);
         uint256 x = uint256(s.amount) + s.warm;
-        if (L > now_) {
-            bk.lapsing[r][L] -= x;
-        } else {
-            s.warm = uint128(x);
-            s.amount = 0;
-            s.warmEpoch = now_;
+        s.amount = 0;
+        s.warm = uint128(x);
+        s.warmEpoch = now_;
+        if (x != 0) {
             R.warming += uint128(x);
             R.warmEpoch = now_;
-            // A run of counting starts at this epoch's close (R6.34).
-            s.run = uint32(now_ + 1);
-            s.runStake = uint128(x);
         }
-        bk.lapsing[r][to] += x;
-        s.lapse = to;
+        s.checked = true;
+        // A run of counting starts at this epoch's close (R6.34).
+        s.run = uint32(now_ + 1);
+        s.runStake = uint128(x);
     }
 
     // ─────────────────────────────────────────────────────────────── the wallet's writes
 
-    /// @notice Stakes `amount` more of `who`'s on route `r` (R6.24). It counts from this epoch's close while the
-    ///         wallet's checks on the route keep it counting (R6.27). `held` is the UNB the wallet holds unstaked or
-    ///         staked; returns how far its stake now passes that, at most `amount`, which the
-    ///         caller takes in as a top-up (R6.23). Cooling stake on the route that has finished cooling is freed first.
+    /// @notice Stakes `amount` more of `who`'s on route `r` (R6.24). It counts from this epoch's close once the wallet has
+    ///         checked the route (R6.27). `held` is the UNB the wallet holds unstaked or staked; returns how far its
+    ///         stake now passes that, at most `amount`, which the caller takes in as a top-up (R6.23). Cooling stake on
+    ///         the route that has finished cooling is freed first.
     function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 held, uint64 now_)
         internal
         returns (uint256 over)
@@ -247,10 +216,9 @@ library RoutePool {
         uint128 x = uint128(amount);
         s.warm += x;
         s.warmEpoch = now_;
-        if (s.lapse > now_) {
+        if (s.checked) {
             R.warming += x;
             R.warmEpoch = now_;
-            bk.lapsing[r][s.lapse] += x;
         }
     }
 
@@ -267,10 +235,9 @@ library RoutePool {
         s.amount -= uint128(rest);
         uint128 left = s.amount + s.warm;
         if (s.runStake > left) s.runStake = left;
-        if (s.lapse > now_) {
+        if (s.checked) {
             R.warming -= fromWarm;
             R.total -= uint128(rest);
-            bk.lapsing[r][s.lapse] -= amount;
         }
         _release(bk, s, who, now_);
         if (coolUntil == 0) {
@@ -314,9 +281,9 @@ library RoutePool {
         bk.gen[who] += 1;
     }
 
-    /// @notice Opens proof `k` about `entry` on route `r`: backers whose last check in the `CHECK_EVERY` epochs up to
-    ///         `epoch` went through `entry` are frozen at their next touch or `register` until `until`, and the proof takes
-    ///         at most `cap` from them in all (R6.31, R6.34). Returns `k`.
+    /// @notice Opens proof `k` about `entry` on route `r`: backers whose first check through `entry` was at or before
+    ///         `epoch` are frozen at their next touch or `register` until `until`, and the proof takes at most `cap` from
+    ///         them in all (R6.31, R6.34, spec §91). Returns `k`.
     function openProof(Book storage bk, bytes32 r, bytes32 entry, uint64 epoch, uint64 until, uint256 cap, uint64 now_)
         internal
         returns (uint32 k)
@@ -335,19 +302,15 @@ library RoutePool {
         if (s.gen == bk.gen[who]) _judge(bk, r, R, s, who, k, now_);
     }
 
-    /// @dev Whether one of the checks `c` through an entry fell in the `CHECK_EVERY` epochs up to the fraud's epoch `F`,
-    ///      exactly as far as the two runs kept go: a run holds such a check if and only if it began by `F` and its last
-    ///      check is after `F − CHECK_EVERY` (each check in a run is within CHECK_EVERY of the one before, so its last
-    ///      check by `F` is in the window).
-    function _reached(Seen storage c, uint64 F) private view returns (bool) {
-        uint64 top = F + CHECK_EVERY;
-        (uint64 first, uint64 last, uint64 pf, uint64 pl) = (c.first, c.last, c.prevFirst, c.prevLast);
-        return (first <= top && last > F) || (pf <= top && pl > F);
+    /// @dev Whether the wallet checked `r` through the proof's entry at or before the fraud's epoch `F` (spec §91 item 3).
+    function _reached(Book storage bk, bytes32 r, address who, bytes32 entry, uint64 F) private view returns (bool) {
+        uint64 at = bk.checkedAt[r][who][entry];
+        return at != 0 && at - 1 <= F;
     }
 
-    /// @dev What proof `k` would freeze of `who`'s record `s` on `r` now: nothing once judged, after the vote, or when no
-    ///      check of the wallet's through the proof's entry fell in the window up to the fraud; else its stake on the
-    ///      route and what was still cooling at the fraud.
+    /// @dev What proof `k` would freeze of `who`'s record `s` on `r` now: nothing once judged, after the vote, or when the
+    ///      wallet never checked `r` through the proof's entry up to the fraud; else its stake on the route and what was
+    ///      still cooling at the fraud.
     function _reach(Book storage bk, bytes32 r, Stake storage s, address who, uint32 k, uint64 now_)
         private
         view
@@ -355,7 +318,7 @@ library RoutePool {
     {
         Proof storage P = bk.proofs[r][k];
         uint64 F = P.epoch;
-        if (now_ >= P.until || bk.frozen[r][k][who].stake != 0 || !_reached(bk.checks[r][who][P.entry], F)) return 0;
+        if (now_ >= P.until || bk.frozen[r][k][who].stake != 0 || !_reached(bk, r, who, P.entry, F)) return 0;
         return uint256(s.amount) + s.warm + (s.coolUntil > F ? s.cool : 0);
     }
 
@@ -371,10 +334,9 @@ library RoutePool {
         uint256 live = uint256(s.amount) + s.warm;
         uint256 coolIn = s.coolUntil > bk.proofs[r][k].epoch ? s.cool : 0;
         uint256 x = live + coolIn;
-        if (s.lapse > now_) {
+        if (s.checked) {
             R.total -= s.amount;
             R.warming -= s.warm;
-            bk.lapsing[r][s.lapse] -= live;
         }
         uint128 owed = s.owed;
         R.held -= uint96(owed);
@@ -385,7 +347,7 @@ library RoutePool {
         }
         s.amount = 0;
         s.warm = 0;
-        s.lapse = 0;
+        s.checked = false;
         s.run = 0;
         s.runStake = 0;
         bk.frozen[r][k][who] = Frozen(uint128(x), owed);
@@ -439,14 +401,13 @@ library RoutePool {
         _sync(bk, r, R, s, now_);
         burned = s.owed;
         R.held -= uint96(burned);
-        if (s.lapse > now_) {
+        if (s.checked) {
             R.total -= s.amount;
             R.warming -= s.warm;
-            bk.lapsing[r][s.lapse] -= uint256(s.amount) + s.warm;
         }
         s.amount = 0;
         s.warm = 0;
-        s.lapse = 0;
+        s.checked = false;
         s.cool = 0;
         s.coolUntil = 0;
         s.owed = 0;
@@ -473,17 +434,14 @@ library RoutePool {
         Stake storage s = bk.stakes[r][who];
         if (s.gen != bk.gen[who]) return (0, false, 0);
         staked = uint256(s.amount) + s.warm;
-        uint64 L = s.lapse;
         uint256 acc = R.acc;
-        // A lapse the route hasn't folded yet left at the running sum now, which hasn't moved since.
-        uint256 end = L > now_ || L > R.folded ? acc : bk.lapseAcc[r][L];
         earned = s.owed;
-        if (s.amount != 0 && end > s.debt) earned += Bond.accPay(s.amount, end - s.debt);
-        if (s.warm != 0 && s.warmEpoch < now_ && L > s.warmEpoch) {
+        if (s.amount != 0 && acc > s.debt) earned += Bond.accPay(s.amount, acc - s.debt);
+        if (s.checked && s.warm != 0 && s.warmEpoch < now_) {
             uint256 start = R.warming != 0 && R.warmEpoch == s.warmEpoch ? acc : bk.warmAcc[r][s.warmEpoch];
-            if (end > start) earned += Bond.accPay(s.warm, end - start);
+            if (acc > start) earned += Bond.accPay(s.warm, acc - start);
         }
-        counted = L > now_ && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
+        counted = s.checked && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
     }
 
     /// @notice Stake of `who`'s on `r` that has counted (R6.27) in every epoch of the last `epochs` and counts now: its
@@ -496,22 +454,22 @@ library RoutePool {
         returns (uint256)
     {
         Stake storage s = bk.stakes[r][who];
-        if (s.gen != bk.gen[who] || s.lapse <= now_) return 0;
+        if (s.gen != bk.gen[who] || !s.checked) return 0;
         if (epochs == 0) return s.warmEpoch < now_ ? s.amount + s.warm : s.amount;
-        // A record with no run (`run` zero) has no run stake either: `_renew` sets both, a freeze and `clearVoid` clear both.
+        // A record with no run (`run` zero) has no run stake either: `_check` sets both, a freeze and `clearVoid` clear both.
         return uint64(s.run) + epochs > now_ ? 0 : s.runStake;
     }
 
     /// @notice What proof `k` on `r` would freeze of `who`'s stake if it were judged now: zero once it was judged, when
-    ///         the vote is over, or when no check of the wallet's through the proof's entry fell in the window.
+    ///         the vote is over, or when the wallet never checked the proof's entry at or before the fraud.
     function reach(Book storage bk, bytes32 r, address who, uint32 k, uint64 now_) internal view returns (uint256) {
         Stake storage s = bk.stakes[r][who];
         if (k == 0 || s.gen != bk.gen[who]) return 0;
         return _reach(bk, r, s, who, k, now_);
     }
 
-    /// @notice Route `r`'s counted stake as of `now_` (warmed stake in, lapsed stake out), stake still warming, its
-    ///         running sum, and the USDC its pool holds.
+    /// @notice Route `r`'s counted stake as of `now_` (warmed stake in), stake still warming, its running sum, and the
+    ///         USDC its pool holds.
     function routeOf(Book storage bk, bytes32 r, uint64 now_)
         internal
         view
@@ -520,20 +478,18 @@ library RoutePool {
         Route storage R = bk.routes[r];
         (total, warming, acc, held) = (R.total, R.warming, R.acc, R.held);
         if (warming != 0 && R.warmEpoch < now_) (total, warming) = (total + warming, 0);
-        uint64 f = R.folded;
-        if (f < now_ && total != 0) {
-            uint64 to = now_ < f + CHECK_EVERY ? now_ : f + CHECK_EVERY;
-            for (uint64 L = f + 1; L <= to; ++L) {
-                total -= bk.lapsing[r][L];
-            }
-        }
+    }
+
+    /// @notice The epoch of `who`'s first check on `r` through `entry`, plus one (zero: never), and its latest check on
+    ///         the route, plus one (R6.31, spec §91).
+    function checkedOf(Book storage bk, bytes32 r, address who, bytes32 entry) internal view returns (uint64, uint64) {
+        return (bk.checkedAt[r][who][entry], bk.stakes[r][who].lastCheck);
     }
 
     // ─────────────────────────────────────────────────────────────── the checkpoint
 
-    /// @dev Brings route `r` up to `now_`: stake warming in an earlier epoch joins the counted stake, then the lapse
-    ///      buckets due leave it, each at the running sum as it stands, which no claim has moved since the epoch the
-    ///      stake lapsed at began. At most CHECK_EVERY buckets, however long since the last touch.
+    /// @dev Brings route `r` up to `now_`: stake warming in an earlier epoch joins the counted stake, at the running sum
+    ///      as it stands.
     function _fold(Book storage bk, bytes32 r, uint64 now_) private returns (Route storage R) {
         R = bk.routes[r];
         uint128 w = R.warming;
@@ -542,41 +498,19 @@ library RoutePool {
             R.total += w;
             R.warming = 0;
         }
-        uint64 f = R.folded;
-        if (f >= now_) return R;
-        // Every bucket due holds stake already in the total, so with none counted there is nothing to fold.
-        if (R.total != 0) {
-            uint256 acc = R.acc;
-            uint128 total = R.total;
-            uint64 to = now_ < f + CHECK_EVERY ? now_ : f + CHECK_EVERY;
-            for (uint64 L = f + 1; L <= to; ++L) {
-                uint256 b = bk.lapsing[r][L];
-                if (b != 0) {
-                    bk.lapseAcc[r][L] = acc;
-                    total -= uint128(b);
-                    delete bk.lapsing[r][L];
-                }
-            }
-            R.total = total;
-        }
-        R.folded = now_;
     }
 
     /// @dev Checkpoints `who`'s record on route `r`, the route already folded: what its counted stake earned since the
-    ///      last checkpoint is owed (up to its lapse, if it lapsed since), its warm stake joins its stake once its epoch
-    ///      has closed (earning from the sum the route folded it at), and its debt is the running sum now.
+    ///      last checkpoint is owed, its warm stake joins its stake once its epoch has closed (earning from the sum the
+    ///      route folded it at), and its debt is the running sum now.
     function _sync(Book storage bk, bytes32 r, Route storage R, Stake storage s, uint64 now_) private {
         uint256 acc = R.acc;
         uint256 owed = s.owed;
-        uint64 L = s.lapse;
-        uint256 end = L > now_ ? acc : bk.lapseAcc[r][L];
-        if (s.amount != 0 && end > s.debt) owed += Bond.accPay(s.amount, end - s.debt);
+        if (s.amount != 0 && acc > s.debt) owed += Bond.accPay(s.amount, acc - s.debt);
         uint128 w = s.warm;
-        if (w != 0 && s.warmEpoch < now_) {
-            if (L > s.warmEpoch) {
-                uint256 start = bk.warmAcc[r][s.warmEpoch];
-                if (end > start) owed += Bond.accPay(w, end - start);
-            }
+        if (w != 0 && s.warmEpoch < now_ && s.checked) {
+            uint256 start = bk.warmAcc[r][s.warmEpoch];
+            if (acc > start) owed += Bond.accPay(w, acc - start);
             s.amount += w;
             s.warm = 0;
         }
@@ -596,7 +530,7 @@ library RoutePool {
         if (s.gen != wg) {
             if (s.amount != 0 || s.warm != 0 || s.cool != 0 || s.owed != 0) revert Forfeited();
             s.gen = wg;
-            s.lapse = 0;
+            s.checked = false;
             s.debt = R.acc;
         }
         // A write of the wallet's own is judged against the route's latest proof first (`register` judges any other).

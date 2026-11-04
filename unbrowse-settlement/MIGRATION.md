@@ -100,12 +100,14 @@ pool's arithmetic in `Bond.t.sol`, the split and the hooks in `Settlement.t.sol`
 Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
 - **Anyone stakes on any route (R6.24).** The 20-line gate (`POOL_GATE`, the entry's `passed` count, `qualify`,
   `disqualify`, `gatesOf`) is gone. `entryRoute` answers the route alone.
-- **Checks and lapses (R6.27, R6.29).** Stake counts while the wallet checks the route: within 4 epochs, its entry served
+- **Checks, and no lapse (R6.27, R6.29, spec §91).** Stake counts once the wallet checks the route and keeps counting until
+  it is taken off, forfeited or its identity moves: its entry served
   a claimed passed line another identity paid, or it paid another identity's entry there at least the price in that
   entry's signed listing, and the claim carried the listing and its terms (`FraudCourt.check`, `Listings.showAndClaim`).
-  Lapses are exact and O(1): stake bucketed by lapse epoch, the running sum recorded per bucket, at most four buckets
-  folded per touch however long a route sat idle. Settlement passes the route, contributor and payer through the
-  existing per-line call (`RouteStakes.line`). `showAndClaim` gains a `terms` argument beside the listings shown.
+  There is no lapse bucket and no timer: a route's counted stake moves only with a warm-up fold, an unstake or a forfeit,
+  so a claim on a route idle a thousand epochs costs what one after a single epoch costs, with nothing but a warm-up
+  fold per touch. Settlement passes the route, contributor, payer and the serving entry through the per-line call
+  (`RouteStakes.line`), so a serving check is kept against its entry as a payer's is. `showAndClaim` gains a `terms` argument beside the listings shown.
 - **Cooling (§73.5 item 7).** Stake taken off a route cools, assigned and earning nothing, for `claims.unbond` before
   `release` frees it; `leave` waits for it.
 - **Delegation (R6.30).** Vaults in RouteStakes: shares, a running sum per share for the delegators' `(1 − κ)·D/B`, a
@@ -122,7 +124,7 @@ Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
 - **Retired.** Partner bonds and the "lent UNB can't be staked" clause (R9.24 to R9.26) were never built here and
   aren't now.
 
-**Tests:** `RoutePool.t.sol` (checks, lapses and idle routes against a loop model, cooling, the backing freeze and cap),
+**Tests:** `RoutePool.t.sol` (checks and idle routes against a loop model, cooling, the backing freeze and cap),
 `Settlement.t.sol` (verifiers with no entry, lapsing, priced checks, delegation), `Listings.t.sol` (`ListingsFraudTest`,
 `ListingsVoteTest`), and the invariant handler's verifier and delegators. Settlement is redeployed.
 

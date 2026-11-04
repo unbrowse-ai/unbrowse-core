@@ -36,14 +36,14 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 |---|---|---|---|
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, each domain's escrow, collecting from route pools | always |
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
-| `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks and lapses, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
+| `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's lines and failed lines over 30 voucher epochs, from its vouchers' counts; a failed line within ρ·max(n, N) is refused (`LineFailed`) and so free, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
 | `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's bond and the poster's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed. A listing that names no site is a skill's. | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the DNSSEC proofs, and reads the wallet a proven record names and a domain's canonical form (`walletOf`, `canonicalDomain`) | by `Domains`'s own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
-| `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
+| `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
 | `UNB` | [`src/lean/UNB.sol`](src/lean/UNB.sol) | a test UNB with an owner-only faucet | unless the network file names a UNB |
@@ -462,9 +462,9 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
 
 | Step | Function | Who | What happens |
 |---|---|---|---|
-| enlist | `enlist(pledge, routes)`, `unenlist()` | a wallet whose own stake counts (R6.27) on `routes`, ascending, to at least `pledge` (`ownCounted`), not left or marked | joins the witness list pledging that stake, or changes its pledge, or leaves. The list is a run of tickets that only grows: a pledge above the wallet's largest adds a ticket for the rise, any other (and coming back) reuses its tickets, so cycling adds no dead weight (audit D-2). It records the epoch the stake it enlisted with lapses at (`until`). The bond is only read, never moved |
+| enlist | `enlist(pledge, routes)`, `unenlist()` | a wallet whose own stake counts (R6.27, spec §91) on `routes`, ascending, to at least `pledge` (`ownCounted`), not left or marked | joins the witness list pledging that stake, or changes its pledge, or leaves. The list is a run of tickets that only grows: a pledge above the wallet's largest adds a ticket for the rise, any other (and coming back) reuses its tickets, so cycling adds no dead weight (audit D-2). It records the epoch the stake it enlisted with lapses at (`until`). The bond is only read, never moved |
 | request | `requestDomain`, `recheck` | anyone | takes the deposit (USDC; a re-check's UNB and fees); fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's tickets and weight |
-| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake not lapsed, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or a live agent key of either that has signed for it (`LeanSettlement.linked`; a grant alone, which needs nothing of the key, excludes nobody), and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
+| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its bond still covering it, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or a live agent key of either that has signed for it (`LeanSettlement.linked`; a grant alone, which needs nothing of the key, excludes nobody), and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
 | commit | `commit(id, commitment(id, witness, found, salt), routes)` | a drawn witness, within an epoch of the draw | takes an answer deposit of `answerDeposit(pledge)` (`STAKE_BPS`, 10% of the pledge it was drawn with) from the witness's own UNB into `Domains` (`locked`); its own stake must still count on `routes` to that pledge, and is never touched |
 | reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
 | settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet. Spec §87, in both kinds of round: when 3 reveals name one wallet (the settled answer), each reveal naming another wallet loses `minorityLossBps` (`domain.minority_loss`, OPEN) of its answer deposit, burned, and has the rest back at once; a reveal of none and a witness that didn't reveal lose nothing |
@@ -601,10 +601,11 @@ entry `listEntry` made is for), signed by the entry's contributor, and that `kec
 hash, then reads the price (`priceOf`) from the canonical JSON the node signs (`listing.rs`): the description, a JSON
 string, then the price object, whose first key is `amount`, a decimal string in USDC's smallest unit, then `currency`,
 which must be `USDC`. A listing with no amount lists no price a check can be held to. `feeOf` is the fee nodes charge
-and is never read for a check. A check sets the wallet's lapse on the route to `now + 4` (`route_pool.check_every`) and
-records it for the entry it went through (`seenOf`); stake that wasn't counting warms and counts from that epoch's
-close. A check counts for stake already on the route, so a wallet stakes and then checks. The payer may submit its own
-line, so a payee can't keep a verifier out by not claiming.
+and is never read for a check. A check counts the wallet's stake on the route for good (spec §91): no timer, no refresh.
+It is kept per entry and route (`checkedAtOf`, and `seenOf` for the older shape), with the epoch of its first check;
+stake that wasn't counting warms and counts from that epoch's close, and counted stake stops only when it is taken off,
+forfeited or its identity moves. A check counts for stake already on the route, so a wallet stakes and then checks. The
+payer may submit its own line, so a payee can't keep a verifier out by not claiming.
 
 **Fresh payer wallets (§73.5 item 5).** `FraudCourt.check(voucher, agentSig, line, proof, staker, stakerSig, listing,
 listingSig, terms)` lets a payer wallet claim its own line, carrying the staker's EIP-191 signature over
@@ -613,11 +614,12 @@ it); the line checks the route for the staker. The two are linked only then; a s
 its own wallet. Only the payer may send it. A line under `MIN_CHECK_CENTS` (one cent, in USDC's units) is never a
 check, whatever the listed price (audit R-8).
 
-**Lapses, exact and O(1) (R6.27).** The route keeps counted stake bucketed by the epoch it lapses at (`lapsing`) and
-folds the buckets due at its first touch in a later epoch, recording the running sum they left at (`lapseAcc`). The sum
-moves only at touches, so that is exactly the sum at the epoch close the stake lapsed at. Every bucket is at most four
-epochs past the route's last touch, so a fold reads at most four however long the route sat idle: a claim on a route idle
-a thousand or a million epochs costs the same (`test_aRouteIdleForAThousandEpochsClaimsInBoundedGas`).
+**Checked once, it counts until taken off (R6.27, spec §91).** There is no lapse bucket and no per-epoch loop: a
+route's counted stake is one number, and the only thing that moves it is a warm-up fold (stake added or first checked in
+an earlier epoch joins at the route's next touch) and a stake taken off or forfeited. A claim on a route idle a thousand
+or a million epochs costs the same, because the gap's length touches nothing
+(`test_aRouteIdleForAThousandEpochsClaimsInBoundedGas`). The backing reach reads each entry's first-check epoch, so a
+proof reaches stake whose wallet checked through the fraudulent entry at or before the fraud.
 
 **The pool and the warm-up (R6.25, R6.26).** As in §71: 30% of each line's contributor share goes to the route's pool
 while stake counts there, paid pro rata through one running sum per route, rounding down, the dust staying in `held`.
@@ -662,16 +664,15 @@ accidental; otherwise the burn stands; the reporter's share waits until no earli
 `claims.vest` (14) after the first reveal, and a commitment not revealed within 14 epochs of being made is void (R6.16).
 A juror's own stake has counted (R6.27) on the routes it names, at no less than `fraud.juror_stake` (`jurorStake`, a
 constructor value, OPEN, deployed as 0) and more than none, in every epoch of the last 90 (each `RoutePool` record
-keeps the epoch its stake began counting without a lapse and the stake it had then, lowered by any unstake;
-`RouteStakes.heldOn`). It has no mark, no stake on the route and no live entry there
+keeps the epoch its stake began counting and the stake it had then, lowered by any unstake; `RouteStakes.heldOn`). It has no mark, no stake on the route and no live entry there
 (Settlement counts each wallet's live entries per route, by tenure, as they are listed, credited away and delisted;
 `entriesOn`), it isn't the fraudster, and its entries served claimed lines
 from at least 10 distinct payers (`RouteStakes.payersOf`, counted at each claim up to ten). One vote per wallet.
 
-**Verifying by use (§74, R6.35)** needs nothing more here: it is node behaviour. A passed line that pays another
-identity's entry at its fee is already a check, so a node with `agent.auto_stake` on stakes where its agents pay,
-pays a refresh fetch before a lapse only when the pool would repay it, and lets its agent pick routes to verify
-(`unbrowse-node/app/src/autostake.rs`).
+**Verifying by use (§74, R6.35, spec §91)** needs nothing more here: it is node behaviour. A passed line that pays
+another identity's entry at its fee is already a check, so a node with `agent.auto_stake` on stakes where its agents pay
+checks a route it has never checked, and after that the route stays counted while it keeps serving or paying for it. It
+lets its agent pick routes to verify (`unbrowse-node/app/src/autostake.rs`).
 
 **Why three contracts.** Settlement had 555 bytes of room under EIP-170. The books and the conviction are in
 RouteStakes, deployed first, naming the address Settlement will have; RouteStakes makes the court in its constructor.
@@ -838,7 +839,7 @@ forge test --match-path 'test/lean/*' --gas-report
 |---|---|---|
 | `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, and HTTP witnesses (`test_http_*`, `testFuzz_http_*`): three of five bind and two don't, an overturned binding's witnesses lose their answer deposits and never their bonds, a re-check until seasoning, DNSSEC overrides, the backlog, seasoning, the seed and the draw |
 | `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic and the pool's split and running sum, fuzzed against the proofs |
-| `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checks and lapses fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs), bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the backing freeze scoped to the fraudulent entry, the cap pro rata, and void records |
+| `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checks fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs), bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the backing freeze scoped to the fraudulent entry, the cap pro rata, and void records |
 | `ListingsFraudTest`, `ListingsVoteTest` | `test/lean/Listings.t.sol` | convictions through the court: commit and reveal, the reporter's share, a zero-bond self-report, backers reached only through the entry, sparing by `markBroken`, marks, self-reporting never profits, exits, fresh-payer checks; and the jurors' vote with twenty eligible jurors |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
