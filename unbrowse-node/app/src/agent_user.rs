@@ -1,0 +1,445 @@
+//! Agents as an OS user of their own (`unbrowse-node agent-user …`).
+//!
+//! The node runs as the owner. An agent (Claude Code, Codex, a script) that runs as the owner too can read everything
+//! the owner's user can: `owner.token`, a file-kept `root.key`, the owner passphrase's hash, the Linux Secret Service,
+//! Windows' Credential Manager, and on X11 it can press buttons in the node's dialog. Run as another OS user, it can
+//! read none of them: the node's folder (`~/.unbrowse`) is the owner's alone (0700, its files 0600; on Windows the
+//! owner's profile), the keystores and the desktop session are per user, and one user's programs can't trace or read
+//! another's. It still reaches the node the way every agent does, over `127.0.0.1` with its own agent key's token.
+//!
+//! `install` makes the user (`unbrowse-agent`) with no password and no admin rights, a private home, its own agent key
+//! with the token in that home, and, on macOS and Linux, a sudoers rule that lets the owner (and only the owner) run
+//! programs as it with no password. `run -- <program>` runs an agent harness as it. `status` checks, as the agent user,
+//! that none of the owner's secrets can be read. `remove` undoes `install`. Making and removing a user needs the
+//! machine's admin: `sudo` on macOS and Linux (the steps ask for the owner's password), an Administrator shell on
+//! Windows.
+
+use std::path::{Path, PathBuf};
+
+/// The agents' OS user.
+pub const NAME: &str = "unbrowse-agent";
+
+/// Where `install` keeps the agent's settings, in the agent user's home: `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
+pub const ENV_FILE: &str = ".unbrowse-agent.env";
+
+/// Where the sudoers rule goes on macOS and Linux.
+pub const SUDOERS: &str = "/etc/sudoers.d/unbrowse-agent";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Mac,
+    Windows,
+}
+
+pub fn this_os() -> Os {
+    if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(windows) {
+        Os::Windows
+    } else {
+        Os::Linux
+    }
+}
+
+/// The agent user's home.
+pub fn home(os: Os) -> PathBuf {
+    match os {
+        Os::Linux => PathBuf::from("/var/lib").join(NAME),
+        Os::Mac => PathBuf::from("/Users").join(NAME),
+        // Windows makes a profile only at a user's first logon, so the agent's settings live in a folder of their own.
+        Os::Windows => PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Unbrowse").join("agent"),
+    }
+}
+
+/// One step that needs the machine's admin: a program and its arguments, and what goes to its stdin (a secret never
+/// goes in an argument, where `ps` shows it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub what: String,
+    pub argv: Vec<String>,
+    pub stdin: Option<String>,
+    /// It makes the user, its group or its home: skipped when the user is there already, where only the settings and
+    /// the sudoers rule are written again.
+    pub make: bool,
+}
+
+fn step(what: &str, argv: &[&str]) -> Step {
+    Step { what: what.into(), argv: argv.iter().map(|s| s.to_string()).collect(), stdin: None, make: true }
+}
+
+/// A user name the sudoers rule and the commands can carry as it is: letters, digits, `.`, `_` and `-`, not starting
+/// with `-`. Anything else could change what a sudoers line or a command means.
+pub fn plain_name(name: &str) -> Result<&str, String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(name)
+    } else {
+        Err(format!("{name:?} isn't a user name this can write into a sudoers rule"))
+    }
+}
+
+/// The sudoers rule: the owner may run any program as the agent user, with no password. Nothing else: the agent user
+/// gets no rights at all, and nobody but the owner gets any over it.
+pub fn sudoers_rule(owner: &str) -> Result<String, String> {
+    Ok(format!("# Written by `unbrowse-node agent-user install`: {owner} runs agents as {NAME}.\n{} ALL=({NAME}) NOPASSWD: ALL\n", plain_name(owner)?))
+}
+
+/// The settings the agent user's programs read: where the node is, and the agent key's token.
+pub fn env_file(port: u16, token: &str) -> String {
+    format!("export UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}\n")
+}
+
+/// A UID and GID for the agent user on macOS, free in both lists: below 500, so the login window never shows it.
+/// `users` and `groups` are `dscl . -list /Users UniqueID` and `dscl . -list /Groups PrimaryGroupID` as they print.
+pub fn free_mac_id(users: &str, groups: &str) -> Option<u32> {
+    let taken = |listing: &str| -> std::collections::BTreeSet<u32> { listing.lines().filter_map(|l| l.split_whitespace().last()?.parse().ok()).collect() };
+    let (u, g) = (taken(users), taken(groups));
+    (401..500).find(|id| !u.contains(id) && !g.contains(id))
+}
+
+/// The steps that make the agent user, its home and its settings, on `os`. `owner` is the owner's user name, `env`
+/// what [`env_file`] writes, `mac_id` the id [`free_mac_id`] found.
+pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Result<Vec<Step>, String> {
+    plain_name(owner)?;
+    if owner == NAME {
+        return Err(format!("run this as the owner, not as {NAME}"));
+    }
+    let home = home(os);
+    let home_s = home.to_string_lossy().to_string();
+    let env_path = home.join(ENV_FILE).to_string_lossy().to_string();
+    // The settings file is written by the agent user itself, from stdin, private from its first byte.
+    let write_env = |argv: Vec<String>| Step { what: format!("write the agent's settings to {env_path}, readable by {NAME} alone"), argv, stdin: Some(env.to_string()), make: false };
+    let sudoers = Step {
+        what: format!("let {owner} run programs as {NAME} with no password ({SUDOERS}, checked with visudo first)"),
+        argv: ["sudo", "sh", "-c", "umask 337 && cat > \"$1.new\" && visudo -cf \"$1.new\" && mv \"$1.new\" \"$1\"", "sh", SUDOERS].iter().map(|s| s.to_string()).collect(),
+        stdin: Some(sudoers_rule(owner)?),
+        make: false,
+    };
+    Ok(match os {
+        Os::Linux => vec![
+            // A system user: no password, so no one logs in as it; its own group; no other group, so no sudo or admin.
+            step(&format!("make the user {NAME}, with no password and no groups but its own"), &["sudo", "useradd", "--system", "--user-group", "--create-home", "--home-dir", &home_s, "--shell", "/bin/sh", "--comment", "Unbrowse agents", NAME]),
+            step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s]),
+            write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
+            sudoers,
+        ],
+        Os::Mac => {
+            let id = mac_id.ok_or("no free user id below 500 for the agent user")?.to_string();
+            let user = format!("/Users/{NAME}");
+            let group = format!("/Groups/{NAME}");
+            vec![
+                // Its own group, never staff: the owner's home is group staff.
+                step(&format!("make the group {NAME}"), &["sudo", "dscl", ".", "-create", &group, "PrimaryGroupID", &id]),
+                step(&format!("make the user {NAME}"), &["sudo", "dscl", ".", "-create", &user, "UniqueID", &id]),
+                step("with its own group", &["sudo", "dscl", ".", "-create", &user, "PrimaryGroupID", &id]),
+                step("and no password, so no one logs in as it", &["sudo", "dscl", ".", "-create", &user, "Password", "*"]),
+                step("hidden from the login window", &["sudo", "dscl", ".", "-create", &user, "IsHidden", "1"]),
+                step("with a shell to run agents in", &["sudo", "dscl", ".", "-create", &user, "UserShell", "/bin/zsh"]),
+                step("and its home", &["sudo", "dscl", ".", "-create", &user, "NFSHomeDirectory", &home_s]),
+                step(&format!("make {home_s}"), &["sudo", "mkdir", "-p", &home_s]),
+                step(&format!("give {home_s} to {NAME}"), &["sudo", "chown", &format!("{id}:{id}"), &home_s]),
+                step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s]),
+                write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
+                sudoers,
+            ]
+        }
+        Os::Windows => {
+            // An Administrator PowerShell. The password goes in on stdin, never as an argument; the node keeps it in
+            // the owner's Credential Manager, for `run`.
+            let ps = |what: &str, script: &str, stdin: Option<String>, make: bool| Step {
+                what: what.into(),
+                argv: ["powershell", "-NoProfile", "-NonInteractive", "-Command", script].iter().map(|s| s.to_string()).collect(),
+                stdin,
+                make,
+            };
+            vec![
+                ps(
+                    &format!("make the local user {NAME}, a standard user (in Users, never Administrators)"),
+                    &format!("$p = ConvertTo-SecureString ([Console]::In.ReadLine()) -AsPlainText -Force; New-LocalUser -Name '{NAME}' -Password $p -PasswordNeverExpires -AccountNeverExpires -Description 'Unbrowse agents' | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '{NAME}'"),
+                    // The password, filled in by `install` when it runs this.
+                    Some(String::new()),
+                    true,
+                ),
+                ps(
+                    &format!("make {home_s}, for {NAME} and {owner} alone"),
+                    &format!("New-Item -ItemType Directory -Force -Path '{home_s}' | Out-Null; icacls '{home_s}' /inheritance:r /grant:r '{NAME}:(OI)(CI)F' '{owner}:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' | Out-Null"),
+                    None,
+                    true,
+                ),
+                ps(&format!("write the agent's settings to {env_path}"), &format!("[IO.File]::WriteAllText('{env_path}', [Console]::In.ReadToEnd())"), Some(env.to_string()), false),
+            ]
+        }
+    })
+}
+
+/// The steps that undo [`install_steps`]. The agent key stays: revoke it in the window (Money, Agents) or with the SDK.
+pub fn remove_steps(os: Os) -> Vec<Step> {
+    let home_s = home(os).to_string_lossy().to_string();
+    match os {
+        Os::Linux => vec![
+            step(&format!("remove the user {NAME} and its home"), &["sudo", "userdel", "--remove", NAME]),
+            step("remove its sudoers rule", &["sudo", "rm", "-f", SUDOERS]),
+        ],
+        Os::Mac => vec![
+            step(&format!("remove the user {NAME}"), &["sudo", "dscl", ".", "-delete", &format!("/Users/{NAME}")]),
+            step(&format!("remove the group {NAME}"), &["sudo", "dscl", ".", "-delete", &format!("/Groups/{NAME}")]),
+            step(&format!("remove {home_s}"), &["sudo", "rm", "-rf", &home_s]),
+            step("remove its sudoers rule", &["sudo", "rm", "-f", SUDOERS]),
+        ],
+        Os::Windows => vec![Step {
+            what: format!("remove the local user {NAME} and {home_s}"),
+            argv: ["powershell", "-NoProfile", "-NonInteractive", "-Command", &format!("Remove-LocalUser -Name '{NAME}'; Remove-Item -Recurse -Force -Path '{home_s}'")].iter().map(|s| s.to_string()).collect(),
+            stdin: None,
+            make: true,
+        }],
+    }
+}
+
+/// How `run` starts `program` as the agent user on macOS and Linux, with the agent's settings read in first.
+pub fn run_argv(program: &[String]) -> Vec<String> {
+    let mut argv: Vec<String> = ["sudo", "-u", NAME, "-H", "sh", "-c", &format!(". \"$HOME/{ENV_FILE}\" && exec \"$@\""), "sh"].iter().map(|s| s.to_string()).collect();
+    argv.extend(program.iter().cloned());
+    argv
+}
+
+/// How `run` starts `program` as the agent user on Windows. The owner's PowerShell reads the agent user's password on
+/// stdin and starts a second PowerShell as that user, which reads the agent's settings from its folder (a process
+/// started with another user's logon gets that user's environment, not this one's) and runs the program with its
+/// arguments as they are. The inner script goes as `-EncodedCommand`, so no argument is read as script again.
+pub fn run_windows_script(program: &[String]) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let env = home(Os::Windows).join(ENV_FILE).to_string_lossy().to_string();
+    let call = program.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let inner = format!(
+        "foreach ($l in Get-Content {env}) {{ if ($l -match '^export ([A-Z_]+)=(.*)$') {{ [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }} }}; & {call}; exit $LASTEXITCODE",
+        env = quote(&env),
+    );
+    let encoded = {
+        use base64::Engine;
+        let utf16: Vec<u8> = inner.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    };
+    format!(
+        "$p = ConvertTo-SecureString ([Console]::In.ReadLine()) -AsPlainText -Force; $c = New-Object System.Management.Automation.PSCredential('{NAME}', $p); \
+         $r = Start-Process -Credential $c -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}' -WorkingDirectory {dir} -NoNewWindow -Wait -PassThru; exit $r.ExitCode",
+        dir = quote(&home(Os::Windows).to_string_lossy()),
+    )
+}
+
+/// What the agent user must never read: the node's folder and the secrets in it.
+pub fn owner_secrets(data: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![data.to_path_buf()];
+    if let Ok(dir) = std::fs::read_dir(data) {
+        let mut files: Vec<PathBuf> = dir.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).collect();
+        files.sort();
+        paths.extend(files);
+    }
+    paths
+}
+
+/// How `status` asks, as the agent user, which of `paths` it can read: the probe prints each one it could.
+pub fn probe_argv(paths: &[PathBuf]) -> Vec<String> {
+    let mut argv: Vec<String> =
+        ["sudo", "-n", "-u", NAME, "sh", "-c", "for f; do if [ -d \"$f\" ]; then ls \"$f\" >/dev/null 2>&1 && echo \"$f\"; else head -c 1 \"$f\" >/dev/null 2>&1 && echo \"$f\"; fi; done", "sh"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    argv.extend(paths.iter().map(|p| p.to_string_lossy().to_string()));
+    argv
+}
+
+/// Files in the owner's home that hold one of `tokens` (live agent keys' tokens): an agent set up as the owner's user,
+/// before it moves to the agent user. Searched to `depth` folders down, in files up to 256 KiB; the node's own folder,
+/// and folders of downloaded or built things, are skipped.
+pub fn token_copies(home: &Path, data: &Path, tokens: &[String], depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if tokens.is_empty() {
+        return found;
+    }
+    let skip = |p: &Path| p == data || p.file_name().is_some_and(|n| matches!(n.to_str(), Some("node_modules" | ".git" | "target" | ".cache" | "Library" | ".npm" | ".cargo" | ".rustup")));
+    let mut stack = vec![(home.to_path_buf(), 0usize)];
+    while let Some((dir, d)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() && d < depth && !skip(&p) {
+                stack.push((p, d + 1));
+            } else if t.is_file() && e.metadata().is_ok_and(|m| m.len() <= 256 * 1024) {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if tokens.iter().any(|t| text.contains(t.as_str())) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Makes the node's folder, and every file and folder directly in it, the owner's alone (no group or other bits),
+/// whatever an older node
+/// or a copy left them as: the agent user, like every other user, can then neither list nor read them.
+pub fn keep_folder_private(data: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut changed = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Only the group's and others' bits go: the owner's own (a program's x) stay as they were.
+        let tighten = |p: &Path, changed: &mut Vec<PathBuf>| -> Result<(), String> {
+            let m = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if m.file_type().is_symlink() || m.mode() & 0o077 == 0 {
+                return Ok(());
+            }
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m.mode() & 0o700)).map_err(|e| format!("{}: {e}", p.display()))?;
+            changed.push(p.to_path_buf());
+            Ok(())
+        };
+        if !data.exists() {
+            return Ok(changed);
+        }
+        tighten(data, &mut changed)?;
+        for e in std::fs::read_dir(data).map_err(|e| format!("{}: {e}", data.display()))?.filter_map(Result::ok) {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_file() => tighten(&p, &mut changed)?,
+                Ok(t) if t.is_dir() => tighten(&p, &mut changed)?,
+                _ => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On every OS the agent user has no password (no one logs in as it), no admin rights and no group the owner's
+    /// files are shared with, a home only it reads, and settings only it reads, written from stdin: the token is never
+    /// an argument `ps` shows.
+    #[test]
+    fn the_agent_user_has_no_password_no_admin_and_a_private_home() {
+        let env = env_file(7788, "tok-secret");
+        for os in [Os::Linux, Os::Mac, Os::Windows] {
+            let steps = install_steps(os, "lewis", &env, Some(450)).unwrap();
+            let all: Vec<String> = steps.iter().flat_map(|s| s.argv.clone()).collect();
+            assert!(all.iter().all(|a| !a.contains("tok-secret")), "{os:?}: the token is never an argument");
+            assert!(steps.iter().any(|s| s.stdin.as_deref() == Some(env.as_str())), "{os:?}: the settings go in on stdin");
+            let joined = all.join(" ");
+            for admin in ["wheel", "admin", "sudo ALL", "Administrators", "staff", "-G ", "--groups"] {
+                assert!(!joined.contains(admin), "{os:?} puts the agent user in {admin}: {joined}");
+            }
+            match os {
+                Os::Linux => {
+                    assert!(joined.contains("useradd --system --user-group"));
+                    assert!(joined.contains("chmod 0700 /var/lib/unbrowse-agent"));
+                    assert!(!joined.contains("--password"));
+                }
+                Os::Mac => {
+                    assert!(joined.contains("Password *"), "no password");
+                    assert!(joined.contains("PrimaryGroupID 450"), "its own group");
+                    assert!(joined.contains("chmod 0700 /Users/unbrowse-agent"));
+                }
+                Os::Windows => {
+                    assert!(joined.contains("S-1-5-32-545"), "a standard user");
+                    assert!(joined.contains("/inheritance:r"), "its folder keeps no inherited access");
+                }
+            }
+        }
+        assert!(install_steps(Os::Mac, "lewis", &env, None).is_err(), "no free id: nothing is made");
+        assert!(install_steps(Os::Linux, NAME, &env, None).is_err(), "run as the owner, never as the agent user");
+    }
+
+    /// The sudoers rule lets the owner run programs as the agent user and gives nobody anything else; a name that
+    /// could change what the line means is refused before anything is written.
+    #[test]
+    fn the_sudoers_rule_names_the_owner_and_grants_only_the_agent_user() {
+        let rule = sudoers_rule("lewis").unwrap();
+        let lines: Vec<&str> = rule.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines, ["lewis ALL=(unbrowse-agent) NOPASSWD: ALL"]);
+        for bad in ["lewis ALL=(ALL)", "a,b", "-x", "", "x\nroot ALL=(ALL) ALL", "%admin"] {
+            assert!(sudoers_rule(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_mac_id_is_free_in_both_lists_and_hidden() {
+        let users = "_www 70\nlewis 501\n_unbrowse 401\n";
+        let groups = "staff 20\nsomething 402\n";
+        assert_eq!(free_mac_id(users, groups), Some(403));
+        let full: String = (401..500).map(|i| format!("u{i} {i}\n")).collect();
+        assert_eq!(free_mac_id(&full, ""), None);
+    }
+
+    /// `run` reads the agent's settings as the agent user and runs the program with its arguments as they are, never
+    /// through a shell that would read them again.
+    #[test]
+    fn run_passes_the_program_and_its_arguments_as_they_are() {
+        let argv = run_argv(&["claude".into(), "--print".into(), "a; rm -rf ~".into()]);
+        assert_eq!(&argv[..4], ["sudo", "-u", NAME, "-H"]);
+        assert_eq!(argv.last().unwrap(), "a; rm -rf ~", "one argument, never read as script");
+        let win = run_windows_script(&["claude".into(), "it's".into()]);
+        assert!(win.contains("-Credential") && win.contains("-EncodedCommand"), "{win}");
+        assert!(!win.contains("it's") && !win.contains("claude"), "the program goes encoded, never as script text: {win}");
+        let encoded = win.split("'-EncodedCommand','").nth(1).unwrap().split('\'').next().unwrap();
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let inner = String::from_utf16(&bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
+        assert!(inner.contains("& 'claude' 'it''s'"), "{inner}");
+    }
+
+    /// The migration finds every file in the owner's home that holds a live agent key's token (an agent set up as the
+    /// owner's user), and nothing in the node's own folder.
+    #[test]
+    fn the_migration_finds_each_copy_of_an_agent_token_in_the_owners_files() {
+        let home = std::env::temp_dir().join(format!("unbrowse-agent-user-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let data = home.join(".unbrowse");
+        std::fs::create_dir_all(home.join(".config/agent")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.join("node_modules/x")).unwrap();
+        std::fs::write(home.join(".zshrc"), "export UNBROWSE_AGENT_TOKEN=tok-one\n").unwrap();
+        std::fs::write(home.join(".config/agent/settings.json"), "{\"bearer\": \"tok-two\"}").unwrap();
+        std::fs::write(home.join(".config/agent/other.json"), "{}").unwrap();
+        std::fs::write(data.join("agents.json"), "tok-one").unwrap();
+        std::fs::write(home.join("node_modules/x/a.js"), "tok-one").unwrap();
+        let found = token_copies(&home, &data, &["tok-one".into(), "tok-two".into()], 3);
+        assert_eq!(found, [home.join(".config/agent/settings.json"), home.join(".zshrc")]);
+        assert!(token_copies(&home, &data, &[], 3).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The node's folder and everything directly in it become the owner's alone, whatever an older install left them
+    /// as, so the agent user can neither list nor read them.
+    #[cfg(unix)]
+    #[test]
+    fn the_nodes_folder_becomes_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = std::env::temp_dir().join(format!("unbrowse-agent-user-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("routes")).unwrap();
+        for f in ["owner.token", "root.key", "vault.sealed.json"] {
+            std::fs::write(data.join(f), "x").unwrap();
+            std::fs::set_permissions(data.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(data.join("routes"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let changed = keep_folder_private(&data).unwrap();
+        assert_eq!(changed.len(), 5, "{changed:?}");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&data.join("routes")), 0o700);
+        assert_eq!(mode(&data.join("owner.token")), 0o600);
+        assert!(keep_folder_private(&data).unwrap().is_empty(), "nothing left to change");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
