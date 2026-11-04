@@ -1,6 +1,6 @@
 // The telemetry worker. Not deployed by CI: see README.md for the first deploy.
 {
-  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "$schema": "https://unpkg.com/wrangler@4.151.2/config-schema.json",
   "name": "unbrowse-telemetry",
   "main": "src/index.js",
   "compatibility_date": "2026-10-12",
