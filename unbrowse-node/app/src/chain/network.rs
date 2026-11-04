@@ -221,5 +221,7 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     if epoch_length != EPOCH {
         return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_length} s, not a day; update the network file", net.name)));
     }
-    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, ..d.clone() })
+    // The bounties are Settlement's word too: a file written before they shipped names none.
+    let bounties = s.bounties().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's bounties on {}: {e}", net.name)))?;
+    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, bounties: (bounties != Address::ZERO).then_some(bounties), ..d.clone() })
 }

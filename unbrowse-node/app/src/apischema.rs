@@ -398,7 +398,8 @@ pub fn types() -> Map<String, Value> {
         ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
         (
             "BountyReport",
-            all(json!({ "id": int(), "entry": s(), "builder": s(), "at": int(), "respond_by": int(), "counted": yes(), "declined": yes() })),
+            all(json!({ "id": int(), "entry": s(), "builder": s(), "at": int(), "respond_by": int(),
+                "status": one_of(&["live", "declined", "void", "answered", "released"]), "late": yes() })),
         ),
         (
             "BountyView",
@@ -408,7 +409,7 @@ pub fn types() -> Map<String, Value> {
                 "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("BountyReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
         ),
         ("BountyAuto", all(json!({ "on": yes() }))),
-        ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
+        ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
         (
             "EntryStanding",

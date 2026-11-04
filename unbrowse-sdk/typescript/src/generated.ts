@@ -79,7 +79,7 @@ export type BountyAsks = {
 export type BountyAuto = { on: boolean };
 export type BountyDone = {
   id: number;
-  did: "posted" | "reported" | "released" | "declined" | "withdraw_requested" | "withdrawn";
+  did: "posted" | "reported" | "named" | "declined" | "withdraw_requested" | "withdrawn";
   txs: string[];
   note: string;
 };
@@ -89,8 +89,8 @@ export type BountyReport = {
   builder: string;
   at: number;
   respond_by: number;
-  counted: boolean;
-  declined: boolean;
+  status: "live" | "declined" | "void" | "answered" | "released";
+  late: boolean;
 };
 export type BountyView = {
   id: number;
@@ -1444,7 +1444,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_auto">>("bounty_auto", { on });
   }
 
-  /** Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn. */
+  /** Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn. */
   bountyDecline(id: number, report?: number | null): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_decline">>("bounty_decline", { id, report });
   }
@@ -1459,7 +1459,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_post">>("bounty_post", { intent, amount });
   }
 
-  /** Reports a route this node lists (or an entry id of the wallet's) as the answer to a bounty stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake. */
+  /** Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake. */
   bountyReport(id: number, route: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_report">>("bounty_report", { id, route });
   }
@@ -1469,12 +1469,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_show">>("bounty_show", { id });
   }
 
-  /** Releases one of the owner's open bounty stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count. */
+  /** The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count. */
   bountyVerify(id: number, report: number): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_verify">>("bounty_verify", { id, report });
   }
 
-  /** Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays. */
+  /** Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays. */
   bountyWithdraw(id: number): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_withdraw">>("bounty_withdraw", { id });
   }

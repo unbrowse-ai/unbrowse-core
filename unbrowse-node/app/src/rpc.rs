@@ -137,13 +137,23 @@ impl Signing {
     }
 }
 
-/// The RPC client every provider sends through: `CLIENT`'s bounds, and a request the RPC turned away for its rate sent
-/// again after a wait (`RATE_LIMIT_RETRIES`).
+/// The RPC client every provider sends through: `CLIENT`'s bounds, and a request the RPC turned away for its rate, or
+/// answered from a node behind the block asked for (`behind_head`), sent again after a wait (`RATE_LIMIT_RETRIES`).
 fn client(url: reqwest::Url) -> alloy::rpc::client::RpcClient {
+    use alloy::transports::layers::{RateLimitRetryPolicy, RetryBackoffLayer};
     let local = url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
+    let policy = RateLimitRetryPolicy::default().or(behind_head);
     alloy::rpc::client::RpcClient::builder()
-        .layer(alloy::transports::layers::RetryBackoffLayer::new(RATE_LIMIT_RETRIES, RATE_LIMIT_BACKOFF_MS, RATE_LIMIT_UNITS_PER_SECOND))
+        .layer(RetryBackoffLayer::new_with_policy(RATE_LIMIT_RETRIES, RATE_LIMIT_BACKOFF_MS, RATE_LIMIT_UNITS_PER_SECOND, policy))
         .transport(alloy::transports::http::Http::with_client(CLIENT.clone(), url), local)
+}
+
+/// Whether the RPC answered from a node that hasn't reached the block asked for. Arc's public RPCs sit behind a load
+/// balancer whose nodes can trail each other by a block, so a read at the block a write was just mined in can reach one
+/// that hasn't seen it yet ("request beyond head block"); a moment later it has. A deploy is a dozen writes, each read
+/// back at its block, so one such answer stopped it partway.
+fn behind_head(e: &alloy::transports::TransportError) -> bool {
+    e.as_error_resp().is_some_and(|r| r.message.contains("beyond head block"))
 }
 
 /// Sends a contract write and waits, a bounded time, for it to be mined and its block to be final (`finalized`): its
@@ -376,6 +386,28 @@ pub(crate) mod tests {
         let p = ProviderBuilder::new().connect_http(url);
         assert_eq!(p.get_block_number().await.unwrap(), 42);
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3, "an HTTP 429 and a JSON-RPC rate-limit error, each sent again");
+    }
+
+    /// A load-balanced RPC can answer from a node a block behind the one that mined a write; the read is sent again
+    /// rather than failing the write that waits on it.
+    #[tokio::test]
+    async fn a_read_answered_from_a_node_behind_the_head_is_sent_again() {
+        let behind = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"request beyond head block: requested 70661205, head 70661204"}}"#.to_string();
+        let answer = r#"{"jsonrpc":"2.0","id":0,"result":"0x2a"}"#.to_string();
+        let (url, taken) = scripted_rpc(vec![(200, behind), (200, answer)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert_eq!(p.get_block_number().await.unwrap(), 42);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Any other error the RPC gives is the answer: it isn't sent again.
+    #[tokio::test]
+    async fn another_invalid_params_error_is_not_sent_again() {
+        let bad = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"invalid argument 0"}}"#.to_string();
+        let (url, taken) = scripted_rpc(vec![(200, bad)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert!(p.get_block_number().await.is_err());
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A batch goes as one transaction to Multicall3From where it runs there, and one write a call where it doesn't: on a
