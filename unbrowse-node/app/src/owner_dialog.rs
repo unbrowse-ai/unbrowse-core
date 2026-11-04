@@ -13,10 +13,11 @@
 //! Secret Service collection). Closing those needs the agents to run as another OS user than the node.
 
 /// How long a dialog waits for the owner before it counts as no.
+#[cfg(not(test))]
 const WAIT_SECS: u64 = 120;
 
 /// Asks the owner `question` in a native dialog, and answers Ok only on their yes. Blocks until they answer or
-/// [`WAIT_SECS`] pass, off the async runtime's threads.
+/// two minutes pass, off the async runtime's threads.
 pub async fn ask(question: String) -> Result<(), String> {
     #[cfg(test)]
     {
