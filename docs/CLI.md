@@ -144,6 +144,19 @@ The browser add-on ([guides/the-browser.md](guides/the-browser.md)). None of the
 | `update channel stable\|canary\|auto` | Picks it; `auto` lets a hash of the node's identity place it |
 | `restart` | **Running node:** restarts once no call is under way, into the newest release unpacked here, else the same one; settings read at start (the chain, the peer network) take effect. Says so when no node runs |
 
+### agent-user
+
+Agents as an OS user of their own, `unbrowse-agent` ([guides/agents-os-user.md](guides/agents-os-user.md)). `install`
+and `remove` need the machine's admin: `sudo` on macOS and Linux (they ask for the owner's password), an Administrator
+PowerShell on Windows.
+
+| Command | What it does and prints |
+|---|---|
+| `agent-user install [--agent <index>] [--revoke-found] [--yes]` | Shows its steps and asks first (`--yes` doesn't). Makes the node's folder the owner's alone, a new agent key (or key `index`), the user with no password, no admin rights and a private home, its settings (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`) in that home, and on macOS and Linux a sudoers rule letting the owner run programs as it. Lists the owner's files that hold a live agent key's token; `--revoke-found` revokes those keys. Run again, it keeps the user and refreshes the rest |
+| `agent-user run -- <program> [args…]` | Runs the program as `unbrowse-agent`, with its settings, and exits with its code |
+| `agent-user status` | As `unbrowse-agent`, tries to list the node's folder and read each file in it; prints what it could and exits 1, else says it can read none |
+| `agent-user remove [--yes]` | Removes the user, its home and its sudoers rule (and on Windows its kept password). Its agent key works until revoked |
+
 ### passphrase and confirm
 
 The owner's yes on a node with no screen ([SECURITY.md](../SECURITY.md#the-owners-yes)). Both read from the terminal
