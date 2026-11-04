@@ -121,18 +121,7 @@ fn a_restart_keeps_what_was_set_aside() {
 async fn entry_dark_only_when_providers_served_nothing() {
     let _home = store::scratch_home("dark");
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
-    let node = Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "n".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: crate::api::Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: Share::default(),
-    };
+    let node = Node::for_test(keys, "n", 0);
     let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
         "route_id": "r1", "site": "shop.example", "content_id": format!("sha256:{}", "ab".repeat(32)), "agent_id": "7",
         "version": 1, "supersedes": null, "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
@@ -705,18 +694,7 @@ impl Peer {
 
     /// A node under the key `keys` holds, or a new one.
     fn node(keys: unbrowse_core::MemoryStore, name: &str, api_port: u16) -> Arc<Node> {
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: Share::default(),
-        })
+        Arc::new(Node::for_test(keys, name, api_port))
     }
 
     /// Runs `f` on this node, in its own home.

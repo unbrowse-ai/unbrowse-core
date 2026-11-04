@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::node::background::{claim_loop, join_peers, start_chain};
 use crate::node::{host_name, open_identity, root_store, DEV, Node, NodeInfo};
 use crate::sync::Shared;
-use crate::{agents, api, autolist, browsers, chain, learn, link, passkey, peers, report, share, store, sync, telemetry, update};
+use crate::{agents, api, autolist, browsers, chain, learn, link, web::passkey, peers, report, share, store, sync, telemetry, update};
 
 /// Runs the node: it serves agents on 127.0.0.1, and the owner's window (a separate, native app) watches it over the
 /// same port with the owner's token. Closing the window leaves the node working.

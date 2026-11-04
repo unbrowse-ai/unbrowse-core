@@ -165,7 +165,7 @@ Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions: [`skills/unbrows
 
 A site's browser runs with no window. When a page needs the owner (a sign-in the vault has no login for, a two-step
 code, a check that wants a person), the window's **Browser** screen shows it as a live picture (Chrome's screencast,
-a few frames a second, `app/src/hands.rs`). A click on the picture is a click at the same point on the page, and keys
+a few frames a second, `app/src/web/hands.rs`). A click on the picture is a click at the same point on the page, and keys
 go to the page: text, Enter, Tab, Backspace, the arrows, and Command-V to paste. The owner can open it whenever they
 like; an agent can ask for it with `unbrowse_browse ["ask_owner", "<what it needs>"]`, which brings the window
 forward and waits (5 minutes, `--timeout` up to 30) until the owner presses **Done, give it back** or **Can't do it**.
@@ -204,7 +204,7 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
 ## Website passkeys (on by default)
 
 A headless browser has no authenticator, so "verify it's you: use your passkey" stops an agent until a person acts.
-The node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`). This is on unless
+The node keeps a site's passkey in its vault and answers that prompt itself (`app/src/web/passkey.rs`). This is on unless
 the owner turns it off, and the node says so the first time it starts.
 
 **The risk.** Any site the node signs in to may get a passkey registered on the owner's account, with no step from

@@ -83,8 +83,8 @@ const fn known_chain(v: Option<&str>) -> bool {
         return true;
     }
     let mut i = 0;
-    while i < crate::arc::NETWORKS.len() {
-        if same(name, crate::arc::NETWORKS[i].name) {
+    while i < crate::chain::arc::NETWORKS.len() {
+        if same(name, crate::chain::arc::NETWORKS[i].name) {
             return true;
         }
         i += 1;

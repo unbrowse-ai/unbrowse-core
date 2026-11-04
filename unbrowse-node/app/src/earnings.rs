@@ -22,7 +22,7 @@ use alloy::sol_types::SolEvent;
 use serde::Serialize;
 
 use crate::chain::{self, Chain, LeanSettlement, RouteStakes};
-use crate::rpc::ProviderBuilder;
+use crate::chain::rpc::ProviderBuilder;
 
 /// One role's earnings, in USDC.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]

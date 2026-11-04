@@ -8,7 +8,8 @@ mod share;
 mod vault;
 pub(crate) mod wallet;
 
-use crate::{bounty, report, store, telemetry, witness};
+use crate::owner::bounty;
+use crate::{report, store, telemetry, witness};
 
 /// A command: the words that name it, and its handler, given the words after them, answering the exit code.
 struct Command {

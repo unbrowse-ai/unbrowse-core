@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 use unbrowse_net::{Identity, Multiaddr, PeerId, Registry};
 
-use crate::rpc::{mined, ProviderBuilder};
-use crate::{arc, chain, store};
+use crate::chain::rpc::{mined, ProviderBuilder};
+use crate::{chain::arc, chain, store};
 
 sol! {
     #[sol(rpc)]
@@ -194,7 +194,7 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
     if reg.tokenURI(id).call().await.ok().as_deref() != Some(uri.as_str()) {
         calls.push((registry, IdentityRegistry::setAgentURICall { agentId: id, newURI: uri }.abi_encode().into()));
     }
-    for receipt in crate::rpc::batch(&p, calls, "saying where the identity's node is").await? {
+    for receipt in crate::chain::rpc::batch(&p, calls, "saying where the identity's node is").await? {
         if !receipt.status() {
             return Err("saying where the identity's node is was reverted".into());
         }
@@ -361,8 +361,8 @@ mod tests {
             (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":[{log}]}}"#))
         };
         let refused = (200, r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"query failed"}}"#.to_string());
-        let (url, taken) = crate::rpc::tests::scripted_rpc(vec![head(100), found(7), head(102), refused, head(102), found(9), head(102)]).await;
-        let p = crate::rpc::ProviderBuilder::new().connect_http(url);
+        let (url, taken) = crate::chain::rpc::tests::scripted_rpc(vec![head(100), found(7), head(102), refused, head(102), found(9), head(102)]).await;
+        let p = crate::chain::rpc::ProviderBuilder::new().connect_http(url);
         let reg = Erc8004Registry::new(Address::repeat_byte(0x80), 95);
 
         assert_eq!(reg.seed_ids(&p).await, vec![U256::from(7)], "blocks 95 to 100");

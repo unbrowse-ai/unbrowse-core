@@ -169,7 +169,7 @@ fn sweep(site: &str, tab: &str) {
             })
             .collect()
     };
-    let asked = crate::hands::asking_tab(site);
+    let asked = crate::web::hands::asking_tab(site);
     for t in to_close(&open, tab, asked.as_deref()) {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
             let mut tabs = TABS.locked();
@@ -195,7 +195,7 @@ fn forget_session(site: &str, session: &str) {
 /// The tab of `site`'s browser the owner's window shows: while an agent's ask waits on them, the asking session's,
 /// whichever session's command acted there since; else the one whose session acted there last.
 pub fn shown_tab(site: &str) -> Option<String> {
-    crate::hands::asking_tab(site).or_else(|| front_tab(site))
+    crate::web::hands::asking_tab(site).or_else(|| front_tab(site))
 }
 
 /// The other sessions' tabs open in `site`'s browser. The node's own tab for healing a route is nobody's session.
@@ -367,7 +367,7 @@ fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Optio
         return false;
     }
     // A code, a card, and anything the owner typed by hand, may sit in a field no count can tell from any other.
-    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.starts_with("vault:card:") || name.as_str() == crate::hands::BY_OWNER);
+    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.starts_with("vault:card:") || name.as_str() == crate::web::hands::BY_OWNER);
     drop(filled);
     now.is_empty() || code || password_fields().as_deref() != Some("0")
 }
@@ -384,7 +384,7 @@ pub fn owner_typed(site: &str, secret: &str, page: &str) {
         return;
     }
     filled.retain(|(s, p, ..)| !(s == site && p == secret));
-    filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
+    filled.push((site.to_string(), secret.to_string(), crate::web::hands::BY_OWNER.to_string(), page.to_string()));
     keep_filled(&mut filled);
 }
 
@@ -668,11 +668,11 @@ pub fn act(args: &[String], to: Target) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
-    if args.first().is_some_and(|c| c == "open") && !crate::hands::held(&site) && cdp_of(&site).is_none() {
-        crate::hands::answer(&site, crate::hands::Answer::NoAnswer);
+    if args.first().is_some_and(|c| c == "open") && !crate::web::hands::held(&site) && cdp_of(&site).is_none() {
+        crate::web::hands::answer(&site, crate::web::hands::Answer::NoAnswer);
     }
     // The owner has the page: it is theirs until they give it back.
-    if let Some(why) = crate::hands::busy(&site) {
+    if let Some(why) = crate::web::hands::busy(&site) {
         return Err(why);
     }
     let settings = store::load_settings();
@@ -866,7 +866,7 @@ pub fn fill_from_vault(args: &[String], to: Target, keys: &dyn unbrowse_core::Ke
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
     let (site, _) = site_for(args, site, session)?;
     let tab = tab_of(session);
-    if let Some(why) = crate::hands::busy(&site) {
+    if let Some(why) = crate::web::hands::busy(&site) {
         return Err(why);
     }
     excluded(&settings, &site)?;
@@ -982,7 +982,7 @@ pub fn fill_card(args: &[String], to: Target, keys: &dyn unbrowse_core::KeyStore
     let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
     let (site, _) = site_for(args, site, session)?;
     let tab = tab_of(session);
-    if let Some(why) = crate::hands::busy(&site) {
+    if let Some(why) = crate::web::hands::busy(&site) {
         return Err(why);
     }
     excluded(&settings, &site)?;
@@ -1588,13 +1588,13 @@ mod tests {
         super::in_front(site, "12:a");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let asking = super::tab_of("12:a");
-        let waiting = rt.spawn(async move { crate::hands::ask("asking.example", Some(&asking), "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}).await });
-        while !crate::hands::asks().iter().any(|a| a.site == site) {
+        let waiting = rt.spawn(async move { crate::web::hands::ask("asking.example", Some(&asking), "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}).await });
+        while !crate::web::hands::asks().iter().any(|a| a.site == site) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         super::in_front(site, "12:b");
         assert_eq!(super::shown_tab(site), Some(super::tab_of("12:a")), "the asking session's page, not the last to act");
-        crate::hands::answer(site, crate::hands::Answer::Done);
+        crate::web::hands::answer(site, crate::web::hands::Answer::Done);
         rt.block_on(waiting).unwrap();
         assert_eq!(super::shown_tab(site), Some(super::tab_of("12:b")));
     }
@@ -1913,7 +1913,7 @@ mod tests {
     fn what_the_owner_typed_by_hand_never_comes_back() {
         let page = "https://h.example/login";
         owner_typed("h.example", "Owner-Pass-77", page);
-        assert_eq!(unsaid("h.example", "value: Owner-Pass-77".into()), format!("value: {}", crate::hands::BY_OWNER));
+        assert_eq!(unsaid("h.example", "value: Owner-Pass-77".into()), format!("value: {}", crate::web::hands::BY_OWNER));
         assert!(holds_a_secret("h.example", page, || Some("0".into())), "on its page, even once the field has gone");
         assert!(!holds_a_secret("h.example", "https://h.example/feed", || Some("0".into())), "signed in and moved on: scripts run again");
         // A password the node filled from the vault, still in its field when the owner clicks on, keeps its name.
@@ -1928,27 +1928,27 @@ mod tests {
     #[test]
     fn an_agent_waits_while_the_owner_has_the_page() {
         let held = tokio::runtime::Runtime::new().unwrap();
-        let waiting = held.spawn(crate::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
-        while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
+        let waiting = held.spawn(crate::web::hands::ask("busy.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+        while !crate::web::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let refused = act(&args(&["snapshot", "-i"]), Target { site: Some("busy.example"), who: "agent", session: "1:" }).unwrap_err();
         assert!(refused.contains("waiting on the owner"), "{refused}");
-        crate::hands::answer("busy.example", crate::hands::Answer::Done);
-        assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+        crate::web::hands::answer("busy.example", crate::web::hands::Answer::Done);
+        assert_eq!(held.block_on(waiting).unwrap(), crate::web::hands::Answer::Done);
     }
 
     /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask.
     #[test]
     fn opening_a_closed_site_ends_an_ask_with_no_page() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let waiting = rt.spawn(crate::hands::ask("closed.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
-        while !crate::hands::asks().iter().any(|a| a.site == "closed.example") {
+        let waiting = rt.spawn(crate::web::hands::ask("closed.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+        while !crate::web::hands::asks().iter().any(|a| a.site == "closed.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let _ = act(&args(&["open", "https://closed.example/"]), Target { site: Some("closed.example"), who: "agent", session: "1:" });
-        assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
-        assert!(crate::hands::busy("closed.example").is_none());
+        assert_eq!(rt.block_on(waiting).unwrap(), crate::web::hands::Answer::NoAnswer);
+        assert!(crate::web::hands::busy("closed.example").is_none());
     }
 
     /// A secret is held by the document it went into, not by the address the page shows: a fragment a link or the
@@ -1975,7 +1975,7 @@ mod tests {
             owner_typed(&format!("other{n}.example"), &format!("elsewhere-{n:02}"), "https://other.example/");
         }
         assert_eq!(unsaid("keep.example", "value: Keep-Pass-41".into()), "value: vault:keep.example:me");
-        assert_eq!(unsaid("keep.example", "owner-typed-39".into()), crate::hands::BY_OWNER, "the newest of a name stay");
+        assert_eq!(unsaid("keep.example", "owner-typed-39".into()), crate::web::hands::BY_OWNER, "the newest of a name stay");
     }
 
     /// A password the page says back inside an address (a form sent by GET, a fragment) is said as its login's name

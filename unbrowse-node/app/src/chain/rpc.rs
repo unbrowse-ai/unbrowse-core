@@ -154,7 +154,7 @@ fn client(url: reqwest::Url) -> alloy::rpc::client::RpcClient {
 /// saying the node needs gas for it.
 macro_rules! mined {
     ($call:expr, $what:expr) => {{
-        let _writing = $crate::rpc::write_turn().await;
+        let _writing = $crate::chain::rpc::write_turn().await;
         // A match keeps the call's temporaries (the contract it was made from) alive while it is checked and sent.
         match &$call {
             call => {
@@ -162,8 +162,8 @@ macro_rules! mined {
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
                 let key = call.provider.wallet().key().clone();
-                let receipt = $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
-                $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| format!("{}: {}", $what, e))?
+                let receipt = $crate::chain::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
+                $crate::chain::rpc::finalized(&call.provider, receipt).await.map_err(|e| format!("{}: {}", $what, e))?
             }
         }
     }};
@@ -219,15 +219,15 @@ where
 /// `None` when it can't: the calls then go one write each. Either way each call's sender is the key, so what a contract
 /// records for it is the same.
 async fn one_transaction<P: Provider>(p: &P, me: Address, calls: &[(Address, alloy::primitives::Bytes)]) -> Option<(Address, alloy::primitives::Bytes)> {
-    if !p.get_code_at(me).await.ok()?.is_empty() || p.get_code_at(crate::arc::MULTICALL3_FROM).await.ok()?.is_empty() {
+    if !p.get_code_at(me).await.ok()?.is_empty() || p.get_code_at(crate::chain::arc::MULTICALL3_FROM).await.ok()?.is_empty() {
         return None;
     }
     // Multicall3From runs through Arc's CallFrom precompile, which a chain that only copied its code (a devnet forking
     // Arc) lacks: the batch is tried as a call first, and one that doesn't run there goes one write a call.
     let data = aggregate3(calls);
-    let tx = alloy::rpc::types::TransactionRequest::default().from(me).to(crate::arc::MULTICALL3_FROM).input(data.clone().into());
+    let tx = alloy::rpc::types::TransactionRequest::default().from(me).to(crate::chain::arc::MULTICALL3_FROM).input(data.clone().into());
     p.call(tx).await.ok()?;
-    Some((crate::arc::MULTICALL3_FROM, data))
+    Some((crate::chain::arc::MULTICALL3_FROM, data))
 }
 
 alloy::sol! {
@@ -391,7 +391,7 @@ pub(crate) mod tests {
         use crate::chain::USDC;
         use alloy::sol_types::SolCall;
         let _one = crate::testchain::one_at_a_time().await;
-        let anvil = crate::testchain::Anvil::start(crate::arc::LOCAL_CHAIN_ID).await;
+        let anvil = crate::testchain::Anvil::start(crate::chain::arc::LOCAL_CHAIN_ID).await;
         let key = PrivateKeySigner::random();
         let me = key.address();
         anvil.fund(me).await;
@@ -403,7 +403,7 @@ pub(crate) mod tests {
         let set_code = |code: &'static [u8]| {
             let p = p.clone();
             async move {
-                let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (crate::arc::MULTICALL3_FROM, alloy::primitives::Bytes::from_static(code))).await.unwrap();
+                let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (crate::chain::arc::MULTICALL3_FROM, alloy::primitives::Bytes::from_static(code))).await.unwrap();
             }
         };
 
@@ -420,7 +420,7 @@ pub(crate) mod tests {
         set_code(&[0x00]).await; // runs: a stand-in that takes the batch
         let before = sent().await;
         let receipts = batch(&p, vec![mint(3), mint(4)], "two mints").await.unwrap();
-        assert_eq!((receipts.len(), receipts[0].status(), receipts[0].to), (1, true, Some(crate::arc::MULTICALL3_FROM)), "one transaction, to Multicall3From");
+        assert_eq!((receipts.len(), receipts[0].status(), receipts[0].to), (1, true, Some(crate::chain::arc::MULTICALL3_FROM)), "one transaction, to Multicall3From");
         assert_eq!(sent().await, before + 1);
         Ok(())
     }
@@ -519,12 +519,12 @@ pub(crate) mod tests {
     async fn boot_failures_heal_without_restart() {
         let _one = testchain::one_at_a_time().await;
         let home = testchain::home("boot");
-        let anvil = testchain::Anvil::start(crate::arc::ARC_TESTNET.chain_id).await;
+        let anvil = testchain::Anvil::start(crate::chain::arc::ARC_TESTNET.chain_id).await;
         let cut = testchain::Cut::to(anvil.port);
-        let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", crate::arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", cut.url())]);
+        let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", crate::chain::arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", cut.url())]);
         let n = testchain::node("boot");
         // The network's file names a Settlement where there is none yet.
-        let net = &crate::arc::ARC_TESTNET;
+        let net = &crate::chain::arc::ARC_TESTNET;
         let mut file = chain::network_file(net).unwrap();
         file.deployment = Some(chain::Deployment { settlement: alloy::primitives::Address::repeat_byte(0x5e), chain_id: net.chain_id, ..Default::default() });
         store::write_json(&chain::home_network_file(net), &unbrowse_files::NETWORK, &file).unwrap();
@@ -539,7 +539,7 @@ pub(crate) mod tests {
         cut.set(true);
         tokio::time::timeout(Duration::from_secs(30), booting).await.expect("the chain starts once its RPC answers").unwrap();
         assert!(n.chain_error.locked().is_none());
-        assert_eq!(n.chain.network().map(|net| net.name), Some(crate::arc::ARC_TESTNET.name));
+        assert_eq!(n.chain.network().map(|net| net.name), Some(crate::chain::arc::ARC_TESTNET.name));
 
         // No Settlement on this chain: the chain said so, and that is asked again rarely.
         assert!(matches!(n.chain.find_settlement().await, Err(chain::Missing::Absent(_))));

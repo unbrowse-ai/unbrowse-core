@@ -63,7 +63,7 @@ pub struct Walk {
 
 /// The walks the owner is choosing from, and the last pictures of the walks (`frames`).
 #[derive(Default)]
-pub struct Walks(pub Mutex<HashMap<String, Walk>>, pub crate::frames::Frames);
+pub struct Walks(pub Mutex<HashMap<String, Walk>>, pub crate::web::frames::Frames);
 
 /// One of the site's own calls the walk saw: a candidate route.
 #[derive(Clone, Serialize)]
@@ -103,7 +103,7 @@ pub enum Eye {
     Saved { walk: String, route: String, what: String, site: String, steps: usize, inputs: Vec<String> },
     Failed { walk: String, error: String },
     /// A new picture of the page is ready (`GET /owner/frame`): pixels only, fetched by the window.
-    Frame(crate::frames::FrameNote),
+    Frame(crate::web::frames::FrameNote),
 }
 
 #[derive(Clone, Serialize)]

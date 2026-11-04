@@ -855,7 +855,7 @@ fn carry_browser(reg: &str, targets: &Targets, version: &str, machine: &str, dir
     if node.with_file_name(crate::browsers::program_file()).is_file() {
         return;
     }
-    let Ok(have) = crate::browse::binary() else { return };
+    let Ok(have) = crate::web::browse::binary() else { return };
     if crate::browsers::addon_version().as_deref() == Some(version) {
         return;
     }
@@ -1436,7 +1436,7 @@ mod tests {
         }
 
         // No browser here (none installed, and the engine's own build counts only when it's there): none is fetched.
-        if crate::browse::binary().is_err() {
+        if crate::web::browse::binary().is_err() {
             carry_browser(&reg, &targets, "13.2.0", "linux-x64", &dir);
             assert!(!crate::browsers::addon_program().exists(), "an install without the browser gets none");
         }

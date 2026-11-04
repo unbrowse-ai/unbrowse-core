@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use unbrowse_learn::identity::site_of;
 
 use crate::store::{self, Activity};
-use crate::{browse, browsers};
+use crate::{web::browse, browsers};
 
 /// The files a Chromium profile keeps its cookies and their key in, under the user-data-dir. Copying these alone (not
 /// the whole profile, which holds history, the cache and everything else) is enough for the browser to read the

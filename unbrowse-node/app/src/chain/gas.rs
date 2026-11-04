@@ -13,14 +13,14 @@ pub(super) const DEPLOY_GAS: u64 = 16_000_000;
 
 /// A provider that signs as `signer`, paying its own gas. Nothing is checked ahead: each write checks its own gas as
 /// it is sent (`rpc::mined!`).
-pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone, String> {
+pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + WalletProvider<Wallet = crate::chain::rpc::NodeWallet> + Clone, String> {
     paying(signer, 0).await
 }
 
 /// The same, once the signer can pay for `gas` ahead of the writes it is for (a deploy's several). On the devnet
 /// Anvil's own cheat tops it up when it runs low; on a live network the gas is real and the signer's own, so one that
 /// can't pay is told where to get it, and nothing is sent.
-pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone, String> {
+pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider<Wallet = crate::chain::rpc::NodeWallet> + Clone, String> {
     let me = signer.address();
     let p = ProviderBuilder::new().wallet(signer).connect_http(url());
     let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
@@ -213,7 +213,7 @@ mod gas_price_tests {
     async fn a_devnet_reads_the_gas_price_every_time() {
         assert!(live().is_none(), "tests run on the devnet");
         let price = |p: u64| (200, format!(r#"{{"jsonrpc":"2.0","id":0,"result":"{p:#x}"}}"#));
-        let (url, taken) = crate::rpc::tests::scripted_rpc(vec![price(7), price(9)]).await;
+        let (url, taken) = crate::chain::rpc::tests::scripted_rpc(vec![price(7), price(9)]).await;
         let p = ProviderBuilder::new().connect_http(url);
         assert_eq!(gas_price(&p).await.unwrap(), 7);
         assert_eq!(gas_price(&p).await.unwrap(), 9, "not the one read before");

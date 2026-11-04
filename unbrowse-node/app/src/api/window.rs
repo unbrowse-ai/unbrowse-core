@@ -89,7 +89,7 @@ pub(super) fn picture_type(pic: &[u8]) -> &'static str {
 pub(super) async fn owner_frame(State(door): State<Door>, Query(q): Query<FrameQuery>) -> axum::response::Response {
     use axum::response::IntoResponse;
     // The pictures of a page the owner is watching to take over (`hands:<site>`), else a walk's.
-    match crate::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
+    match crate::web::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
         Some(pic) => ([(axum::http::header::CONTENT_TYPE, picture_type(&pic)), (axum::http::header::CACHE_CONTROL, "no-store")], pic).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
     }

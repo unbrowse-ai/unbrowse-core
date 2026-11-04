@@ -3,7 +3,7 @@
 use crate::cli::owner_call;
 use crate::node::{cli_vault_keep, open_identity, root_store};
 use crate::owner::{forget_session, sessions};
-use crate::{applinks, import, passkey, vault};
+use crate::{web::applinks, web::import, web::passkey, vault};
 
 /// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
 /// and history are no place for one. What a command prints is references and counts, never a secret.

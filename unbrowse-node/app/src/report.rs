@@ -78,7 +78,7 @@ fn count(c: &mut Counts, k: &str) {
     *c.entry(k.to_string()).or_default() += 1;
 }
 
-// ---- scrubbing: the same rules as the relay's (unbrowse-telemetry/src/report.js), step for step ----
+// ---- scrubbing: the same rules as the relay's (unbrowse-telemetry/src/scrub.js and src/mask.js), step for step ----
 //
 // 1. Characters that hide or reorder text (zero-width, bidi controls, BOM) go.
 // 2. What is encoded is decoded, so it is judged as it reads: `\/`, `\uXXXX`, `&#NN;`, and percent-encoding.

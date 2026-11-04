@@ -67,7 +67,7 @@ struct Walk {
 struct Stepped {
     on: String,
     output: String,
-    came: crate::browse::Came,
+    came: crate::web::browse::Came,
 }
 
 /// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
@@ -84,7 +84,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, step: BrowseStep) -> 
     }
     // A card goes into a checkout only once the owner approved paying with it there (`approve_checkout`); the
     // browser's own fill refuses one they haven't (`browse::fill_card`).
-    if let Some(card) = crate::browse::card_fill(&step.args) {
+    if let Some(card) = crate::web::browse::card_fill(&step.args) {
         approve_checkout(node, a, &step.args, &step.site, &session, &card).await?;
     }
     let walk = Walk {
@@ -103,7 +103,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, step: BrowseStep) -> 
     // learns from what the browser did either way.
     let on = match &out {
         Ok(s) => Some(s.on.clone()),
-        Err(_) => crate::browse::last_site(&walk.session),
+        Err(_) => crate::web::browse::last_site(&walk.session),
     };
     if let Some(on) = on {
         walk.clone().after_reply(on);
@@ -127,66 +127,66 @@ impl Walk {
         let (n, session, who) = (&self.node, &self.session, &self.who);
         let eye = |e| self.eye(e);
         let named = Some(site).filter(|s| !s.is_empty());
-        let to = crate::browse::Target { site: named, who, session };
-        let on = crate::browse::site(args, named, session)?;
+        let to = crate::web::browse::Target { site: named, who, session };
+        let on = crate::web::browse::site(args, named, session)?;
         // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
         // keeps its own, and is learned under it below.
         if !self.goal.trim().is_empty() && self.verb != Verb::Leave {
-            crate::browse::set_goal(&on, session, &self.goal);
+            crate::web::browse::set_goal(&on, session, &self.goal);
         }
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
         if self.learning && matches!(self.verb, Verb::Close | Verb::Leave) {
             if let Some(r) = learn::learn_auto(&on, Some(self.started), who, &eye) {
-                crate::browse::note_learned(&on, session, &r.id);
+                crate::web::browse::note_learned(&on, session, &r.id);
             }
         }
         if self.verb == Verb::Close {
-            crate::browse::set_goal(&on, session, "");
+            crate::web::browse::set_goal(&on, session, "");
         }
         // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
         // once a command has started its browser.
         if let Ok(keys) = n.key() {
-            crate::passkey::on_browse(&on, keys);
+            crate::web::passkey::on_browse(&on, keys);
         }
         // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
-        let tab = crate::browse::tab_of(session);
-        let before = if self.verb.clicks() { crate::browse::look(&on, &tab) } else { None };
-        let done = match (crate::browse::card_fill(args), crate::browse::vault_fill(args)) {
-            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(args, to, keys)),
-            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(args, to, keys)),
-            (None, None) => crate::browse::act(args, to),
+        let tab = crate::web::browse::tab_of(session);
+        let before = if self.verb.clicks() { crate::web::browse::look(&on, &tab) } else { None };
+        let done = match (crate::web::browse::card_fill(args), crate::web::browse::vault_fill(args)) {
+            (Some(_), _) => n.key().and_then(|keys| crate::web::browse::fill_card(args, to, keys)),
+            (None, Some(_)) => n.key().and_then(|keys| crate::web::browse::fill_from_vault(args, to, keys)),
+            (None, None) => crate::web::browse::act(args, to),
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
-            crate::passkey::on_browse(&on, keys);
+            crate::web::passkey::on_browse(&on, keys);
             // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
-            if crate::browse::vault_fill(args).is_some() {
-                crate::passkey::signed_in(&on, keys);
+            if crate::web::browse::vault_fill(args).is_some() {
+                crate::web::passkey::signed_in(&on, keys);
             }
         }
         match self.verb {
             Verb::Act { types, .. } if self.learning && done.is_ok() => {
                 // The browser logs a finished request only once it has settled (most of a second, and the next event
                 // after): a click that may send what was typed waits long enough to see it, a fill less.
-                let sends = !types && crate::browse::typed_on(&on);
+                let sends = !types && crate::web::browse::typed_on(&on);
                 let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
-                crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
+                crate::web::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
                 if let Some(r) = learn::learn_now(&on, who, &eye) {
-                    crate::browse::note_learned(&on, session, &r.id);
+                    crate::web::browse::note_learned(&on, session, &r.id);
                 }
             }
             // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
-            _ if before.is_some() && done.is_ok() => crate::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6)),
+            _ if before.is_some() && done.is_ok() => crate::web::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6)),
             _ => {}
         }
         let leaves = self.verb == Verb::Leave;
         let came = match &done {
             Ok(_) if self.verb.clicks() || leaves => {
-                let after = crate::browse::look(&on, &tab);
+                let after = crate::web::browse::look(&on, &tab);
                 let word = args.first().map(String::as_str).unwrap_or_default();
-                crate::browse::came_to(word, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
+                crate::web::browse::came_to(word, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
             }
-            _ => crate::browse::Came::Done,
+            _ => crate::web::browse::Came::Done,
         };
         done.map(|output| Stepped { on, output, came })
     }
@@ -198,18 +198,18 @@ impl Walk {
     fn after_reply(self, on: String) {
         let leaves = self.verb == Verb::Leave;
         if leaves && !self.learning {
-            crate::browse::set_goal(&on, &self.session, &self.goal);
+            crate::web::browse::set_goal(&on, &self.session, &self.goal);
         }
         if !self.learning || self.verb == Verb::Close {
             return;
         }
         tokio::task::spawn_blocking(move || {
             if leaves {
-                crate::browse::set_goal(&on, &self.session, &self.goal);
+                crate::web::browse::set_goal(&on, &self.session, &self.goal);
             } else {
-                crate::browse::settle(&on, std::time::Duration::from_secs(2), std::time::Duration::from_secs(6));
+                crate::web::browse::settle(&on, std::time::Duration::from_secs(2), std::time::Duration::from_secs(6));
                 if let Some(r) = learn::learn_auto(&on, None, &self.who, &|e| self.eye(e)) {
-                    crate::browse::note_learned(&on, &self.session, &r.id);
+                    crate::web::browse::note_learned(&on, &self.session, &r.id);
                 }
             }
             self.node.events.emit("activity", ());
@@ -236,7 +236,7 @@ impl Walk {
             }
             b
         };
-        let learned: Vec<Value> = crate::browse::learned(&on, &self.session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
+        let learned: Vec<Value> = crate::web::browse::learned(&on, &self.session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
         let site = unbrowse_learn::identity::site_of(&on);
         let opened_for = self.goal.trim();
         let for_goal = Some(opened_for)
@@ -252,14 +252,14 @@ impl Walk {
         if !learned.is_empty() || for_goal.is_some() {
             notes.push("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
         }
-        if crate::browse::runs_script(args) {
+        if crate::web::browse::runs_script(args) {
             notes.push(EVAL_NOTE);
         }
         if !notes.is_empty() {
             reply["note"] = json!(notes.join(" "));
         }
         if self.verb == Verb::Close {
-            crate::browse::forget_learned(&on, &self.session);
+            crate::web::browse::forget_learned(&on, &self.session);
         }
         reply
     }
@@ -269,14 +269,14 @@ impl Walk {
 pub(super) const EVAL_NOTE: &str = "The requests your script makes (a fetch or an XHR of your own) are never learned: a call you wrote isn't the site's own. Drive the page instead (click, fill, press, select) and the call the site's page sends becomes a route.";
 
 /// What the reply says, and what to ask the owner, when a step came to something the owner must do (`browse::came_to`).
-fn needs_owner(came: &crate::browse::Came, site: &str) -> Option<(String, String)> {
+fn needs_owner(came: &crate::web::browse::Came, site: &str) -> Option<(String, String)> {
     match came {
-        crate::browse::Came::Done => None,
-        crate::browse::Came::Unchanged => Some((
+        crate::web::browse::Came::Done => None,
+        crate::web::browse::Came::Unchanged => Some((
             "The click changed nothing: the page is at the same address and shows the same as before. A control that does nothing usually needs a sign-in, so this page needs the owner: ask_owner, then take a snapshot and carry on. Don't click it again.".into(),
             format!("sign in to {site}: the page's controls do nothing signed out"),
         )),
-        crate::browse::Came::Walled { at } => Some((
+        crate::web::browse::Came::Walled { at } => Some((
             format!("The site sent the page to {at} instead of the one asked for, naming it to come back to: a sign-in or a check. The page needs the owner: ask_owner, and the page is yours again once they are done."),
             format!("sign in to {site}: it sent the page to its sign-in"),
         )),
@@ -294,11 +294,11 @@ pub(super) fn browse_session(a: &Agent, named: &str) -> String {
 /// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
 /// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
-pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
+pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::web::hands::Pay) -> Result<(), Fail> {
     if store::load_settings().paused {
         return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
-    if crate::hands::asks().iter().any(|x| x.site == on) {
+    if crate::web::hands::asks().iter().any(|x| x.site == on) {
         return Err(Fail::Status(StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
     }
     let why = format!("approve paying with {} on {}", pay.card, pay.merchant);
@@ -306,16 +306,16 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     store::log_activity(&store::Activity::new(a.name.clone(), on.to_string(), format!("Asked you to {why}"), "vault", "waiting"));
     let events = node.events.clone();
     // The window shows the checkout of the session asking, whichever session acts on the site meanwhile.
-    let tab = session.map(crate::browse::tab_of);
-    let answer = crate::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
+    let tab = session.map(crate::web::browse::tab_of);
+    let answer = crate::web::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::web::hands::ASK_WAIT), Some(pay), |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
     .await;
     match answer {
-        crate::hands::Answer::Done => Ok(()),
-        crate::hands::Answer::Declined => Err(Fail::Status(StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
-        crate::hands::Answer::NoAnswer => {
+        crate::web::hands::Answer::Done => Ok(()),
+        crate::web::hands::Answer::Declined => Err(Fail::Status(StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
+        crate::web::hands::Answer::NoAnswer => {
             node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
             Err(Fail::Status(StatusCode::REQUEST_TIMEOUT, format!("the owner didn't answer whether to pay with {card} on {merchant}, so nothing was filled: tell the user, and try again when they're there")))
         }
@@ -328,22 +328,22 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
     let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
+        let browser = crate::web::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        let (on, _) = crate::web::browse::checkout_site(&browser, &session2)?;
         // The owner's window shows the checkout of the session asking.
-        crate::browse::to_front(&browser, &session2);
+        crate::web::browse::to_front(&browser, &session2);
         Ok((browser, on))
     })
     .await?
     .map_err(|e| Fail::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label, session) {
+    if crate::web::browse::card_granted(&on, &card.label, session) {
         return Ok(());
     }
     let shown = card.shown().map_err(|e| Fail::Status(StatusCode::NOT_FOUND, e))?;
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
+    ask_to_pay(node, a, &browser, Some(session), crate::web::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
     // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
     // asks again.
-    crate::browse::grant_card(&on, &card.label, session);
+    crate::web::browse::grant_card(&on, &card.label, session);
     Ok(())
 }
 
@@ -355,44 +355,44 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     if store::load_settings().paused {
         return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
-    let (why, wait) = crate::hands::parse_ask(args).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))?;
+    let (why, wait) = crate::web::hands::parse_ask(args).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))?;
     let (named, session2) = (site.trim().to_string(), session.to_string());
     let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
+        let on = crate::web::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        crate::web::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
         // The owner's window shows the page of the session asking, not whichever tab acted last.
-        crate::browse::to_front(&on, &session2);
+        crate::web::browse::to_front(&on, &session2);
         Ok(on)
     })
     .await?
     .map_err(|e| Fail::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::hands::asks().iter().any(|x| x.site == on) {
+    if crate::web::hands::asks().iter().any(|x| x.site == on) {
         return Err(Fail::Status(StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
     // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
     // the agent hears so now, not after a wait nobody can answer.
     let watching = node.events.clone();
-    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+    crate::web::hands::reach_owner(move || watching.watchers(), crate::web::hands::open_window, crate::web::hands::WINDOW_WAIT)
         .await
         .map_err(|e| Fail::Status(StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity::new(a.name.clone(), on.clone(), format!("Asked you to take over the page: {why}"), "hands", "waiting"));
     let events = node.events.clone();
     // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
-    let tab = crate::browse::tab_of(session);
-    let answer = crate::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
+    let tab = crate::web::browse::tab_of(session);
+    let answer = crate::web::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
     .await;
-    let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
-    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
+    let (s2, tab) = (on.clone(), crate::web::browse::tab_of(session));
+    let url = tokio::task::spawn_blocking(move || crate::web::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
     let (output, note) = match answer {
-        crate::hands::Answer::Done => (
+        crate::web::hands::Answer::Done => (
             "The owner did it on the page and gave it back.",
             "The page is yours again, in the same profile, signed in if the owner signed in. Take a snapshot (snapshot -i) and carry on. Nothing the owner typed is shown to you. If a login should be kept for next time, the owner can save it to the vault; then you sign in with its vault: reference.",
         ),
-        crate::hands::Answer::Declined => ("The owner gave the page back without doing it.", "Don't ask again for the same thing straight away: tell the user what you needed."),
-        crate::hands::Answer::NoAnswer => {
+        crate::web::hands::Answer::Declined => ("The owner gave the page back without doing it.", "Don't ask again for the same thing straight away: tell the user what you needed."),
+        crate::web::hands::Answer::NoAnswer => {
             node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
             ("The owner didn't answer in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
         }

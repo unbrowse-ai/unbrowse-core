@@ -296,7 +296,7 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
-            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+            if s.spentLine(key).block(crate::chain::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
                 gone.push(owed_key(&o));
             }
             continue;
@@ -380,7 +380,7 @@ pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to:
 
 /// Settlement's payout `call` to the node's address, and with `to`, `amount` of it sent on to `to` in the same batch.
 pub(super) async fn paid_out(
-    p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone),
+    p: &(impl Provider + WalletProvider<Wallet = crate::chain::rpc::NodeWallet> + Clone),
     d: &Deployment,
     call: Bytes,
     amount: U256,
@@ -392,7 +392,7 @@ pub(super) async fn paid_out(
     if let Some(to) = to.filter(|_| !amount.is_zero()) {
         calls.push((d.usdc, Bytes::from(USDC::transferCall { to, value: amount }.abi_encode())));
     }
-    let receipts = crate::rpc::batch(p, calls, what).await?;
+    let receipts = crate::chain::rpc::batch(p, calls, what).await?;
     if receipts.iter().any(|r| !r.status()) {
         return Err(format!("{what} was reverted"));
     }

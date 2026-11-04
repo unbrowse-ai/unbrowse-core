@@ -492,7 +492,7 @@ impl Claim {
     }
 
     /// Sends it, signed and paid for by `p`'s key.
-    pub(super) async fn send<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone>(&self, p: &P, d: &Deployment, what: &str) -> Result<String, String> {
+    pub(super) async fn send<P: Provider + WalletProvider<Wallet = crate::chain::rpc::NodeWallet> + Clone>(&self, p: &P, d: &Deployment, what: &str) -> Result<String, String> {
         if self.shown.is_empty() {
             return Ok(send!(LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()), what));
         }
@@ -824,7 +824,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             // Marked claimed only once the claim that spent it is final. One in a block that isn't final yet (a claim
             // given up on before its block was) is neither marked nor sent again: a later pass marks it, or claims it
             // again if a reorg drops that block.
-            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+            if s.spentLine(key).block(crate::chain::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
                 spent.push(i);
             }
         } else if l.amount > room {

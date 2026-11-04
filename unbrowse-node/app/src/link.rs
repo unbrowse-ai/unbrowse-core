@@ -288,7 +288,7 @@ pub async fn funding(node: St<'_>) -> Result<Value, String> {
     }
     // USDC held on another chain reaches this address through Arc's own CCTP v2 or Gateway, minted here: no bridge of
     // the node's own (spec §75.4).
-    let other_chains = node.chain.network().map(|n| json!({ "cctp_domain": crate::arc::CCTP_DOMAIN, "cctp_messenger": format!("{:#x}", n.cctp_messenger), "gateway_minter": format!("{:#x}", n.gateway_minter) }));
+    let other_chains = node.chain.network().map(|n| json!({ "cctp_domain": crate::chain::arc::CCTP_DOMAIN, "cctp_messenger": format!("{:#x}", n.cctp_messenger), "gateway_minter": format!("{:#x}", n.gateway_minter) }));
     Ok(json!({
         "live": live, "short": short, "site": sites()[0], "address": address,
         "identity_usdc": live.map(|_| IDENTITY_USDC), "deposit_floor_usdc": floor, "deposited_usdc": deposited, "fund_usdc": fund,

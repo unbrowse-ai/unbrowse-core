@@ -145,14 +145,14 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
     // its own, else waits for another walk launched in it to end before launching its own.
     let profile = store::home().join("profiles").join(&host);
-    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
-    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
+    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::web::browse::browser_in(&host, &profile));
+    let _profile = cdp_endpoint.is_none().then(|| crate::web::browse::hold_profile(&profile));
     if _profile.is_some() {
-        cdp_endpoint = crate::browse::browser_in(&host, &profile);
+        cdp_endpoint = crate::web::browse::browser_in(&host, &profile);
     }
     let mut mint = BrowserMint {
         // The walk runs in process; a step it falls back to the program for runs the node's own.
-        browser: crate::browse::step_program().unwrap_or_else(|| "in-process".into()),
+        browser: crate::web::browse::step_program().unwrap_or_else(|| "in-process".into()),
         session: session.clone(),
         capture_dir: capture_dir.clone(),
         profile: Some(profile.to_string_lossy().into_owned()),

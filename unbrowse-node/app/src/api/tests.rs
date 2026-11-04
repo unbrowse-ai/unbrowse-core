@@ -1,5 +1,5 @@
 use super::*;
-use super::browse::browse_session;
+use super::drive::{self, browse_session};
 use super::fail::Fail;
 use super::search::{merged, network_route_json, with_network};
 use super::goal::{holds_goal, page_routes, path_inputs, payment_refused, read_only_goal, reads_only, route_can_reuse_for_url, routes_for, superseded, takes_all, writes_goal, Skipped};
@@ -43,20 +43,10 @@ fn a_node_without_its_browser_says_so() {
     }
     store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
@@ -119,17 +109,7 @@ async fn a_node_that_cannot_bind_leaves_the_owners_token() {
     std::fs::write(home.join("owner.token"), "the-running-nodes-token").unwrap();
     let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = held.local_addr().unwrap().port();
-    let node = Arc::new(Node {
-        keys: Box::new(unbrowse_core::MemoryStore::default()),
-        identity: std::sync::RwLock::new(None),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: port, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::locked_for_test(unbrowse_core::MemoryStore::default(), "test", port));
     let token = || std::fs::read_to_string(home.join("owner.token")).unwrap();
     // Making a token writes nothing: only the node that holds the port does.
     let second = owner_token().unwrap();
@@ -155,17 +135,7 @@ async fn a_node_that_cannot_bind_leaves_the_owners_token() {
 #[tokio::test]
 async fn only_the_owners_token_takes_over_a_page() {
     let keys = unbrowse_core::MemoryStore::default();
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(None),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::locked_for_test(keys, "test", 0));
     // The owner's routes as `serve` mounts them, behind their layer, on a port of their own.
     let router = owner_router(Door { node, owner: Arc::new("the-owners-token".into()) });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -787,24 +757,14 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     store::save_settings(&store::Settings { max_fetch_usdc: 0.0, ..store::Settings::default() }).unwrap();
 
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     // A key made when keys carried a threshold, at 0: every payment it named used to wait for the owner.
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let mut old = serde_json::to_value(vec![a.clone()]).unwrap();
     old[0]["approval_usd"] = json!(0.0);
     std::fs::write(home.join("agents.json"), old.to_string()).unwrap();
     let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     // An older agent's pays_usd and pays ride along and are read past.
@@ -866,20 +826,10 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     store::save_route(&route).unwrap();
     store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
@@ -1015,19 +965,9 @@ fn someone_elses_route_never_reaches_this_network() {
     let port = site.local_addr().unwrap().port();
     store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     for (n, (url, rule)) in [
         (format!("http://127.0.0.1:{port}/api/items?q={{q}}"), "HTTPS only"),
         (format!("https://127.0.0.1:{port}/api/items?q={{q}}"), "public"),
@@ -1071,20 +1011,10 @@ fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
     std::fs::write(home.join("vault.json"), r#"[{"site":"github.com","account":"me","kind":"stored","counter":0,"created":1,"code":true}]"#).unwrap();
     std::fs::write(home.join("cards.json"), r#"[{"label":"visa","last4":"4242","created":1}]"#).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     let call = |headers: HeaderMap, msg: Value| {
@@ -1113,20 +1043,10 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     std::fs::write(home.join("cards.json"), r#"[{"label":"visa","last4":"4242","created":1}]"#).unwrap();
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
     let over_mcp = |tool: &str, args: Value| {
@@ -1195,17 +1115,7 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
 #[test]
 fn each_mcp_client_browses_in_its_own_session() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let node = Arc::new(Node {
-        keys: Box::new(unbrowse_core::MemoryStore::default()),
-        identity: std::sync::RwLock::new(None),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::locked_for_test(unbrowse_core::MemoryStore::default(), "test", 0));
     let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
     let opened = |node: Arc<Node>| rt.block_on(mcp(State(node), HeaderMap::new(), Json(init.clone()))).headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_string());
     let (one, two) = (opened(node.clone()).expect("initialize names a session"), opened(node.clone()).unwrap());
@@ -1223,7 +1133,7 @@ fn each_mcp_client_browses_in_its_own_session() {
     let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
     let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
     assert_ne!(s1, s2, "two clients on one key are two sessions");
-    assert_ne!(crate::browse::tab_of(&s1), crate::browse::tab_of(&s2), "and two tabs");
+    assert_ne!(crate::web::browse::tab_of(&s1), crate::web::browse::tab_of(&s2), "and two tabs");
     assert_ne!(session(&with(&one), json!({ "session": "b" })), s1, "a session named inside a client's is its own");
     assert_eq!(session(&HeaderMap::new(), json!({ "session": "b" })), "3:b", "over HTTP, the session named");
     let other = Agent { index: 4, ..a.clone() };
@@ -1248,7 +1158,7 @@ fn the_agent_api_manifest_is_current() {
 /// route, and the browse tool says it before the agent tries.
 #[test]
 fn an_evals_reply_says_its_own_requests_are_never_learned() {
-    assert!(browse::EVAL_NOTE.contains("never learned") && browse::EVAL_NOTE.contains("click"));
+    assert!(drive::EVAL_NOTE.contains("never learned") && drive::EVAL_NOTE.contains("click"));
     let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
@@ -1285,23 +1195,13 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     store::use_home(&home);
     let keys = unbrowse_core::MemoryStore::default();
-    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    unbrowse_core::load_or_create(&keys).unwrap();
     let keep = crate::node::vault_keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
     assert!(keep.is_sealed(), "a test build seals the vault in its scratch home, never the system's keystore");
     let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", "123", "Ada Lovelace").unwrap();
     vault::add_card(&keep, "visa", &card, "You").unwrap();
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
-    let node = Arc::new(Node {
-        keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::node::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-        walks: crate::learn::Walks::default(),
-        chain: chain::Chain::default(),
-        chain_error: std::sync::Mutex::new(None),
-        events: Events::default(),
-        net: std::sync::OnceLock::new(),
-        share: crate::share::Share::default(),
-    });
+    let node = Arc::new(Node::for_test(keys, "test", 0));
     let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "POST", "status": 200,
         "url": "https://checkout.card-asks.example/charge", "needs_browser": false, "sets_cookie": false,
         "fields": [{ "loc": { "in": "header", "key": "x-card" }, "class": "input", "name": "card", "secret": true, "default": null }] }], "provisional": false })).unwrap();
@@ -1312,7 +1212,7 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let calling = rt.spawn(async move { call::run_route(&n, &ag, r, inputs, None, vec![]).await });
     let asked = rt.block_on(async {
         for _ in 0..1000 {
-            if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == site) {
+            if let Some(ask) = crate::web::hands::asks().into_iter().find(|x| x.site == site) {
                 return Some(ask);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1322,7 +1222,7 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let asked = asked.expect("the owner is asked before a card is filled into a route call");
     let pay = asked.pay.expect("the ask is a payment");
     assert_eq!((pay.card.as_str(), pay.route.as_deref()), ("visa (card ending 4242)", Some("buy the ticket")));
-    crate::hands::answer(&asked.site, crate::hands::Answer::Declined);
+    crate::web::hands::answer(&asked.site, crate::web::hands::Answer::Declined);
     let (status, why) = rt.block_on(calling).unwrap().expect_err("a declined payment never runs").into_parts();
     assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
     assert!(why.contains("declined") && !why.contains("4242424242424242"), "{why}");

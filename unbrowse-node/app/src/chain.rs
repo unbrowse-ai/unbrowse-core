@@ -38,8 +38,7 @@ use alloy::sol;
 use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey};
 
-use crate::arc;
-use crate::rpc::ProviderBuilder;
+use rpc::ProviderBuilder;
 use crate::store::{self, Activity};
 use crate::sync::{Locked, Shared};
 
@@ -766,7 +765,7 @@ fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> 
 /// Sends a write and waits for it to be mined (`rpc::mined!`: one write at a time, each bounded), giving its hash.
 macro_rules! send {
     ($call:expr, $what:expr) => {{
-        let receipt = crate::rpc::mined!($call, $what);
+        let receipt = crate::chain::rpc::mined!($call, $what);
         if !receipt.status() {
             return Err(format!("{} was reverted", $what));
         }
@@ -774,7 +773,12 @@ macro_rules! send {
     }};
 }
 
-mod network;
+/// The chain client's own parts the rest of the node names by path: the networks (`arc`), the identity registry
+/// (`erc8004`) and how every call reaches the chain (`rpc`).
+pub(crate) mod arc;
+pub(crate) mod erc8004;
+pub(crate) mod rpc;
+mod live_network;
 mod amounts;
 mod deploy;
 mod gas;
@@ -782,13 +786,13 @@ mod wallet;
 mod stake;
 mod court;
 mod claims;
-mod listing;
+mod entries;
 mod grants;
 mod served;
 mod discovery;
 mod reputation;
 mod bounty;
-pub use network::*;
+pub use live_network::*;
 pub use amounts::*;
 pub use deploy::*;
 pub use gas::*;
@@ -796,7 +800,7 @@ pub use wallet::*;
 pub use stake::*;
 pub use court::*;
 pub use claims::*;
-pub use listing::*;
+pub use entries::*;
 pub use grants::*;
 pub use served::*;
 pub use discovery::*;

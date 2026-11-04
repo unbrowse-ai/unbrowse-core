@@ -95,8 +95,8 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
     if sig.recover_address_from_prehash(&leaf_digest(&d, s.leaf)).ok() != Some(s.from) {
         return Err("the leaf isn't signed by the key it names".into());
     }
-    let identity = match crate::erc8004::registry_of(chain) {
-        Some(_) => crate::erc8004::identity_of(chain, s.from).await?.is_some(),
+    let identity = match crate::chain::erc8004::registry_of(chain) {
+        Some(_) => crate::chain::erc8004::identity_of(chain, s.from).await?.is_some(),
         None => network::ad_of(&format!("{:#x}", s.from)).is_some(),
     };
     if !identity {

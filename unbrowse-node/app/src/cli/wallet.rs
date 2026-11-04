@@ -5,7 +5,7 @@ use unbrowse_core::{load_or_create, KeyStore};
 
 use crate::node::root_store;
 use crate::owner::keys::{export_root, import_root, log_key_event, restore_root, RestoreView};
-use crate::{chain, link, rpc};
+use crate::{chain, link, chain::rpc};
 
 pub(crate) const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this node's address, its owner, network and gas
        unbrowse-node wallet address [--copy]   the address alone, to pipe

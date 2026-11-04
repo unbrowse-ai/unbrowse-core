@@ -13,7 +13,8 @@ use super::keys::{node_vault, passkey_browser, vault_add, vault_import, vault_li
 use super::onchain::{advance_day, agents_spend, backing, board, chain_status, collect_delegation, collect_pool, delegate, delegation, deposit, faucet, fraud_close, fraud_commit, fraud_reveal, leave_network, mark_broken, post_bond, register_backers, release_route, request_unbond, request_withdraw, routes_on_chain, set_commission, stake_route, unbond, undelegate, unstake_route, vote_commit, vote_reveal, wallet, withdraw, withdraw_exit, withdraw_vested};
 use crate::node::market::{check_route, claim_now, delist_route, hold_route, list_route, set_pricing};
 use crate::node::identity;
-use crate::{apischema, autolist, bounty, browsers, earnings, hands, import, money, owner_nodes, passkey, update, witness};
+use super::bounty;
+use crate::{apischema, autolist, browsers, earnings, web::hands, web::import, money, owner_nodes, web::passkey, update, witness};
 use crate::apischema::{list, r};
 
 /// A command's run, as `owner()` awaits it.
@@ -1310,8 +1311,6 @@ async fn in_passkey_browser(node: &Arc<Node>, site: String, cdp: Option<String>,
 mod tests {
     use super::*;
     use crate::apischema::{check, types};
-    use crate::learn;
-    use crate::node::IdentityView;
 
     /// Every command is one entry, named as the window and the SDKs send it.
     #[test]
@@ -1392,18 +1391,7 @@ mod tests {
         let h = home.to_path_buf();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
         let keys = unbrowse_core::MemoryStore::default();
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        let node = Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
-            walks: learn::Walks::default(),
-            chain: chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: share::Share::default(),
-        });
+        let node = Arc::new(Node::for_test(keys, "test", 0));
         (rt, node)
     }
 

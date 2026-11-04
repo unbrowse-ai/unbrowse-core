@@ -157,7 +157,7 @@ fn jar_cookie(url: &str, jar: &std::collections::BTreeMap<String, String>) -> Op
 /// origin, nor from `wss:` to the clear.
 fn freshest(site: &str, origin: &url::Origin) -> Option<(String, Vec<(String, String)>)> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = crate::browse::capture_dir().join(format!("{}.jsonl", crate::browse::session_of(site)));
+    let path = crate::web::browse::capture_dir().join(format!("{}.jsonl", crate::web::browse::session_of(site)));
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(16 << 20))).ok()?;
@@ -225,13 +225,13 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
             };
             let site = unbrowse_learn::identity::site_of(&route.site);
             // The node's own tab of the site's browser: never the page an agent is driving there.
-            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], crate::browse::Target { site: Some(&site), who, session: crate::browse::HEAL })
+            let healed = crate::web::browse::act(&["open".to_string(), route.root.clone()], crate::web::browse::Target { site: Some(&site), who, session: crate::web::browse::HEAL })
                 .and_then(|_| {
                     std::thread::sleep(Duration::from_secs(6));
                     freshest(&site, &origin).ok_or_else(|| format!("the page opened no socket to {}", origin.ascii_serialization()))
                 });
             // The socket is read off the walk record; the page that opened it isn't needed any more.
-            crate::browse::heal_done(&site);
+            crate::web::browse::heal_done(&site);
             let (url, headers) = match healed {
                 Ok(socket) => socket,
                 Err(e) => return SocketCall { answer: Err(format!("{}; and {e}", first.why)), possible_commit },

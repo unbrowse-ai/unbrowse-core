@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use alloy::primitives::Address;
 
 use crate::chain::{self, Domains};
-use crate::rpc::ProviderBuilder;
+use crate::chain::rpc::ProviderBuilder;
 use crate::sync::Locked;
 
 /// One site's policy as the node read it, and the epoch it read it in.

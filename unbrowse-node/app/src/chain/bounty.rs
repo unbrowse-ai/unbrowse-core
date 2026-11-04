@@ -144,7 +144,7 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
     let p = as_signer(signer).await?;
     let b = bounties_of(&p, &d).await?;
     approve(&p, b, d.unb, me, units).await?;
-    let receipt = crate::rpc::mined!(Bounties::new(b, &p).post(intent.to_string(), units), "posting the bounty stake");
+    let receipt = crate::chain::rpc::mined!(Bounties::new(b, &p).post(intent.to_string(), units), "posting the bounty stake");
     if !receipt.status() {
         return Err("posting the bounty stake was reverted".into());
     }
@@ -177,7 +177,7 @@ pub async fn bounty_report(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64,
     if e.contributor != me || !e.live {
         return Err(format!("entry {entry:#x} isn't a live entry of this wallet's: list the route first"));
     }
-    let receipt = crate::rpc::mined!(bt.report(bounty.intent, entry), "reporting the entry");
+    let receipt = crate::chain::rpc::mined!(bt.report(bounty.intent, entry), "reporting the entry");
     if !receipt.status() {
         return Err("reporting the entry was reverted".into());
     }

@@ -28,7 +28,7 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     {
         let p = as_signer(owner_signer(&contributor).unwrap()).await.unwrap();
         async {
-            let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).transfer(s_addr, d.usdc_units(50.0)), "funding the payer");
+            let _ = crate::chain::rpc::mined!(USDC::new(d.usdc, &p).transfer(s_addr, d.usdc_units(50.0)), "funding the payer");
             Ok::<(), String>(())
         }
         .await
@@ -53,7 +53,7 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
             let p = as_signer(payer).await.unwrap();
             let s = LeanSettlement::new(d.settlement, &p);
             async {
-                let _ = crate::rpc::mined!(s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
+                let _ = crate::chain::rpc::mined!(s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
                 Ok::<(), String>(())
             }
             .await
@@ -261,7 +261,7 @@ async fn a_live_chain_refuses_what_only_a_devnet_does() {
     *chain.live.locked() = Some(Live { net: &arc::ARC_TESTNET, rpc: "http://127.0.0.1:9".parse().unwrap() });
     *chain.unavailable.locked() = Some("Settlement isn't deployed on arc-testnet yet".into());
     assert_eq!(chain.chain_id().unwrap(), arc::ARC_TESTNET.chain_id);
-    assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some("arc-testnet"), "no Settlement, still the registry");
+    assert_eq!(crate::chain::erc8004::registry_of(&chain).map(|n| n.name), Some("arc-testnet"), "no Settlement, still the registry");
     assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
     assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
     *chain.deployment.locked() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
@@ -304,7 +304,7 @@ async fn usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor() {
     // The transfer, as a mint from the test USDC the operator's key owns: the node's wallet ends up holding it.
     async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
         let p = as_signer(owner_signer(operator)?).await?;
-        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        let _ = crate::chain::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
         Ok(())
     }
     send_usdc(&operator, &d, me, 0.5).await.unwrap();
@@ -355,7 +355,7 @@ async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() 
     anvil.fund(me).await;
     async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
         let p = as_signer(owner_signer(operator)?).await?;
-        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        let _ = crate::chain::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
         Ok(())
     }
     send_usdc(&operator, &d, me, 1.0).await.unwrap();
@@ -520,14 +520,14 @@ async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_
     let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(need))).await.unwrap();
     mint_stand_in(&anvil.url(), &circle, net.usdc, me, need).await;
     // The node registers its identity (as it joins the network once it can pay) and deposits, by itself.
-    crate::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
+    crate::chain::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
     assert!(crate::node::background::top_up(&n).await, "the top-up deposits");
     let started = said(&crate::money::of(&n).await.unwrap());
     assert_eq!(started["needed_to_start"].as_str(), Some("0.00"), "{started}");
     assert_eq!(started["balance"].as_str().map(|b| b.parse::<f64>().unwrap()), Some(need), "the whole top-up is the balance: {started}");
     assert_eq!(started["parts"]["deposit"].as_str(), Some("0.50"));
     assert!(started["available_to_spend"].as_str().unwrap().parse::<f64>().unwrap() >= floor - 1e-9);
-    assert!(crate::erc8004::identity_of(&n.chain, me).await.unwrap().is_some(), "registered");
+    assert!(crate::chain::erc8004::identity_of(&n.chain, me).await.unwrap().is_some(), "registered");
     forget_live();
 }
 
@@ -685,10 +685,10 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     assert_eq!(url().as_str(), format!("{rpc}/"), "every provider uses the network's RPC");
     assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
     assert_eq!(deposit(&chain, &keys, 1.0).await.unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
-    assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some(net.name));
+    assert_eq!(crate::chain::erc8004::registry_of(&chain).map(|n| n.name), Some(net.name));
     assert_eq!(chain.registry_from().unwrap(), network_file(net).unwrap().registry_from.unwrap());
     // A chain that only says it is Arc testnet has no registry there: nothing is registered or sent.
-    let e = crate::erc8004::ensure(&chain, &keys, "a node").await.unwrap_err();
+    let e = crate::chain::erc8004::ensure(&chain, &keys, "a node").await.unwrap_err();
     assert!(e.contains("no ERC-8004 registry"), "{e}");
 
     // Gas is the owner's own: with none, the deployment is refused before anything is sent, and no cheat pays it.
@@ -861,7 +861,7 @@ async fn a_node_starts_on_arc_testnet() {
         Some(f) => assert_eq!(d.map(|d| d.settlement), Some(f.settlement)),
         None => assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet"),
     }
-    let net = crate::erc8004::registry_of(&chain).expect("the registry, by chain ID");
+    let net = crate::chain::erc8004::registry_of(&chain).expect("the registry, by chain ID");
     let p = ProviderBuilder::new().connect_http(url());
     assert!(!p.get_code_at(net.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
     assert!(chain.registry_from().unwrap() <= p.get_block_number().await.unwrap());

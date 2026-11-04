@@ -292,7 +292,7 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 
 /// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
 /// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
-pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+pub(crate) async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::chain::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
     if allowed < amount {
@@ -341,7 +341,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
     let calls = vec![(d.settlement, Bytes::from(call.abi_encode()))];
-    let receipts = crate::rpc::batch(&p, calls, "the deposit").await?;
+    let receipts = crate::chain::rpc::batch(&p, calls, "the deposit").await?;
     let last = receipts.last().ok_or("the deposit sent nothing")?;
     if receipts.iter().any(|r| !r.status()) {
         return Err("the deposit was reverted".into());

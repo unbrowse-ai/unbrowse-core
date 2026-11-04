@@ -30,7 +30,7 @@ use serde_json::Value;
 use unbrowse_core::KeyStore;
 
 use crate::recipe::{self, Recipe};
-use crate::{chain, erc8004, store};
+use crate::{chain, chain::erc8004, store};
 use crate::sync::Locked;
 
 mod typed {

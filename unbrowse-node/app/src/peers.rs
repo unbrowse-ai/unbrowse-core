@@ -16,7 +16,7 @@ use alloy::primitives::{keccak256, Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 use unbrowse_net::{Claim, Config, Identity, Keypair, Listing, Listings, Multiaddr, Net, PeerId, Registry};
 
-use crate::erc8004::{self, Erc8004Registry};
+use crate::chain::erc8004::{self, Erc8004Registry};
 use crate::{chain, listing, network, store, node::Node};
 use crate::sync::Locked;
 
@@ -798,18 +798,7 @@ mod tests {
     }
 
     fn node(keys: unbrowse_core::MemoryStore, name: &str) -> Arc<Node> {
-        let id = unbrowse_core::load_or_create(&keys).unwrap();
-        Arc::new(Node {
-            keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
-            walks: crate::learn::Walks::default(),
-            chain: chain::Chain::default(),
-            chain_error: std::sync::Mutex::new(None),
-            events: crate::api::Events::default(),
-            net: std::sync::OnceLock::new(),
-            share: crate::share::Share::default(),
-        })
+        Arc::new(Node::for_test(keys, name, 0))
     }
 
     /// A node in light mode serves nothing for others (R1.11): asked for a site's listings, it never answers with a
@@ -845,7 +834,7 @@ mod tests {
         use crate::testchain;
         let _one = testchain::one_at_a_time().await;
         let home = testchain::home("first-publish");
-        let anvil = testchain::Anvil::start(crate::arc::ARC_TESTNET.chain_id).await;
+        let anvil = testchain::Anvil::start(crate::chain::arc::ARC_TESTNET.chain_id).await;
         anvil.with_registry().await;
         let cut = testchain::Cut::to(anvil.port);
         let n = testchain::node("a");

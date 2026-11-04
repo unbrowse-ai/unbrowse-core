@@ -690,7 +690,7 @@ pub fn on_browse(site: &str, keys: &dyn KeyStore) {
     if guard_of(site, "node").is_some() || !list_in(&home).iter().any(|p| fits(&p.site, site)) || allowed_in(&home, site).is_err() {
         return;
     }
-    let Some(ws) = crate::browse::cdp_of(site) else { return };
+    let Some(ws) = crate::web::browse::cdp_of(site) else { return };
     let Ok(sealer) = sealer(keys) else { return };
     if let Err(e) = watch(site, &Browser::Node, Some(ws), sealer, store::home()) {
         eprintln!("passkeys: {site}: {e}");
@@ -785,7 +785,7 @@ fn hold(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBuf) -> Res
 
 fn start(site: &str, browser: &Browser, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
     let ws = match browser {
-        Browser::Node => Some(crate::browse::cdp_of(site).ok_or(format!("open {site} in the node's browser and sign in first: its browser isn't running"))?),
+        Browser::Node => Some(crate::web::browse::cdp_of(site).ok_or(format!("open {site} in the node's browser and sign in first: its browser isn't running"))?),
         Browser::At(_) => None,
     };
     watch(site, browser, ws, sealer, dir)

@@ -45,9 +45,9 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let site = site_of(site);
     let marks = Marks::read(&site);
     let id = walk_id(&site);
-    let goal = crate::browse::goal_of(&site);
+    let goal = crate::web::browse::goal_of(&site);
     // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
-    let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
+    let known_page = std::fs::read_to_string(crate::web::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
     let outcome = from_log(&site, marks.at, |session| {
         learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
     });
@@ -65,7 +65,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
         Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
             // A value the walk shows the site only checks leaves the record, now that it is known to be one.
             for value in &secrets {
-                if let Err(why) = crate::browse::forget(&site, value) {
+                if let Err(why) = crate::web::browse::forget(&site, value) {
                     eprintln!("   [learn] {site}: a value the site only checks may still be in its walk record: {why}");
                 }
             }
@@ -122,7 +122,7 @@ pub(super) struct Marks {
 
 impl Marks {
     fn path(site: &str) -> std::path::PathBuf {
-        crate::browse::capture_dir().join(format!("{}.flow", crate::browse::session_of(site)))
+        crate::web::browse::capture_dir().join(format!("{}.flow", crate::web::browse::session_of(site)))
     }
 
     fn read(site: &str) -> Self {
@@ -152,7 +152,7 @@ pub fn end_flow(site: &str) {
 }
 
 pub(super) fn log_of(site: &str) -> std::path::PathBuf {
-    crate::browse::capture_dir().join(format!("{}.jsonl", crate::browse::session_of(site)))
+    crate::web::browse::capture_dir().join(format!("{}.jsonl", crate::web::browse::session_of(site)))
 }
 
 /// How far before a flow mark's place in the log reading starts again: lines land when their request settles, so a
@@ -192,7 +192,7 @@ pub(super) fn browsed_from(site: &str, start: u64) -> Result<unbrowse_learn::ses
     let mut session = browsed_session(&raw)?;
     // What the agent read off the pages, as actions of its own: the browser records what was done, the node what
     // was read.
-    for (t, text) in crate::browse::reads(site) {
+    for (t, text) in crate::web::browse::reads(site) {
         session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, value: Some(text), secret: false });
     }
     session.actions.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -226,7 +226,7 @@ pub(super) fn refresh_jar(host: &str, site: &str) {
             _ => None,
         })
         .collect();
-    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &crate::browse::cookies(site), host, &tokens);
+    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &crate::web::browse::cookies(site), host, &tokens);
     if !jar.is_empty() {
         store::keep_json(&jar_path, &unbrowse_files::JAR, &jar);
     }
@@ -295,57 +295,119 @@ pub(super) fn learn_from_session(
     eye: Sink,
     known_page: Option<&str>,
 ) -> Result<Outcome, String> {
-    let trace = &session.trace;
-    let within = |t: f64| t > since && t <= until;
-    // The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
-    // was opened (`known_page`); the site's front page only when neither is known.
-    let page = session
-        .actions
-        .iter()
-        .rev()
-        .find(|a| a.kind == "navigate" && within(a.t))
-        .or_else(|| session.actions.iter().rev().find(|a| a.kind == "navigate" && a.t <= until))
-        .and_then(|a| a.value.clone())
-        .or_else(|| known_page.map(String::from))
-        .unwrap_or_else(|| format!("https://{site}/"));
-    let door = trace.door(site);
-    let in_flow = |i: usize| within(session.time_of(i));
-    let typed: Vec<&unbrowse_learn::Action> = session
-        .actions
-        .iter()
-        .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select") && !a.secret)
-        .filter(|a| a.value.as_deref().is_some_and(|v| v.trim().len() >= 2))
-        .collect();
-    // What sent each typed value: the first request after it that carries it, or the first frame the page sent
-    // over a socket with it, whichever went first.
-    let when = |s: Sent| match s {
-        Sent::Call(i) => session.time_of(i),
-        Sent::Frame(j) => session.sockets[j].t,
-    };
-    // The pages the flow was on, as a beacon reports them: an ad bid or an analytics hit carries the page's address,
-    // and with it whatever the page's address holds (the search typed into it), but it reports the page, it didn't
-    // send what was typed.
-    let pages: Vec<String> = (0..trace.exchanges.len())
-        .filter(|&i| trace.exchanges[i].is_main_document() && session.time_of(i) <= until)
-        .filter_map(|i| page_address(trace.exchanges[i].url.as_str()))
-        .chain(page_address(&page))
-        .collect();
-    let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
-    // A beacon that happens to carry what was typed is not the call that sent it: a named telemetry endpoint, or a
-    // third-party POST to a root path that answers with nothing (the typed word rode along in an opaque body) is
-    // reporting, not the page's data (#24). The automatic path filters these the way goal learning does.
-    let reporting = |e: &Exchange| {
-        let req: Option<serde_json::Value> = e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
-        if unbrowse_learn::verify::telemetry_endpoint(&e.url, req.as_ref(), None) {
-            return true;
+    let flow = Flow { session, site, goal, since, sent, until, id, page: Flow::page_of(session, site, since, until, known_page) };
+    let typed = flow.typed();
+    let sends: Vec<(&unbrowse_learn::Action, Option<Sent>)> = typed.iter().map(|a| (*a, flow.what_sent(a))).collect();
+    let field = |a: &unbrowse_learn::Action| a.field.clone().or_else(|| a.selector.clone()).unwrap_or_else(|| "a field".into());
+    let latest = sends.iter().filter_map(|(_, s)| *s).max_by(|x, y| flow.when(*x).total_cmp(&flow.when(*y)));
+    let unsent: Vec<String> = sends.iter().filter(|(a, s)| s.is_none() && latest.is_none_or(|l| a.t > flow.when(l))).map(|(a, _)| field(a)).collect();
+    let mut notes: Vec<String> =
+        unsent.iter().map(|f| format!("what was typed into {f} left by nothing the browser recorded (never sent, or sent in a form it can't read), so it isn't part of the route")).collect();
+    notes.dedup();
+    let page_inputs = walk_inputs(&flow.page, &path_inputs(&flow.page, goal.unwrap_or_default(), &session.trace).0);
+    // The latest thing typed went over the page's socket, or in a call (whose index is the pick), or nowhere: then a
+    // flow that typed something has nothing to learn, and one that only read picks the call that filled the page.
+    let (index, by, reasons) = match latest {
+        Some(Sent::Frame(j)) => return flow.over_socket(j, notes, eye),
+        Some(Sent::Call(i)) => (i, "what was typed", vec!["it sent the latest thing typed".to_string()]),
+        None if !typed.is_empty() => {
+            return Ok(Outcome::Unsent(format!(
+                "nothing typed in this flow left the browser by anything it records: {} was never sent, or went in a form the browser can't read, so there's no route to keep",
+                unsent.join(", ")
+            )))
         }
-        let off_site = e.url.host_str().is_some_and(|h| !unbrowse_learn::identity::on_site(h, site));
-        let root = matches!(e.url.path(), "" | "/");
-        let no_answer = e.response_body.as_deref().map(|b| b.trim().is_empty()).unwrap_or(true);
-        e.method.eq_ignore_ascii_case("POST") && off_site && root && no_answer
+        None => match flow.read_pick(&page_inputs, eye) {
+            Ok(pick) => pick,
+            Err(nothing) => return Ok(nothing),
+        },
     };
-    let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
+    flow.route_up_to(index, by, reasons, &page_inputs, notes, eye)
+}
+
+/// One flow of a browsed session, as `learn_from_session` reads it: the agent's steps after `since` up to `until` (sent
+/// is the last send already learned), on `page`, walk `id`.
+struct Flow<'a> {
+    session: &'a unbrowse_learn::session::Session,
+    site: &'a str,
+    goal: Option<&'a str>,
+    since: f64,
+    sent: f64,
+    until: f64,
+    id: &'a str,
+    page: String,
+}
+
+impl Flow<'_> {
+    /// The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
+    /// was opened (`known_page`); the site's front page only when neither is known.
+    fn page_of(session: &unbrowse_learn::session::Session, site: &str, since: f64, until: f64, known_page: Option<&str>) -> String {
+        let within = |t: f64| t > since && t <= until;
+        session
+            .actions
+            .iter()
+            .rev()
+            .find(|a| a.kind == "navigate" && within(a.t))
+            .or_else(|| session.actions.iter().rev().find(|a| a.kind == "navigate" && a.t <= until))
+            .and_then(|a| a.value.clone())
+            .or_else(|| known_page.map(String::from))
+            .unwrap_or_else(|| format!("https://{site}/"))
+    }
+
+    fn within(&self, t: f64) -> bool {
+        t > self.since && t <= self.until
+    }
+
+    fn in_flow(&self, i: usize) -> bool {
+        self.within(self.session.time_of(i))
+    }
+
+    /// When what sent a value went.
+    fn when(&self, s: Sent) -> f64 {
+        match s {
+            Sent::Call(i) => self.session.time_of(i),
+            Sent::Frame(j) => self.session.sockets[j].t,
+        }
+    }
+
+    /// What the agent typed in the flow that could be sent: two characters or more, and no secret.
+    fn typed(&self) -> Vec<&unbrowse_learn::Action> {
+        self.session
+            .actions
+            .iter()
+            .filter(|a| self.within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select") && !a.secret)
+            .filter(|a| a.value.as_deref().is_some_and(|v| v.trim().len() >= 2))
+            .collect()
+    }
+
+    /// What sent a typed value: the first request after it that carries it, or the first frame the page sent over a
+    /// socket with it, whichever went first.
+    fn what_sent(&self, a: &unbrowse_learn::Action) -> Option<Sent> {
+        let (session, trace, site) = (self.session, &self.session.trace, self.site);
+        let door = trace.door(site);
+        // The pages the flow was on, as a beacon reports them: an ad bid or an analytics hit carries the page's
+        // address, and with it whatever the page's address holds (the search typed into it), but it reports the page,
+        // it didn't send what was typed.
+        let pages: Vec<String> = (0..trace.exchanges.len())
+            .filter(|&i| trace.exchanges[i].is_main_document() && session.time_of(i) <= self.until)
+            .filter_map(|i| page_address(trace.exchanges[i].url.as_str()))
+            .chain(page_address(&self.page))
+            .collect();
+        let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+        // A beacon that happens to carry what was typed is not the call that sent it: a named telemetry endpoint, or a
+        // third-party POST to a root path that answers with nothing (the typed word rode along in an opaque body) is
+        // reporting, not the page's data (#24). The automatic path filters these the way goal learning does.
+        let reporting = |e: &Exchange| {
+            let req: Option<serde_json::Value> = e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+            if unbrowse_learn::verify::telemetry_endpoint(&e.url, req.as_ref(), None) {
+                return true;
+            }
+            let off_site = e.url.host_str().is_some_and(|h| !unbrowse_learn::identity::on_site(h, site));
+            let root = matches!(e.url.path(), "" | "/");
+            let no_answer = e.response_body.as_deref().map(|b| b.trim().is_empty()).unwrap_or(true);
+            e.method.eq_ignore_ascii_case("POST") && off_site && root && no_answer
+        };
         let value = a.value.clone().unwrap_or_default();
+        let (sent, until) = (self.sent, self.until);
         let call = (0..trace.exchanges.len()).find(|&i| {
             let (e, t) = (&trace.exchanges[i], session.time_of(i));
             t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e)
@@ -354,146 +416,134 @@ pub(super) fn learn_from_session(
             f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
         });
         match (call.map(Sent::Call), frame.map(Sent::Frame)) {
-            (Some(c), Some(f)) => Some(if when(f) < when(c) { f } else { c }),
+            (Some(c), Some(f)) => Some(if self.when(f) < self.when(c) { f } else { c }),
             (c, f) => c.or(f),
         }
-    };
-    let sends: Vec<(&unbrowse_learn::Action, Option<Sent>)> = typed.iter().map(|a| (*a, send_of(a))).collect();
-    let field = |a: &unbrowse_learn::Action| a.field.clone().or_else(|| a.selector.clone()).unwrap_or_else(|| "a field".into());
-    let latest = sends.iter().filter_map(|(_, s)| *s).max_by(|x, y| when(*x).total_cmp(&when(*y)));
-    let unsent: Vec<String> = sends.iter().filter(|(a, s)| s.is_none() && latest.is_none_or(|l| a.t > when(l))).map(|(a, _)| field(a)).collect();
-    let mut notes: Vec<String> =
-        unsent.iter().map(|f| format!("what was typed into {f} left by nothing the browser recorded (never sent, or sent in a form it can't read), so it isn't part of the route")).collect();
-    notes.dedup();
-    // The latest thing typed went over the page's socket, or in a call (whose index is the pick), or nowhere.
-    let latest = match latest {
-        Some(Sent::Frame(j)) => {
-            let route = socket_route(session, j, since, until, &page, goal)?;
-            eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
-            let secrets = unnamed(frame_values(session, since, until, &page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
-            return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
+    }
+
+    /// The route for a flow whose latest typing went over the page's socket, in frame `j`.
+    fn over_socket(&self, j: usize, notes: Vec<String>, eye: Sink) -> Result<Outcome, String> {
+        let (session, page) = (self.session, &self.page);
+        let route = socket_route(session, j, self.since, self.until, page, self.goal)?;
+        eye(Eye::Picked { walk: self.id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
+        let secrets = unnamed(frame_values(session, self.since, self.until, page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
+        Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets })
+    }
+
+    /// For a flow that only read: the call that filled the page it read, by the decision model or the rule, with why;
+    /// else what there is to learn instead (nothing).
+    fn read_pick(&self, page_inputs: &[unbrowse_learn::Input], eye: Sink) -> Result<(usize, &'static str, Vec<String>), Outcome> {
+        let (session, trace, site, goal, page) = (self.session, &self.session.trace, self.site, self.goal, &self.page);
+        let values: Vec<String> = page_inputs.iter().map(|i| i.value.clone()).collect();
+        let mut view = view_of(self.id, page, site, trace, 0);
+        // Of the pages, only the one the flow opened was read: a page the site went to by itself meanwhile (a chat it
+        // opened, a frame) answers nothing the agent read.
+        let opened = url::Url::parse(page).ok().map(|u| (u.host_str().map(String::from), u.path().trim_end_matches('/').to_string()));
+        let is_opened = |e: &Exchange| opened.as_ref().is_some_and(|(h, p)| e.url.host_str().map(String::from) == *h && e.url.path().trim_end_matches('/') == p);
+        view.candidates.retain(|c| self.in_flow(c.index) && (!c.page || is_opened(&trace.exchanges[c.index])));
+        pass_over(&mut view, trace, &rejected_calls(page, goal));
+        if view.candidates.is_empty() {
+            return Err(Outcome::Nothing("the browsing made no call that answers with data".into()));
         }
-        Some(Sent::Call(i)) => Some(i),
-        None => None,
-    };
-    let page_inputs = walk_inputs(&page, &path_inputs(&page, goal.unwrap_or_default(), trace).0);
-    let (index, by, reasons) = match latest {
-        Some(i) => (i, "what was typed", vec!["it sent the latest thing typed".to_string()]),
-        None if !typed.is_empty() => {
-            return Ok(Outcome::Unsent(format!(
-                "nothing typed in this flow left the browser by anything it records: {} was never sent, or went in a form the browser can't read, so there's no route to keep",
-                unsent.join(", ")
-            )))
-        }
-        None => {
-            let values: Vec<String> = page_inputs.iter().map(|i| i.value.clone()).collect();
-            let mut view = view_of(id, &page, site, trace, 0);
-            // Of the pages, only the one the flow opened was read: a page the site went to by itself meanwhile (a
-            // chat it opened, a frame) answers nothing the agent read.
-            let opened = url::Url::parse(&page).ok().map(|u| (u.host_str().map(String::from), u.path().trim_end_matches('/').to_string()));
-            let is_opened = |e: &Exchange| opened.as_ref().is_some_and(|(h, p)| e.url.host_str().map(String::from) == *h && e.url.path().trim_end_matches('/') == p);
-            view.candidates.retain(|c| in_flow(c.index) && (!c.page || is_opened(&trace.exchanges[c.index])));
-            pass_over(&mut view, trace, &rejected_calls(&page, goal));
-            if view.candidates.is_empty() {
-                return Ok(Outcome::Nothing("the browsing made no call that answers with data".into()));
-            }
-            let read: Vec<String> = session.actions.iter().filter(|a| a.kind == "read" && within(a.t)).filter_map(|a| a.value.clone()).collect();
-            let scores = rule_scores(trace, &view, goal.unwrap_or_default(), &values, &read);
-            let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
-            eye(Eye::Scored {
-                walk: id.to_string(),
-                exchanges: view.exchanges,
-                candidates: scores
-                    .iter()
-                    .take(12)
-                    .filter_map(|(score, i, noise, _)| {
-                        let c = at(*i)?;
-                        Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
-                    })
-                    .collect(),
-            });
-            // A page read for a stated goal keeps only a call whose answer answers it (`fails_goal`); with no goal
-            // stated, what was read off the page says which call filled it. Either way the call's answer says something
-            // the page showed: the page the flow opened, as its document was served, and what the agent read off it
-            // (`shows_nothing`).
-            let shown = page_shown((0..trace.exchanges.len()).filter(|&i| in_flow(i) && is_opened(&trace.exchanges[i])).map(|i| &trace.exchanges[i]), &page, &read);
-            let passes = |i: usize| {
-                goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
-            };
-            match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
-                Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-                None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
-                    Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                    None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
-                },
-            }
-        }
-    };
-    let Some(picked) = trace.exchanges.get(index) else { return Ok(Outcome::Nothing("the pick names no call the browsing made".into())) };
-    let c = candidate(index, picked);
-    eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
-    // The route is this flow, up to the target. What came before it (logging in, looking around) is the owner's
-    // session: its values come from the jar, never from replaying it. Its inputs are what was typed in the flow, or
-    // for a page that was only read, the page's own inputs; never every address visited.
-    let flow: Vec<usize> = (0..=index).filter(|&i| in_flow(i)).collect();
-    let Some(last) = flow.len().checked_sub(1) else { return Ok(Outcome::Nothing("the pick is outside this flow".into())) };
-    let inputs = if by == "what was typed" {
-        session
-            .actions
-            .iter()
-            .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select"))
-            .filter_map(|a| {
-                let name = a.field.clone().or_else(|| a.selector.clone())?;
-                let value = a.value.clone()?;
-                Some(unbrowse_learn::Input { secret: a.secret || kept_secret(session, &value, a.t, until), name, value })
-            })
-            .collect()
-    } else {
-        page_inputs.clone()
-    };
-    let target = &trace.exchanges[index];
-    let carries_page = carries(target, &page_inputs.iter().map(|i| i.value.clone()).collect::<Vec<_>>()) && !page_inputs.is_empty();
-    // The page the flow opened is the one it acted on, so the address it was opened at names the thing acted on:
-    // its ids are the caller's to choose (which item to message, which order to change). The page the browser
-    // landed on is fetched from that address again; a site that redirects a short address to a long one does so
-    // for the route too.
-    let mut inputs = inputs;
-    if by == "what was typed" {
-        for (name, value) in address_ids(&page) {
-            if !inputs.iter().any(|i| i.name == name || i.value == value) {
-                inputs.push(unbrowse_learn::Input::new(&name, &value));
-            }
+        let read: Vec<String> = session.actions.iter().filter(|a| a.kind == "read" && self.within(a.t)).filter_map(|a| a.value.clone()).collect();
+        let scores = rule_scores(trace, &view, goal.unwrap_or_default(), &values, &read);
+        let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
+        eye(Eye::Scored {
+            walk: self.id.to_string(),
+            exchanges: view.exchanges,
+            candidates: scores
+                .iter()
+                .take(12)
+                .filter_map(|(score, i, noise, _)| {
+                    let c = at(*i)?;
+                    Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
+                })
+                .collect(),
+        });
+        // A page read for a stated goal keeps only a call whose answer answers it (`fails_goal`); with no goal stated,
+        // what was read off the page says which call filled it. Either way the call's answer says something the page
+        // showed: the page the flow opened, as its document was served, and what the agent read off it
+        // (`shows_nothing`).
+        let shown = page_shown((0..trace.exchanges.len()).filter(|&i| self.in_flow(i) && is_opened(&trace.exchanges[i])).map(|i| &trace.exchanges[i]), page, &read);
+        let passes = |i: usize| {
+            goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, page, &values, &landed(trace)).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
+        };
+        match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
+            Some(i) => Ok((i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()])),
+            None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
+                Some((_, i, _, reasons)) => Ok((i, "the rule", reasons)),
+                None => Err(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+            },
         }
     }
-    let opened = url::Url::parse(&page).ok();
-    let landed = flow.iter().position(|&i| trace.exchanges[i].is_main_document());
-    let upto = Trace {
-        exchanges: flow
-            .iter()
-            .enumerate()
-            .map(|(n, &i)| {
-                let mut e = trace.exchanges[i].clone();
-                if let Some(u) = opened.as_ref().filter(|u| Some(n) == landed && u.host_str() == e.url.host_str()) {
-                    e.url = u.clone();
+
+    /// The route: this flow up to the call picked at `index`. What came before it (logging in, looking around) is the
+    /// owner's session: its values come from the jar, never from replaying it. Its inputs are what was typed in the
+    /// flow, or for a page that was only read, the page's own inputs; never every address visited.
+    fn route_up_to(&self, index: usize, by: &'static str, reasons: Vec<String>, page_inputs: &[unbrowse_learn::Input], notes: Vec<String>, eye: Sink) -> Result<Outcome, String> {
+        let (session, trace, goal, page) = (self.session, &self.session.trace, self.goal, &self.page);
+        let Some(picked) = trace.exchanges.get(index) else { return Ok(Outcome::Nothing("the pick names no call the browsing made".into())) };
+        let c = candidate(index, picked);
+        eye(Eye::Picked { walk: self.id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
+        let flow: Vec<usize> = (0..=index).filter(|&i| self.in_flow(i)).collect();
+        let Some(last) = flow.len().checked_sub(1) else { return Ok(Outcome::Nothing("the pick is outside this flow".into())) };
+        let mut inputs = if by == "what was typed" {
+            session
+                .actions
+                .iter()
+                .filter(|a| self.within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select"))
+                .filter_map(|a| {
+                    let name = a.field.clone().or_else(|| a.selector.clone())?;
+                    let value = a.value.clone()?;
+                    Some(unbrowse_learn::Input { secret: a.secret || kept_secret(session, &value, a.t, self.until), name, value })
+                })
+                .collect()
+        } else {
+            page_inputs.to_vec()
+        };
+        let target = &trace.exchanges[index];
+        let carries_page = carries(target, &page_inputs.iter().map(|i| i.value.clone()).collect::<Vec<_>>()) && !page_inputs.is_empty();
+        // The page the flow opened is the one it acted on, so the address it was opened at names the thing acted on:
+        // its ids are the caller's to choose (which item to message, which order to change). The page the browser
+        // landed on is fetched from that address again; a site that redirects a short address to a long one does so
+        // for the route too.
+        if by == "what was typed" {
+            for (name, value) in address_ids(page) {
+                if !inputs.iter().any(|i| i.name == name || i.value == value) {
+                    inputs.push(unbrowse_learn::Input::new(&name, &value));
                 }
-                e
-            })
-            .collect(),
-        inputs,
-    };
-    let secrets = unnamed(upto.inputs.iter().filter(|i| i.secret).map(|i| i.value.clone()));
-    // The page the browser landed on stands for the one opened only when the site didn't send it elsewhere to come
-    // back (a sign-in, a wall).
-    if let Ok(opened) = url::Url::parse(&page) {
-        if target.is_main_document() && unbrowse_learn::answer::detour(&opened, &target.url) {
-            return Ok(Outcome::Nothing(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall): nothing to learn", target.url.path())));
+            }
         }
+        let opened = url::Url::parse(page).ok();
+        let landed = flow.iter().position(|&i| trace.exchanges[i].is_main_document());
+        let upto = Trace {
+            exchanges: flow
+                .iter()
+                .enumerate()
+                .map(|(n, &i)| {
+                    let mut e = trace.exchanges[i].clone();
+                    if let Some(u) = opened.as_ref().filter(|u| Some(n) == landed && u.host_str() == e.url.host_str()) {
+                        e.url = u.clone();
+                    }
+                    e
+                })
+                .collect(),
+            inputs,
+        };
+        let secrets = unnamed(upto.inputs.iter().filter(|i| i.secret).map(|i| i.value.clone()));
+        // The page the browser landed on stands for the one opened only when the site didn't send it elsewhere to come
+        // back (a sign-in, a wall).
+        if let Some(opened) = &opened {
+            if target.is_main_document() && unbrowse_learn::answer::detour(opened, &target.url) {
+                return Ok(Outcome::Nothing(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall): nothing to learn", target.url.path())));
+            }
+        }
+        let mut route = route_of(&upto, last, goal.unwrap_or_default(), page, false)?;
+        if goal.is_none_or(|g| g.trim().is_empty()) {
+            route.what = name_of(target, route.write);
+        }
+        Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
     }
-    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false)?;
-    if goal.is_none_or(|g| g.trim().is_empty()) {
-        route.what = name_of(target, route.write);
-    }
-    Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
 }
 
 /// The secrets among `values` the record still holds as typed: not already a name the engine or the vault gave it.

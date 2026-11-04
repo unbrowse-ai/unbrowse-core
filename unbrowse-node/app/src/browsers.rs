@@ -18,6 +18,7 @@
 //! renderer helper (`… Helper (Renderer).app`); on Linux a desktop entry for the web's links whose program sits
 //! beside Chromium's resource pack; on Windows a program Windows lists as a web browser, with that pack beside it.
 
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -298,7 +299,7 @@ pub fn view() -> View {
         found: found(),
         downloading,
         download_error,
-        program: crate::browse::binary().ok().map(|p| p.display().to_string()),
+        program: crate::web::browse::binary().ok().map(|p| p.display().to_string()),
         state: state(),
         fetch: fetch_allowed(),
     }
@@ -419,7 +420,7 @@ pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
             };
             did.push(format!("the browser program from {} is {}", f.display(), to.display()));
         }
-        None => match crate::browse::binary() {
+        None => match crate::web::browse::binary() {
             Ok(p) => did.push(format!("the browser program is here already: {}", p.display())),
             Err(_) => {
                 let to = put_package(&crate::update::browser_package()?, crate::update::RUNNING)?;
@@ -427,7 +428,7 @@ pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
             }
         },
     }
-    let program = crate::browse::binary()?;
+    let program = crate::web::browse::binary()?;
     runs(&program)?;
     if from.is_some() && program != addon_program() {
         did.push(format!("the node drives {} first (UNBROWSE_BROWSER, or the one beside it)", program.display()));
@@ -461,7 +462,7 @@ pub fn remove(chromium: bool) -> Result<Vec<String>, String> {
     } else {
         did.push("the node installed no browser program".into());
     }
-    if let Ok(p) = crate::browse::binary() {
+    if let Ok(p) = crate::web::browse::binary() {
         did.push(format!("{} stays: it came with this install, or UNBROWSE_BROWSER names it", p.display()));
     }
     if chromium {
@@ -494,7 +495,7 @@ pub enum Need {
 /// The parts `need` lacks now: `program`, `chromium`.
 pub fn lacking(need: Need) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if need == Need::Hands && crate::browse::binary().is_err() {
+    if need == Need::Hands && crate::web::browse::binary().is_err() {
         out.push("program");
     }
     if current().is_none() {
@@ -756,7 +757,7 @@ mod addon_tests {
         assert_eq!(addon_version().as_deref(), Some("local"));
         assert!(std::fs::read_dir(addon_dir()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".partial")), "nothing half-written left");
         if std::env::var_os("UNBROWSE_BROWSER").is_none() && !std::env::current_exe().unwrap().with_file_name(program_file()).exists() {
-            assert_eq!(crate::browse::binary().unwrap(), to, "the node drives the program it installed");
+            assert_eq!(crate::web::browse::binary().unwrap(), to, "the node drives the program it installed");
         }
 
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));

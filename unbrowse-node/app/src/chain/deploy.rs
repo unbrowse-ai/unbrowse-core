@@ -49,7 +49,7 @@ pub(super) async fn deploy_as(
         }
         let adapter = made(
             "the v4 pool's adapter",
-            &crate::rpc::mined!(
+            &crate::chain::rpc::mined!(
                 V4UnbPool::deploy_builder(&p, v.manager, v.key(usdc, unb), usdc, U256::from(v.buy_fee_bps), alloy::primitives::Uint::<24, 1>::from(v.lp_fee)),
                 "deploy the v4 pool's adapter"
             ),
@@ -91,16 +91,16 @@ pub(super) async fn deploy_as(
     }
     let usdc = match want.usdc {
         Some(a) => a,
-        None => made("USDC", &crate::rpc::mined!(USDC::deploy_builder(&p, usdc_decimals), "deploy USDC"))?,
+        None => made("USDC", &crate::chain::rpc::mined!(USDC::deploy_builder(&p, usdc_decimals), "deploy USDC"))?,
     };
     let token = match want.unb {
         Some(a) => a,
-        None => made("UNB", &crate::rpc::mined!(UNB::deploy_builder(&p), "deploy UNB"))?,
+        None => made("UNB", &crate::chain::rpc::mined!(UNB::deploy_builder(&p), "deploy UNB"))?,
     };
     let pool = match want.pool {
         Some(a) => a,
         None => {
-            let pool = made("the pool", &crate::rpc::mined!(UnbPool::deploy_builder(&p, usdc, token), "deploy the pool"))?;
+            let pool = made("the pool", &crate::chain::rpc::mined!(UnbPool::deploy_builder(&p, usdc, token), "deploy the pool"))?;
             if let Some((u, b)) = seed_units {
                 if want.usdc.is_none() {
                     let _ = send!(USDC::new(usdc, &p).faucet(me, u), "minting the pool's USDC");
@@ -130,9 +130,9 @@ pub(super) async fn deploy_as(
         if chain_id != arc::LOCAL_CHAIN_ID && !cfg!(test) {
             return Err(format!("the mock leak verifier is only for a local devnet (chain {}); chain {chain_id} refuses it", arc::LOCAL_CHAIN_ID));
         }
-        made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?
+        made("the mock leak verifier", &crate::chain::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?
     } else {
-        made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?
+        made("the leak verifier", &crate::chain::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?
     };
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
@@ -142,13 +142,13 @@ pub(super) async fn deploy_as(
     let next = me.create(nonce + 2);
     let stakes = made(
         "the route stakes",
-        &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program), "deploy the route stakes"),
+        &crate::chain::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program), "deploy the route stakes"),
     )?;
     let domains = made(
         "the domain proofs",
-        &crate::rpc::mined!(Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH), "deploy the domain proofs"),
+        &crate::chain::rpc::mined!(Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, EPOCH), "deploy the domain proofs"),
     )?;
-    let receipt = crate::rpc::mined!(
+    let receipt = crate::chain::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
             usdc,

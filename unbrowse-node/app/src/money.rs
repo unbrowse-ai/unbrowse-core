@@ -142,7 +142,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     };
     // A live network registers the node's identity from its own USDC, once: on the devnet the chain pays.
     let registration = match live {
-        Some(_) if crate::erc8004::identity_of(&node.chain, me).await.ok().flatten().is_none() => link::IDENTITY_USDC,
+        Some(_) if crate::chain::erc8004::identity_of(&node.chain, me).await.ok().flatten().is_none() => link::IDENTITY_USDC,
         _ => 0.0,
     };
     let start = Start { registration, floor: settings.deposit_floor_usdc, deposited: parts.spendable, keep: parts.keep, held: parts.held };

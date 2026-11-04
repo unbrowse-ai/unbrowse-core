@@ -158,6 +158,33 @@ pub fn network_on() -> bool {
     store::load_settings().peer_network
 }
 
+/// Nodes for tests: under `keys`, named `name`, answering on `api_port`, with a chain, events and bodies of their
+/// own, as `serve` makes one.
+#[cfg(test)]
+impl Node {
+    /// One whose identity is read from `keys` (made if new), so unlocked.
+    pub(crate) fn for_test(keys: unbrowse_core::MemoryStore, name: &str, api_port: u16) -> Node {
+        let id = load_or_create(&keys).unwrap();
+        let identity = Some(Ok(IdentityView { address: id.address.to_checksum(), created: true }));
+        Node { identity: std::sync::RwLock::new(identity), ..Node::locked_for_test(keys, name, api_port) }
+    }
+
+    /// One still waiting for its key, as a node is while the Keychain asks.
+    pub(crate) fn locked_for_test(keys: unbrowse_core::MemoryStore, name: &str, api_port: u16) -> Node {
+        Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(None),
+            info: NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
+            walks: learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: share::Share::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

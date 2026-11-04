@@ -28,7 +28,7 @@ use unbrowse_core::KeyStore;
 use unbrowse_learn::egress::{Egress, Resolver};
 
 use crate::chain::{self, Deployment, Domains, LeanSettlement};
-use crate::rpc::ProviderBuilder;
+use crate::chain::rpc::ProviderBuilder;
 use crate::{store, node::Node};
 #[cfg(test)]
 use crate::sync::Locked;
@@ -161,7 +161,7 @@ macro_rules! try_send {
     ($call:expr, $what:expr) => {{
         let call = $call;
         if call.call().await.is_ok() {
-            let r = crate::rpc::mined!(call, $what);
+            let r = crate::chain::rpc::mined!(call, $what);
             if !r.status() {
                 return Err(format!("{} was reverted", $what));
             }
@@ -328,7 +328,7 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     let dm = Domains::new(d.domains, &p);
     let deposit = deposit_units(&d).await?;
     chain::approve(&p, d.domains, d.unb, me, deposit).await?;
-    let r = crate::rpc::mined!(dm.requestDomain(domain.to_string(), me), "asking for the domain by HTTP witnesses");
+    let r = crate::chain::rpc::mined!(dm.requestDomain(domain.to_string(), me), "asking for the domain by HTTP witnesses");
     if !r.status() {
         return Err("the domain request was reverted".into());
     }
@@ -697,7 +697,7 @@ pub(crate) mod tests {
         let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
         let pp = as_signer(payer_key).await.unwrap();
         async {
-            let _ = crate::rpc::mined!(LeanSettlement::new(d.settlement, &pp).claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
+            let _ = crate::chain::rpc::mined!(LeanSettlement::new(d.settlement, &pp).claimBatch(vec![v], vec![alloy::primitives::Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
             Ok::<(), String>(())
         }
         .await
@@ -709,7 +709,7 @@ pub(crate) mod tests {
         let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
         let sp = as_signer(owner_signer(&site).unwrap()).await.unwrap();
         async {
-            let _ = crate::rpc::mined!(Domains::new(d.domains, &sp).releaseEscrow("shop.example".into()), "releasing the escrow");
+            let _ = crate::chain::rpc::mined!(Domains::new(d.domains, &sp).releaseEscrow("shop.example".into()), "releasing the escrow");
             Ok::<(), String>(())
         }
         .await
@@ -789,7 +789,7 @@ pub(crate) mod tests {
             let dm = dm.clone();
             let d = d.clone();
             async move {
-                let r = crate::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), U256::ZERO, delisted, hosts), "setting the site policy");
+                let r = crate::chain::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), U256::ZERO, delisted, hosts), "setting the site policy");
                 Ok::<bool, String>(r.status())
             }
         };
@@ -814,7 +814,7 @@ pub(crate) mod tests {
 
         // Hosts only once the binding has seasoned; then a declared host is the site's own.
         let host = "data.partner-of-policy.example/v1/".to_string();
-        let early = async { Ok::<_, String>(crate::rpc::mined!(dm.setSitePolicy(site_name.into(), U256::ZERO, U256::ZERO, false, vec![host.clone()]), "declaring a host early")) }.await;
+        let early = async { Ok::<_, String>(crate::chain::rpc::mined!(dm.setSitePolicy(site_name.into(), U256::ZERO, U256::ZERO, false, vec![host.clone()]), "declaring a host early")) }.await;
         assert!(early.is_err() || !early.unwrap().status(), "no hosts before seasoning");
         let seasoning = Domains::new(d.domains, &p).SEASONING().call().await.unwrap();
         let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * seasoning,)).await.unwrap();

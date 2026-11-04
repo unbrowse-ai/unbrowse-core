@@ -160,7 +160,7 @@ pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> R
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    RouteStakes::new(stakes_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
+    RouteStakes::new(stakes_of(&p, &d).await?, &p).holding(holder, id).block(crate::chain::rpc::SETTLED).call().await.map_err(|e| e.to_string())
 }
 
 /// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
@@ -175,7 +175,7 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
     let mut out = std::collections::HashSet::new();
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = RouteStakes::HoldStarted::decode_log(&l.inner) else { continue };
-        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::chain::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
             out.insert(ev.routeId);
         }
     }

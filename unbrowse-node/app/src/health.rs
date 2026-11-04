@@ -132,7 +132,7 @@ pub fn of(n: &Node) -> Health {
 mod tests {
     use super::*;
     use crate::sync::Shared;
-    use crate::{arc, store, testchain};
+    use crate::{chain::arc, store, testchain};
     use std::sync::Arc;
 
     /// A node whose chain hasn't started is alive and not ready, and says what it waits for; the key and the identity

@@ -206,12 +206,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
         crate::browsers::apply();
-        let client = match (crate::browsers::current(), crate::browse::step_program()) {
+        let client = match (crate::browsers::current(), crate::web::browse::step_program()) {
             (Some(_), Some(program)) => client.with_browser(&program),
             (Some(_), None) => client.with_browser("in-process"),
             _ => client,
         };
-        let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
+        let mut client = client.with_cdp(crate::web::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }

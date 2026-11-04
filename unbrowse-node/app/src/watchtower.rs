@@ -24,7 +24,7 @@ use alloy::primitives::U256;
 use unbrowse_net::{PeerId, Standing, Towers};
 
 use crate::chain::{self, PaidLine, EPOCH};
-use crate::rpc::ProviderBuilder;
+use crate::chain::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
 use crate::{agents, node::Node};
 use crate::sync::Locked;
@@ -347,7 +347,7 @@ mod tests {
 
     // ---- on a local chain ----
 
-    use crate::{chain::ClaimWhen, peers, share, testchain};
+    use crate::{chain::ClaimWhen, peers, testchain};
     use std::path::{Path, PathBuf};
 
     /// One node of the test, with a home and a runtime of its own, as on its own machine.
@@ -364,18 +364,7 @@ mod tests {
             let h = home.clone();
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
             let keys = unbrowse_core::MemoryStore::default();
-            let id = unbrowse_core::load_or_create(&keys).unwrap();
-            let node = Arc::new(Node {
-                keys: Box::new(keys),
-                identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
-                info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 1, dev: true },
-                walks: crate::learn::Walks::default(),
-                chain: chain::Chain::default(),
-                chain_error: std::sync::Mutex::new(None),
-                events: crate::api::Events::default(),
-                net: std::sync::OnceLock::new(),
-                share: share::Share::default(),
-            });
+            let node = Arc::new(Node::for_test(keys, name, 1));
             Peer { node, rt: Some(rt), home }
         }
 

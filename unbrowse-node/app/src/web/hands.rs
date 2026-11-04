@@ -21,7 +21,7 @@ use unbrowse_learn::cdp::client::CdpClient;
 use unbrowse_learn::screencast;
 
 use crate::api::Events;
-use crate::frames::Frames;
+use crate::web::frames::Frames;
 use crate::store::{self, Activity};
 use crate::sync::Locked;
 
@@ -440,8 +440,8 @@ fn current(site: &str) -> Option<Watch> {
 pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     let s = site.to_string();
     let (ws, front) = tokio::task::spawn_blocking(move || {
-        let front = crate::browse::shown_tab(&s).and_then(|tab| crate::browse::target_of(&s, &tab));
-        (crate::browse::cdp_of(&s), front)
+        let front = crate::web::browse::shown_tab(&s).and_then(|tab| crate::web::browse::target_of(&s, &tab));
+        (crate::web::browse::cdp_of(&s), front)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -689,8 +689,8 @@ async fn end_typing(w: &Watch) {
         let (site, page) = (w.site.clone(), page.clone());
         let forgot = tokio::task::spawn_blocking(move || {
             // Said as the owner's in every reply whether or not the record could be rewritten.
-            crate::browse::owner_typed(&site, &secret, &page);
-            crate::browse::forget(&site, &secret)
+            crate::web::browse::owner_typed(&site, &secret, &page);
+            crate::web::browse::forget(&site, &secret)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -745,7 +745,7 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
 pub async fn list() -> Value {
     let watching = WATCH.locked().as_ref().map(|w| (w.site.clone(), w.url.locked().clone()));
     let asks = asks();
-    let mut sites = crate::browse::open_sites();
+    let mut sites = crate::web::browse::open_sites();
     for a in &asks {
         // A route call's payment has no page: the window shows the ask alone.
         let pageless = a.pay.as_ref().is_some_and(|p| p.route.is_some());
@@ -760,7 +760,7 @@ pub async fn list() -> Value {
             .map(|site| {
                 let url = match &w2 {
                     Some((s, u)) if *s == site && !u.is_empty() => u.clone(),
-                    _ => crate::browse::page_url(&site, crate::browse::shown_tab(&site).as_deref()).unwrap_or_default(),
+                    _ => crate::web::browse::page_url(&site, crate::web::browse::shown_tab(&site).as_deref()).unwrap_or_default(),
                 };
                 json!({ "site": site, "url": url, "held": held(&site), "walk": walk_of(&site) })
             })

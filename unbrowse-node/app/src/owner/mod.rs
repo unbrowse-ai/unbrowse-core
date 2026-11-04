@@ -2,6 +2,7 @@
 //! the handlers it runs live here (the node's state), in `keys` (the vault and the root key) and in `onchain` (the
 //! wallet, bond and stakes). The node's market moves (`node::market`) are commands too.
 
+pub(crate) mod bounty;
 pub(crate) mod commands;
 pub(crate) mod keys;
 pub(crate) mod onchain;
