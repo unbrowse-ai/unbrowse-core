@@ -238,7 +238,7 @@ password is the window's alone.
 | `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
 | `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
 | `money` | The balance in dollars, what agents can spend, what starts the node ("Add $X to start"), each agent's daily limit and what it spent today, earnings, and the page that adds funds (`money`) |
-| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving, verifying and delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
+| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving and verifying, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
 | `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
 ---
@@ -383,8 +383,8 @@ JPEG. An unknown command is refused.
 | `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
 | `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
 | `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
-| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, `delegating`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
-| `collect_earnings` | | Collects every route pool and delegation with something to collect; the transactions |
+| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
+| `collect_earnings` | | Collects every route pool with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
 | `wallet` | | Balances, deposit, bond, vesting |
@@ -393,18 +393,12 @@ JPEG. An unknown command is refused.
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
 | `withdraw` | | Withdraws what is due |
 | `withdraw_vested` | | Withdraws vested earnings |
-| `stake_route` | `{id, amount}` | Stakes UNB on any route: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
+| `stake_route` | `{id, amount}` | Stakes UNB on any route: its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
 | `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
 | `release_route` | `{id}` | Frees stake that has cooled |
 | `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
 | `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests, or is burned while the wallet is marked |
 | `backing` | | The routes and entries this wallet backs with stake, which the node staked by its agents' use or pick, the budget, and the risk |
-| `delegate` | `{wallet, amount}` | Delegates UNB to a bonded wallet; it counts in that wallet's bond |
-| `undelegate` | `{wallet, amount}` | Takes delegated UNB out; `withdraw_exit` pays it 30 epochs later |
-| `withdraw_exit` | `{wallet}` | Withdraws UNB that finished leaving a delegation |
-| `set_commission` | `{percent}` | This wallet's commission on its delegators' part; it applies after 30 epochs |
-| `collect_delegation` | `{wallet}` | Collects what this wallet earned as a delegator to a wallet |
-| `delegation` | `{wallet}` | This wallet's delegation to a wallet, the wallet's vault, commission and mark |
 | `fraud_commit` | `{proof}` | Commits to a fraud proof (two listings one key signed for one route and version, with different bodies); answers the case's pair id |
 | `fraud_reveal` | `{proof}` | Reveals it from the next epoch: convicts the signer and freezes its route's backers for the 7-epoch vote |
 | `register_backers` | `{id}` | Freezes every backer of a route an open proof reaches |

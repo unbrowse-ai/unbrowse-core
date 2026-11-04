@@ -126,5 +126,29 @@ Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
 `Settlement.t.sol` (verifiers with no entry, lapsing, priced checks, delegation), `Listings.t.sol` (`ListingsFraudTest`,
 `ListingsVoteTest`), and the invariant handler's verifier and delegators. Settlement is redeployed.
 
+## Increment 6 — no delegation (spec §89, 4 November 2026) ← done
+
+Owner decision: delegation is removed (R6.30 retired). UNB enters a bond only as the wallet's own stake: the withheld
+half of claims, a bounty release's builder part, and top-ups the wallet signs (`RouteStakes.stakeOn`).
+
+- **RouteStakes.** Removed `delegate`, `undelegate`, `withdrawExit`, `setCommission`, `kappaOf`, `split`, the views
+  `delegated`, `vaultOf`, `positionOf`, `due`, `fraudEpoch`, the events `Split`, `Delegated`, `Undelegated`,
+  `ExitWithdrawn`, `CommissionSet` and the errors `NoIdentity`, `NoShares`, `NotYet`, `BadCommission`, `NotSplit`.
+  `Convicted` lost `delegatedBurned`; `Unfrozen` lost `delegated`. `collect(route, who)` takes a route key only. It holds
+  no UNB at all; Settlement holds every bond, as the wallet's own.
+- **LeanSettlement.** `bondOf(wallet)` returns `(bond, filled, cooling, joined, left)`; `own` is gone, `filled − bond`
+  is free to withdraw. `collectPool(route)` takes a route only.
+- **Fraud.** The reporter's share (25%, `fraud.reporter_share`) is taken on the whole bond, all of it the fraudster's own
+  (R6.16, R6.32). A marked wallet's pool earnings are burned at collection, all of them (R6.33). `Domains` and
+  `FraudCourt` drop the "at most its own part of its bond" cap; the counted stake is all own.
+- **Sizes** (deployed runtime bytes): RouteStakes 24,558 to 17,868; LeanSettlement 22,343 to 22,292; Domains 22,339 to
+  22,291; Bounties 10,756 unchanged (metadata only).
+- **Redeploy needed.** The RouteStakes on live networks still has delegation. The next deployment drops it; the code
+  hash changes, so nodes refuse the old deployment (`chain::usable`).
+
+**Tests:** delegation tests deleted. Added `test_noDelegationEntrypointExists` and
+`test_collectPool_paysTheWholeEarningsToTheStaker` (`Settlement.t.sol`); `invariant_delegatedUnbIsConserved` became
+`invariant_theRouteStakesHoldNoUnb`; `invariant_settlementUsdcEqualsItsLiabilities` is exact (no vault dust).
+
 ## Out of scope
 Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
