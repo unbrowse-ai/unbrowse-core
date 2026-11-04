@@ -16,9 +16,8 @@ node that served the body, **5%** to the platform, and **5%** buys UNB and destr
 stake counting on the route, the entry gets all 55% (R6.25). Search is free, running a
 route is free, and nothing is converted on the payment path: no price feed sits on it (R3.29, R3.34).
 
-The windows explain the bond, verifying and delegating where their controls are (Wallet: Your bond, Delegate to a
-verifier; Settings: Earn from routes I use), and show earnings by source: from your routes, from verifying and from
-delegating ([MONEY.md](../MONEY.md)).
+The windows explain the bond and verifying where their controls are (Wallet: Your bond; Settings: Earn from routes I
+use), and show earnings by source: from your routes, from verifying and from serving ([MONEY.md](../MONEY.md)).
 
 Payments are off chain until claimed. The owner deposits USDC and authorises each agent key with a cap per epoch and an
 expiry. Each paid fetch adds a line to the agent's running **voucher**, a message its key signs. Each payee later
@@ -40,23 +39,20 @@ false-fail rate is high (R3.13, R4.27).
 A wallet that lists routes has **one refundable bond** in UNB, covering every key, node and entry it has. Callers bond
 nothing (R6.1).
 
-- **It is stake, with no price.** The bond is exactly the UNB the wallet has staked on routes, own and delegated, stake
-  cooling off a route included. It starts at zero; there is no bond price, floor, join price or base price (spec §85,
+- **It is stake, with no price.** The bond is exactly the UNB the wallet has staked on routes, all of it the wallet's own,
+  stake cooling off a route included. It starts at zero; there is no bond price, floor, join price or base price (spec §85,
   which retired R6.4 to R6.7, R6.10 and R6.20).
 - **Filling it.** Listing needs nothing up front. The builder's part of a released bounty is staked on the bounty's
   route; **50%** of every USDC claim of a wallet that lists is withheld, swapped for UNB through the pool and staked on
-  the routes the claim's lines came from, pro rata; top-ups and delegation are staked on routes the wallet names.
+  the routes the claim's lines came from, pro rata; top-ups the wallet signs are staked on routes it names.
   Withholding has no target, so it applies to every claim. Withheld UNB stays the wallet's, and comes back by
   unstaking (R6.8, R6.9, R6.24).
-- **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond, own and delegated, to any route
+- **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond to any route
   (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
   pro rata (R6.25, R6.26). Stake counts while the wallet verifies the route: within 4 epochs, its entry served a claimed
   line another identity paid, or it paid another identity's entry there at its price and the line was claimed (a check),
   from the epoch close after the first (R6.27, R6.29). Stake taken off cools for 30 epochs before it is free. Unassigned
   bond earns nothing.
-- **Delegation.** Any address may delegate UNB to a bonded wallet. It counts in that wallet's bond and may be staked; the
-  delegators are paid `1 − κ` of the wallet's pool earnings in proportion of delegated to total bond, and share its
-  forfeits. Taking it out waits 30 epochs (R6.30).
 - **Stake never moves a pick.** Picks and capacity follow results, never stake (R5.21); stake decides nothing but its
   share of the pooled fees (R10.16).
 - **Capacity.** A wallet's entries take at most $2.00 of paid fees a day plus 0.2 times its clean fees to date; past that,
@@ -65,7 +61,7 @@ nothing (R6.1).
   holding a credential. A forfeit burns the filled bond and every claim still vesting. Claims vest for 14 epochs and are
   never clawed back after that; bond leaves 30 epochs after it is asked for (R6.14 to R6.17).
 - **Backers.** Anyone may supply the UNB for a top-up the wallet signs; it becomes the wallet's and the contract records
-  no backer (R6.23). A backer that wants a share of the wallet's earnings delegates instead (R6.30). Partner bonds
+  no backer (R6.23). There is no delegation (spec §89): a holder that wants pool earnings stakes on a route itself and checks it (R6.27). Partner bonds
   lent by the reserve retired with spec §73.
 - **It can't be sold.** An identity that changes owner counts as having left (R6.21).
 
@@ -138,7 +134,7 @@ Nothing here is an offer of any token or a promise of any price or return.
 claims, a two-epoch withdrawal delay: `deposit`, `authorizeAgent`, `claim` / `claimBatch`, `requestWithdraw`. One UNB
 bond per wallet, its stake on routes from zero (`RouteStakes.sol`, spec §85); half of every claim withheld through the
 UNB/USDC pool and staked on the claim's routes (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
-lapses, cooling, the warm-up and delegation (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73); fraud
+lapses, cooling, the warm-up (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73); fraud
 proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the accident vote and marks (spec §73.5);
 14-epoch vesting (`_vest`,
 `withdrawVested`); stake taken off a route cools 30 epochs and then leaves the bond, the wallet's own UNB withdrawable at

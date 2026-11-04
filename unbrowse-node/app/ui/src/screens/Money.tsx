@@ -64,7 +64,6 @@ export function Money() {
         <BondPanel wallet={w.data} />
         <RenewBanner />
         <WalletNodes />
-        <DelegationPanel />
         <IdentityPanel settlement={w.data?.settlement ?? null} meta={w.data ? `Chain ${w.data.chain_id}, block ${count(w.data.block)}` : null} />
       </Advanced>
     </>
@@ -424,8 +423,7 @@ function BondPanel({ wallet: d }: { wallet: WalletData | null }) {
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <p className="type-body text-text-1 data">
-          {amount(d?.bond ?? 0, { decimals: 0 })} UNB points staked on routes
-          {d && d.bond > d.bond_own ? `, ${amount(d.bond - d.bond_own, { decimals: 0 })} of them delegated to you` : ""}.
+          {amount(d?.bond ?? 0, { decimals: 0 })} UNB points staked on routes.
         </p>
         <BondExplained />
         {d && d.bond_cooling > 0 && (
@@ -682,16 +680,15 @@ export function BondExplained() {
   );
 }
 
-/** The four places earnings come from, each with what is vesting, withdrawable, held and still to collect. */
-const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying" | "delegating">; label: string; always?: boolean }[] = [
+/** The three places earnings come from, each with what is vesting, withdrawable, held and still to collect. */
+const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying">; label: string; always?: boolean }[] = [
   { key: "routes", label: "From your routes", always: true },
   { key: "verifying", label: "From verifying", always: true },
-  { key: "delegating", label: "From delegating" },
   { key: "serving", label: "From serving" },
 ];
 
 /**
- * Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and delegating, each apart, with
+ * Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
  * what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect. Read from the chain
  * (`earnings`), exact to the unit.
  */
@@ -700,14 +697,14 @@ function EarningsPanel() {
   const act = useAction();
   const d = e.data;
   const shown = SOURCES.filter((s) => s.always || (d && (d[s.key].earned > 0 || d[s.key].uncollected > 0)));
-  const toCollect = d ? d.verifying.uncollected + d.delegating.uncollected : 0;
+  const toCollect = d ? d.verifying.uncollected : 0;
   const usdc = (v: number) => (v > 0 ? amount(v, { decimals: 5 }) : "0");
   const rows = (key: string, l: EarningsLine): [string, number][] => [
     ["On hold", l.vesting],
     ["Available", l.withdrawable],
     ["Cashed out", l.withdrawn],
     ["Into your security hold", l.to_bond],
-    ...(key === "verifying" || key === "delegating" ? ([["To collect", l.uncollected], ["Held during a fraud vote", l.held]] as [string, number][]) : []),
+    ...(key === "verifying" ? ([["To collect", l.uncollected], ["Held during a fraud vote", l.held]] as [string, number][]) : []),
   ];
   return (
     <Panel>
@@ -745,43 +742,6 @@ function EarningsPanel() {
         </div>
         {(e.error || act.error) && <p className="type-body text-fail-text">{e.error ?? act.error}</p>}
       </PanelBody>
-    </Panel>
-  );
-}
-
-/** Delegating, explained where it is done: UNB lent to a verifier counts in its bond and shares its route fees. */
-function DelegationPanel() {
-  const [open, setOpen] = useState(false);
-  const [wallet, setWallet] = useState("");
-  const [amt, setAmt] = useState("");
-  const act = useAction();
-  const ok = /^0x[0-9a-fA-F]{40}$/.test(wallet.trim()) && Number(amt) > 0;
-  return (
-    <Panel>
-      <PanelHeader>
-        <PanelTitle>Delegate UNB points to a verifier</PanelTitle>
-      </PanelHeader>
-      <PanelBody className="gap-3 p-4">
-        <div>
-          <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>Delegate</Button>
-        </div>
-      </PanelBody>
-      <Dialog
-        open={open}
-        onOpenChange={(o) => !o && setOpen(false)}
-        title="Delegate UNB to a verifier"
-        description="You earn its route fees after its commission, and share its risk: a fraud proof that takes its stake takes your UNB with it, in proportion. Taking it back waits 30 days."
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button disabled={!ok} pending={act.busy === "delegate"} onClick={async () => { if (await act.run("delegate", "delegate", { wallet: wallet.trim(), amount: Number(amt) })) setOpen(false); }}>Delegate</Button>
-          </>
-        }
-      >
-        <Field label="The verifier's wallet" autoComplete="off" spellCheck={false} value={wallet} onChange={(e) => setWallet(e.target.value)} />
-        <Field label="Amount" suffix="UNB" inputMode="numeric" value={amt} onChange={(e) => setAmt(e.target.value)} />
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
-      </Dialog>
     </Panel>
   );
 }
