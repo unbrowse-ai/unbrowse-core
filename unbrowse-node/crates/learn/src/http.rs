@@ -199,6 +199,10 @@ impl ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
+        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`).
+        if let Some(t) = self.egress.timeout() {
+            builder = builder.timeout(t);
+        }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
         if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
             let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
@@ -216,10 +220,17 @@ impl ChromeFetch {
                 response_headers.push((k.as_str().to_string(), v.to_string()));
             }
         }
-        let response_body = self
-            .rt
-            .block_on(resp.text())
-            .map_err(|e| ReplayError::Transport(format!("{e}")))?;
+        let response_body = match self.egress.answer_max() {
+            // Someone else's route gets an answer of bounded size, refused as soon as it says or sends more.
+            Some(max) => {
+                if resp.content_length().is_some_and(|n| n > max as u64) {
+                    return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
+                }
+                let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
+                String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
+            }
+            None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+        };
         Ok((status, response_headers, response_body))
     }
 }

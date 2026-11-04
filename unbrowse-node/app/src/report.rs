@@ -12,7 +12,8 @@
 //! names, the write flag and its step count, never an input's value, a cookie, a header or a body. Nothing a site said
 //! goes in a report the node makes: a failure is its variant and status ([`crate::run::failure_variant`]).
 //!
-//! Reports follow telemetry: off with telemetry, off in a dev build unless `UNBROWSE_REPORTS=1`, and off with
+//! Reports are off until the owner turns them on (`unbrowse-node reports on`, or `UNBROWSE_REPORTS=1`): each becomes a
+//! public issue. They also follow telemetry: off with telemetry, off in a dev build unless `UNBROWSE_REPORTS=1`, and off with
 //! `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so a running node stops at once) or
 //! `UNBROWSE_REPORTS=0`. A report the relay can't take now is
 //! kept in `reports-queue.json` and sent later. One problem (one [`fingerprint`]) is sent at most once a day.
@@ -1071,12 +1072,12 @@ fn saved_path() -> std::path::PathBuf {
     store::home().join("reports.json")
 }
 
-/// The owner's choice; on when there is none. One a newer node saved reads as off: this node can't tell what it says.
+/// The owner's choice; off when there is none, since a report becomes a public issue: only the owner turns them on
+/// (`unbrowse-node reports on`). One a newer node saved reads as off: this node can't tell what it says.
 fn load_saved() -> Saved {
     match unbrowse_files::REPORTS.read_at(&saved_path()) {
         Ok(Some(s)) => s,
-        Err(r) if r.is_newer() => Saved { on: false },
-        _ => Saved { on: true },
+        _ => Saved { on: false },
     }
 }
 
@@ -1770,7 +1771,20 @@ mod tests {
         assert!(!decide(None, false, true, false), "the file's off");
         assert!(!decide(None, true, true, true), "a dev build sends only when asked");
         assert!(decide(Some(true), false, true, true), "the environment's on, in a dev build with telemetry on");
-        assert!(decide(None, true, true, false), "on by default in a release with telemetry on");
+        assert!(decide(None, true, true, false), "on in a release with telemetry on, once the owner turned them on");
+    }
+
+    /// A report becomes a public issue, so a node sends none until its owner turns them on: with no saved choice the
+    /// choice is off, and a release with telemetry on still sends nothing.
+    #[test]
+    fn reports_are_off_until_the_owner_turns_them_on() {
+        let home = store::scratch_home("reports-default");
+        store::use_home(&home);
+        assert!(!load_saved().on, "no choice saved: off");
+        assert!(!decide(None, load_saved().on, true, false), "a release with telemetry on sends nothing by default");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        assert!(load_saved().on, "the owner turned them on");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A relay standing in for the worker: answers each report with `status` and `body`, and keeps what it was sent.
@@ -1822,6 +1836,8 @@ mod tests {
     #[test]
     fn a_report_is_sent_once_a_day_and_the_reply_names_its_issue() {
         let home = store::scratch_home("report-send");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/7", "number": 7, "new": true, "reports": 1 }));
         let (r, c) = wrong_data();
@@ -1845,6 +1861,8 @@ mod tests {
     #[test]
     fn a_report_waits_while_the_relay_is_away_and_goes_when_it_is_back() {
         let home = store::scratch_home("report-queue");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let closed = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1880,6 +1898,8 @@ mod tests {
     #[test]
     fn a_report_the_relay_refuses_is_dropped_not_queued() {
         let home = store::scratch_home("report-refused");
+        // Reports are off until the owner turns them on: this owner has.
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (url, _) = relay(400, json!({ "error": "tool is not an allowed value" }));
         let (r, c) = wrong_data();
