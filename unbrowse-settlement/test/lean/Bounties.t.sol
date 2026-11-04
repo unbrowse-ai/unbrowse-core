@@ -637,21 +637,24 @@ contract BountiesTest is BountiesBase {
         revert("no gas in range claimed it");
     }
 
-    /// The release fits well within the gas a claim gives it (`BOUNTY_GAS`, 600,000), cold storage and all.
+    /// The release fits well within the gas a claim gives it (`BOUNTY_GAS`, 1,000,000), on cold storage: the bounties,
+    /// Settlement, the route stakes, UNB and the pool all untouched in the transaction before it.
     function test_theReleaseFitsItsGas() public {
         uint256 id = _post(poster, 10 * K);
         uint256 rid = _report(builder, id, ENTRY_A);
-        Paid memory plain = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, 0);
+        uint64 e = s.epoch();
+        uint256 n = b.naming(id, rid);
+        address[5] memory touched = [address(b), address(s), address(st), address(unb), address(pool)];
+        for (uint256 i; i < touched.length; ++i) {
+            vm.cool(touched[i]);
+        }
+        vm.prank(address(s));
         uint256 g = gasleft();
-        _claim(plain);
-        uint256 plainGas = g - gasleft();
-        Paid memory named = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
-        g = gasleft();
-        _claim(named);
-        uint256 namedGas = g - gasleft();
+        b.named(poster, e, ENTRY_A, _price(), true, n);
+        uint256 used = g - gasleft();
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
-        assertLt(namedGas - plainGas, 450_000, "the release, with room to spare under BOUNTY_GAS");
-        emit log_named_uint("release gas over an ordinary claim", namedGas - plainGas);
+        assertLt(used, 600_000, "a cold release, with room to spare under BOUNTY_GAS");
+        emit log_named_uint("a cold release", used);
     }
 
     function test_theNamingPacksTheStakeAndTheReport() public view {

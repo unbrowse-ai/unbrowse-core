@@ -234,9 +234,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant REPORTER_BPS = 2500;
 
     /// @notice The gas a claimed line that names a bounty stake gives the bounties to judge it and release the stake
-    ///         (`Bounties.named`). A claim sent with too little left to give it all of this reverts whole, so whoever
-    ///         submits a named line can't starve the release and still have the line paid.
-    uint256 private constant BOUNTY_GAS = 600_000;
+    ///         (`Bounties.named`): about twice what a release takes on cold storage. A claim sent with too little left
+    ///         to give it all of this reverts whole, so whoever submits a named line can't starve the release and still
+    ///         have the line paid.
+    uint256 private constant BOUNTY_GAS = 1_000_000;
 
     // ─────────────────────────────────────────────────────────────── state
 
