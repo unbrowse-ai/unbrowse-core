@@ -1288,14 +1288,12 @@ async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
 /// The verifier checks a staked route once its stake would lapse within the coming epoch, and a route whose pool
 /// didn't repay a check's price half as often (R6.27, §73.1 item 3).
 #[test]
-fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
+fn the_verifier_checks_once_and_never_runs_repeated_refresh_checks() {
     let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
-    assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: check");
-    assert!(!check_due(&st(14), 10, 0.05, 0.01), "three epochs left: wait");
-    assert!(check_due(&st(14), 13, 0.05, 0.01), "lapsing at the next close, and the next window's take repays it: check");
-    assert!(!check_due(&st(14), 13, 0.005, 0.01), "the take doesn't repay a check: let it lapse");
-    assert!(!check_due(&st(14), 16, 0.0, 0.01), "lapsed on a quiet route: stays lapsed");
-    assert!(check_due(&st(14), 16, 0.02, 0.01), "lapsed, and the pool would repay a check: check");
+    assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: initial check is due");
+    assert!(!check_due(&st(14), 10, 0.05, 0.01), "already checked: no repeated check");
+    assert!(!check_due(&st(14), 13, 0.05, 0.01), "spec §90: no synthetic refresh check before lapse");
+    assert!(!check_due(&st(14), 16, 0.02, 0.01), "spec §90: no synthetic refresh check after lapse; ongoing checks come from frecent users");
     assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
 }
 
