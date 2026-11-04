@@ -140,6 +140,15 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to link this wallet to this node:\n\n{}\n\nThe node's withdrawals will go to it. Check it is your own wallet's address, as your wallet shows it. {only}",
             said("owner")
         )),
+        "bounty_verify" => Some(format!(
+            "Something on this computer is asking Unbrowse to release your bounty stake {} to the builder of report {}: the node's next paid call to that report's entry releases it. {only}",
+            number("id"),
+            number("report")
+        )),
+        "bounty_decline" => Some(match a.get("report").filter(|v| !v.is_null()) {
+            Some(_) => format!("Something on this computer is asking Unbrowse to decline report {} on your bounty stake {}: a decline is final and public. {only}", number("report"), number("id")),
+            None => format!("Something on this computer is asking Unbrowse to decline every live report on your bounty stake {}: a decline is final and public. {only}", number("id")),
+        }),
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to raise what it spends without asking: {raised}. {only}")),
         _ => None,
     }
@@ -1099,7 +1108,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": "integer", "minimum": 1 } }), &["id", "report"]),
         returns: || r("BountyDone"),
-        web: Web::Sent,
+        web: Web::Asked,
         sdk_ts: "bountyVerify",
         sdk_py: "bounty_verify",
         run: |node, a| Box::pin(async move { out(bounty::verify(node, arg(a, "id")?, arg(a, "report")?).await?) }),
@@ -1109,7 +1118,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": ["integer", "null"] } }), &["id"]),
         returns: || r("BountyDone"),
-        web: Web::Sent,
+        web: Web::Asked,
         sdk_ts: "bountyDecline",
         sdk_py: "bounty_decline",
         run: |node, a| Box::pin(async move { out(bounty::decline(node, arg(a, "id")?, arg(a, "report")?).await?) }),
@@ -1146,7 +1155,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_auto",
-        description: "Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+        description: "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
         input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
         returns: || r("BountyAuto"),
         web: Web::Sent,
@@ -1385,11 +1394,11 @@ mod tests {
         let mut raised = serde_json::to_value(store::load_settings()).unwrap();
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
-            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised });
+            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1 });
         for c in OWNER_COMMANDS {
             assert_eq!(asks_the_owner(c.name, &every).is_some(), c.web == Web::Asked, "{}: the node asks the owner exactly for the commands marked Asked", c.name);
         }
-        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet"] {
+        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet", "bounty_verify", "bounty_decline"] {
             assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
         }
     }
@@ -1781,6 +1790,30 @@ mod tests {
         assert!(rt.block_on(owner(&node, "agent_create", tries[0].1.clone())).is_ok());
         assert!(rt.block_on(owner(&node, "link_wallet", tries[4].1.clone())).is_ok());
         assert!(link::signed_in(&node).is_some_and(|l| link::is_sealed(node.key().unwrap(), &l)), "a link the owner allowed is sealed by the node");
+    }
+
+    /// External security review round 3, 2026-11-04. Releasing the owner's bounty stake to a builder, or declining a
+    /// report on it, waits on the owner's yes, whoever sends it with the owner's token: no dialog, or a no, and nothing
+    /// is sent to the chain.
+    #[test]
+    fn the_owners_token_alone_never_releases_or_declines_a_bounty() {
+        let home = store::scratch_home("owner-token-bounty");
+        let (rt, node) = scratch_node(&home);
+        let tries = [("bounty_verify", json!({ "id": 3, "report": 2 })), ("bounty_decline", json!({ "id": 3, "report": 2 })), ("bounty_decline", json!({ "id": 3, "report": null }))];
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            for (name, a) in &tries {
+                match rt.block_on(owner(&node, name, a.clone())) {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog") || m.contains("said no"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} ran with no yes from the owner: {v}"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        }
+        let asked = crate::owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert!(asked.iter().any(|q| q.contains("release your bounty stake 3") && q.contains("report 2")), "{asked:?}");
+        assert!(asked.iter().any(|q| q.contains("every live report on your bounty stake 3")), "{asked:?}");
     }
 
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A node
