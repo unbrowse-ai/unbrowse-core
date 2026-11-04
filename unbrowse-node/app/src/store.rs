@@ -748,6 +748,12 @@ pub struct Settings {
     /// owner turns it off (`unbrowse-node domain witness off`); off, it leaves the list.
     #[serde(default = "on")]
     pub witness: bool,
+    /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
+    /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
+    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. On unless
+    /// the owner turns it off (`unbrowse-node bounty auto off`); the `bounty` commands stay either way.
+    #[serde(default = "on")]
+    pub bounty_auto: bool,
 }
 
 fn claim_gas_share() -> f64 {
@@ -927,6 +933,7 @@ impl Default for Settings {
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
             witness: true,
+            bounty_auto: true,
         }
     }
 }

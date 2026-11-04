@@ -288,7 +288,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/judge",
         renamed: &[("id", "route_id")],
-        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page.",
+        description: "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release or bounties.owed) with verdict right when the answer you got from the reported route does your owner's bounty, and the node releases it to the builder, or wrong, and it declines the report. Each is asked once.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -298,14 +298,24 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "why": { "type": "string", "description": "What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url." },
                 "what": { "type": "string", "description": "What the route's answer really is, in plain words, when its name says something else." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields." },
-                "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." }
+                "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." },
+                "intent": { "type": "string", "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)." },
+                "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report." },
+                "report": { "type": "integer", "description": "The report on that bounty, with bounty." }
             },
             "required": ["route_id", "verdict"]
         }),
-        returns: || r("JudgeResult"),
+        returns: || json!({ "anyOf": [r("JudgeResult"), r("BountyAnswer")] }),
         sdk: &["judge"],
         cli: "judge",
-        run: |_, a, args| Box::pin(async move { do_judge(a, &args) }),
+        run: |node, a, args| {
+            Box::pin(async move {
+                match crate::autobounty::is_answer(&args) {
+                    true => crate::autobounty::answer(node, a, &args).await,
+                    false => do_judge(a, &args),
+                }
+            })
+        },
     },
     Primitive {
         tool: "unbrowse_verify_candidates",
@@ -415,7 +425,11 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let r = (p.run)(node, a, args.clone()).await;
+    let mut r = (p.run)(node, a, args.clone()).await;
+    // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
+    if let Ok(v) = &mut r {
+        crate::autobounty::attach(p.tool, &args, v);
+    }
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
