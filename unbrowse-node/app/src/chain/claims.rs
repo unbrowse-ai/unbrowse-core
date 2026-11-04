@@ -68,6 +68,11 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
+    /// The bounty stake and the report on it this line names, when the payer's call is its named call (R3.14, R8.26):
+    /// written with the line, before any voucher covers it, and never changed. None names nothing, as every line kept
+    /// from before did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounty: Option<[u64; 2]>,
 }
 
 pub(super) fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -150,11 +155,17 @@ impl Reserved {
     /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
     /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
     /// agents.
-    pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
+    pub fn network_line(self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
+        self.named_line(entry, server, passed, None)
+    }
+
+    /// The same, naming bounty stake `bounty.0` and report `bounty.1` on it when set: the line is then the payer's
+    /// named call, which releases the stake once it is claimed, if it counts (R8.26, R4.33).
+    pub fn named_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool, bounty: Option<[u64; 2]>) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger();
         self.give_back();
-        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, self.spent, self.cap, self.deposit);
+        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, bounty, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
         // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
@@ -271,6 +282,7 @@ pub(super) fn write_line(
     holders: Vec<Address>,
     amount: f64,
     passed: bool,
+    bounty: Option<[u64; 2]>,
     spent: f64,
     cap: f64,
     deposit: f64,
@@ -290,6 +302,7 @@ pub(super) fn write_line(
         at: store::now(),
         entry: Some(entry),
         holders: Some(holders),
+        bounty,
     };
     all.push(r.clone());
     // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
@@ -314,15 +327,16 @@ pub(super) fn line_of(r: &Receipt, decimals: u8) -> LeanSettlement::Line {
         amount: usdc_fee_units(r.amount, decimals),
         passed: r.passed,
         holders: r.holders.clone().unwrap_or_default(),
+        bounty: r.bounty.map_or(U256::ZERO, |[id, rid]| super::naming(id, rid)),
     }
 }
 
 /// The Merkle leaf the contract computes for a line (`lineLeaf`): OpenZeppelin's double hash over the line, with
-/// the holders packed as 32-byte words.
+/// the holders packed as 32-byte words and the bounty it names last, so the voucher's signature covers the naming.
 pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
-    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
+    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed), l.bounty).abi_encode_params()))
 }
 
 /// Submits this node's own passed, unclaimed lines on `entry` in agent `agent`'s stream for `epoch` as checks (R6.29):
@@ -376,7 +390,7 @@ pub async fn check_lines(
         if !lines[i].passed || lines[i].claimed || r.entryId != entry || r.amount < price {
             continue;
         }
-        let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone() };
+        let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone(), bounty: r.bounty };
         let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), staker, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
         if call.call().await.is_err() {
             continue;
@@ -450,7 +464,7 @@ impl Claim {
     }
 
     fn listings_line(l: &LeanSettlement::Line) -> ListingsDigest::Line {
-        ListingsDigest::Line { index: l.index, entryId: l.entryId, amount: l.amount, passed: l.passed, holders: l.holders.clone() }
+        ListingsDigest::Line { index: l.index, entryId: l.entryId, amount: l.amount, passed: l.passed, holders: l.holders.clone(), bounty: l.bounty }
     }
 
     /// Whether the chain would take it now.

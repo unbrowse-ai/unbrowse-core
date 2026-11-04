@@ -140,15 +140,10 @@ pub(super) async fn deploy_as(
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
-    // Bounties (spec §80) only on a local devnet asked for them (`UNBROWSE_DEVNET_BOUNTIES=1`), or in this crate's own
-    // tests that ask: whether they ship in the first deployment is OPEN (R8.11), so every other deploy names none.
-    let bounties = with_bounties();
-    if bounties && chain_id != arc::LOCAL_CHAIN_ID && !cfg!(test) {
-        return Err(format!("bounties are deployed only on a local devnet (chain {}); chain {chain_id} names none (R8.11)", arc::LOCAL_CHAIN_ID));
-    }
-    // The route stakes and the domain proofs (R4.14, R4.15) both name the Settlement this key deploys after them,
-    // and Settlement's constructor refuses either if it names another; so do the bounties, made just before it.
-    let next = me.create(nonce + 2 + u64::from(bounties));
+    // The route stakes, the domain proofs (R4.14, R4.15) and the bounties (spec §80, §84) all name the Settlement this
+    // key deploys after them, and Settlement's constructor refuses any that names another. Bounties ship in every
+    // deployment (owner, 4 November 2026: R8.11 decided).
+    let next = me.create(nonce + 3);
     let stakes = made(
         "the route stakes",
         &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, juror_stake), "deploy the route stakes"),
@@ -160,10 +155,7 @@ pub(super) async fn deploy_as(
             "deploy the domain proofs"
         ),
     )?;
-    let bounties = match bounties {
-        true => made("the bounties", &crate::rpc::mined!(Bounties::deploy_builder(&p, next, token), "deploy the bounties"))?,
-        false => Address::ZERO,
-    };
+    let bounties = made("the bounties", &crate::rpc::mined!(Bounties::deploy_builder(&p, next, token), "deploy the bounties"))?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
@@ -176,7 +168,6 @@ pub(super) async fn deploy_as(
             identity,
             stakes,
             domains,
-            // No bounties (spec §80) but on a devnet that asks: whether they ship in the first deployment is OPEN (R8.11).
             bounties
         ),
         "deploy Settlement"
@@ -186,7 +177,7 @@ pub(super) async fn deploy_as(
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, domains, escrow_wait, bounties: Some(bounties), chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
