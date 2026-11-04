@@ -47,6 +47,34 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::store;
 use crate::sync::Locked;
 
+/// Why the node couldn't check for an update or take one. Said to the owner as its message: the metadata's and the
+/// release's refusals in words, the node's own files and the registry's transport with their source kept.
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    /// The node's own files: reading, writing, renaming or unpacking them.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The registry's transport: the client, or a request that failed before an answer.
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    /// What the registry, the metadata or a release held is refused: unsigned, expired, the wrong shape, for another
+    /// machine, or no update to take.
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl From<String> for UpdateError {
+    fn from(why: String) -> Self {
+        UpdateError::Refused(why)
+    }
+}
+
+impl From<&str> for UpdateError {
+    fn from(why: &str) -> Self {
+        UpdateError::Refused(why.to_string())
+    }
+}
+
 /// The public half of Unbrowse's release key (Ed25519): every role of the built-in root.
 const RELEASE_KEY: &str = "45e1a25e4ea96bb07b65176cb2d4a2eb754ce8b8eeb4b1b2164ceaf5fce4b0c6";
 
@@ -270,18 +298,18 @@ pub fn newer(a: &str, b: &str) -> bool {
     matches!((version(a), version(b)), (Some(a), Some(b)) if a > b)
 }
 
-fn verify_key(bytes: &[u8], sig: &str, key: &str) -> Result<(), String> {
+fn verify_key(bytes: &[u8], sig: &str, key: &str) -> Result<(), UpdateError> {
     let key: [u8; 32] = hex::decode(key).ok().and_then(|k| k.try_into().ok()).ok_or("the key isn't a key")?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|e| e.to_string())?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|e| UpdateError::Refused(e.to_string()))?;
     let sig = hex::decode(sig.trim()).map_err(|_| "the signature isn't hex")?;
     let sig = ed25519_dalek::Signature::from_slice(&sig).map_err(|_| "the signature isn't one")?;
-    key.verify_strict(bytes, &sig).map_err(|_| "the signature isn't the key's".to_string())
+    key.verify_strict(bytes, &sig).map_err(|_| "the signature isn't the key's".into())
 }
 
 /// Reads a manifest of the format before the metadata, if `key` signed exactly these bytes (`sig` in hex).
-pub fn verify(manifest: &[u8], sig: &str, key: &str) -> Result<Manifest, String> {
-    verify_key(manifest, sig, key).map_err(|e| if e.contains("key's") { "the manifest isn't signed by Unbrowse's release key".into() } else { e })?;
-    serde_json::from_slice(manifest).map_err(|e| format!("the manifest can't be read: {e}"))
+pub fn verify(manifest: &[u8], sig: &str, key: &str) -> Result<Manifest, UpdateError> {
+    verify_key(manifest, sig, key).map_err(|e| if e.to_string().contains("key's") { "the manifest isn't signed by Unbrowse's release key".into() } else { e })?;
+    serde_json::from_slice(manifest).map_err(|e| UpdateError::Refused(format!("the manifest can't be read: {e}")))
 }
 
 /// The bytes a metadata file's signatures are over: its `signed` part as JSON with every object's keys in order and
@@ -322,17 +350,17 @@ pub fn canonical(v: &Value) -> Vec<u8> {
 }
 
 /// A metadata file of `kind`, read but not yet checked.
-fn read_signed<T: DeserializeOwned>(file: &[u8], kind: &str) -> Result<(Signed, T), String> {
+fn read_signed<T: DeserializeOwned>(file: &[u8], kind: &str) -> Result<(Signed, T), UpdateError> {
     let s: Signed = serde_json::from_slice(file).map_err(|e| format!("the {kind} metadata can't be read: {e}"))?;
     if s.signed.get("_type").and_then(Value::as_str) != Some(kind) {
-        return Err(format!("the {kind} metadata is another role's"));
+        return Err(format!("the {kind} metadata is another role's").into());
     }
     let t = serde_json::from_value(s.signed.clone()).map_err(|e| format!("the {kind} metadata can't be read: {e}"))?;
     Ok((s, t))
 }
 
 /// Whether at least `role.threshold` of `role`'s keys signed `file`, each counted once.
-fn signed_by(file: &Signed, role: &Role, what: &str) -> Result<(), String> {
+fn signed_by(file: &Signed, role: &Role, what: &str) -> Result<(), UpdateError> {
     let bytes = canonical(&file.signed);
     let mut good = BTreeSet::new();
     for s in &file.signatures {
@@ -342,7 +370,7 @@ fn signed_by(file: &Signed, role: &Role, what: &str) -> Result<(), String> {
         }
     }
     if role.threshold == 0 || good.len() < role.threshold {
-        return Err(format!("the {what} isn't signed by {} of the {} keys that sign it", role.threshold.max(1), role.keys.len()));
+        return Err(format!("the {what} isn't signed by {} of the {} keys that sign it", role.threshold.max(1), role.keys.len()).into());
     }
     Ok(())
 }
@@ -361,10 +389,10 @@ fn builtin_root_of(key: &str) -> Root {
 
 /// The root after `trusted`, if `file` is it: the very next version, signed by enough of `trusted`'s root keys and of
 /// its own.
-pub fn next_root(trusted: &Root, file: &[u8]) -> Result<Root, String> {
+pub fn next_root(trusted: &Root, file: &[u8]) -> Result<Root, UpdateError> {
     let (s, new): (Signed, Root) = read_signed(file, "root")?;
     if new.version != trusted.version + 1 {
-        return Err(format!("root {} comes where root {} should", new.version, trusted.version + 1));
+        return Err(format!("root {} comes where root {} should", new.version, trusted.version + 1).into());
     }
     signed_by(&s, &trusted.roles.root, &format!("root {} (by root {}'s keys)", new.version, trusted.version))?;
     signed_by(&s, &new.roles.root, &format!("root {} (by its own keys)", new.version))?;
@@ -430,7 +458,7 @@ fn trusted_in(builtin: &Root, dir: &Path) -> Trusted {
     Trusted { root, timestamp, targets }
 }
 
-fn keep_files(dir: &Path, root: Option<&[u8]>, timestamp: Option<&[u8]>, targets: Option<&[u8]>) -> Result<(), String> {
+fn keep_files(dir: &Path, root: Option<&[u8]>, timestamp: Option<&[u8]>, targets: Option<&[u8]>) -> Result<(), UpdateError> {
     let mut k: Kept = store::read_json(&dir.join(TRUST), &unbrowse_files::TRUST);
     if let Some(f) = root {
         k.root = Some(hex::encode(f));
@@ -441,8 +469,8 @@ fn keep_files(dir: &Path, root: Option<&[u8]>, timestamp: Option<&[u8]>, targets
     if let Some(f) = targets {
         k.targets = Some(hex::encode(f));
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    store::write_json(&dir.join(TRUST), &unbrowse_files::TRUST, &k)
+    std::fs::create_dir_all(dir)?;
+    Ok(store::write_json(&dir.join(TRUST), &unbrowse_files::TRUST, &k)?)
 }
 
 /// The manifest a node from before the metadata kept, and its signature, in one file.
@@ -579,7 +607,7 @@ fn restart_when_idle(node: &crate::node::Node, rt: &tokio::runtime::Handle, exe:
 
 /// The owner's restart: into the newest version unpacked here, else this same program, once no call is in flight.
 /// The version it restarts into.
-pub fn restart(node: &Arc<crate::node::Node>) -> Result<String, String> {
+pub fn restart(node: &Arc<crate::node::Node>) -> Result<String, UpdateError> {
     let (into, exe) = match waiting().filter(|_| released()) {
         Some(w) => w,
         None => (RUNNING.to_string(), std::env::current_exe().map_err(|e| format!("this node's program: {e}"))?),
@@ -599,15 +627,15 @@ fn registry() -> String {
 }
 
 /// A registry answer of at most `max` bytes.
-fn get(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
+fn get(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Vec<u8>, UpdateError> {
     let r = client.get(url).send().map_err(|e| format!("{url}: {e}"))?;
     if !r.status().is_success() {
-        return Err(format!("{url}: {}", r.status()));
+        return Err(format!("{url}: {}", r.status()).into());
     }
     let mut out = Vec::new();
     r.take(max + 1).read_to_end(&mut out).map_err(|e| format!("{url}: {e}"))?;
     if out.len() as u64 > max {
-        return Err(format!("{url}: larger than any release"));
+        return Err(format!("{url}: larger than any release").into());
     }
     Ok(out)
 }
@@ -617,38 +645,38 @@ fn escaped(name: &str) -> String {
 }
 
 /// A package version's tarball from the registry, checked against the integrity `want` (or npm's own when `None`).
-fn tarball(client: &reqwest::blocking::Client, reg: &str, name: &str, version: &str, want: Option<&str>) -> Result<Vec<u8>, String> {
+fn tarball(client: &reqwest::blocking::Client, reg: &str, name: &str, version: &str, want: Option<&str>) -> Result<Vec<u8>, UpdateError> {
     let meta: Value = serde_json::from_slice(&get(client, &format!("{reg}/{}/{version}", escaped(name)), MAX_ANSWER)?).map_err(|e| format!("{name}@{version}: {e}"))?;
     let url = meta["dist"]["tarball"].as_str().ok_or_else(|| format!("{name}@{version} has no tarball"))?;
     let bytes = get(client, url, MAX_PACKAGE)?;
     let want = want.or(meta["dist"]["integrity"].as_str()).ok_or_else(|| format!("{name}@{version} has no integrity"))?;
     if integrity(&bytes) != want {
-        return Err(format!("{name}@{version} isn't the package the release made"));
+        return Err(format!("{name}@{version} isn't the package the release made").into());
     }
     Ok(bytes)
 }
 
 /// The files of an npm tarball under `package/`, by their path inside it.
-fn files(tgz: &[u8]) -> Result<tar::Archive<flate2::read::GzDecoder<&[u8]>>, String> {
+fn files(tgz: &[u8]) -> Result<tar::Archive<flate2::read::GzDecoder<&[u8]>>, UpdateError> {
     Ok(tar::Archive::new(flate2::read::GzDecoder::new(tgz)))
 }
 
 /// One small file from an npm tarball, if it holds it. The metadata package is read before anything in it is
 /// checked, so the read stops at a metadata file's size limit, whatever the archive says it holds.
-fn find_file(tgz: &[u8], path: &str) -> Result<Option<Vec<u8>>, String> {
+fn find_file(tgz: &[u8], path: &str) -> Result<Option<Vec<u8>>, UpdateError> {
     let mut a = files(tgz)?;
     let mut seen = 0u64;
-    for e in a.entries().map_err(|e| e.to_string())? {
-        let mut e = e.map_err(|e| e.to_string())?;
+    for e in a.entries()? {
+        let mut e = e?;
         seen += e.size();
         if seen > MAX_UNPACKED {
             return Err("the package is larger than any release".into());
         }
-        if e.path().map_err(|e| e.to_string())?.to_string_lossy() == format!("package/{path}") {
+        if e.path()?.to_string_lossy() == format!("package/{path}") {
             let mut out = Vec::new();
-            (&mut e).take(MAX_MANIFEST + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+            (&mut e).take(MAX_MANIFEST + 1).read_to_end(&mut out)?;
             if out.len() as u64 > MAX_MANIFEST {
-                return Err(format!("the package's {path} is larger than any metadata"));
+                return Err(format!("the package's {path} is larger than any metadata").into());
             }
             return Ok(Some(out));
         }
@@ -658,11 +686,11 @@ fn find_file(tgz: &[u8], path: &str) -> Result<Option<Vec<u8>>, String> {
 
 /// Unpacks an npm tarball's `package/` into `into`: files and folders only. A path that would land outside it, a link,
 /// or more than a release ever holds is refused.
-pub fn unpack(tgz: &[u8], into: &Path) -> Result<(), String> {
+pub fn unpack(tgz: &[u8], into: &Path) -> Result<(), UpdateError> {
     let mut a = files(tgz)?;
     let mut total = 0u64;
-    for e in a.entries().map_err(|e| e.to_string())? {
-        let mut e = e.map_err(|e| e.to_string())?;
+    for e in a.entries()? {
+        let mut e = e?;
         let kind = e.header().entry_type();
         if !(kind.is_file() || kind.is_dir()) {
             return Err("the package holds something other than files and folders".into());
@@ -671,17 +699,17 @@ pub fn unpack(tgz: &[u8], into: &Path) -> Result<(), String> {
         if total > MAX_UNPACKED {
             return Err("the package is larger than any release".into());
         }
-        let path = e.path().map_err(|e| e.to_string())?.into_owned();
+        let path = e.path()?.into_owned();
         let Ok(rel) = path.strip_prefix("package") else { continue };
         if rel.as_os_str().is_empty() {
             continue;
         }
         if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-            return Err(format!("the package names {} outside itself", path.display()));
+            return Err(format!("the package names {} outside itself", path.display()).into());
         }
         let to = into.join(rel);
         if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir)?;
         }
         e.unpack(&to).map_err(|err| format!("{}: {err}", to.display()))?;
     }
@@ -737,7 +765,7 @@ pub struct Checked {
 /// Checks the metadata from `files` (a file's bytes by its path in the metadata package, `None` when it isn't there)
 /// against what `dir` trusts, starting from `builtin`, and keeps what it checked. The newest timestamp and targets it
 /// returns are current, signed by the keys the newest root names, and no older than any this node checked before.
-pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<u8>>, String>, dir: &Path, now: u64) -> Result<Targets, String> {
+pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<u8>>, UpdateError>, dir: &Path, now: u64) -> Result<Targets, UpdateError> {
     let held = trusted_in(builtin, dir);
     // Root: one version at a time, each signed by the one before and by itself.
     let mut root = held.root.clone();
@@ -747,7 +775,7 @@ pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<
         keep_files(dir, Some(&f), None, None)?;
     }
     if root.expires <= now {
-        return Err(format!("the update metadata's root {} has expired: the owner must sign a new one", root.version));
+        return Err(format!("the update metadata's root {} has expired: the owner must sign a new one", root.version).into());
     }
     // What a role's earlier keys signed no longer counts once they are rotated out.
     let held = trusted_in(builtin, dir);
@@ -757,11 +785,11 @@ pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<
     signed_by(&s, &root.roles.timestamp, "timestamp")?;
     if let Some(had) = &held.timestamp {
         if ts.version < had.version {
-            return Err(format!("the update metadata's timestamp {} is older than {}, which this node already checked", ts.version, had.version));
+            return Err(format!("the update metadata's timestamp {} is older than {}, which this node already checked", ts.version, had.version).into());
         }
     }
     if ts.expires <= now {
-        return Err(format!("the update metadata's timestamp expired {}s ago: a mirror may be holding back newer releases", now - ts.expires));
+        return Err(format!("the update metadata's timestamp expired {}s ago: a mirror may be holding back newer releases", now - ts.expires).into());
     }
 
     let tg_file = files("targets.json")?.ok_or("the update metadata has no targets")?;
@@ -770,16 +798,16 @@ pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<
     }
     let (s, tg): (Signed, Targets) = read_signed(&tg_file, "targets")?;
     if tg.version != ts.targets.version {
-        return Err(format!("the timestamp names targets {}, but these are {}", ts.targets.version, tg.version));
+        return Err(format!("the timestamp names targets {}, but these are {}", ts.targets.version, tg.version).into());
     }
     signed_by(&s, &root.roles.targets, "targets")?;
     if let Some(had) = &held.targets {
         if tg.version < had.version {
-            return Err(format!("the update metadata's targets {} are older than {}, which this node already checked", tg.version, had.version));
+            return Err(format!("the update metadata's targets {} are older than {}, which this node already checked", tg.version, had.version).into());
         }
     }
     if tg.expires <= now {
-        return Err(format!("the update metadata's targets {} have expired", tg.version));
+        return Err(format!("the update metadata's targets {} have expired", tg.version).into());
     }
     keep_files(dir, None, Some(&ts_file), Some(&tg_file))?;
     Ok(tg)
@@ -787,8 +815,8 @@ pub fn check_metadata(builtin: &Root, files: &dyn Fn(&str) -> Result<Option<Vec<
 
 /// Checks npm's metadata and, when this node's channel runs a newer release, fetches it, checks it against the
 /// metadata and unpacks it into `versions`.
-pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: &Path, place: &Place) -> Result<Checked, String> {
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: &Path, place: &Place) -> Result<Checked, UpdateError> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build()?;
     let latest: Value = serde_json::from_slice(&get(&client, &format!("{reg}/{}/latest", escaped(METADATA_PACKAGE)), MAX_ANSWER)?)
         .map_err(|e| format!("{METADATA_PACKAGE}: {e}"))?;
     let v = latest["version"].as_str().ok_or_else(|| format!("npm's {METADATA_PACKAGE} has no version"))?.to_string();
@@ -807,11 +835,11 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     let _ = std::fs::remove_dir_all(&part);
     unpack(&bytes, &part)?;
     if program(&part).is_none() {
-        return Err(format!("{} {want} has no node in it", p.name));
+        return Err(format!("{} {want} has no node in it", p.name).into());
     }
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&part, &dir).map_err(|e| e.to_string())?;
-    std::fs::write(versions.join("current"), &want).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, &dir)?;
+    std::fs::write(versions.join("current"), &want)?;
     Ok(Checked { targets, channel, want: want_now, unpacked: Some((want, dir)) })
 }
 
@@ -819,9 +847,9 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
 /// names for that release (checked as an update is), else, for a release the metadata no longer names, the one its own
 /// manifest names (in `unbrowse` of that version, signed by the release key `key`). Either way the tarball's bytes are
 /// the ones the release signed for; anything else is refused.
-pub fn browser_tarball(reg: &str, builtin: &Root, key: &str, version: &str, machine: &str, versions: &Path, now: u64) -> Result<Vec<u8>, String> {
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
-    let from_metadata = || -> Result<Option<Package>, String> {
+pub fn browser_tarball(reg: &str, builtin: &Root, key: &str, version: &str, machine: &str, versions: &Path, now: u64) -> Result<Vec<u8>, UpdateError> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build()?;
+    let from_metadata = || -> Result<Option<Package>, UpdateError> {
         let latest: Value = serde_json::from_slice(&get(&client, &format!("{reg}/{}/latest", escaped(METADATA_PACKAGE)), MAX_ANSWER)?)
             .map_err(|e| format!("{METADATA_PACKAGE}: {e}"))?;
         let v = latest["version"].as_str().ok_or_else(|| format!("npm's {METADATA_PACKAGE} has no version"))?.to_string();
@@ -829,15 +857,15 @@ pub fn browser_tarball(reg: &str, builtin: &Root, key: &str, version: &str, mach
         let targets = check_metadata(builtin, &|p| find_file(&pkg, p), versions, now)?;
         Ok(targets.releases.get(version).and_then(|r| r.browsers.get(machine)).cloned())
     };
-    let from_manifest = || -> Result<Package, String> {
+    let from_manifest = || -> Result<Package, UpdateError> {
         let pkg = tarball(&client, reg, "unbrowse", version, None)?;
         let m = find_file(&pkg, "manifest.json")?.ok_or_else(|| format!("unbrowse {version} carries no manifest"))?;
         let sig = find_file(&pkg, "manifest.sig")?.ok_or_else(|| format!("unbrowse {version}'s manifest isn't signed"))?;
         let m = verify(&m, String::from_utf8_lossy(&sig).trim(), key)?;
         if m.version != version {
-            return Err(format!("unbrowse {version} carries the manifest of {}", m.version));
+            return Err(format!("unbrowse {version} carries the manifest of {}", m.version).into());
         }
-        m.browsers.get(machine).cloned().ok_or_else(|| format!("release {version} has no browser for {machine}"))
+        m.browsers.get(machine).cloned().ok_or_else(|| UpdateError::Refused(format!("release {version} has no browser for {machine}")))
     };
     let p = match from_metadata() {
         Ok(Some(p)) => p,
@@ -863,12 +891,12 @@ fn carry_browser(reg: &str, targets: &Targets, version: &str, machine: &str, dir
         .releases
         .get(version)
         .and_then(|r| r.browsers.get(machine))
-        .ok_or_else(|| format!("{version} names no browser for {machine}"))
+        .ok_or_else(|| UpdateError::Refused(format!("{version} names no browser for {machine}")))
         .and_then(|p| {
-            let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+            let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build()?;
             tarball(&client, reg, &p.name, version, Some(&p.integrity))
         })
-        .and_then(|tgz| crate::browsers::put_package(&tgz, version));
+        .and_then(|tgz| Ok(crate::browsers::put_package(&tgz, version)?));
     if let Err(e) = fetched {
         eprintln!("update: {version}'s browser wasn't fetched ({e}); keeping this one's");
         if let Err(e) = crate::browsers::put_program(&have, RUNNING) {
@@ -878,7 +906,7 @@ fn carry_browser(reg: &str, targets: &Targets, version: &str, machine: &str, dir
 }
 
 /// The browser add-on's package for this machine, of the release this node is.
-pub fn browser_package() -> Result<Vec<u8>, String> {
+pub fn browser_package() -> Result<Vec<u8>, UpdateError> {
     if !released() {
         return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into());
     }
@@ -898,7 +926,7 @@ fn place(node: Option<&crate::node::Node>) -> Place {
 }
 
 /// One check, its result said in the status: the version unpacked, if there was a newer one for this node.
-pub fn check_now(node: Option<&crate::node::Node>) -> Result<Option<(String, PathBuf)>, String> {
+pub fn check_now(node: Option<&crate::node::Node>) -> Result<Option<(String, PathBuf)>, UpdateError> {
     let machine = platform().ok_or("this machine has no released package")?;
     set(|s| s.checking = true);
     let r = check(&registry(), &builtin_root(), RUNNING, machine, &versions(), &place(node));
@@ -916,7 +944,7 @@ pub fn check_now(node: Option<&crate::node::Node>) -> Result<Option<(String, Pat
                 s.channel = Some(c.channel.name().into());
                 s.halted = c.targets.halt.clone();
             }
-            Err(e) => s.error = Some(e.clone()),
+            Err(e) => s.error = Some(e.to_string()),
         }
     });
     r.map(|c| c.unpacked)
@@ -924,7 +952,7 @@ pub fn check_now(node: Option<&crate::node::Node>) -> Result<Option<(String, Pat
 
 /// The owner's `unbrowse update`: checks now, whether or not updates are on, and restarts into a newer release once no
 /// call is in flight. A build the release didn't make never updates itself.
-pub fn update_now(node: &Arc<crate::node::Node>) -> Result<Status, String> {
+pub fn update_now(node: &Arc<crate::node::Node>) -> Result<Status, UpdateError> {
     if !released() {
         return Err("this node was built from source, so it doesn't update itself".into());
     }
@@ -1034,7 +1062,7 @@ mod tests {
     /// The metadata package's files, by their path in it.
     type Files = BTreeMap<String, Vec<u8>>;
 
-    fn reader(files: &Files) -> impl Fn(&str) -> Result<Option<Vec<u8>>, String> + '_ {
+    fn reader(files: &Files) -> impl Fn(&str) -> Result<Option<Vec<u8>>, UpdateError> + '_ {
         move |p| Ok(files.get(p).cloned())
     }
 
@@ -1127,17 +1155,17 @@ mod tests {
         let t = targets_json(1, "13.2.0", None, 0, None, json!({}));
         let stale = metadata(&t, &k, 1, NOW - 1, &k);
         let e = check_metadata(&builtin, &reader(&stale), &home, NOW).unwrap_err();
-        assert!(e.contains("timestamp expired"), "{e}");
+        assert!(e.to_string().contains("timestamp expired"), "{e}");
         assert!(trusted_in(&builtin, &home).timestamp.is_none(), "nothing expired is kept");
         let fresh = metadata(&t, &k, 2, NOW + 7 * DAY, &k);
         assert_eq!(check_metadata(&builtin, &reader(&fresh), &home, NOW).unwrap().channels.stable, "13.2.0");
         // The same metadata a week later is stale.
-        assert!(check_metadata(&builtin, &reader(&fresh), &home, NOW + 8 * DAY).unwrap_err().contains("timestamp expired"));
+        assert!(check_metadata(&builtin, &reader(&fresh), &home, NOW + 8 * DAY).unwrap_err().to_string().contains("timestamp expired"));
         // Targets past their own expiry are refused too, under a fresh timestamp.
         let mut old = t.clone();
         old["version"] = json!(2);
         old["expires"] = json!(NOW - 1);
-        assert!(check_metadata(&builtin, &reader(&metadata(&old, &k, 3, NOW + DAY, &k)), &home, NOW).unwrap_err().contains("expired"));
+        assert!(check_metadata(&builtin, &reader(&metadata(&old, &k, 3, NOW + DAY, &k)), &home, NOW).unwrap_err().to_string().contains("expired"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1160,10 +1188,10 @@ mod tests {
         // One of the new root keys isn't enough of them.
         let mut files = metadata(&t, &tk, 1, NOW + DAY, &sk);
         files.insert("root/2.root.json".into(), sign(&root2, &[&release, &r1]));
-        assert!(check_metadata(&builtin, &reader(&files), &home, NOW).unwrap_err().contains("by its own keys"));
+        assert!(check_metadata(&builtin, &reader(&files), &home, NOW).unwrap_err().to_string().contains("by its own keys"));
         // The new keys alone, without root 1's say, aren't either.
         files.insert("root/2.root.json".into(), sign(&root2, &[&r1, &r2]));
-        assert!(check_metadata(&builtin, &reader(&files), &home, NOW).unwrap_err().contains("by root 1's keys"));
+        assert!(check_metadata(&builtin, &reader(&files), &home, NOW).unwrap_err().to_string().contains("by root 1's keys"));
         // Both: followed, and the new targets and timestamp keys sign from now on.
         files.insert("root/2.root.json".into(), sign(&root2, &[&release, &r1, &r2]));
         check_metadata(&builtin, &reader(&files), &home, NOW).expect("root 2 is followed");
@@ -1172,7 +1200,7 @@ mod tests {
         // The release key signs no more targets: root 2 doesn't name it.
         let mut by_old = metadata(&targets_json(2, "13.3.0", None, 0, None, json!({})), &release, 2, NOW + DAY, &sk);
         by_old.insert("root/2.root.json".into(), files["root/2.root.json"].clone());
-        assert!(check_metadata(&builtin, &reader(&by_old), &home, NOW).unwrap_err().contains("targets isn't signed"));
+        assert!(check_metadata(&builtin, &reader(&by_old), &home, NOW).unwrap_err().to_string().contains("targets isn't signed"));
 
         // Root 3, signed by root 2's keys and its own, follows; one skipping a version doesn't.
         let root3 = root_json(3, role(&[&r1p, &r2p], 2), role(&[&tkp], 1), role(&[&skp], 1));
@@ -1181,7 +1209,7 @@ mod tests {
         check_metadata(&builtin, &reader(&later), &home, NOW).expect("root 3 is followed");
         assert_eq!(trusted_in(&builtin, &home).root.version, 3);
         let skipped = root_json(5, role(&[&r1p, &r2p], 2), role(&[&tkp], 1), role(&[&skp], 1));
-        assert!(next_root(&trusted_in(&builtin, &home).root, &sign(&skipped, &[&r1, &r2])).unwrap_err().contains("comes where root 4"));
+        assert!(next_root(&trusted_in(&builtin, &home).root, &sign(&skipped, &[&r1, &r2])).unwrap_err().to_string().contains("comes where root 4"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1195,13 +1223,13 @@ mod tests {
         let new = metadata(&targets_json(5, "13.3.0", None, 0, None, json!({})), &k, 5, NOW + DAY, &k);
         check_metadata(&builtin, &reader(&new), &home, NOW).unwrap();
         let old_ts = metadata(&targets_json(5, "13.3.0", None, 0, None, json!({})), &k, 4, NOW + DAY, &k);
-        assert!(check_metadata(&builtin, &reader(&old_ts), &home, NOW).unwrap_err().contains("timestamp 4 is older than 5"));
+        assert!(check_metadata(&builtin, &reader(&old_ts), &home, NOW).unwrap_err().to_string().contains("timestamp 4 is older than 5"));
         let old_targets = metadata(&targets_json(4, "13.2.0", None, 0, None, json!({})), &k, 6, NOW + DAY, &k);
-        assert!(check_metadata(&builtin, &reader(&old_targets), &home, NOW).unwrap_err().contains("targets 4 are older than 5"));
+        assert!(check_metadata(&builtin, &reader(&old_targets), &home, NOW).unwrap_err().to_string().contains("targets 4 are older than 5"));
         // A timestamp whose targets aren't the file served beside it.
         let mut mixed = new.clone();
         mixed.insert("targets.json".into(), sign(&targets_json(5, "13.9.0", None, 0, None, json!({})), &[&k]));
-        assert!(check_metadata(&builtin, &reader(&mixed), &home, NOW).unwrap_err().contains("aren't the ones its timestamp names"));
+        assert!(check_metadata(&builtin, &reader(&mixed), &home, NOW).unwrap_err().to_string().contains("aren't the ones its timestamp names"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1277,7 +1305,7 @@ mod tests {
             let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("@unbrowse/linux-x64", "13.2.0", served)]);
             let r = check(&reg, &builtin, "13.1.0", "linux-x64", &versions, &stable);
             if !ok {
-                assert!(r.unwrap_err().contains("isn't the package the release made"));
+                assert!(r.unwrap_err().to_string().contains("isn't the package the release made"));
                 assert!(!versions.join("13.2.0").exists());
                 continue;
             }
@@ -1397,7 +1425,7 @@ mod tests {
         let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("@unbrowse/browser-linux-x64", "13.2.0", browser.clone())]);
         assert_eq!(browser_tarball(&reg, &builtin, &public, "13.2.0", "linux-x64", &versions, NOW).unwrap(), browser);
         let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("@unbrowse/browser-linux-x64", "13.2.0", tampered.clone())]);
-        assert!(browser_tarball(&reg, &builtin, &public, "13.2.0", "linux-x64", &versions, NOW).unwrap_err().contains("isn't the package the release made"));
+        assert!(browser_tarball(&reg, &builtin, &public, "13.2.0", "linux-x64", &versions, NOW).unwrap_err().to_string().contains("isn't the package the release made"));
 
         // A release the metadata doesn't name: its own manifest, signed by the release key.
         let manifest = |key: &SigningKey, browsers: Value| {
@@ -1412,7 +1440,7 @@ mod tests {
         let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("unbrowse", "13.1.0", manifest(&other, named)), ("@unbrowse/browser-linux-x64", "13.1.0", browser.clone())]);
         assert!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).is_err(), "a manifest another key signed");
         let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("unbrowse", "13.1.0", manifest(&k, json!({})))]);
-        assert!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).unwrap_err().contains("no browser for linux-x64"));
+        assert!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).unwrap_err().to_string().contains("no browser for linux-x64"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

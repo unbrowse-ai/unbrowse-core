@@ -2,40 +2,23 @@
 //! comes from, and build the dependency graph that reproduces the route without recorded
 //! secrets.
 
-pub mod answer;
-pub mod client;
-pub mod decision;
-pub mod egress;
-pub mod fields;
-pub mod files;
-pub mod fresh;
-pub mod goal;
-pub mod graph;
-pub mod http;
-pub mod identity;
-pub mod judge;
-pub mod ledger;
-pub mod mint;
-pub mod page;
-pub mod provenance;
-pub mod replay;
-pub mod robots;
-pub mod schema;
+mod capture;
+mod values;
+mod route;
+mod call;
+mod door;
+
+// Each stage's modules, at the crate's root as before: `unbrowse_learn::trace`, `unbrowse_learn::http`, ….
+pub use capture::{mint, session, snapshot, upload, walk};
+pub use values::{fresh, identity, provenance, slots, trace};
+pub use route::{answer, fields, goal, graph, judge, page, schema, shown};
+pub use call::{client, egress, files, http, ledger, replay, tls, verify};
+pub use door::{decision, robots, site, solver};
+
 /// Pictures of a walk, from the engine: what the browser shows while it walks.
 pub use agent_browser_core::screencast;
 /// The engine's DevTools line: the owner's hands on a browsing page go over it (the node's `hands`).
 pub use agent_browser_core::cdp;
-pub mod session;
-pub mod shown;
-pub mod site;
-pub mod snapshot;
-pub mod solver;
-pub mod slots;
-pub mod tls;
-pub mod trace;
-pub mod upload;
-pub mod verify;
-pub mod walk;
 
 pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step};
 pub use client::RouteClient;

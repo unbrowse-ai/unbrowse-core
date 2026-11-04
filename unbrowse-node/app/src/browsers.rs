@@ -377,7 +377,7 @@ pub fn put_program(src: &Path, version: &str) -> Result<PathBuf, String> {
 pub fn put_package(tgz: &[u8], version: &str) -> Result<PathBuf, String> {
     let stage = addon_dir().with_file_name(format!("browser.unpack-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
-    let r = crate::update::unpack(tgz, &stage).and_then(|_| {
+    let r = crate::update::unpack(tgz, &stage).map_err(|e| e.to_string()).and_then(|_| {
         let program = [stage.join("bin").join(program_file()), stage.join(program_file())]
             .into_iter()
             .find(|p| p.is_file())
@@ -423,7 +423,7 @@ pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
         None => match crate::web::browse::binary() {
             Ok(p) => did.push(format!("the browser program is here already: {}", p.display())),
             Err(_) => {
-                let to = put_package(&crate::update::browser_package()?, crate::update::RUNNING)?;
+                let to = put_package(&crate::update::browser_package().map_err(|e| e.to_string())?, crate::update::RUNNING)?;
                 did.push(format!("fetched release {}'s browser program: {}", crate::update::RUNNING, to.display()));
             }
         },

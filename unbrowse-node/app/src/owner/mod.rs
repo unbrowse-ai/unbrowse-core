@@ -29,6 +29,13 @@ impl From<String> for OwnerError {
     }
 }
 
+/// An update that couldn't be checked or taken, said to the window as its message.
+impl From<crate::update::UpdateError> for OwnerError {
+    fn from(e: crate::update::UpdateError) -> Self {
+        OwnerError::Failed(e.to_string())
+    }
+}
+
 pub(crate) fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
     serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
 }

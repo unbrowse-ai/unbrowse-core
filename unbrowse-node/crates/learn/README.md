@@ -9,14 +9,16 @@ implements: mint, walk, trace, route, call.
 
 ## Modules
 
-| Stage | Modules | What they do |
+Each stage's modules sit in a folder of `src/` of their own and are named at the crate's root as before
+(`unbrowse_learn::trace`, `unbrowse_learn::http`).
+
+| Stage (folder) | Modules | What they do |
 |---|---|---|
-| Walk | `walk`, `mint`, `session` | Walk a page in the engine and read the capture log; pass the site's front door so plain calls carry the session it issues |
-| Trace | `trace`, `slots`, `provenance`, `identity` | The walk as HTTP exchanges plus what was typed; every value a request carries, and where it came from (an earlier response, a cookie, the caller) |
-| Route | `graph`, `schema`, `page`, `judge` | The dependency graph from the page to the target call; value-free schemas of its answers; a page as an answer when the goal is the page |
-| Call | `client`, `http`, `replay`, `ledger`, `verify` | Replay over a Chrome-shaped TLS and HTTP/2 transport; a clean re-run in a fresh session; what a call did to the site and whether it may run again |
-| Sessions | `site`, `solver`, `robots`, `decision` | The site's door, robots.txt policy, checks on automated decisions |
-| Snapshots | `snapshot` (`snapshot.js`) | The page's interactive elements, indexed for an agent to drive |
+| `capture` | `walk`, `mint`, `session`, `snapshot` (`snapshot.js`), `upload` | Walk a page in the engine and read the capture log; pass the site's front door so plain calls carry the session it issues; the page's interactive elements, indexed for an agent to drive; the files a walk uploads |
+| `values` | `trace`, `slots`, `provenance`, `fresh`, `identity` | The walk as HTTP exchanges plus what was typed; every value a request carries, and where it came from (an earlier response, a cookie, the caller); ids the page makes up per call; which site a host belongs to |
+| `route` | `graph`, `schema`, `page`, `judge`, `answer`, `goal`, `fields`, `shown` | The dependency graph from the page to the target call; value-free schemas of its answers; whether an answer is one and holds the goal; a page as an answer when the goal is the page |
+| `call` | `client`, `http`, `tls`, `egress`, `files`, `replay`, `ledger`, `verify` | Replay over a Chrome-shaped TLS and HTTP/2 transport, where its calls may land; a clean re-run in a fresh session; what a call did to the site and whether it may run again |
+| `door` | `site`, `solver`, `robots`, `decision` | The site's door, robots.txt policy, checks on automated decisions |
 
 ## Rules the code follows
 

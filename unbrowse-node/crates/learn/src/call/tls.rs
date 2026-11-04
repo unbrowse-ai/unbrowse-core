@@ -53,7 +53,7 @@ pub fn client() -> reqwest::ClientBuilder {
 mod tests {
     /// The public key (SubjectPublicKeyInfo, DER) of the root the compromised eMudhra intermediates chain to. A
     /// fixture, by key and not by name: a root list the node carries must not hold this key under any certificate.
-    const DISTRUSTED_KEY: &[u8] = include_bytes!("../tests/fixtures/emsign-ecc-root-ca-g3.spki.der");
+    const DISTRUSTED_KEY: &[u8] = include_bytes!("../../tests/fixtures/emsign-ecc-root-ca-g3.spki.der");
 
     /// The SubjectPublicKeyInfo's contents, without its outer SEQUENCE header: the form webpki-roots keeps.
     fn contents(der: &[u8]) -> &[u8] {
@@ -79,7 +79,7 @@ mod tests {
     /// The test above fails on the lists from before the fix: it finds the key in the form each list keeps it.
     #[test]
     fn the_key_is_found_where_a_list_holds_it() {
-        let cert = include_bytes!("../tests/fixtures/emsign-ecc-root-ca-g3.der");
+        let cert = include_bytes!("../../tests/fixtures/emsign-ecc-root-ca-g3.der");
         assert!(cert.windows(DISTRUSTED_KEY.len()).any(|w| w == DISTRUSTED_KEY));
         assert!(DISTRUSTED_KEY.ends_with(contents(DISTRUSTED_KEY)) && contents(DISTRUSTED_KEY).len() + 2 == DISTRUSTED_KEY.len());
     }

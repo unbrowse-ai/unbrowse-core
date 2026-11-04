@@ -16,6 +16,8 @@ path = "src/bin/unb.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The typed errors of the app's larger modules (update.rs), as the libraries have.
+thiserror = "2"
 futures-util = { version = "0.3", default-features = false }
 unbrowse-core = { path = "../crates/core" }
 unbrowse-files = { path = "../crates/files" }

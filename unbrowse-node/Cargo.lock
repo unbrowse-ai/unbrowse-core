@@ -7848,6 +7848,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.10.9",
  "tar",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "unbrowse-core",
