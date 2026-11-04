@@ -843,30 +843,6 @@ async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
     done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
 }
 
-async fn delegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
-    done(node, chain::delegate(&node.chain, node.key()?, &wallet, amount).await).await
-}
-
-async fn undelegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
-    done(node, chain::undelegate(&node.chain, node.key()?, &wallet, amount).await).await
-}
-
-async fn withdraw_exit(node: St<'_>, wallet: String) -> Result<String, String> {
-    done(node, chain::withdraw_exit(&node.chain, node.key()?, &wallet).await).await
-}
-
-async fn set_commission(node: St<'_>, percent: f64) -> Result<String, String> {
-    done(node, chain::set_commission(&node.chain, node.key()?, percent).await).await
-}
-
-async fn collect_delegation(node: St<'_>, wallet: String) -> Result<String, String> {
-    done(node, chain::collect_delegation(&node.chain, node.key()?, &wallet).await).await
-}
-
-async fn delegation(node: St<'_>, wallet: String) -> Result<chain::Delegation, String> {
-    chain::delegation(&node.chain, node.key()?, &wallet).await
-}
-
 /// What a check did: the paid fetch's line, and the claim that put it on chain (R6.27, R6.29).
 #[derive(Serialize)]
 pub(crate) struct Checked {
@@ -1596,7 +1572,6 @@ fn earnings_cli() -> i32 {
             row("from your routes", &v["routes"]);
             row("from serving", &v["serving"]);
             row("from verifying", &v["verifying"]);
-            row("from delegating", &v["delegating"]);
             println!("in all: ${} on hold, ${} available to cash out to your account (the Money screen's Cash out)", money::usdc(v["vesting"].as_f64().unwrap_or(0.0)), money::usdc(v["withdrawable"].as_f64().unwrap_or(0.0)));
             0
         }
