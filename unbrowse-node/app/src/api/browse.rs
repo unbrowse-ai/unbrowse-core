@@ -70,6 +70,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // once a command has started its browser.
         if let Ok(keys) = n.key() {
             crate::passkey::on_browse(&on, keys);
+            // A page may show a vault password before any is filled: the reply hides it all the same.
+            crate::browse::know_vault(&on, keys);
         }
         // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
         let tab = crate::browse::tab_of(&session);
