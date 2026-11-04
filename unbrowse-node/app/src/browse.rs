@@ -280,10 +280,47 @@ fn said_forms(value: &str) -> Vec<String> {
     forms
 }
 
-/// `text` from `site`'s browser, with every password the node filled there from the vault said as its login's name,
-/// whether the page says it as itself or as an address carries it.
+/// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
+/// is filled there: a page can show a login's password itself (a demo site's hint, an account page), and nothing the
+/// browser says back shows one to the agent, filled or not (QA check 5). Kept in memory only.
+static KNOWN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+/// A vault value shorter than this is too common a string to hide everywhere a page says it.
+const KNOWN_SHORTEST: usize = 4;
+
+/// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled.
+pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) {
+    let logins: Vec<_> = crate::vault::list()
+        .into_iter()
+        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
+        .filter(|r| r.fits(site))
+        .filter(|r| !KNOWN.locked().iter().any(|(s, _, name)| s == site && *name == r.name()))
+        .collect();
+    if logins.is_empty() {
+        return;
+    }
+    let Ok(keep) = crate::vault_keep(Ok(keys)) else { return };
+    for r in logins {
+        if let Ok(password) = crate::vault::secret_for(&keep, keys, &r) {
+            know(site, &password, &r.name());
+        }
+    }
+}
+
+/// Notes that `secret` is `site`'s vault login `name`, for [`unsaid`] to hide.
+fn know(site: &str, secret: &str, name: &str) {
+    if secret.chars().count() < KNOWN_SHORTEST {
+        return;
+    }
+    let mut known = KNOWN.locked();
+    known.retain(|(s, _, n)| !(s == site && n == name));
+    known.push((site.to_string(), secret.to_string(), name.to_string()));
+}
+
+/// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
+/// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
 fn unsaid(site: &str, text: String) -> String {
-    FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
+    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)));
+    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
 }
 
 /// A page's address as the place a secret was typed: without its fragment, which the page or a link can change
@@ -1575,6 +1612,20 @@ mod tests {
         assert_eq!(super::site_for(&args(&["get", "url"]), None, "7:mcp:two").unwrap().0, "two.example");
         assert!(super::site_for(&args(&["get", "url"]), None, "7:mcp:three").is_err(), "a session that browsed nothing opens a page first");
         assert_eq!(super::last_site("7:mcp:one").as_deref(), Some("one.example"));
+    }
+
+    /// A page that shows a vault password before the node filled it (the QA login page's hint) still never shows it
+    /// to the agent: the reply says the login's name (QA check 5).
+    #[test]
+    fn a_vault_password_a_page_shows_before_any_fill_is_hidden() {
+        super::know("hint.example", "SuperSecretPassword!", "vault:hint.example:tomsmith");
+        assert_eq!(
+            super::unsaid("hint.example", "Enter tomsmith for the username and SuperSecretPassword! for the password.".into()),
+            "Enter tomsmith for the username and vault:hint.example:tomsmith for the password."
+        );
+        assert_eq!(super::unsaid("other.example", "SuperSecretPassword!".into()), "SuperSecretPassword!", "only on the login's own site");
+        super::know("short.example", "abc", "vault:short.example:me");
+        assert_eq!(super::unsaid("short.example", "abc".into()), "abc", "too short to hide everywhere a page says it");
     }
 
     /// Two agents on one site share its browser and its log. A route is named to the session whose step sent its
