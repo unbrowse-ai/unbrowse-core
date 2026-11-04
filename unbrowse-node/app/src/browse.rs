@@ -265,16 +265,64 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
     });
 }
 
-/// The ways a page may say back a value the node typed: as itself, and as an address carries it (percent-encoded, or
-/// form-encoded with `+` for a space), which is how a form sent by GET or a fragment shows it in `get url`.
+/// The ways a page may say back a value the node typed: as itself; as an address carries it (percent-encoded, or
+/// form-encoded with `+` for a space), which is how a form sent by GET or a fragment shows it in `get url`; as markup
+/// or a JSON string escapes it (`innerHTML`, an attribute, a script's answer); and as base64, whole or inside a longer
+/// encoding at any of the three places it can start. These cover the ways a page or a script says a value back as
+/// text: they are a second line, behind the rule that no script runs where a secret may sit
+/// ([`no_script_near_a_login`]), since a script can always say it some other way.
 fn said_forms(value: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
     let mut forms = vec![value.to_string()];
-    for f in [
-        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string(),
-        url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
-    ] {
-        if !forms.contains(&f) {
+    let mut add = |f: String| {
+        if !f.is_empty() && !forms.contains(&f) {
             forms.push(f);
+        }
+    };
+    add(percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string());
+    add(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>());
+    if let Ok(json) = serde_json::to_string(value) {
+        add(json[1..json.len() - 1].to_string());
+    }
+    // Markup: what a text node's serialisation escapes, what an attribute's does, and every quote said by name or
+    // number, as servers and libraries write them.
+    let escaped = |quote: &str, apos: &str, all: bool| {
+        value.chars().fold(String::new(), |mut out, c| {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' if all => out.push_str("&lt;"),
+                '>' if all => out.push_str("&gt;"),
+                '"' if !quote.is_empty() => out.push_str(quote),
+                '\'' if !apos.is_empty() => out.push_str(apos),
+                '\u{a0}' => out.push_str("&nbsp;"),
+                c => out.push(c),
+            }
+            out
+        })
+    };
+    add(escaped("", "", true));
+    add(escaped("&quot;", "", false));
+    for (quote, apos) in [("&quot;", "&#39;"), ("&quot;", "&#x27;"), ("&#34;", "&#39;"), ("&quot;", "&apos;"), ("&#x22;", "&#x27;")] {
+        add(escaped(quote, apos, true));
+    }
+    // Base64, standard and for addresses, whole (with its padding or without) ...
+    let bytes = value.as_bytes();
+    for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        add(engine.encode(bytes));
+    }
+    // ... and the part of it a longer encoding always holds, wherever the value starts in it: at an offset of k bytes
+    // into a group of three, the first characters mix in what came before and the last what comes after.
+    for k in 0..3usize {
+        let mut shifted = vec![0u8; k];
+        shifted.extend_from_slice(bytes);
+        let head = (k * 8).div_ceil(6);
+        let tail = usize::from(shifted.len() % 3 != 0);
+        for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+            let all = engine.encode(&shifted);
+            if let Some(core) = all.get(head..all.len().saturating_sub(tail)).filter(|c| c.len() >= 4) {
+                add(core.to_string());
+            }
         }
     }
     forms
@@ -325,10 +373,11 @@ fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuses a script on a page the node filled a vault password into: a script can read the field and send it
-/// anywhere, which no scrubbing of what comes back can stop. Once the browser is on another address (the sign-in
-/// went through, or the agent opened something else), or the page holds no password field any more (an app that
-/// signs in without changing its address takes the form away), scripts run again.
+/// Refuses a script on a page the node filled a vault secret into: a script can read the field and send it anywhere,
+/// which no scrubbing of what comes back can stop. The hold lasts for the whole life of the document the secret went
+/// into, whatever the page does to its fields: a page's own "show password" button turns a password field into a text
+/// field without the value leaving it, so no count of password fields can say the secret has gone. Once the browser
+/// loads another document (the sign-in went through, or the agent opened something else), scripts run again.
 fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
     if !held_near_a_secret(args) {
         return Ok(());
@@ -337,13 +386,11 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
         return Ok(());
     }
     let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let count = std::cell::OnceCell::new();
-    let fields = || count.get_or_init(|| ask(&["get", "count", "input[type=password]"])).clone();
     // The node's fills are held to the document they went into, which a fragment or pushState doesn't change; what
-    // the owner typed by hand, to the page's address.
+    // the owner typed by hand, and a fill a browser couldn't name the document of, to the page's address.
     let document = document_of(site, tab);
     let now = ask(&["get", "url"]).unwrap_or_default();
-    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d, fields)) || holds_a_secret(site, &now, fields);
+    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d)) || holds_a_secret(site, &now);
     if holds {
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
     }
@@ -356,20 +403,12 @@ fn held_near_a_secret(args: &[String]) -> bool {
     runs_script(args) || matches!(args.first().map(String::as_str), Some("screenshot"))
 }
 
-/// Whether the page at `now` in `site`'s browser may still hold a secret the node typed. `password_fields` counts the
-/// page's password fields, asked only when it can decide: a password field that has gone took its password with it,
-/// but a one-time code sits in an ordinary field no count can tell from any other, so a page the node typed a code
-/// into holds it for as long as the agent is on it.
-fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Option<String>) -> bool {
-    let filled = FILLED.locked();
-    let here: Vec<&String> = filled.iter().filter(|(s, ..)| s == site).filter(|(.., page)| now.is_empty() || place_of(page) == place_of(now)).map(|(_, _, name, _)| name).collect();
-    if here.is_empty() {
-        return false;
-    }
-    // A code, a card, and anything the owner typed by hand, may sit in a field no count can tell from any other.
-    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.starts_with("vault:card:") || name.as_str() == crate::hands::BY_OWNER);
-    drop(filled);
-    now.is_empty() || code || password_fields().as_deref() != Some("0")
+/// Whether the page at `now` (a document's name, or an address) in `site`'s browser may still hold a secret the node
+/// typed, or the owner typed by hand. It holds every secret typed into it for as long as the agent is on it: a field
+/// that changes kind (a "show password" button), or takes another name, still holds the value, so nothing the page
+/// says of its fields can let scripts back. An unknown place holds whatever was typed on the site.
+fn holds_a_secret(site: &str, now: &str) -> bool {
+    FILLED.locked().iter().filter(|(s, ..)| s == site).any(|(.., page)| now.is_empty() || place_of(page) == place_of(now))
 }
 
 /// Something the owner typed by hand into a secret field of `site`'s page (`hands`): said as `[typed by the owner]`
@@ -1865,15 +1904,61 @@ mod tests {
     fn no_script_runs_where_a_code_was_typed() {
         let page = "https://d.example/two-step";
         FILLED.locked().push(("d.example".into(), "492039".into(), "vault:code:d.example:me".into(), page.into()));
-        assert!(holds_a_secret("d.example", page, || Some("0".into())), "no password field, and still the code");
-        assert!(!holds_a_secret("d.example", "https://d.example/home", || Some("0".into())), "another address: the code went with the page");
+        assert!(holds_a_secret("d.example", page), "no password field, and still the code");
+        assert!(!holds_a_secret("d.example", "https://d.example/home"), "another address: the code went with the page");
         assert!(no_script_near_a_login("d.example", "t", &args(&["click", "@e1"])).is_ok(), "only scripts");
         assert!(no_script_near_a_login("d.example", "t", &args(&["wait", "--text", "Welcome"])).is_ok(), "a wait on text runs none");
         assert_eq!(unsaid("d.example", "code: 492039".into()), "code: vault:code:d.example:me");
-        // A password's page lets scripts back once its password field has gone.
-        FILLED.locked().push(("e.example".into(), "Zq9-pass".into(), "vault:e.example:me".into(), "https://e.example/login".into()));
-        assert!(holds_a_secret("e.example", "https://e.example/login", || Some("1".into())));
-        assert!(!holds_a_secret("e.example", "https://e.example/login", || Some("0".into())));
+    }
+
+    /// External security review round 2, 2026-11-04, item 1. A page's own "show password" button turns the password
+    /// field into a text field (a click, not a script): the page then has no password field, but the value is still
+    /// in it. The document the node filled stays held for its whole life, so the agent's script never runs there to
+    /// read it, and what comes back says the login's name however a script encodes the value.
+    #[test]
+    fn a_shown_password_still_holds_its_page() {
+        FILLED.locked().push(("show.example".into(), "Sh0w-Me-Pass!".into(), "vault:show.example:me".into(), "document:S1".into()));
+        assert!(holds_a_secret("show.example", "document:S1"), "the field became a text field; the password is still in it");
+        assert!(!holds_a_secret("show.example", "document:S2"), "a new load took it");
+        // A browser that can't name the document: held to the address, whatever the page has done to its fields.
+        FILLED.locked().push(("show2.example".into(), "Sh0w-Me-Too".into(), "vault:show2.example:me".into(), "https://show2.example/login".into()));
+        assert!(holds_a_secret("show2.example", "https://show2.example/login"));
+        assert!(holds_a_secret("show2.example", "https://show2.example/login#shown"));
+        assert!(!holds_a_secret("show2.example", "https://show2.example/feed"));
+    }
+
+    /// The second line behind the hold: a password said back as markup, a JSON string, or base64 (whole, or inside
+    /// a longer encoding at any offset) comes back as its login's name.
+    #[test]
+    fn a_password_in_markup_or_base64_still_comes_back_as_its_name() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let pw = "p<a>ss&\"w'd\u{a0}9";
+        FILLED.locked().push(("enc.example".into(), pw.into(), "vault:enc.example:me".into(), "document:E1".into()));
+        let name = "vault:enc.example:me";
+        for said in [
+            "p&lt;a&gt;ss&amp;\"w'd&nbsp;9".to_string(),
+            "p<a>ss&amp;&quot;w'd&nbsp;9".to_string(),
+            "p&lt;a&gt;ss&amp;&quot;w&#39;d&nbsp;9".to_string(),
+            "p&lt;a&gt;ss&amp;&quot;w&#x27;d&nbsp;9".to_string(),
+            "p&lt;a&gt;ss&amp;&#34;w&#39;d&nbsp;9".to_string(),
+            serde_json::to_string(pw).unwrap().trim_matches('"').to_string(),
+            STANDARD.encode(pw),
+            URL_SAFE_NO_PAD.encode(pw),
+        ] {
+            let back = unsaid("enc.example", format!("value: {said}"));
+            assert_eq!(back, format!("value: {name}"), "{said}");
+        }
+        // Inside a longer encoding, at each of the three offsets: no run of it that only the password makes is left.
+        for prefix in ["", "u=", "pw="] {
+            for suffix in ["", "&x", "&ok=1"] {
+                let blob = STANDARD.encode(format!("{prefix}{pw}{suffix}"));
+                let back = unsaid("enc.example", blob.clone());
+                assert!(back.contains(name), "{prefix}|{suffix}: {back}");
+                let rest = STANDARD.decode(back.replace(name, "").as_bytes()).unwrap_or_default();
+                assert!(!String::from_utf8_lossy(&rest).contains("ss&\"w"), "{prefix}|{suffix}");
+            }
+        }
     }
 
     /// A card sits in an ordinary field, like a code: the checkout page runs no script while the agent is on it, and
@@ -1884,8 +1969,8 @@ mod tests {
         for v in ["4242424242424242", "4242 4242 4242 4242"] {
             FILLED.locked().push(("f.example".into(), v.into(), "vault:card:visa:number".into(), page.into()));
         }
-        assert!(holds_a_secret("f.example", page, || Some("0".into())));
-        assert!(!holds_a_secret("f.example", "https://f.example/thanks", || Some("0".into())), "the card went with the page");
+        assert!(holds_a_secret("f.example", page));
+        assert!(!holds_a_secret("f.example", "https://f.example/thanks"), "the card went with the page");
         assert_eq!(unsaid("f.example", "Card 4242 4242 4242 4242 (4242424242424242)".into()), "Card vault:card:visa:number (vault:card:visa:number)");
     }
 
@@ -1927,8 +2012,8 @@ mod tests {
         let page = "https://h.example/login";
         owner_typed("h.example", "Owner-Pass-77", page);
         assert_eq!(unsaid("h.example", "value: Owner-Pass-77".into()), format!("value: {}", crate::hands::BY_OWNER));
-        assert!(holds_a_secret("h.example", page, || Some("0".into())), "on its page, even once the field has gone");
-        assert!(!holds_a_secret("h.example", "https://h.example/feed", || Some("0".into())), "signed in and moved on: scripts run again");
+        assert!(holds_a_secret("h.example", page), "on its page, even once the field has gone");
+        assert!(!holds_a_secret("h.example", "https://h.example/feed"), "signed in and moved on: scripts run again");
         // A password the node filled from the vault, still in its field when the owner clicks on, keeps its name.
         FILLED.locked().push(("h.example".into(), "Vault-Pass-12".into(), "vault:h.example:me".into(), page.into()));
         owner_typed("h.example", "Vault-Pass-12", page);
@@ -1969,13 +2054,13 @@ mod tests {
     #[test]
     fn a_fragment_never_lets_scripts_back_onto_a_filled_page() {
         FILLED.locked().push(("frag.example".into(), "Frag-Pass-31".into(), "vault:frag.example:me".into(), "https://frag.example/login".into()));
-        assert!(holds_a_secret("frag.example", "https://frag.example/login#done", || Some("1".into())), "the same page, its field still there");
-        assert!(holds_a_secret("frag.example", "https://frag.example/login#", || Some("1".into())));
-        assert!(!holds_a_secret("frag.example", "https://frag.example/home", || Some("0".into())), "another page");
+        assert!(holds_a_secret("frag.example", "https://frag.example/login#done"), "the same page, its field still there");
+        assert!(holds_a_secret("frag.example", "https://frag.example/login#"));
+        assert!(!holds_a_secret("frag.example", "https://frag.example/home"), "another page");
         // The node's own fills are held to the browser's name for the document, which no fragment or pushState moves.
         FILLED.locked().push(("doc.example".into(), "Doc-Pass-32".into(), "vault:doc.example:me".into(), "document:A1".into()));
-        assert!(holds_a_secret("doc.example", "document:A1", || Some("1".into())));
-        assert!(!holds_a_secret("doc.example", "document:B2", || Some("0".into())), "a new load");
+        assert!(holds_a_secret("doc.example", "document:A1"));
+        assert!(!holds_a_secret("doc.example", "document:B2"), "a new load");
     }
 
     /// The redaction of a secret never runs out while other things are filled: filling other logins, here or on
