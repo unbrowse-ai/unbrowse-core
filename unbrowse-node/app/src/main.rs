@@ -27,6 +27,7 @@ mod listing;
 mod link;
 mod money;
 mod network;
+mod owner_dialog;
 mod owner_nodes;
 mod earnings;
 mod passkey;
@@ -2689,7 +2690,14 @@ fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
 /// one entry in `commands::OWNER_COMMANDS`.
 pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
     match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
-        Some(c) => c.run(node, &a).await,
+        Some(c) => {
+            // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
+            // that reached here proves only that the caller runs as this user.
+            if let Some(question) = commands::asks_the_owner(cmd, &a).filter(|_| c.has_its_arguments(&a)) {
+                owner_dialog::ask(question).await.map_err(OwnerError::Failed)?;
+            }
+            c.run(node, &a).await
+        }
         None => Err(OwnerError::Unknown),
     }
 }
