@@ -223,7 +223,8 @@ flowchart TB
     root -->|"hash(label, index)"| ak["Agent key N<br/>(caps, expiry, per agent)"]
     root -->|"hash(vault label)"| vk["Vault key"]
     vk -->|"+ site + counter"| pw["Derived password<br/>(never stored; rotate = bump counter)"]
-    root -->|BIP-39 entropy, read straight| phrase["24-word recovery phrase"]
+    seed["12 seed words (new nodes)"] -->|"BIP-39 seed, BIP-32 m/44'/60'/0'/0/0"| root
+    root -->|"BIP-39 entropy, read straight (older nodes)"| phrase["24-word recovery phrase"]
     vault["Vault entries<br/>stored logins, code keys, passkeys"]
     vk --> vault
 ```
@@ -241,9 +242,13 @@ The round-trip check writes a probe secret, reads it back and compares: some Lin
 return other bytes, which would leave the node holding a key it can't read. When that happens the node keeps the key —
 and the vault — in a file instead. macOS/Windows and healthy Linux keyrings keep using the OS keystore.
 
-> **Recovery phrase caveat.** The 24 words are the key's raw bytes written as BIP-39 *entropy* — they restore the key
-> into another Unbrowse node, but they are **not** a standard seed phrase: importing them into MetaMask or a hardware
-> wallet derives a *different* address. To use the wallet elsewhere, import the raw 32-byte private key.
+> **Recovery phrase.** A new node's root key is made from 12 seed words at the standard Ethereum path
+> `m/44'/60'/0'/0/0` (`crates/core/src/seed.rs`), so the same 12 words open the same address in MetaMask, Rabby or any
+> EVM wallet. The words are kept beside the key (`root.key.seed`, or a second Keychain item `root-key.seed`) so the node
+> can show them again. A node made before seed words keeps its key, since its address is its identity on chain. Its 24
+> words are the key's raw bytes written as BIP-39 *entropy*: they restore the key into an Unbrowse node, but a wallet
+> app reading them derives a *different* address. To open such a node's wallet elsewhere, export its key
+> (`wallet export`, an Ethereum keystore file). Restore tells the two apart by word count.
 
 **Website passkeys** are on by default: when the node signs in with a vault login and the site offers a passkey, the
 node keeps it (sealed under the root key) and answers the prompt itself. See the root [README](../README.md) for the

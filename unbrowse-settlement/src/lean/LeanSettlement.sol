@@ -106,6 +106,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // First voucher epoch the contract refuses, stored as revocation epoch + 1, so zero
         // stays "never revoked". Vouchers for earlier epochs remain claimable (PRD US-004).
         uint64 revokedAt;
+        // Whether the key has signed a voucher of the payer's that was claimed: its own act for the payer, which a grant
+        // alone, the payer's word, is not. Only such a key is the payer's party (`linked`, audit 2026-11-04 finding 7).
+        bool used;
     }
 
     /// @notice An earner's claims made in one epoch, vesting `VEST_EPOCHS` after `epoch`.
@@ -236,6 +239,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint64 public immutable unbondEpochs;
     /// @notice The platform share's recipient (spec §47.2). It has no other role: no function is its alone (R1.10).
     address public immutable platform;
+    /// @notice Platform share not yet paid out: a transfer to `platform` that fails (e.g. a USDC blacklist) is kept
+    ///         here instead of reverting the claim, and `payPlatform` sends it later.
+    uint256 public platformOwed;
     /// @notice The UNB/USDC pool every swap goes through (R9.27), fixed at construction like every other address here
     ///         (R10.3); zero means none, and then nothing is swapped. Its pair is this contract's own USDC and UNB.
     IUnbPool public immutable pool;
@@ -569,7 +575,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 _keep(_kept[msg.sender][agent][ep], k);
             }
         }
-        _agents[msg.sender][agent] = AgentKey(capPerEpoch, expiry, false, 0);
+        // A key that signed under a grant still standing stays the payer's party; one revoked must sign again.
+        _agents[msg.sender][agent] = AgentKey(capPerEpoch, expiry, false, 0, k.used && !k.revoked);
         emit AgentAuthorized(msg.sender, agent, capPerEpoch, expiry);
     }
 
@@ -611,6 +618,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit AgentRevoked(msg.sender, agent);
     }
 
+    /// @notice Sends the held platform share to `platform`. Anyone may call it; it pays only `platform`.
+    function payPlatform() external {
+        uint256 a = platformOwed;
+        platformOwed = 0;
+        usdc.safeTransfer(platform, a);
+    }
+
     /// @notice An agent key; spentThisEpoch is what has been claimed under the current epoch's vouchers.
     function agentOf(address payer, address agent)
         external
@@ -619,6 +633,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     {
         AgentKey storage k = _agents[payer][agent];
         return (k.capPerEpoch, k.expiry, k.revoked, _claimed[payer][agent][epoch()]);
+    }
+
+    /// @notice Whether `agent` is `payer`'s party now (R1.3): a key the payer granted, not revoked or expired, that has
+    ///         signed a voucher of the payer's that was claimed. A grant needs nothing of the key, so a grant alone links
+    ///         nobody; and a revoked or expired key is linked no more.
+    function linked(address payer, address agent) external view returns (bool) {
+        AgentKey storage k = _agents[payer][agent];
+        return k.used && !k.revoked && (k.expiry == 0 || k.expiry > block.timestamp);
     }
 
     /// @notice The first voucher epoch refused after revocation, stored as the revoking epoch + 1;
@@ -1105,7 +1127,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _settle(o);
     }
 
-    function _verify(Voucher calldata v, bytes calldata agentSig) private view {
+    function _verify(Voucher calldata v, bytes calldata agentSig) private {
         (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(voucherDigest(v), agentSig);
         if (err != ECDSA.RecoverError.NoError || signer != v.agent) revert BadSignature();
 
@@ -1119,6 +1141,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
         uint64 now_ = epoch();
         if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
+        // The key has now acted for the payer: its signature, checked above, is its consent to be the payer's.
+        if (!k.used) k.used = true;
     }
 
     function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof, Owed memory o) private {
@@ -1152,7 +1176,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (a.pending > a.balance) a.pending = a.balance;
 
         uint256 platformCut = amount * PLATFORM_PCT / 100;
-        if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
+        if (platformCut != 0 && !usdc.trySafeTransfer(platform, platformCut)) platformOwed += platformCut;
         uint256 toContributor;
         uint256 paid; // the site's share and the servers'
         uint256 pool; // the contributor share's pool part

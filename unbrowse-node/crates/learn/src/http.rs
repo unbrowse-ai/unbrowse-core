@@ -57,19 +57,45 @@ impl ChromeFetch {
             }
             emulation.tls_options = Some(tls);
         }
-        let client = wreq::Client::builder()
+        let builder = wreq::Client::builder()
             .emulation(emulation)
             // A public name that resolves inside the owner's network is refused before anything is sent, and the
             // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
             .no_proxy()
             .dns_resolver(crate::egress::Resolver(egress))
             // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
-            .redirect(wreq::redirect::Policy::none())
-            .build()
-            .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
+            .redirect(wreq::redirect::Policy::none());
+        #[cfg(feature = "test-roots")]
+        let builder = match test_roots()? {
+            Some(store) => builder.tls_cert_store(store),
+            None => builder,
+        };
+        let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None, egress })
     }
 
+}
+
+/// Test harness only (`antithesis/`, feature `test-roots`): the bundled Mozilla roots plus the PEM certificates in
+/// `UNBROWSE_TEST_EXTRA_ROOTS`, so a fixture site can serve HTTPS under a test CA and a route another node listed runs
+/// against it under the same HTTPS-only, public-address rule (`egress::Egress::Foreign`) as in production. A build
+/// without the feature never reads the variable, and the rule itself is unchanged either way: only the trust anchors
+/// differ.
+#[cfg(feature = "test-roots")]
+fn test_roots() -> Result<Option<wreq::tls::trust::CertStore>, ReplayError> {
+    let Ok(path) = std::env::var("UNBROWSE_TEST_EXTRA_ROOTS") else {
+        return Ok(None);
+    };
+    let pem = std::fs::read(&path).map_err(|e| ReplayError::BadUrl(format!("UNBROWSE_TEST_EXTRA_ROOTS {path}: {e}")))?;
+    wreq::tls::trust::CertStore::builder()
+        .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
+        .add_stack_pem_certs(&pem)
+        .build()
+        .map(Some)
+        .map_err(|e| ReplayError::BadUrl(format!("UNBROWSE_TEST_EXTRA_ROOTS {path}: {e}")))
+}
+
+impl ChromeFetch {
     /// The node's own identity, kept honest next to the Chrome-shaped transport.
     pub fn with_identity(mut self, ua: &str) -> Self {
         self.user_agent = Some(ua.to_string());
@@ -199,6 +225,10 @@ impl ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
+        // Someone else's route waits a bounded time for its answer, connection to last byte (`egress::FOREIGN_TIMEOUT`).
+        if let Some(t) = self.egress.timeout() {
+            builder = builder.timeout(t);
+        }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
         if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
             let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
@@ -216,10 +246,17 @@ impl ChromeFetch {
                 response_headers.push((k.as_str().to_string(), v.to_string()));
             }
         }
-        let response_body = self
-            .rt
-            .block_on(resp.text())
-            .map_err(|e| ReplayError::Transport(format!("{e}")))?;
+        let response_body = match self.egress.answer_max() {
+            // Someone else's route gets an answer of bounded size, refused as soon as it says or sends more.
+            Some(max) => {
+                if resp.content_length().is_some_and(|n| n > max as u64) {
+                    return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
+                }
+                let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
+                String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
+            }
+            None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+        };
         Ok((status, response_headers, response_body))
     }
 }

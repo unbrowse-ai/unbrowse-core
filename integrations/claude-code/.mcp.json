@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "unbrowse": {
+      "type": "http",
+      "url": "${user_config.node_url}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.agent_token}"
+      },
+      "timeout": 330000
+    }
+  }
+}

@@ -537,7 +537,6 @@ contract ListingsTest is ListingsBase {
         _claimN(_id(CONTENT), 1, 1 ether);
         _claimN(_id("sha256:a-copy-with-other-bytes"), 1, 1 ether);
         vm.warp(block.timestamp + EPOCH);
-        nextIndex = 0;
 
         // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
         (uint256 aliceStake,,) = s.stakes().stakeOf(route, alice);
@@ -571,7 +570,6 @@ contract ListingsTest is ListingsBase {
         stc2.stakeOn(route, 2 ether);
         _claimN(id, 1, 1 ether); // the copier's check
         vm.warp(block.timestamp + EPOCH);
-        nextIndex = 0;
         // Its stake there: the 2 it staked and the withheld half of its first claim (R6.9).
         (uint256 copierStake,,) = stc2.stakeOf(route, copier);
         (uint256 counted,,,) = s.stakes().routePool(route);
@@ -582,7 +580,6 @@ contract ListingsTest is ListingsBase {
         assertEq(counted, copierStake, "the stake is the copier's, and its check still holds");
         // Alice's entry serves from now on; the copier no longer checks the route, and its stake lapses.
         vm.warp(block.timestamp + 3 * EPOCH);
-        nextIndex = 0;
         (counted,,,) = s.stakes().routePool(route);
         assertEq(counted, 0, "the copier's stake lapsed");
         uint256 before = earned(alice);
@@ -716,6 +713,35 @@ contract ListingsTest is ListingsBase {
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the builder keeps its entry");
     }
+
+    /// Finding 7b (2026-11-04 review): a copier that shows its later copy before the original's first claim, with no
+    /// line paid on it, starts no clock. However long the route then earns without anyone showing the original, the
+    /// original's earlier root still takes the credit; the window opens only when that contest moves it, so a squatter
+    /// still can't take it once that is final.
+    function test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal() public {
+        Listings.Shown memory squat = _postOne(MALLORY_PK, CONTENT); // a guessed body, earlier still
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT); // learned from the original's gossip
+        bytes32 id = _id(CONTENT);
+        ls.show(_one(copy)); // free, and nothing paid
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        _claimWith(_none(), id, 10 ether); // the route earns, for the copier, with no listing carried
+        assertEq(earned(copier), 5.5 ether);
+
+        ls.correctCredit(original);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the original takes its content back");
+        _claimWith(_none(), id, 10 ether);
+        assertEq(earned(alice), 5.5 ether, "and is paid from then on");
+
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(squat);
+        (c,,,) = s.entry(id);
+        assertEq(c, alice, "a contested credit is final after the window");
+    }
 }
 
 /// The same, on a chain with an ERC-8004 registry: a listing names its contributor by `agentId`, and its signer must be
@@ -821,7 +847,6 @@ contract ListingsFraudTest is ListingsBase {
 
     function _warp(uint64 epochs) internal {
         vm.warp(block.timestamp + uint256(epochs) * EPOCH);
-        nextIndex = 0;
     }
 
     function _conflict(uint256 pk, string memory content)
@@ -1471,7 +1496,6 @@ contract ListingsVoteTest is ListingsBase {
         _claimWith(_one(_shownFor[_id(CONTENT)]), _id(CONTENT), 1 ether); // the payer's check through Alice's entry
         // A claim once its stake counts: the route's pool pays it, and the proof holds what it earned.
         vm.warp(block.timestamp + EPOCH);
-        nextIndex = 0;
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
         Listings.Listing memory la = _listing(alice, CONTENT);

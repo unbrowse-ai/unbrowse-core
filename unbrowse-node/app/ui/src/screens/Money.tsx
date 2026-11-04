@@ -4,7 +4,7 @@ import { Button } from "@/components/quartz/ui/button";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
 import { type OwnerLink } from "../core";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
-import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
@@ -42,7 +42,7 @@ export function Money() {
         <Header />
         <Status status={state === "offline" ? "warn" : "idle"}>{notUp(node.chain.data)}</Status>
         <Agents money={d} />
-        <Advanced description="This node's address and the network">
+        <Advanced>
           <IdentityPanel settlement={null} meta={null} />
         </Advanced>
       </>
@@ -56,7 +56,7 @@ export function Money() {
       <Balance money={d} arrived={arrived} test={state === "test"} />
       <Agents money={d} />
       <EarningsSummary money={d} />
-      <Advanced description="Where the balance sits, the deposit, the security hold, your price and paying from your account">
+      <Advanced>
         <Details money={d} wallet={w.data} />
         <EarningsPanel />
         <PricePanel wallet={w.data} />
@@ -94,23 +94,21 @@ function notUp(c: Parameters<typeof payments>[0]): string {
   if (isDevnet(c)) return c?.error ? `The local chain didn't start: ${c.error}` : "Starting the local chain…";
   switch (payments(c)) {
     case "not_open":
-      return "Payments aren't open on this network yet. Your node still learns and calls routes for your agents; paid routes and earnings start once they are.";
+      return "Payments aren't open on this network yet.";
     case "offline":
-      return `${PAYMENTS_WORD.offline}: ${c?.error ?? "the network doesn't answer"}. The node tries again by itself.`;
+      return `${PAYMENTS_WORD.offline}: ${c?.error ?? "the network doesn't answer"}.`;
     default:
       return "Connecting to the network…";
   }
 }
 
-function Header({ actions }: { actions?: React.ReactNode }) {
+function Header() {
   return (
     <PageHeader size="sm">
       <PageHeaderRow>
         <PageHeaderContent>
           <PageHeaderTitle className="max-sm:type-heading">Money</PageHeaderTitle>
-          <PageHeaderDescription>Your agents pay for other people's routes from this balance, each up to its daily limit. Network fees are included in each price.</PageHeaderDescription>
         </PageHeaderContent>
-        {actions && <PageHeaderActions>{actions}</PageHeaderActions>}
       </PageHeaderRow>
     </PageHeader>
   );
@@ -131,7 +129,7 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
           <div className="flex flex-col gap-1">
             <span className="type-label text-text-2">Balance{test && <Badge className="ms-2">Test mode</Badge>}</span>
             <span className="type-display text-text-1 data">{d ? dollars(d.balance) : "…"}</span>
-            <span className="type-body-sm text-text-2">{d ? `${dollars(d.available_to_spend)} available to spend now` : ""}</span>
+            <span className="type-body-sm text-text-2">{d ? `${dollars(d.available_to_spend)} available` : ""}</span>
           </div>
           <div className="flex flex-wrap gap-2">
             {test && <Button variant="secondary" onClick={() => setTestFunds(true)}>Add test funds</Button>}
@@ -141,12 +139,12 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
         {arrived && <Status status="ok">Funds arrived: {arrived} added to your balance.</Status>}
         {need > 0 && (
           <p className="type-body-lg text-text-1">
-            Add {usd(need)} to start. <span className="type-body text-text-2">It covers your node's one-time registration and what your agents pay from.</span>
+            Add {usd(need)} to start.
           </p>
         )}
         {opened && (
           <p className="type-body-sm text-text-2">
-            {opened.opened ? "The page to add funds opened in your browser. Your balance updates here once they land." : <>Open <code className="type-code-sm break-all text-text-1">{opened.url}</code> to add funds.</>}
+            {opened.opened ? "Opened in your browser." : <>Open <code className="type-code-sm break-all text-text-1">{opened.url}</code> to add funds.</>}
           </p>
         )}
         <div>
@@ -166,7 +164,7 @@ function SendYourself() {
   const me = node.identity.data?.address;
   return (
     <div className="flex flex-col gap-2 rounded-md bg-well p-3">
-      <p className="type-body-sm text-text-2">Send USDC on Arc to your node's address. It counts in your balance as soon as it lands, and the node keeps a little of it for network fees.</p>
+      <p className="type-body-sm text-text-2">Send USDC on Arc to</p>
       <div className="flex items-center gap-2">
         <code className="min-w-0 type-code-sm break-all text-text-1">{me ?? "Reading the address…"}</code>
         {me && <CopyButton value={me} label="node address" />}
@@ -189,7 +187,6 @@ function TestFundsDialog({ onClose }: { onClose: () => void }) {
       open
       onOpenChange={(o) => !o && onClose()}
       title="Add test funds"
-      description="Test mode: this adds test money minted on this computer. It is worth nothing and never leaves it."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -223,7 +220,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
       </TableHeader>
       <TableBody>
         {live.length === 0 ? (
-          <TableRow><TableCell colSpan={4} className="type-body text-text-2">No agents yet. Your node makes your first one by itself; add another for each agent you want to keep apart.</TableCell></TableRow>
+          <TableRow><TableCell colSpan={4} className="type-body text-text-2">No agents yet.</TableCell></TableRow>
         ) : (
           live.map((a) => {
             const s = d?.agents.find((x) => x.index === a.index);
@@ -236,8 +233,8 @@ function Agents({ money: d }: { money: MoneyData | null }) {
                 <TableCell className="text-end data">{s ? dollars(s.spent_today) : <span className="text-text-3">None</span>}</TableCell>
                 <TableCell className="text-end data">{usd(a.cap_usdc)}</TableCell>
                 <TableCell className="text-end">
-                  <Button size="xs" variant="ghost" onClick={() => setLimit(a)}>Change limit</Button>
-                  <Button size="xs" variant="ghost" onClick={() => setRemoving(a)}>Remove</Button>
+                  <Button size="xs" variant="ghost" aria-label={`Change limit of ${a.name}`} onClick={() => setLimit(a)}>Change limit</Button>
+                  <Button size="xs" variant="ghost" aria-label={`Remove ${a.name}`} onClick={() => setRemoving(a)}>Remove</Button>
                 </TableCell>
               </TableRow>
             );
@@ -250,7 +247,7 @@ function Agents({ money: d }: { money: MoneyData | null }) {
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={`Remove ${removing?.name}?`}
-        description="It stops working at once. What it already used is still paid; nothing it asks for after is."
+        description="It stops working at once."
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
@@ -274,7 +271,6 @@ function LimitDialog({ agent, onClose }: { agent: Agent; onClose: () => void }) 
       open
       onOpenChange={(o) => !o && onClose()}
       title={`${agent.name}'s daily limit`}
-      description="The most this agent spends in a day. A call past it is refused before anything is paid."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -299,17 +295,16 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
     <Panel>
       <PanelHeader>
         <PanelTitle>Earnings</PanelTitle>
-        <PanelMeta>From your routes other agents use</PanelMeta>
       </PanelHeader>
       <PanelBody className="gap-4 p-4">
         <div className="grid gap-4 sm:grid-cols-3">
-          <Figure label="Available" value={dollars(e?.available)} hint="Ready to cash out" />
-          <Figure label="On hold" value={dollars(e?.on_hold)} hint="Available 14 days after it is earned" />
-          <Figure label="Security hold" value={`${amount(Number(e?.security_hold ?? 0), { decimals: 0 })} UNB points`} hint="Stands behind the routes you share; it fills from your earnings, and its value can change" />
+          <Figure label="Available" value={dollars(e?.available)} />
+          <Figure label="On hold" value={dollars(e?.on_hold)} hint="For 14 days" />
+          <Figure label="Security hold" value={`${amount(Number(e?.security_hold ?? 0), { decimals: 0 })} UNB points`} hint="Its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0) || !signedIn} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_vested")}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
-          <span className="type-body-sm text-text-2">{signedIn ? "Cash out sends it to your account." : "Sign in first: earnings cash out to your account."}</span>
+          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_vested")}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <span className="type-body-sm text-text-2">{signedIn ? "To your linked wallet" : "To this node's wallet"}</span>
         </div>
         {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       </PanelBody>
@@ -317,12 +312,12 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
   );
 }
 
-function Figure({ label, value, hint }: { label: string; value: string; hint: string }) {
+function Figure({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
     <div className="flex flex-col gap-0.5">
       <span className="type-label text-text-2">{label}</span>
       <span className="type-heading text-text-1 data">{value}</span>
-      <span className="type-body-sm text-text-3">{hint}</span>
+      {hint && <span className="type-body-sm text-text-3">{hint}</span>}
     </div>
   );
 }
@@ -334,7 +329,6 @@ function Details({ money: d, wallet: w }: { money: MoneyData | null; wallet: Wal
     <Panel>
       <PanelHeader>
         <PanelTitle>Where the balance sits</PanelTitle>
-        <PanelMeta>USDC on Arc, one dollar each</PanelMeta>
       </PanelHeader>
       <PanelBody className="p-4">
         <dl className="grid grid-cols-[1fr_auto] gap-x-6 gap-y-1 type-body-sm">
@@ -381,11 +375,7 @@ function PricePanel({ wallet: d }: { wallet: WalletData | null }) {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex min-w-0 flex-col gap-0.5">
             <span className="type-label font-medium text-text-1 data">{d && d.fee > 0 ? `${amount(d.fee, { decimals: 3 })} USDC a fetch, for every route you list` : "No fee set on the chain: each listing carries its own price"}</span>
-            <span className="type-body-sm text-text-2">
-              {d?.pricing.auto
-                ? `Each new day the fee moves up a tenth if more paid fetches came than the day before, down if fewer or none. Yesterday: ${count(d.pricing.lines)} paid fetches.`
-                : "One write on the chain reprices every listed route at once."}
-            </span>
+            {d?.pricing.auto && <span className="type-body-sm text-text-2 data">Yesterday: {count(d.pricing.lines)} paid fetches</span>}
           </div>
           <Button size="sm" variant="secondary" onClick={() => setPricing(true)} disabled={!d}>{d && d.fee > 0 ? "Change price" : "Set price"}</Button>
         </div>
@@ -408,7 +398,7 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
         {d?.pending_withdrawal ? <PanelMeta>{`${amount(d.pending_withdrawal)} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">A withdrawal completes two days after you ask, so no agent's payment is left without funds. Once you're signed in, it goes to your account. USDC you bought by card is meant to be spent on calls.</p>
+        <p className="type-body text-text-2">A withdrawal completes two days after you ask.</p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" onClick={() => setMove("deposit")} disabled={!d?.held}>Move to the deposit</Button>
           <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d?.deposit}>Ask to withdraw</Button>
@@ -469,18 +459,17 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
         <ItemGroup>
           <Item>
             <ItemContent>
-              <ItemTitle>This node's address</ItemTitle>
+              <ItemTitle>This node's wallet</ItemTitle>
               <ItemDescription className="font-mono break-all">{me ?? node.identity.error ?? "Reading the key"}</ItemDescription>
-              <ItemDescription>Signs the node's writes and pays their network fees. USDC sent here counts in your balance.</ItemDescription>
             </ItemContent>
             <ItemActions>{me && <CopyButton value={me} label="node address" />}</ItemActions>
           </Item>
           <Item>
             <ItemContent>
-              <ItemTitle>Your account</ItemTitle>
-              <ItemDescription className="font-mono break-all">{owner ?? "Not signed in: sign in in Settings"}</ItemDescription>
+              <ItemTitle>Linked wallet</ItemTitle>
+              <ItemDescription className="font-mono break-all">{owner ?? "None"}</ItemDescription>
             </ItemContent>
-            <ItemActions>{owner && <CopyButton value={owner} label="your account" />}</ItemActions>
+            <ItemActions>{owner && <CopyButton value={owner} label="linked wallet" />}</ItemActions>
           </Item>
           {settlement && (
             <Item>
@@ -497,10 +486,10 @@ function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: 
 }
 
 /** Each move, the currency it moves and the command that makes it (Advanced only). */
-const MOVES: Record<Exclude<Move, null>, { title: string; description: string; cmd: string; button: string; unit: "USDC" | "UNB" }> = {
-  faucet: { title: "Get test USDC and UNB", description: "The local chain's faucets mint this much test USDC and test UNB into this node's address.", cmd: "faucet", button: "Mint test money", unit: "USDC" },
-  deposit: { title: "Move to the deposit", description: "Moves USDC from this node's address into the Settlement deposit agents pay from. The node does this by itself up to the floor in Settings.", cmd: "deposit", button: "Move", unit: "USDC" },
-  withdraw: { title: "Ask to withdraw", description: "The amount leaves the deposit two days from now. Until then it still backs what your agents used.", cmd: "request_withdraw", button: "Ask to withdraw", unit: "USDC" },
+const MOVES: Record<Exclude<Move, null>, { title: string; description?: string; cmd: string; button: string; unit: "USDC" | "UNB" }> = {
+  faucet: { title: "Get test USDC and UNB", cmd: "faucet", button: "Mint test money", unit: "USDC" },
+  deposit: { title: "Move to the deposit", cmd: "deposit", button: "Move", unit: "USDC" },
+  withdraw: { title: "Ask to withdraw", description: "It leaves the deposit in two days.", cmd: "request_withdraw", button: "Ask to withdraw", unit: "USDC" },
 };
 
 /** What a move can take at most: the wallet's USDC for a deposit, the deposit for a withdrawal. */
@@ -538,7 +527,7 @@ function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wall
         </>
       }
     >
-      <Field label="Amount" suffix={move === "faucet" ? "of each" : m.unit === "UNB" ? "UNB points" : m.unit} inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} ${m.unit} available.` : undefined} />
+      <Field label="Amount" suffix={move === "faucet" ? "of each" : m.unit === "UNB" ? "UNB points" : m.unit} inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} ${m.unit} available` : undefined} />
       {tooMuch && <p className="type-body text-fail-text">That's more than you have.</p>}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
@@ -573,12 +562,9 @@ function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () =>
         </>
       }
     >
-      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${amount(n * 0.55, { decimals: 4 })} USDC each time an agent's fetch passes. A failed call is never charged.` : "Set a fee above zero."} />
+      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${amount(n * 0.55, { decimals: 4 })} USDC a passed fetch` : "Set a fee above zero."} />
       <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-col gap-0.5">
-          <span className="type-label font-medium text-text-1">Adjust with demand</span>
-          <span className="type-body-sm text-text-2">Once a day: up a tenth when more paid fetches came than the day before, down when fewer or none, never past your bounds.</span>
-        </div>
+        <span className="type-label font-medium text-text-1">Adjust with demand</span>
         <Switch aria-label="Adjust with demand" checked={auto} onCheckedChange={setAuto} />
       </div>
       {auto && (
@@ -606,10 +592,9 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
   }
   if (setup) {
     return (
-      <Dialog open onOpenChange={(o) => !o && onClose()} title={`${name} is ready`} description="Give the agent this setup once. It won't be shown again; a lost one means adding the agent again." footer={<Button onClick={onClose}>Done</Button>}>
+      <Dialog open onOpenChange={(o) => !o && onClose()} title={`${name} is ready`} description="It won't be shown again." footer={<Button onClick={onClose}>Done</Button>}>
         <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1 whitespace-pre-wrap break-all">{setup}</pre>
         <CopyButton value={setup} label="setup string" showLabel />
-        <p className="type-body-sm text-text-2">The agent then says what it wants and the node does it, learning routes as it goes: tools unbrowse_do, unbrowse_browse, unbrowse_search and unbrowse_call.</p>
       </Dialog>
     );
   }
@@ -618,7 +603,6 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       open
       onOpenChange={(o) => !o && onClose()}
       title="Add an agent"
-      description="Each agent gets its own key, made from your node's, with a daily limit it can't spend past."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -627,7 +611,7 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <Field label="Agent name" placeholder="Claude Code" value={name} onChange={(e) => setName(e.target.value)} />
-      <Field label="Daily limit" suffix="$" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint="Spending past it is refused before anything is paid." />
+      <Field label="Daily limit" suffix="$" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} />
       <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
@@ -635,8 +619,9 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
 }
 
 /**
- * The root key as 24 words. The words live in this component's state only while shown: hiding them or leaving the
- * screen drops them, and nothing caches them.
+ * The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or
+ * 24 words for an older node, which bring back this node only. The word count says which. The words live in this
+ * component's state only while shown: hiding them or leaving the screen drops them, and nothing caches them.
  */
 export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   const [words, setWords] = useState<string[] | null>(null);
@@ -658,12 +643,15 @@ export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>Backup key as 24 words</PanelTitle>
+        <PanelTitle>Recovery phrase</PanelTitle>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">
-          These 24 words are your node's backup key. Its balance, every agent and every derived password come from it, and this computer's keychain holds the only copy. Write them down and keep them off this computer: anyone with them has all of it. They bring back this node; another wallet app reading them shows a different address.
-        </p>
+        <p className="type-body text-text-2">Anyone with these words has everything on this node. Keep them off this computer.</p>
+        {words && (
+          <p className="type-body text-text-2">
+            {words.length === 12 ? "They open this wallet in any wallet app." : "An older node's key: it restores this node only, not in a wallet app."}
+          </p>
+        )}
         {words && (
           <ol className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-lg bg-well p-3 sm:grid-cols-4">
             {words.map((w, i) => (
@@ -695,11 +683,11 @@ export function BondExplained() {
 }
 
 /** The four places earnings come from, each with what is vesting, withdrawable, held and still to collect. */
-const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying" | "delegating">; label: string; said: string; always?: boolean }[] = [
-  { key: "routes", label: "From your routes", said: "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", always: true },
-  { key: "verifying", label: "From verifying", said: "Your share of the routes' pools your stake checks, by stake", always: true },
-  { key: "delegating", label: "From delegating", said: "What your delegations earned, after each verifier's commission" },
-  { key: "serving", label: "From serving", said: "Your share of the 5% for serving a route's recipe" },
+const SOURCES: { key: keyof Pick<Earnings, "routes" | "serving" | "verifying" | "delegating">; label: string; always?: boolean }[] = [
+  { key: "routes", label: "From your routes", always: true },
+  { key: "verifying", label: "From verifying", always: true },
+  { key: "delegating", label: "From delegating" },
+  { key: "serving", label: "From serving" },
 ];
 
 /**
@@ -719,24 +707,21 @@ function EarningsPanel() {
     ["Available", l.withdrawable],
     ["Cashed out", l.withdrawn],
     ["Into your security hold", l.to_bond],
-    ...(key === "verifying" || key === "delegating" ? ([["To collect", l.uncollected], ["Held", l.held]] as [string, number][]) : []),
+    ...(key === "verifying" || key === "delegating" ? ([["To collect", l.uncollected], ["Held during a fraud vote", l.held]] as [string, number][]) : []),
   ];
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>Earnings by where they came from</PanelTitle>
+        <PanelTitle>Earnings by source</PanelTitle>
         {d && <PanelMeta>{usdc(d.withdrawable)} USDC available, {usdc(d.vesting)} on hold</PanelMeta>}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <div className="grid gap-3 md:grid-cols-3">
-          {shown.map(({ key, label, said }) => {
+          {shown.map(({ key, label }) => {
             const l = d?.[key];
             return (
               <div key={key} className="flex flex-col gap-2 rounded-md bg-well p-3">
-                <div>
-                  <div className="type-label font-medium text-text-1">{label}</div>
-                  <div className="type-body-sm text-text-2">{said}</div>
-                </div>
+                <div className="type-label font-medium text-text-1">{label}</div>
                 <div className="type-heading text-text-1 data">{l ? `${usdc(l.earned)} USDC` : "…"}</div>
                 {l && (
                   <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 type-body-sm">
@@ -752,11 +737,6 @@ function EarningsPanel() {
             );
           })}
         </div>
-        <p className="type-body-sm text-text-2">
-          In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is
-          full, up to half goes into it as UNB points. Verifying and delegating earnings wait in their pools until you collect them. Held is what your stake
-          earned while a fraud vote runs on a route you back: paid back if the vote spares you.
-        </p>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" disabled={!(toCollect > 0)} pending={act.busy === "collect"} onClick={() => act.run("collect", "collect_earnings").then(() => e.reload())}>
             {toCollect > 0 ? `Collect ${usdc(toCollect)} USDC` : "Nothing to collect"}
@@ -782,12 +762,6 @@ function DelegationPanel() {
         <PanelTitle>Delegate UNB points to a verifier</PanelTitle>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
-          <li>Delegate UNB to a verifier and it counts in that verifier's bond, so it can stake more on the routes it checks.</li>
-          <li>You share its route fees after its commission, the cut it keeps of its delegators' part. A change of commission waits 30 days.</li>
-          <li>You share its risk too: a fraud proof that takes its stake takes delegated UNB with it, in proportion.</li>
-          <li>Taking it back waits 30 days. Holding UNB alone earns nothing.</li>
-        </ul>
         <div>
           <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>Delegate</Button>
         </div>
@@ -796,7 +770,7 @@ function DelegationPanel() {
         open={open}
         onOpenChange={(o) => !o && setOpen(false)}
         title="Delegate UNB to a verifier"
-        description="The UNB leaves your bond for the verifier's. You earn its route fees after its commission, and share its risk."
+        description="You earn its route fees after its commission, and share its risk: a fraud proof that takes its stake takes your UNB with it, in proportion. Taking it back waits 30 days."
         footer={
           <>
             <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
@@ -851,9 +825,6 @@ function WalletNodes() {
         {n && <PanelMeta>{amount(n.deposit_usdc)} USDC in your account's deposit</PanelMeta>}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">
-          Agents pay from this node's own balance. Instead, every node you sign in with this account can pay from your account's one deposit, each agent up to its own daily limit, once your account allows it. An agent falls back to this node's balance whenever your account's deposit can't cover a call. Each node still shares and earns under its own identity.
-        </p>
         {n && n.keys.length > 0 && (
           <Table>
             <TableHeader>
@@ -876,7 +847,7 @@ function WalletNodes() {
         )}
         {g && g.calls.length > 0 && (
           <div className="flex flex-col gap-2">
-            <p className="type-body text-text-1">To have this node's agents pay from your account's deposit, allow them from your account {short(g.wallet)}: in one step in your browser, or send these yourself.</p>
+            <p className="type-body text-text-1">Allow this node's agents to pay from {short(g.wallet)}, in your browser or by sending these yourself.</p>
             <div>
               <Button size="sm" pending={act.busy === "grant"} onClick={() => act.run("grant", "wallet_renew")}>Allow in my browser</Button>
             </div>
@@ -935,9 +906,7 @@ export function KeyBackup({ onRestored }: { onRestored: () => void }) {
         <PanelTitle>Backup key as a file</PanelTitle>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">
-          An encrypted file of your node's backup key, with everything on it: its balance, security hold and earnings. Choose a passphrase of 10 characters or more; the file is no use without it, and nobody can recover a forgotten one. Keep the file off this computer. It restores this node on a new computer, and opens in any wallet app that imports a keystore file.
-        </p>
+        <p className="type-body text-text-2">No one can recover a forgotten passphrase.</p>
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Passphrase" type="password" autoComplete="new-password" value={pass} onChange={(e) => setPass(e.target.value)} hint={pass && pass.length < 10 ? "At least 10 characters" : undefined} />
           <Field label="The passphrase again" type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} hint={again && again !== pass ? "Not the same passphrase" : undefined} />
@@ -977,7 +946,7 @@ function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
       open
       onOpenChange={(o) => !o && onClose(done != null)}
       title="Restore from a backup"
-      description="Restoring replaces this node's key with the one in the file. The current key is kept, not deleted. Sign in again after: a sign-in names the key it was made for."
+      description="It replaces this node's key; the current one is kept. Link your wallet again after, if you linked one."
       footer={
         done ? (
           <Button onClick={() => onClose(true)}>Done</Button>
@@ -1023,20 +992,20 @@ function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
     <Dialog
       open
       onOpenChange={(o) => !o && onClose(done != null)}
-      title="Restore from the 24 words"
-      description="Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted."
+      title="Restore from your words"
+      description="It replaces this node's key; the current one is kept."
       footer={
         done ? (
           <Button onClick={() => onClose(true)}>Done</Button>
         ) : (
           <>
             <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
-            <Button pending={busy} onClick={restore} disabled={n !== 24}>Restore this key</Button>
+            <Button pending={busy} onClick={restore} disabled={n !== 12 && n !== 24}>Restore this key</Button>
           </>
         )
       }
     >
-      {!done && <Field label="Your 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} of 24 words`} />}
+      {!done && <Field label="Your 12 or 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} words`} />}
       {done && (
         <p className="type-body text-text-1">
           {done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept in your Keychain.` : `That's this node's key already: ${done.address}.`}

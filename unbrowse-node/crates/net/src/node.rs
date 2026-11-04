@@ -975,7 +975,10 @@ fn kept(listings: Vec<Listing>, site: &str, seen: &mut HashSet<String>, room: us
     listings
         .into_iter()
         .filter(|l| l.site == site && entry_id(&l.entry_id))
-        .filter(|l| seen.insert(l.entry_id.to_ascii_lowercase()))
+        // Once per listing, not per entry: listings of one body are one entry (R2.4) and only accumulate (R2.16), and
+        // each contributor's words are what a goal finds its listing by (R2.22). The same listing from two providers
+        // is taken once.
+        .filter(|l| seen.insert(format!("{}|{}|{}", l.entry_id.to_ascii_lowercase(), l.contributor.to_ascii_lowercase(), l.description)))
         .take(MAX_LISTINGS_PER_SOURCE.min(room))
         .collect()
 }
@@ -2381,6 +2384,19 @@ mod tests {
         let more = vec![listing(&id(1), "example.com"), listing(&id(99), "other.example"), listing("route-1", "example.com"), listing(&id(500), "example.com")];
         assert_eq!(kept(more, "example.com", &mut seen, 1).iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(500)]);
         assert!(kept(vec![listing(&id(501), "example.com")], "example.com", &mut seen, 0).is_empty(), "no room left");
+    }
+
+    /// Two listings of one body are one entry (R2.4) and both stand (R2.16): an answer keeps each, by its own words
+    /// or its own contributor, and still takes a listing two providers both carry once.
+    #[test]
+    fn listings_that_share_a_body_are_each_kept() {
+        let e = format!("0x{:064x}", 7);
+        let said = |d: &str, by: &str| Listing { description: d.into(), contributor: by.into(), ..listing(&e, "example.com") };
+        let mut seen = HashSet::new();
+        let got = kept(vec![said("Look up items", "0xa"), said("Add to cart", "0xa"), said("Look up items", "0xb"), said("Add to cart", "0xA")], "example.com", &mut seen, MAX_LISTINGS);
+        let words: Vec<_> = got.iter().map(|l| (l.description.as_str(), l.contributor.as_str())).collect();
+        assert_eq!(words, [("Look up items", "0xa"), ("Add to cart", "0xa"), ("Look up items", "0xb")]);
+        assert!(kept(vec![said("Add to cart", "0xa")], "example.com", &mut seen, MAX_LISTINGS).is_empty(), "a second provider's copy");
     }
 
     /// What a node answers always reads within the asker's bounds, keeping the listings it put first.

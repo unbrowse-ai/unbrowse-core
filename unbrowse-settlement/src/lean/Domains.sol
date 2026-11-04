@@ -40,7 +40,7 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              rest of the deposit burns (Settlement's burn buffer, R4.6). Answer deposits come back at the settle,
 ///              except those of the witnesses who named a bound wallet, which stay until the binding seasons. When
 ///              `MAJORITY` reveals name one wallet, the settled answer, each reveal naming another wallet loses
-///              `minorityLossBps` of its answer deposit, burned, in a first round or a re-check (spec §86); a reveal
+///              `minorityLossBps` of its answer deposit, burned, in a first round or a re-check (spec §87); a reveal
 ///              that found no file, and a witness that doesn't reveal, lose nothing.
 ///           5. Until the binding seasons, anyone may deposit `RECHECK` times the largest answer deposit the first
 ///              witnesses still hold, in UNB, for a `recheck` by fresh witnesses. If `MAJORITY` of them don't name the
@@ -199,7 +199,7 @@ contract Domains is ReentrancyGuard {
     uint256 public immutable witnessFee;
     /// @notice The share of its answer deposit, in basis points, a witness loses, burned, when its reveal names a
     ///         wallet other than the settled answer `MAJORITY` reveals agree on (`domain.minority_loss`, R4.15 item 4,
-    ///         spec §86). OPEN (owner): fixed at deployment to the value the owner sets.
+    ///         spec §87). OPEN (owner): fixed at deployment to the value the owner sets.
     uint256 public immutable minorityLossBps;
 
     mapping(bytes32 => Site) private _sites;
@@ -240,7 +240,7 @@ contract Domains is ReentrancyGuard {
     event DomainBound(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt, uint256 backlog);
     event Unbound(bytes32 indexed domainHash, address indexed wallet);
     /// @notice A witness lost `amount` UNB of its answer deposit: all of it for naming a wallet a re-check overturned,
-    ///         or `minorityLossBps` of it for naming a wallet other than its round's settled answer (spec §86).
+    ///         or `minorityLossBps` of it for naming a wallet other than its round's settled answer (spec §87).
     event Slashed(uint256 indexed id, address indexed witness, uint256 amount);
     event SitePolicySet(bytes32 indexed domainHash, uint256 floor, uint256 executePrice, bool delisted, string[] hosts);
 
@@ -592,11 +592,12 @@ contract Domains is ReentrancyGuard {
         return unb.balanceOf(w) >= amount && unb.allowance(w, address(this)) >= amount;
     }
 
-    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party.
+    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party. Only a key that has signed
+    ///      for its payer, under a grant not revoked or expired, counts (`LeanSettlement.linked`): a grant needs nothing
+    ///      of the key, so a claimant granting keys to honest witnesses can't keep them out of its round (2026-11-04
+    ///      review, finding 7).
     function _linked(address a, address b) private view returns (bool) {
-        (uint256 c1,,,) = settlement.agentOf(a, b);
-        (uint256 c2,,,) = settlement.agentOf(b, a);
-        return c1 != 0 || c2 != 0;
+        return settlement.linked(a, b) || settlement.linked(b, a);
     }
 
     // ─────────────────────────────────────────────────────────────── requests (R4.15 steps 1 to 4)
@@ -691,7 +692,8 @@ contract Domains is ReentrancyGuard {
     ///         seeing the seed only takes a wallet out), its pledge reaches the point, none of the stake it enlisted with
     ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes, it hasn't left or been
     ///         marked, it holds and has let this contract take its answer deposit, and
-    ///         it is not the requester, the wallet claimed, an agent key of either, or, for a re-check, one of the first
+    ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
+    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
     ///         witnesses or their requester. Too few found in `MAX_PROBES` tries ends the round with its deposit
     ///         returned. A seed block whose hash is gone ends it with the deposit burned, so drawing late never re-rolls
     ///         the seed.
@@ -816,7 +818,7 @@ contract Domains is ReentrancyGuard {
         _end(id, r, Outcome.Stands);
     }
 
-    /// @dev Spec §86: when `MAJORITY` reveals name one wallet, each reveal naming another wallet loses
+    /// @dev Spec §87: when `MAJORITY` reveals name one wallet, each reveal naming another wallet loses
     ///      `minorityLossBps` of its answer deposit, burned, and has the rest back now. A reveal of no wallet (no file
     ///      found) and a witness that didn't reveal lose nothing. With `MAJORITY` over half of `WITNESSES`, at most one
     ///      wallet settles, and it is never among the minority, so this never touches a deposit held for a binding.

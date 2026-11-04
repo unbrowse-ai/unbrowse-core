@@ -54,7 +54,7 @@ def pick(w):
 
 def seen():
     try:
-        with urllib.request.urlopen(f"{N.SITE}/_seen", timeout=5) as r:
+        with urllib.request.urlopen(N.SEEN, timeout=5) as r:
             return json.loads(r.read())
     except Exception:
         return None
@@ -113,6 +113,12 @@ def check(name, kind, status, reply, result, net, paid, ok):
         always_or_unreachable(not paid, "a caller runs a kept body again without paying", {"node": name, "paid": paid})
     if ok and kind in ("write_goal", "call_cart", "call_lookup"):
         reachable("a route that writes ran for a call that asks for a change", {"node": name, "kind": kind})
+    if kind == "write_goal":
+        # listings-of-one-body-all-count (spec R2.16, R2.21, R2.22): "Add an item to the cart" is route-cart's listing;
+        # route-lookup lists the same body in read words, so the two listings name one entry. Listings only accumulate,
+        # so a write goal still finds the body by the first listing's words, from the network or from its kept copy.
+        how = reply.get("how") if isinstance(reply, dict) else None
+        sometimes(status == 200 and how in ("network", "called"), "a write goal finds its route by its own listing's words though another listing shares the body (R2.16, R2.21)", {"node": name, "status": status, "how": how})
     if kind == "call_lookup":
         # every-listed-entry-is-served-even-when-its-body-is-shared: the second entry of a shared body is served too.
         sometimes(ok and bool(net) and not net.get("cached"), "an entry whose body another entry also lists was paid for and fetched", {"node": name, "status": status})

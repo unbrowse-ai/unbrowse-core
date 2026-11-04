@@ -76,12 +76,17 @@ contract Listings {
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
-        uint64 creditedAt; // the epoch a listing first credited the content
+        // The epoch, plus one, the content's window opened: at the first credit made by a claim paying a line on its
+        // entry, or at the first move of its credit to an earlier listing. Zero while neither has happened.
+        uint64 since;
     }
 
-    /// @notice Epochs after a listing first credits a content during which an earlier listing of it may still take the
-    ///         credit (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once
-    ///         its builder is established and earning on it.
+    /// @notice Epochs after a content's window opens during which an earlier listing of it may still take the credit
+    ///         (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once its
+    ///         builder is established and earning on it. The window opens when a claim that pays a line on the entry
+    ///         credits it, or when a contest first moves its credit; a bare `show` opens nothing, so a copier that shows
+    ///         a later copy before the original's first claim never makes its credit final by waiting (2026-11-04
+    ///         review, finding 7).
     uint64 public constant CREDIT_FINAL_EPOCHS = 7;
 
     mapping(bytes32 => Place) private _place;
@@ -116,16 +121,16 @@ contract Listings {
     ///         that carries a listing someone already showed costs little and never fails for it.
     function show(Shown[] calldata shown) external {
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i], false, false);
         }
     }
 
     /// @notice Moves a content's credit to an earlier listing of it (R2.18): one in a root posted at a lower block, or
-    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's first credit. Later
+    ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's window opening. Later
     ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
     ///         is credited, the listing shown is earlier and the credit isn't final yet.
     function correctCredit(Shown calldata shown) external {
-        _offer(shown, true);
+        _offer(shown, true, false);
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
@@ -144,7 +149,7 @@ contract Listings {
     ) external {
         if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i], false, _pays(lines, entryIdOf(shown[i].listing.contentId)));
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
         // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
@@ -158,7 +163,17 @@ contract Listings {
         }
     }
 
-    function _offer(Shown calldata x, bool correcting) private {
+    /// @dev Whether one of a claim's lines is on `id`.
+    function _pays(LeanSettlement.Line[] calldata lines, bytes32 id) private pure returns (bool) {
+        for (uint256 i; i < lines.length; ++i) {
+            if (lines[i].entryId == id) return true;
+        }
+        return false;
+    }
+
+    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final. `paid`: the claim
+    ///      showing it pays a line on its entry.
+    function _offer(Shown calldata x, bool correcting, bool paid) private {
         Listing calldata l = x.listing;
         bytes32 id = entryIdOf(l.contentId);
         uint64 at = settlement.rootBlock(x.root);
@@ -171,7 +186,7 @@ contract Listings {
         uint64 e = settlement.epoch();
         bool earlier = now_.rootBlock == 0
             || ((at < now_.rootBlock || (at == now_.rootBlock && leaf < now_.leaf))
-                && e <= now_.creditedAt + CREDIT_FINAL_EPOCHS);
+                && (now_.since == 0 || e < now_.since + CREDIT_FINAL_EPOCHS));
         if (!earlier) {
             if (correcting) revert NotEarlier();
             return;
@@ -186,7 +201,10 @@ contract Listings {
         if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
         // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
         if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
-        _place[id] = Place(at, leaf, now_.rootBlock == 0 ? e : now_.creditedAt);
+        // The window opens once, at a paying claim's credit or the first move; a chain of corrections never renews it.
+        uint64 since = now_.since;
+        if (since == 0 && (paid || now_.rootBlock != 0)) since = e + 1;
+        _place[id] = Place(at, leaf, since);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.
         bytes32 domainHash =

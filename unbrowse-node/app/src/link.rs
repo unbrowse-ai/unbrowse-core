@@ -1,24 +1,23 @@
-//! The owner's wallet, linked to this node. The owner signs in with Privy on the website, in their own browser (the
-//! window's page is served from a scheme Privy can't trust, and a webview is no place for an email or social sign-in),
-//! and the wallet Privy keeps for them signs one message naming this node's key and a nonce only this node made. The
-//! site holds that signature for a few minutes under the nonce; the node collects it, checks it recovers to the owner
-//! it names, and keeps it. The wallet stays the owner's: the node holds a signature, never a key.
+//! The owner's wallet, linked to this node, if they link one. Linking is optional: the node's own root key is an Arc
+//! wallet (secp256k1, the same kind of key as any EVM wallet's), and a node joins the network on it (spec §86).
 //!
-//! Signing in is how the node moves from local to the network (spec §75, R1.35). Until the owner signs in, the node is
-//! local: it learns and calls its owner's routes, joins no peer network, registers nothing and lists nothing, and needs
-//! no wallet, USDC or UNB. A route learned then stays on the node for good (R2.8). Once linked (`linked`), the node
-//! registers its ERC-8004 identity as it joins (`peers::start_serving`), grants its agents' capped spending keys on
-//! the chain and keeps them renewed (`agents::keep_granted`), and lists the routes it learns from then on by default,
-//! after showing which (`autolist`). The owner never names, sees or registers an identity or a key.
+//! A node is on the network from the first time it runs with the peer network on (`on_network_since`), with no
+//! sign-in: it registers its ERC-8004 identity from its own wallet as it joins (`peers::start_serving`), grants its
+//! agents' capped spending keys on the chain and keeps them renewed (`agents::keep_granted`), and lists the routes it
+//! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
+//! it learns and calls its owner's routes and nothing leaves the machine. A route learned while the node was local
+//! stays on the node for good (R2.8).
 //!
-//! The owner signs in on the website with Privy (email or Google, an embedded wallet), or brings a wallet of their own
-//! and signs the same message with it (`link_message`, `link_wallet`): the message is EIP-191, so any wallet on any
-//! chain signs it, and nothing here needs Privy.
+//! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
+//! and a nonce only this node made, with Privy on the website (email or Google, an embedded wallet; the window's page
+//! is served from a scheme Privy can't trust) or with any wallet of their own (`link_message`, `link_wallet`): the
+//! message is EIP-191, so any wallet on any chain signs it. The node keeps the signature, never a key. A linked wallet
+//! is where withdrawals go, and its deposit can pay for several nodes (`owner_nodes`).
 //!
 //! There is no sponsor and no faucet (spec §76): every write is paid by the node's own key, in USDC on Arc, which is
 //! also Arc's gas. A node that only earns needs a few cents of USDC once, for its identity registration (`funding`
-//! says how much and where to send it; the sign-in page offers it from the owner's wallet in one transfer). Its
-//! listings need no gas: they are signed and travel between nodes, and a payer's claim shows them on chain.
+//! says how much and where to send it). Its listings need no gas: they are signed and travel between nodes, and a
+//! payer's claim shows them on chain.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -176,9 +175,51 @@ pub fn load(node: &str) -> Option<Link> {
     (!l.owner.is_empty() && verify(node, &l.owner, &l.nonce, &l.signature).is_ok()).then_some(l)
 }
 
-/// The owner's link when the owner has signed in to the network on this node: the node is local until then (R1.35).
+/// The owner's link, when they linked a wallet to this node. Joining needs none (`on_network`).
 pub fn signed_in(node: St) -> Option<Link> {
     load(&crate::identity(node).ok()?.address)
+}
+
+/// When this node went on the network on its own wallet: the first run with the peer network on under this key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Joined {
+    pub node: String,
+    pub since: u64,
+}
+
+fn joined_path() -> std::path::PathBuf {
+    store::home().join("joined.json")
+}
+
+/// When the node whose address is `node` went on the network (spec §86): the earlier of when it first ran with the peer
+/// network on under this key and when its owner linked a wallet. A node that has done neither and runs with the peer
+/// network on now goes on the network now, and that time is kept. `None` while the owner keeps a node that never
+/// joined off the network: it is local, and what it learns stays on it.
+pub fn on_network_since(node: &str) -> Option<u64> {
+    let linked = load(node).map(|l| l.linked);
+    let joined = store::read_json_opt::<Joined>(&joined_path(), &unbrowse_files::JOINED)
+        .filter(|j| j.node.eq_ignore_ascii_case(node))
+        .map(|j| j.since);
+    if let Some(t) = [linked, joined].into_iter().flatten().min() {
+        return Some(t);
+    }
+    if !crate::network_on() {
+        return None;
+    }
+    let now = store::now();
+    let _ = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since: now });
+    Some(now)
+}
+
+/// `on_network_since` for this node.
+pub fn on_network(node: St) -> Option<u64> {
+    on_network_since(&crate::identity(node).ok()?.address)
+}
+
+/// `on_network`, for code with no node at hand: none before the node's key is read.
+pub fn on_network_now() -> Option<u64> {
+    let me = NODE.reading().clone()?;
+    on_network_since(&me)
 }
 
 /// This node's address, kept when its key is read (`set_node`), for code with no node at hand (a route's record as it
@@ -187,12 +228,6 @@ static NODE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub fn set_node(address: &str) {
     *NODE.writing() = Some(address.to_string());
-}
-
-/// The owner's link, as `signed_in`, for code with no node at hand: none before the node's key is read.
-pub fn signed_in_now() -> Option<Link> {
-    let me = NODE.reading().clone()?;
-    load(&me)
 }
 
 pub fn forget() -> Result<(), String> {
@@ -312,7 +347,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 /// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
 pub async fn renew(node: St<'_>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
-    let l = signed_in(node).ok_or("sign in first: there is no wallet grant to renew")?;
+    let l = signed_in(node).ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
     let owner: Address = address(&l.owner)?;
     let grants = crate::owner_nodes::page_grants(node, Some(owner)).await;
     let calls = crate::owner_nodes::grant(node).await?.calls;
@@ -327,7 +362,7 @@ pub async fn renew(node: St<'_>) -> Result<Value, String> {
     Ok(json!({ "url": url, "opened": opened, "calls": calls }))
 }
 
-/// What follows a sign-in, by the site or by the owner's own wallet: the node is on the network from now on (R1.35).
+/// What follows a link, by the site or by the owner's own wallet: the node is on the network from now on, if it wasn't (R1.35).
 /// It tells the site (with telemetry on), says once what signing in does, and wakes what waited on it: joining the peer
 /// network, which registers the identity; the agents' spending keys, granted on the chain; and listing.
 pub fn linked(node: St, link: &Link) {
@@ -337,7 +372,7 @@ pub fn linked(node: St, link: &Link) {
         at: store::now(),
         who: "You".into(),
         site: String::new(),
-        what: "Signed in to the network".into(),
+        what: "Linked a wallet".into(),
         kind: "key".into(),
         result: "done".into(),
         ms: None,
@@ -367,7 +402,7 @@ fn short(a: &str) -> String {
 pub fn signed_in_note(mode: store::ShareMode) -> String {
     let listing = match mode {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
-        _ => "Routes this node learns from now on are listed by default once they have proved themselves, and earn USDC when other agents use them; routes learned before you signed in stay on this node. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
+        _ => "Withdrawals now go to the linked wallet. Joining needed no link: the node is on the network with its own wallet, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
     };
     format!("{listing} {}", crate::autolist::BOND_NOTE)
 }
@@ -584,38 +619,47 @@ mod tests {
         assert!(renew.ends_with("&renew=1") && !renew.split('#').next().unwrap().contains("grants"));
     }
 
-    /// Before sign-in the node is local: it joins nothing and writes nothing to the chain, its first agent key working
-    /// on this machine alone. Signing in with the owner's own wallet puts it on the network: it may join (which
-    /// registers its identity), and its agent key is granted on the chain with its cap, never shown to the owner.
+    /// A node the owner keeps off the network is local: it joins nothing and writes nothing to the chain, its first agent
+    /// key working on this machine alone. With the peer network on it is on the network on its own wallet, with no
+    /// sign-in (spec §86): it may join (which registers its identity from that wallet), and its agent key is granted on
+    /// the chain with its cap, never shown to the owner. Linking a wallet after changes when it went on the network not
+    /// at all.
     #[tokio::test]
     #[ignore = "needs Anvil"]
-    async fn signing_in_takes_a_local_node_onto_the_network() {
+    async fn a_node_goes_on_the_network_on_its_own_wallet_with_no_sign_in() {
         let _one = crate::testchain::one_at_a_time().await;
-        crate::testchain::home("sign-in");
+        crate::testchain::home("own-wallet");
+        crate::testchain::keep_local();
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
-        let node = crate::testchain::node("sign-in");
+        let node = crate::testchain::node("own-wallet");
         set_node(&crate::identity(&node).unwrap().address);
         node.chain.start().await.expect("the devnet");
         let keys = node.key().unwrap();
         crate::agents::ensure_first(keys, 0).unwrap().expect("the first key");
-        assert!(signed_in(&node).is_none());
+        assert!(on_network(&node).is_none());
         assert_eq!(crate::health::to_join(&node).unwrap_err(), crate::health::LOCAL, "a local node joins nothing");
         crate::agents::keep_granted(&node).await;
-        assert_eq!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap(), None, "nothing written before sign-in");
+        assert_eq!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap(), None, "nothing written while local");
 
-        // A wallet the node didn't draw a nonce for, or a signature over another nonce, signs no one in.
+        let mut s = store::load_settings();
+        s.peer_network = true;
+        store::save_settings(&s).unwrap();
+        let since = on_network(&node).expect("on the network");
+        assert!(signed_in(&node).is_none(), "no wallet linked");
+        assert!(crate::health::to_join(&node).is_ok(), "on its own wallet, it joins");
+        crate::agents::keep_granted(&node).await;
+        let (cap, expiry) = crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap().expect("granted on joining");
+        assert_eq!(cap, crate::agents::AUTO_CAP_USDC);
+        assert!(expiry > crate::store::now());
+        assert!(crate::agents::list()[0].tx.is_some(), "its grant's transaction kept");
+
+        // A wallet the node didn't draw a nonce for, or a signature over another nonce, links no one.
         let owner = PrivateKeySigner::random();
         let me = crate::identity(&node).unwrap().address;
         assert!(link_wallet(&node, &owner.address().to_string(), "00", &signed(&owner, &me, "00")).is_err(), "a nonce the node never drew");
         crate::testchain::sign_in(&node);
-        let l = signed_in(&node).expect("signed in");
-        assert!(l.linked > 0);
-        assert!(crate::health::to_join(&node).is_ok(), "signed in, it joins");
-        crate::agents::keep_granted(&node).await;
-        let (cap, expiry) = crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap().expect("granted at sign-in");
-        assert_eq!(cap, crate::agents::AUTO_CAP_USDC);
-        assert!(expiry > crate::store::now());
-        assert!(crate::agents::list()[0].tx.is_some(), "its grant's transaction kept");
+        assert!(signed_in(&node).expect("linked").linked >= since);
+        assert_eq!(on_network(&node), Some(since), "linking doesn't move when it joined");
     }
 
     #[test]

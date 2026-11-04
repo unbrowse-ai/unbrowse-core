@@ -119,6 +119,9 @@ export UNBROWSE_AGENT_TOKEN=<token>
 unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 
+Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS also take the node as a plugin, with the skill:
+[integrations/](integrations/README.md).
+
 The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:7788`
 ([unbrowse-node/README.md](unbrowse-node/README.md#the-agent-api)). A global `npm install` also puts the agent skill in
 `~/.claude/skills/unbrowse`.
@@ -142,6 +145,7 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
 | [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
+| [`integrations/`](integrations) | The node as a plugin for Claude Code, Codex, OpenClaw, Hermes Agent and ElizaOS | TypeScript, Python | [README](integrations/README.md) |
 | [`papers/`](papers) | The design: the whitepaper, the economy, selection and the protocol specification, as Markdown and PDF | Markdown, PDF | [README](papers/README.md) |
 | [`docs/`](docs) | The docs: concepts, getting started, guides, reference, and the system docs | Markdown | [README](docs/README.md) |
 
@@ -155,7 +159,7 @@ that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.
 ## Usage telemetry
 
 The node tells Unbrowse how it is used, so we can show the network is used and fix what breaks. It is on by default
-in a release once you sign in (before that the node is local and sends nothing; a build from source sends nothing
+in a release while the node is on the network (a node you keep off the network sends nothing; a build from source sends nothing
 unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one command turns it off:
 
 ```bash
@@ -180,8 +184,8 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
-**Your account.** Unbrowse uses no API keys. Once you sign in with email or Google and link your account to the
-node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
+**Your linked wallet.** Unbrowse uses no API keys, and needs no account: the node has its own wallet. If you link a
+wallet of yours to the node (with email or Google, or your own), the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
 `owner_unlinked`. Each is signed by the node's key and names the node's address and your account's address, so a
 count belongs to a node that really sent it and the account that owns it (`unbrowse-node/app/src/link.rs`,
 `link::tell`). They never name a site, route or input. A node you haven't linked sends none, and `telemetry off`
@@ -202,10 +206,11 @@ page host and last failed call, as the node says them (an agent's own words neve
 whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
-Reports follow telemetry: on in a release, off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever
-telemetry is.
+Reports are off until you turn them on (`unbrowse-node reports on`), since each becomes a public issue. Once on, they
+follow telemetry: off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever telemetry is.
 
 ```bash
+unbrowse-node reports on         # opt in; `reports off` turns them off again
 unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```

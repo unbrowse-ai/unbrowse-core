@@ -262,7 +262,7 @@ const UNBOND: u64 = 30;
 pub const VEST_EPOCHS: u64 = 14;
 /// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `fraud.juror_stake` (R6.34),
 /// in whole UNB; `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and
-/// `domain.minority_loss` (spec §86), a share of an answer deposit. None has a default: `chain deploy` takes each from
+/// `domain.minority_loss` (spec §87), a share of an answer deposit. None has a default: `chain deploy` takes each from
 /// the owner (`--juror-stake`, `--domain-deposit`, `--witness-fee`, `--minority-loss`), and the contracts refuse zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpenValues {

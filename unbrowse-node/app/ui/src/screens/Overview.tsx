@@ -13,9 +13,7 @@ import {
 } from "@/components/quartz/ui/item";
 import {
   PageHeader,
-  PageHeaderActions,
   PageHeaderContent,
-  PageHeaderDescription,
   PageHeaderRow,
   PageHeaderTitle,
 } from "@/components/quartz/ui/page-header";
@@ -27,12 +25,7 @@ import {
   PanelMeta,
   PanelTitle,
 } from "@/components/quartz/ui/panel";
-import {
-  Stat,
-  StatDescription,
-  StatUnit,
-  StatValue,
-} from "@/components/quartz/ui/stat";
+import { Stat, StatDescription, StatValue } from "@/components/quartz/ui/stat";
 import { Switch } from "@/components/quartz/ui/switch";
 import type { AreaId } from "../App";
 import type { Activity, Agent, AgentSpend, Route, Site, Wallet } from "../core";
@@ -52,17 +45,13 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
   const spend = useLive<AgentSpend[]>("agents_spend", undefined, 15000);
   const agents = useLive<Agent[]>("agents_list");
   const s = node.settings.data;
-  const dayStart = new Date().setHours(0, 0, 0, 0) / 1000;
-  const today = (activity.data ?? []).filter(
-    (a) => a.kind === "call" && a.at >= dayStart,
-  );
-  const passed = today.filter((a) => a.result === "passed").length;
   const failing = (routes.data ?? []).filter(
     (r) => r.stats.calls > 0 && r.stats.last_error,
   );
   const nearCap = (spend.data ?? []).filter(
     (x) => x.cap > 0 && x.spent / x.cap >= 0.8,
   );
+  const needs = failing.length + nearCap.length + (node.chain.data?.error ? 1 : 0);
   const w = wallet.data;
   const earned = (w?.earned.entries ?? 0) + (w?.earned.holding ?? 0);
   const days = (w?.earned.by_day ?? []).map(([day, v]) => ({
@@ -81,193 +70,15 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
             <PageHeaderTitle className="max-sm:type-heading">
               {node.info.name}
             </PageHeaderTitle>
-            <PageHeaderDescription>
-              {s?.paused
-                ? "Paused: agents' calls are refused until you resume."
-                : `${count(routes.data?.length ?? 0)} routes learned. ${count(today.length)} calls today, ${count(passed)} passed. Agents reach this node at 127.0.0.1:${node.info.api_port}.`}
-            </PageHeaderDescription>
           </PageHeaderContent>
-          <PageHeaderActions>
-            <Button
-              variant="secondary"
-              disabled={!s}
-              onClick={() =>
-                s && node.saveSettings({ ...s, paused: !s.paused })
-              }
-            >
-              {s?.paused ? "Resume node" : "Pause node"}
-            </Button>
-          </PageHeaderActions>
         </PageHeaderRow>
       </PageHeader>
 
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
-          <City
-            sites={sites.data ?? []}
-            routes={routes.data ?? []}
-            agents={agents.data ?? []}
-            activity={activity.data ?? []}
-          />
-
-          <Panel>
-            <PanelHeader>
-              <PanelTitle>Earned</PanelTitle>
-              <PanelMeta>
-                {node.chain.data?.up
-                  ? "From your routes other agents use"
-                  : "Waiting for payments"}
-              </PanelMeta>
-            </PanelHeader>
-            <PanelBody className="gap-4 p-4">
-              <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-end">
-                <Stat size="lg" kind="run">
-                  <StatValue>
-                    {usd(earned)}
-                  </StatValue>
-                  <StatDescription>
-                    {count(w?.earned.lines ?? 0)} paid uses, all time
-                  </StatDescription>
-                </Stat>
-                <dl className="grid grid-cols-2 gap-4">
-                  {(
-                    [
-                      ["As contributor", w?.earned.entries ?? 0],
-                      ["As the serving node", w?.earned.holding ?? 0],
-                    ] as const
-                  ).map(([k, v]) => (
-                    <div key={k} className="flex flex-col gap-1">
-                      <dt className="type-label text-text-2">{k}</dt>
-                      <dd className="type-heading-sm text-text-1 data">
-                        {usd(v)}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-              {days.length ? (
-                <Chart
-                  type="bar"
-                  frame="none"
-                  label="Dollars earned per day"
-                  data={days}
-                  xKey="day"
-                  config={{ earned: { label: "Earned ($)", kind: "run" } }}
-                  height={140}
-                />
-              ) : (
-                <p className="type-body text-text-2">
-                  Nothing earned yet. Routes your agents learn can be listed on
-                  My routes; each passed fetch another agent pays for earns you
-                  55% of the fee.
-                </p>
-              )}
-            </PanelBody>
-          </Panel>
-        </div>
-        <AgentsEye onOpenRoutes={() => go("routes")} />
-
-        <Panel>
-          <PanelHeader>
-            <PanelTitle>What this node does</PanelTitle>
-          </PanelHeader>
-          <PanelBody>
-            <ItemGroup>
-              <Toggle
-                label="Serve agents"
-                hint={`Local API on port ${node.info.api_port}`}
-                checked={!(s?.paused ?? false)}
-                onChange={(v) => s && node.saveSettings({ ...s, paused: !v })}
-              />
-              <Toggle
-                label="Map while browsing"
-                hint={`${count(sites.data?.length ?? 0)} sites walked so far`}
-                checked={s?.map_while_browsing ?? true}
-                onChange={(v) =>
-                  s && node.saveSettings({ ...s, map_while_browsing: v })
-                }
-              />
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Collect usage</ItemTitle>
-                  <ItemDescription>
-                    Automatically, every minute
-                  </ItemDescription>
-                </ItemContent>
-                <ItemMeta>{node.chain.data?.up ? "On" : "Waiting"}</ItemMeta>
-              </Item>
-              <Toggle
-                label="Relay for others"
-                hint="Comes with the peer network; this node serves only agents on this machine"
-                checked={false}
-                disabled
-              />
-            </ItemGroup>
-          </PanelBody>
-        </Panel>
-
-        <Panel className="lg:col-span-2">
-          <PanelHeader>
-            <PanelTitle>Learned while you browsed</PanelTitle>
-            <PanelMeta>{count(sites.data?.length ?? 0)} sites</PanelMeta>
-            <PanelAction>
-              <Button variant="ghost" onClick={() => go("routes")}>
-                All routes
-              </Button>
-            </PanelAction>
-          </PanelHeader>
-          <PanelBody>
-            {(sites.data ?? []).length === 0 ? (
-              <p className="p-4 type-body text-text-2">
-                No sites walked yet. When your agents ask the node to learn a
-                page, its browser walks it and the site shows here.
-              </p>
-            ) : (
-              <ItemGroup>
-                {(sites.data ?? []).slice(0, 6).map((site) => {
-                  const rs = (routes.data ?? []).filter(
-                    (r) => r.site === site.host || r.root.includes(site.host),
-                  );
-                  const listed = rs.some((r) => r.listing?.live);
-                  return (
-                    <Item key={site.host}>
-                      <ItemMedia className="w-6">
-                        {listed && <Mark className="w-5" />}
-                      </ItemMedia>
-                      <ItemContent>
-                        <ItemTitle>{site.host}</ItemTitle>
-                        <ItemDescription className="truncate">
-                          {rs.length
-                            ? rs.map((r) => r.what).join(", ")
-                            : "Pages only so far"}
-                        </ItemDescription>
-                      </ItemContent>
-                      <ItemMeta className="hidden sm:block">
-                        {ago(site.walked)}
-                      </ItemMeta>
-                      <ItemStatus status={rs.length ? "ok" : "idle"}>
-                        {listed
-                          ? "Listed"
-                          : rs.length
-                            ? `${rs.length} route${rs.length === 1 ? "" : "s"}`
-                            : "No route yet"}
-                      </ItemStatus>
-                    </Item>
-                  );
-                })}
-              </ItemGroup>
-            )}
-          </PanelBody>
-        </Panel>
-
+      {needs > 0 && (
         <Panel>
           <PanelHeader>
             <PanelTitle>Needs a look</PanelTitle>
-            <PanelMeta>
-              {failing.length +
-                nearCap.length +
-                (node.chain.data?.error ? 1 : 0)}
-            </PanelMeta>
+            <PanelMeta>{needs}</PanelMeta>
           </PanelHeader>
           <PanelBody>
             <ItemGroup>
@@ -283,6 +94,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                     <Button
                       size="sm"
                       variant="secondary"
+                      aria-label={`Open ${r.what} in My routes`}
                       onClick={() => go("routes")}
                     >
                       Open
@@ -302,6 +114,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                     <Button
                       size="sm"
                       variant="secondary"
+                      aria-label="Open Money"
                       onClick={() => go("money")}
                     >
                       Open
@@ -319,15 +132,123 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                   </ItemContent>
                 </Item>
               )}
-              {failing.length + nearCap.length === 0 &&
-                !node.chain.data?.error && (
-                  <p className="p-4 type-body text-text-2">
-                    Nothing needs you right now.
-                  </p>
-                )}
             </ItemGroup>
           </PanelBody>
         </Panel>
+      )}
+
+      <div className="grid gap-4 lg:grid-cols-3">
+        <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
+          <City
+            sites={sites.data ?? []}
+            routes={routes.data ?? []}
+            agents={agents.data ?? []}
+            activity={activity.data ?? []}
+          />
+
+          <Panel>
+            <PanelHeader>
+              <PanelTitle>Earned</PanelTitle>
+            </PanelHeader>
+            <PanelBody className="gap-4 p-4">
+              <Stat size="lg" kind="run">
+                <StatValue>{usd(earned)}</StatValue>
+                <StatDescription>{count(w?.earned.lines ?? 0)} paid uses</StatDescription>
+              </Stat>
+              {days.length ? (
+                <Chart
+                  type="bar"
+                  frame="none"
+                  label="Dollars earned per day"
+                  data={days}
+                  xKey="day"
+                  config={{ earned: { label: "Earned ($)", kind: "run" } }}
+                  height={140}
+                />
+              ) : (
+                <p className="type-body text-text-2">
+                  Nothing earned yet. List a route on My routes.
+                </p>
+              )}
+            </PanelBody>
+          </Panel>
+        </div>
+        <AgentsEye onOpenRoutes={() => go("routes")} />
+
+        <Panel>
+          <PanelHeader>
+            <PanelTitle>What this node does</PanelTitle>
+          </PanelHeader>
+          <PanelBody>
+            <ItemGroup>
+              <Toggle
+                label="Serve agents"
+                hint={`127.0.0.1:${node.info.api_port}`}
+                checked={!(s?.paused ?? false)}
+                onChange={(v) => s && node.saveSettings({ ...s, paused: !v })}
+              />
+              <Toggle
+                label="Map while browsing"
+                checked={s?.map_while_browsing ?? true}
+                onChange={(v) =>
+                  s && node.saveSettings({ ...s, map_while_browsing: v })
+                }
+              />
+            </ItemGroup>
+          </PanelBody>
+        </Panel>
+
+        <Panel className="lg:col-span-2">
+          <PanelHeader>
+            <PanelTitle>Learned while you browsed</PanelTitle>
+            <PanelMeta>{count(sites.data?.length ?? 0)} sites</PanelMeta>
+            <PanelAction>
+              <Button variant="ghost" onClick={() => go("routes")}>
+                All routes
+              </Button>
+            </PanelAction>
+          </PanelHeader>
+          <PanelBody>
+            {(sites.data ?? []).length === 0 ? (
+              <p className="p-4 type-body text-text-2">No sites walked yet.</p>
+            ) : (
+              <ItemGroup>
+                {(sites.data ?? []).slice(0, 6).map((site) => {
+                  const rs = (routes.data ?? []).filter(
+                    (r) => r.site === site.host || r.root.includes(site.host),
+                  );
+                  const listed = rs.some((r) => r.listing?.live);
+                  return (
+                    <Item key={site.host}>
+                      <ItemMedia className="w-6">
+                        {listed && <Mark className="w-5" />}
+                      </ItemMedia>
+                      <ItemContent>
+                        <ItemTitle>{site.host}</ItemTitle>
+                        {rs.length > 0 && (
+                          <ItemDescription className="truncate">
+                            {rs.map((r) => r.what).join(", ")}
+                          </ItemDescription>
+                        )}
+                      </ItemContent>
+                      <ItemMeta className="hidden sm:block">
+                        {ago(site.walked)}
+                      </ItemMeta>
+                      <ItemStatus status={rs.length ? "ok" : "idle"}>
+                        {listed
+                          ? "Listed"
+                          : rs.length
+                            ? `${rs.length} route${rs.length === 1 ? "" : "s"}`
+                            : "No route yet"}
+                      </ItemStatus>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            )}
+          </PanelBody>
+        </Panel>
+
       </div>
     </>
   );
@@ -338,13 +259,11 @@ function Toggle({
   hint,
   checked,
   onChange,
-  disabled,
 }: {
   label: string;
   hint?: string;
   checked: boolean;
-  onChange?: (v: boolean) => void;
-  disabled?: boolean;
+  onChange: (v: boolean) => void;
 }) {
   return (
     <Item>
@@ -357,7 +276,6 @@ function Toggle({
           aria-label={label}
           checked={checked}
           onCheckedChange={onChange}
-          disabled={disabled}
         />
       </ItemActions>
     </Item>

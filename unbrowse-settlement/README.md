@@ -148,7 +148,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
 | `nextBurnEpoch` | the first epoch `burnBatch` may swap in: the last batch's epoch + 1; 0 before the first |
 | `_accounts[payer]` | `balance` (pending withdrawals included), `pending`, `availableAt` |
-| `_agents[payer][agent]` | `capPerEpoch` (zero: never authorised), `expiry`, `revoked`, `revokedAt` |
+| `_agents[payer][agent]` | `capPerEpoch` (zero: never authorised), `expiry`, `revoked`, `revokedAt`, `used` (the key has signed a voucher of the payer's that was claimed; kept across a re-authorisation unless the key was revoked) |
 | `_kept[payer][agent][epoch]` | the most generous terms a key held for an epoch before a re-authorisation lowered them |
 | `_claimed[payer][agent][epoch]` | the total claimed under one voucher stream |
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)` |
@@ -183,6 +183,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `revokeAgent(agent)` | the payer | refuses the key's vouchers from the next epoch on; this epoch's stay claimable |
 | `termsFor(payer, agent, epoch)` | view | the cap and expiry a voucher for that epoch is judged by |
 | `agentOf(payer, agent)` | view | cap, expiry, revoked, and what was claimed under this epoch's vouchers |
+| `linked(payer, agent)` | view | whether the key is the payer's party now (R1.3): `used`, not revoked and not expired. A grant needs nothing of the key, so it alone links nobody; `Domains.draw` reads this (2026-11-04 review, finding 7) |
 | `revokedAt(payer, agent)` | view | the first refused voucher epoch, stored as the revoking epoch + 1; 0 if never revoked |
 | `claimedOf(payer, agent, epoch)` | view | the total claimed under one voucher stream |
 
@@ -196,7 +197,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
 | `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network, the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`, the same key), and its passed lines start again from zero; if it had passed the gate, the wallet it leaves loses that gate on its route. A skill's listing names no site, and its entry no domain |
 | `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked. A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers, which the court records (`FraudCourt.showChecks`, from this call's own calldata) |
-| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's first credit; later claims pay its contributor. After that the credit is final, through `show` too (audit D-3) |
+| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing, within `CREDIT_FINAL_EPOCHS` (7) of the content's window opening; later claims pay its contributor. After that the credit is final, through `show` too (audit D-3). The window opens when a `showAndClaim` that pays a line on the entry credits it, or when its credit first moves to an earlier listing; a bare `show` opens nothing, so a copy shown before the original's first claim never turns final by waiting (2026-11-04 review, finding 7) |
 | `RouteStakes.holdRoute(routeId)`, `RouteStakes.releaseHold(routeId)`, `RouteStakes.holding(holder, id)` | anyone | a public note that the sender serves an entry. Decides no payout and locks nothing. On `RouteStakes`, for room in Settlement's creation code |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
@@ -456,10 +457,10 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
 |---|---|---|---|
 | enlist | `enlist(pledge, routes)`, `unenlist()` | a wallet whose own stake counts (R6.27) on `routes`, ascending, to at least `pledge` (`ownCounted`), not left or marked | joins the witness list pledging that stake, or changes its pledge, or leaves. The list is a run of tickets that only grows: a pledge above the wallet's largest adds a ticket for the rise, any other (and coming back) reuses its tickets, so cycling adds no dead weight (audit D-2). It records the epoch the stake it enlisted with lapses at (`until`). The bond is only read, never moved |
 | request | `requestDomain`, `recheck` | anyone | takes the deposit (USDC; a re-check's UNB and fees); fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list's tickets and weight |
-| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake not lapsed, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or an agent key of either, and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
+| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake not lapsed, still that much own stake on routes, holding and having allowed its answer deposit, not marked, not the requester, the wallet or a live agent key of either that has signed for it (`LeanSettlement.linked`; a grant alone, which needs nothing of the key, excludes nobody), and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few ends the round with the deposit back; a hash that is gone ends it with the deposit burned |
 | commit | `commit(id, commitment(id, witness, found, salt), routes)` | a drawn witness, within an epoch of the draw | takes an answer deposit of `answerDeposit(pledge)` (`STAKE_BPS`, 10% of the pledge it was drawn with) from the witness's own UNB into `Domains` (`locked`); its own stake must still count on `routes` to that pledge, and is never touched |
 | reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
-| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet. Spec §86, in both kinds of round: when 3 reveals name one wallet (the settled answer), each reveal naming another wallet loses `minorityLossBps` (`domain.minority_loss`, OPEN) of its answer deposit, burned, and has the rest back at once; a reveal of none and a witness that didn't reveal lose nothing |
+| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet. Spec §87, in both kinds of round: when 3 reveals name one wallet (the settled answer), each reveal naming another wallet loses `minorityLossBps` (`domain.minority_loss`, OPEN) of its answer deposit, burned, and has the rest back at once; a reveal of none and a witness that didn't reveal lose nothing |
 | release | `release(id)` | anyone | returns the answer deposits a bound request still holds once its binding has seasoned (`SEASONING`, 90 epochs) with no re-check open, or the domain is no longer bound by it |
 
 A re-check may be asked for until the binding seasons, and a new request for an HTTP-bound domain only once it has
@@ -497,13 +498,14 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `Drawn(id, witnesses, commitEnd, revealEnd)`, `Committed(id, witness)`, `Revealed(id, witness, found)` | the round |
 | `Settled(id, domainHash, outcome)` | the round's end, whatever ended it |
 | `DomainBound(domainHash, domain, wallet, releaseAt, backlog)`, `Unbound(domainHash, wallet)` | an HTTP binding, an overturn |
-| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id`, or `minorityLossBps` of it burned at round `id`'s settle for naming a wallet off the settled answer (spec §86) |
+| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id`, or `minorityLossBps` of it burned at round `id`'s settle for naming a wallet off the settled answer (spec §87) |
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 23,855 / 34,892; `Domains` 19,061 / 32,947; `FixedDNSSEC` 8,786 / 13,257 (inside `Domains`'s
-creation code); `Listings` 8,005 / 8,212; `RouteStakes` 24,516 / 48,574 (60 bytes of room under EIP-170); `FraudCourt`
-20,991 / 21,315; `FailureCap` 2,120 / 2,254; `Bounties` 11,101 / 11,776; `V4UnbPool` 9,403 / 10,642.
+`LeanSettlement` 24,432 / 41,129 (144 bytes of room under EIP-170); `Domains` 19,143 / 33,029; `FixedDNSSEC` 8,786 /
+13,257 (inside `Domains`'s creation code); `Listings` 11,401 / 11,657 (inside Settlement's creation code); `RouteStakes`
+24,421 / 48,237 (155 bytes of room); `FraudCourt` 23,047 / 23,392; `FailureCap` 2,120 / 2,254; `Bounties` 13,396 /
+14,478; `V4UnbPool` 9,403 / 10,642 (4 November 2026).
 
 ---
 
@@ -877,7 +879,7 @@ done
 ```
 
 On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes,
-and again for spec §86 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
+and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
 `LeanSettlement` change only in metadata);
 the others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
@@ -935,7 +937,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
   a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
   line pays it, but a payer that skips the node can; closing it on chain needs a proof that binds a route's hosts to
   its site. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18 as written), so a
-  squatter with a guessed body can still take an entry in its first 7 epochs (D-3). A key a wallet granted and hasn't
+  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; nodes don't call `correctCredit` yet). A key a wallet granted and hasn't
   revoked still speaks for it in a fraud proof (R-7: revoke a leaked key at once). The 18 Lows and 15 Infos of the
   report are not addressed here.
 
@@ -961,6 +963,8 @@ regression test built from its PoC's walk, named for the property that stops it.
 | D-2 | a returning witness takes its old slot | `test_enlistCyclingReusesTheSlot` |
 | D-3 | credit final after `CREDIT_FINAL_EPOCHS` (partly: see above) | `test_aFinalCreditCantBeTakenByAnEarlierRoot` |
 | D-5 | node-side check only (see above) | `recipe::a_body_never_runs_under_a_site_it_doesnt_call` |
+| 2026-11-04 #7a | a witness is excluded as a key of the requester's or wallet's only while that key is granted, unrevoked, unexpired and has signed for it (`linked`) | `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`, `test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness` |
+| 2026-11-04 #7b | the credit window opens at a paying claim's credit or the first correction, not at a bare `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal` |
 
 ## Licence
 

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
-import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
-import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
+import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus, Wallet as WalletData } from "../core";
@@ -22,7 +21,6 @@ export function Routes() {
   const chainOf = (id: string) => onChain.data?.find((c) => c.id === id);
   const shareOf = (id: string) => sharing.data?.routes.find((r) => r.id === id);
   const list = routes.data ?? [];
-  const live = list.filter((r) => chainOf(r.id)?.live);
 
   return (
     <>
@@ -30,16 +28,9 @@ export function Routes() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">My routes</PageHeaderTitle>
-            <PageHeaderDescription>
-              {list.length === 0
-                ? "No routes yet. Connect an agent: it learns the routes it needs as it works."
-                : `${list.length} route${list.length === 1 ? "" : "s"} learned, ${live.length} listed for other agents to pay for.`}
-            </PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
-
-      <HowRoutesArrive />
 
       <Table title="Routes" count={count(list.length)} status={routes.error ? "fail" : undefined}>
         <TableHeader>
@@ -48,21 +39,21 @@ export function Routes() {
             <TableHead className="text-end">Calls</TableHead>
             <TableHead className="text-end">Passed</TableHead>
             <TableHead className="text-end">Last call</TableHead>
-            <TableHead className="text-end">Detail fee</TableHead>
+            <TableHead className="text-end">Fee</TableHead>
             <TableHead>State</TableHead>
-            <TableHead>Sharing</TableHead>
             <TableHead className="text-end"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {routes.error ? (
-            <TableRow><TableCell colSpan={8} className="type-body text-fail-text">{routes.error}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={7} className="type-body text-fail-text">{routes.error}</TableCell></TableRow>
           ) : list.length === 0 ? (
-            <TableRow><TableCell colSpan={8} className="type-body text-text-2">Nothing learned yet.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={7} className="type-body text-text-2">No routes yet. Connect an agent on Agent access.</TableCell></TableRow>
           ) : (
             list.map((r) => {
               const c = chainOf(r.id);
               const broken = r.stats.calls > 0 && r.stats.last_error != null;
+              const share = shareOf(r.id);
               return (
                 <TableRow key={r.id} status={broken ? "fail" : undefined}>
                   <TableCell>
@@ -72,44 +63,35 @@ export function Routes() {
                     <div className="max-w-full truncate type-code-sm text-text-3">
                       {r.method} {r.path}
                     </div>
-                    <div className="type-label-sm text-text-3">
-                      {r.inputs.length ? `Inputs: ${r.inputs.map((i) => i.name).join(", ")}` : "No inputs"}
-                      {r.browser_assisted && ", one step in the browser"}
-                      {r.provisional && ", one sighting so far"}
-                    </div>
+                    {r.inputs.length > 0 && <div className="type-label-sm text-text-3">Inputs: {r.inputs.map((i) => i.name).join(", ")}</div>}
                   </TableCell>
                   <TableCell className="text-end data">{count(r.stats.calls)}</TableCell>
-                  <TableCell className="text-end data">{r.stats.calls ? pct(r.stats.passed / r.stats.calls, 0) : <span className="text-text-3">None yet</span>}</TableCell>
+                  <TableCell className="text-end data">{r.stats.calls ? pct(r.stats.passed / r.stats.calls, 0) : null}</TableCell>
                   <TableCell className="text-end data">
                     {r.stats.last_ms != null ? (
                       <>
                         <div>{count(r.stats.last_ms)} ms</div>
                         <div className="type-label-sm text-text-3">{ago(r.stats.last_at)}</div>
                       </>
-                    ) : (
-                      <span className="text-text-3">Never</span>
-                    )}
+                    ) : null}
                   </TableCell>
-                  <TableCell className="text-end data">{c?.live ? usd(c.fee) : <span className="text-text-3">Not listed</span>}</TableCell>
+                  <TableCell className="text-end data">{c?.live ? usd(c.fee) : null}</TableCell>
                   <TableCell>
-                    {broken ? (
-                      <Status status="fail">Last call failed</Status>
-                    ) : c?.live ? (
-                      <Status status="ok">{c.held ? "Listed, held here" : "Listed"}</Status>
-                    ) : c?.listed ? (
-                      <Status status="idle">Delisted</Status>
-                    ) : (
-                      <Status status="idle">Yours only</Status>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <ShareCell standing={shareOf(r.id)} busy={act.busy === `share-${r.id}`} onToggle={async (on) => { await act.run(`share-${r.id}`, "share_route", { id: r.id, on }); sharing.reload(); onChain.reload(); }} />
+                    <State route={r} chain={c} share={share} broken={broken} />
                   </TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
-                      <Button size="xs" variant="secondary" onClick={() => setRunning(r)}>Try it</Button>
-                      <Button size="xs" variant="secondary" onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Listing" : "List"}</Button>
-                      <Button size="xs" variant="ghost" onClick={() => setRemoving(r)}>Delete</Button>
+                      <Button size="xs" variant="secondary" aria-label={`Try ${r.what}`} onClick={() => setRunning(r)}>Try it</Button>
+                      <Button size="xs" variant="secondary" aria-label={`${c?.live ? "Listing" : "List"} ${r.what}`} onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Listing" : "List"}</Button>
+                      {share && canShare(share) && (
+                        <ShareToggle
+                          route={r}
+                          shared={isShared(share)}
+                          busy={act.busy === `share-${r.id}`}
+                          onToggle={async (on) => { await act.run(`share-${r.id}`, "share_route", { id: r.id, on }); sharing.reload(); onChain.reload(); }}
+                        />
+                      )}
+                      <Button size="xs" variant="ghost" aria-label={`Delete ${r.what}`} onClick={() => setRemoving(r)}>Delete</Button>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -126,7 +108,7 @@ export function Routes() {
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={`Delete ${removing?.what}?`}
-        description="The route is removed from this node. If it is listed, delist it first so other nodes stop fetching it."
+        description={removing && chainOf(removing.id)?.live ? "Delist it first." : undefined}
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
@@ -149,22 +131,32 @@ export function Routes() {
   );
 }
 
-/** Whether the route is shared, and why it waits if it isn't yet; a toggle to share it or keep it off. */
-function ShareCell({ standing: r, busy, onToggle }: { standing: ShareRoute | undefined; busy: boolean; onToggle: (on: boolean) => void }) {
-  if (!r) return <span className="type-label-sm text-text-3">…</span>;
-  const [status, word, note] = shareWords(r);
-  const canShare = r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local";
-  const shared = r.why === "listed" || (r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why));
+/**
+ * One word for where a route stands: a failing last call first, then its listing on the chain, then whether it is
+ * shared or waits to be. A note follows only when the owner can act on it.
+ */
+function State({ route: r, chain: c, share, broken }: { route: Route; chain: RouteChain | undefined; share: ShareRoute | undefined; broken: boolean }) {
+  if (broken) return <Status status="fail">Last call failed</Status>;
+  if (c?.live) return <Status status="ok">{c.held ? "Listed, held here" : "Listed"}</Status>;
+  if (c?.listed) return <Status status="idle">Delisted</Status>;
+  if (!share) return <Status status="idle">Yours only</Status>;
+  const [status, word, note] = shareWords(share);
   return (
-    <div className="flex flex-col items-start gap-1">
+    <div className="flex flex-col items-start gap-0.5">
       <Status status={status}>{word}</Status>
       {note && <span className="max-w-56 type-label-sm text-text-3">{note}</span>}
-      {canShare && (
-        <Button size="xs" variant="ghost" pending={busy} onClick={() => onToggle(!shared)}>
-          {shared ? "Keep off the network" : "Share it"}
-        </Button>
-      )}
     </div>
+  );
+}
+
+const canShare = (r: ShareRoute) => r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local";
+const isShared = (r: ShareRoute) => r.why === "listed" || (r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why));
+
+function ShareToggle({ route, shared, busy, onToggle }: { route: Route; shared: boolean; busy: boolean; onToggle: (on: boolean) => void }) {
+  return (
+    <Button size="xs" variant="ghost" pending={busy} aria-label={`${shared ? "Keep off the network:" : "Share"} ${route.what}`} onClick={() => onToggle(!shared)}>
+      {shared ? "Keep off" : "Share"}
+    </Button>
   );
 }
 
@@ -173,58 +165,29 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
     case "listed":
       return ["ok", "Shared", null];
     case "local":
-      return ["idle", "On this Mac", r.signed_in ? "Learned before you signed in, so it stays here" : "Routes stay here until you sign in"];
+      return ["idle", "On this Mac", null];
     case "preview":
-      return ["waiting", "Will be shared", "Shared from your next listing pass; keep it off the network if it's private"];
+      return ["waiting", "Will be shared", null];
     case "queued":
       return ["running", "Listing next", null];
     case "below_threshold":
-      return ["idle", "Not yet", `Shared once used on ${r.days_needed} days or ${r.runs_needed} times: ${r.days} day${r.days === 1 ? "" : "s"}, ${r.runs} run${r.runs === 1 ? "" : "s"} so far`];
     case "not_run_yet":
-      return ["idle", "Not yet", "Shared once it has run successfully"];
+      return ["idle", "Not shared yet", null];
     case "cap_reached":
-      return ["waiting", "Waiting", `Today's ${r.per_day} listings are made; it goes tomorrow`];
+      return ["waiting", "Shared tomorrow", null];
     case "blocked":
-      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs a few cents for network fees: add funds on Money" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Payments aren't open on this network yet"];
+      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Add funds on Money" : r.reason.kind === "network_off" ? "Off the peer network" : r.reason.kind === "locked" ? "Key not unlocked" : "Payments not open"];
     case "failed":
-      return ["warn", "Waiting", `The last try failed, tried again later: ${r.error}`];
+      return ["warn", "Waiting", r.error];
     case "off":
-      return ["idle", "Not shared", "Sharing is off in Settings"];
+      return ["idle", "Sharing off", null];
     case "opted_out":
       return ["idle", "Kept off", null];
     case "excluded":
-      return ["idle", "Not shared", `${r.host} is excluded`];
+      return ["idle", "Excluded", null];
     case "not_shareable":
       return ["idle", "Can't be shared", r.reason];
   }
-}
-
-/** Routes arrive from agents: an agent asks the node to learn a page with a goal, the node's browser walks it and
- *  keeps the call that answers. The owner sees how to connect an agent, not a form to fill. */
-function HowRoutesArrive() {
-  const node = useNode();
-  const agents = useLive<{ revoked: boolean }[]>("agents_list");
-  const live = (agents.data ?? []).filter((a) => !a.revoked).length;
-  const port = node.info.api_port;
-  return (
-    <Panel>
-      <PanelHeader>
-        <PanelTitle>Your agents learn routes</PanelTitle>
-        <PanelMeta>{live ? `${live} agent${live === 1 ? "" : "s"} connected` : "No agent connected yet"}</PanelMeta>
-      </PanelHeader>
-      <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-1">
-          An agent says what it wants. When no route does it, the node's browser walks a page that does, keeps the call that answers, and every call after goes straight to the site with no browser.
-        </p>
-        <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{`unbrowse_do      goal: search Hacker News stories   url: https://hn.algolia.com/?q=rust
-unbrowse_do      goal: search Hacker News stories   inputs: { "q": "tauri" }
-unbrowse_browse  for a page that needs clicks or typing`}</pre>
-        <p className="type-body-sm text-text-2">
-          Tools on this node's MCP server at http://127.0.0.1:{port}/mcp, or the same through the unb command and the HTTP API. {live ? "" : "Add an agent on Money to get the setup."}
-        </p>
-      </PanelBody>
-    </Panel>
-  );
 }
 
 function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
@@ -250,7 +213,6 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
         </>
       }
     >
-      {route.inputs.length === 0 && <p className="type-body text-text-2">This route takes no inputs.</p>}
       {route.inputs.map((i) => (
         <Field key={i.name} label={i.name} type={i.secret ? "password" : "text"} value={values[i.name] ?? ""} onChange={(e) => setValues({ ...values, [i.name]: e.target.value })} />
       ))}
@@ -259,7 +221,7 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3">
             <Status status={result.ok ? "ok" : "fail"}>{result.ok ? "Passed" : "Failed"}</Status>
-            <span className="type-label text-text-2 data">{count(result.ms)} ms, no browser</span>
+            <span className="type-label text-text-2 data">{count(result.ms)} ms</span>
           </div>
           {result.error && <p className="type-body text-fail-text">{result.error}</p>}
           {result.data != null && (
@@ -286,11 +248,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       open
       onOpenChange={(o) => !o && onClose()}
       title={live ? route.what : `List ${route.what}`}
-      description={
-        live
-          ? "Agents pay your node's fee per detail fetch that passes. 55% comes to you, 30% to the site, 5% to the nodes that serve it."
-          : "Listing lets other agents find this route, fetch its recipe and pay your node's fee for it. You put nothing in up front: your one security hold fills from your earnings. It never buys ranking."
-      }
+      description={live ? undefined : "Nothing up front: your security hold fills from your earnings."}
       footer={
         <>
           {live && (
@@ -314,21 +272,14 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
     >
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch, your node's fee` : "Your node has no fee yet"}</span>
-          <span className="type-body-sm text-text-2">
-            {fee > 0
-              ? `Every route you list is priced the same${auto ? ", following demand" : ""}. You earn ${usd3(fee * 0.55)} each time an agent's fetch passes; a failed call is never charged.`
-              : "Listing sets the suggested starting fee, $0.01; change it on Money, under Advanced, where it prices every route you list."}
-          </span>
+          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${usd3(fee)} a fetch${auto ? ", following demand" : ""}` : "$0.010 a fetch to start"}</span>
+          {fee > 0 && <span className="type-body-sm text-text-2 data">You earn {usd3(fee * 0.55)} a passed fetch</span>}
         </div>
         <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "money"; }}>Change on Money</Button>
       </div>
       {live && (
         <div className="flex items-center justify-between gap-4">
-          <div>
-            <div className="type-label font-medium text-text-1">Hold this route for the network</div>
-            <div className="type-body-sm text-text-2">Your node keeps the body and serves it, earning the 5% serving share; your one security hold backs it, and holding locks nothing.</div>
-          </div>
+          <div className="type-label font-medium text-text-1">Hold this route for the network</div>
           <Button size="sm" variant="secondary" pending={act.busy === "hold"} onClick={async () => { await act.run("hold", "hold_route", { id: route.id, on: !chain?.held }); onClose(); }}>
             {chain?.held ? "Stop holding" : "Hold it"}
           </Button>

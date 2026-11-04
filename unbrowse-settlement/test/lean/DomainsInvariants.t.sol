@@ -192,7 +192,7 @@ contract DomainsHandler is Test {
     }
 
     /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `asked` has bit i, else, by
-    /// the seed, another wallet or none, so minority losses (spec §86) are played too.
+    /// the seed, another wallet or none, so minority losses (spec §87) are played too.
     function _round(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
         uint256 bonds = _bonds();
         _play(id, asked, answers, seed);

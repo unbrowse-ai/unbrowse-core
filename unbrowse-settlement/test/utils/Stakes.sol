@@ -21,7 +21,7 @@ uint256 constant JUROR_STAKE = 1_000e18;
 uint256 constant DOMAIN_DEPOSIT = 100e6;
 uint256 constant WITNESS_FEE = 1e6;
 
-// The tests' `domain.minority_loss` (spec §86), in basis points of an answer deposit. OPEN (owner): a test fixture.
+// The tests' `domain.minority_loss` (spec §87), in basis points of an answer deposit. OPEN (owner): a test fixture.
 uint256 constant MINORITY_LOSS = 2_500;
 
 /// The route stakes for the next contract `deployer` (the calling contract, `address(this)`) creates after them: deploy

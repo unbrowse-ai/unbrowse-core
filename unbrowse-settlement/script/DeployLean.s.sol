@@ -71,7 +71,7 @@ contract DeployLean is Script {
         // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
         // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
-        // USDC's smallest unit; `domain.minority_loss` (spec §86): DOMAIN_MINORITY_LOSS_BPS, in basis points.
+        // USDC's smallest unit; `domain.minority_loss` (spec §87): DOMAIN_MINORITY_LOSS_BPS, in basis points.
         Domains domains = new Domains(
             next,
             ROOT_ANCHORS,
