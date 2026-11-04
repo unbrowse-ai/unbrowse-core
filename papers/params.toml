@@ -90,7 +90,6 @@ per_wallet  = { v = 1, unit = "count", status = "constant", since = "2026-10-24"
 
 [route_pool]
 entry_share = { v = 0.70, unit = "share", status = "proposed", since = "2026-10-31", src = "§71.1 item 3", lean = ["UnbPool.pool_split_conserves", "UnbPool.entry_share_at_least"], desc = "share of a claimed passed line's contributor share paid to the serving entry's wallet; the rest goes to the route's pool (R6.25)" }
-check_every = { v = 4, unit = "epochs", status = "proposed", since = "2026-10-31", src = "§73.1 item 3", lean = ["UnbVerify.lapsed_earns_nothing"], desc = "a wallet's stake on a route counts while, within this many epochs, its live entry there served a claimed passed line or it paid a claimed passed check on the route (R6.27)" }
 
 [claims]
 vest        = { v = 14, unit = "epochs", status = "proposed", since = "2026-10-24", src = "§33.2", calc = "capacity.vest_epochs", desc = "claims vest after this many epochs; vested earnings are never clawed back" }
