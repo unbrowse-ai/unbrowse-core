@@ -26,6 +26,8 @@ mod leak;
 mod learn;
 mod listing;
 mod link;
+#[cfg(target_os = "macos")]
+mod macos_keychain;
 mod money;
 mod network;
 mod owner_dialog;
@@ -1988,6 +1990,16 @@ fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) ->
     Ok(said.join("\n"))
 }
 
+/// `unbrowse-node owner-token`: the running node's owner token, for an owner's own script (the SDKs' owner client, as
+/// `UNBROWSE_OWNER_TOKEN`), once the owner says yes in the node's dialog or with the owner passphrase. A macOS release
+/// keeps the token in the Keychain, where only the node and the window read it without asking; this program is the
+/// node, so it hands the token out only on the owner's yes, never to whoever runs it.
+fn owner_token_on_yes(keys: &dyn KeyStore) -> Result<String, String> {
+    let token = api::read_owner_token().ok_or("the node isn't running: start it first (`unbrowse-node` or the app)")?;
+    owner_dialog::ask_blocking(keys, "Something on this computer is asking Unbrowse for the owner's token, which runs every owner command (moving money, changing settings). Allow it only if you ran `unbrowse-node owner-token` yourself just now.")?;
+    Ok(token)
+}
+
 const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent <index>] [--revoke-found] [--yes]   make the agents' OS user, unbrowse-agent, with a key of its own
        unbrowse-node agent-user run -- <program> [args…]                            run an agent (claude, codex, a script) as that user
        unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
@@ -3044,7 +3056,7 @@ fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, S
 
 /// The same, waiting up to `wait` for the answer.
 fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
-    let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| "start the node first (`unbrowse-node` or the app)".to_string())?;
+    let token = api::read_owner_token().ok_or_else(|| "start the node first (`unbrowse-node` or the app)".to_string())?;
     let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port());
     let r = reqwest::blocking::Client::new()
         .post(url)
@@ -3322,9 +3334,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 26] = [
+const NODE_COMMAND_WORDS: [&str; 27] = [
     "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain", "bounty",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "owner-token", "--help",
 ];
 
 fn main() {
@@ -3412,6 +3424,18 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("agent-user") {
         std::process::exit(agent_user_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("owner-token") {
+        std::process::exit(match root_store().and_then(|keys| owner_token_on_yes(keys.as_ref())) {
+            Ok(t) => {
+                println!("{t}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        });
     }
     // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
     // neither starts a node (a second one, behind the one already serving, fights it for the port).
@@ -3621,6 +3645,39 @@ mod tests {
         owner_dialog::answer_in_test(None);
         assert!(shell_export_allowed(&keys, true).is_ok(), "a key in a file is this user's to read already");
         assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. `unbrowse-node owner-token` is the node's own program,
+    /// which a macOS release lets read the Keychain-kept token without asking, so it hands the token out only on the
+    /// owner's yes, never to whoever runs it.
+    #[test]
+    fn the_shell_hands_out_the_owners_token_only_on_the_owners_yes() {
+        let home = store::scratch_home("shell-owner-token");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        std::fs::write(home.join("owner.token"), "the-owners-token\n").unwrap();
+        owner_dialog::answer_in_test(None);
+        assert!(owner_token_on_yes(&keys).unwrap_err().contains("dialog"), "no screen, no passphrase: refused");
+        owner_dialog::answer_in_test(Some(false));
+        assert!(owner_token_on_yes(&keys).is_err(), "the owner said no");
+        owner_dialog::answer_in_test(Some(true));
+        assert_eq!(owner_token_on_yes(&keys).unwrap(), "the-owners-token");
+        assert!(owner_dialog::asked_in_test().iter().all(|q| q.contains("owner's token")));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Linux, Windows and a dev build keep the owner's token in `owner.token`, as before; only a macOS release keeps it
+    /// in the Keychain.
+    #[test]
+    fn the_owners_token_stays_a_file_off_a_macos_release() {
+        let home = store::scratch_home("owner-token-file");
+        assert!(!api::owner_token_in_keychain(), "a test is a dev build");
+        std::fs::write(home.join("owner.token"), "tok\n").unwrap();
+        assert_eq!(api::read_owner_token().as_deref(), Some("tok"));
+        let readers = api::owner_token_readers();
+        assert_eq!(readers.len(), 2, "the node and the window beside it: {readers:?}");
+        assert!(readers[1].ends_with("unbrowse-window"));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell

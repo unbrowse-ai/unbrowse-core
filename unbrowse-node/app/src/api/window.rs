@@ -13,9 +13,62 @@ pub fn owner_token() -> std::io::Result<String> {
     Ok(hex::encode(bytes))
 }
 
-/// Keeps the owner's token where only this user can read it: the window on this machine reads it, nothing else is
-/// told it.
+/// Where a macOS release keeps the owner's token: a Keychain item, one per data folder.
+pub const OWNER_TOKEN_SERVICE: &str = "network.unbrowse.owner-token";
+
+/// Whether this node keeps the owner's token in the macOS Keychain rather than in `owner.token`: a macOS release
+/// does. A dev build keeps the file, as it keeps its root key in one (the Keychain asks again after every rebuild).
+/// Linux and Windows keep the file: their keystores hand an item to any program of the same user, so the file, readable
+/// by this user alone, is as good (`agent-user` keeps agents out of it).
+pub fn owner_token_in_keychain() -> bool {
+    cfg!(target_os = "macos") && !crate::DEV
+}
+
+/// The programs a Keychain-kept owner's token is readable by without asking: this node, and the window beside it
+/// (they ship in one folder: `Unbrowse.app/Contents/MacOS`, the npm package's `bin`, a release's folder).
+pub fn owner_token_readers() -> Vec<std::path::PathBuf> {
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let mut out: Vec<std::path::PathBuf> = me.iter().cloned().collect();
+    if let Some(dir) = me.as_ref().and_then(|p| p.parent()) {
+        out.push(dir.join("unbrowse-window"));
+    }
+    out
+}
+
+/// The owner's token as this machine keeps it now: the Keychain item a macOS release keeps it in, else `owner.token`.
+pub fn read_owner_token() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if owner_token_in_keychain() {
+        if let Ok(Some(t)) = crate::macos_keychain::find(OWNER_TOKEN_SERVICE, &store::home().to_string_lossy()) {
+            return String::from_utf8(t).ok();
+        }
+    }
+    std::fs::read_to_string(store::home().join("owner.token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Keeps the owner's token where only the owner's programs read it. A macOS release keeps it in a Keychain item only
+/// the node and the window read without asking (`macos_keychain`), and leaves no `owner.token`: another program of the
+/// owner's user (an agent) gets the Keychain's prompt instead. Where the Keychain refuses (a locked login keychain over
+/// SSH) it falls back to the file, and says so. Everywhere else, the file.
 pub(super) fn write_owner_token(token: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if owner_token_in_keychain() {
+        let readers = owner_token_readers();
+        let refs: Vec<&std::path::Path> = readers.iter().map(|p| p.as_path()).collect();
+        match crate::macos_keychain::replace(OWNER_TOKEN_SERVICE, &store::home().to_string_lossy(), "Unbrowse owner token", token.as_bytes(), &refs) {
+            Ok(()) => {
+                crate::agent_user::keep_folder_private(&store::home()).map_err(std::io::Error::other)?;
+                let _ = std::fs::remove_file(store::home().join("owner.token"));
+                return Ok(());
+            }
+            Err(e) => eprintln!("the owner's token goes in {}/owner.token, readable by this user, since {e}", store::home().display()),
+        }
+    }
+    write_owner_token_file(token)
+}
+
+/// `owner.token`, readable by this user only.
+fn write_owner_token_file(token: &str) -> std::io::Result<()> {
     use std::io::Write;
     let path = store::home().join("owner.token");
     // The node's folder holds this token and, on a node without a keystore, the root key: only this user may list or

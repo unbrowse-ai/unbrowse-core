@@ -3,6 +3,33 @@
 //! node started when nothing answers. Everything here runs on background
 //! threads; nothing is printed of the owner's token or of any answer.
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// The Keychain item's service a macOS release keeps the owner's token under
+/// (`OWNER_TOKEN_SERVICE` in app/src/api/window.rs).
+pub const owner_token_service = "network.unbrowse.owner-token";
+
+/// The Keychain's file-based calls: the item's access list names this window.
+pub const keychain = struct {
+    extern fn SecKeychainFindGenericPassword(keychain: ?*anyopaque, service_len: u32, service: [*]const u8, account_len: u32, account: [*]const u8, len: *u32, data: *?*anyopaque, item: ?*?*anyopaque) i32;
+    extern fn SecKeychainItemFreeContent(attrs: ?*anyopaque, data: ?*anyopaque) i32;
+
+    /// The item's secret, or null when there is none or the Keychain refused.
+    /// Free it with `free`.
+    pub fn find(service: []const u8, account: []const u8) ?[]const u8 {
+        var len: u32 = 0;
+        var data: ?*anyopaque = null;
+        const st = SecKeychainFindGenericPassword(null, @intCast(service.len), service.ptr, @intCast(account.len), account.ptr, &len, &data, null);
+        if (st != 0) return null;
+        const p: [*]const u8 = @ptrCast(data orelse return null);
+        return p[0..len];
+    }
+
+    pub fn free(secret: []const u8) void {
+        std.crypto.secureZero(u8, @constCast(secret));
+        _ = SecKeychainItemFreeContent(null, @ptrCast(@constCast(secret.ptr)));
+    }
+};
 
 pub const Reply = struct {
     /// 0 when the node could not be reached.
@@ -54,8 +81,18 @@ pub const Net = struct {
     }
 
     /// "Bearer <token>" into `buf`, read fresh each time: the node writes a new
-    /// token every start.
+    /// token every start. A macOS release keeps it in a Keychain item only the
+    /// node and this window read without asking (app/src/macos_keychain.rs),
+    /// under the data folder's path; anywhere else, and a dev build, in
+    /// owner.token.
     fn bearer(n: *Net, buf: []u8) ?[]const u8 {
+        if (builtin.os.tag == .macos) {
+            if (keychain.find(owner_token_service, n.dir)) |t| {
+                defer keychain.free(t);
+                const token = std.mem.trim(u8, t, " \r\n\t");
+                if (token.len > 0) return std.fmt.bufPrint(buf, "Bearer {s}", .{token}) catch null;
+            }
+        }
         var pbuf: [512]u8 = undefined;
         const path = std.fmt.bufPrint(&pbuf, "{s}/owner.token", .{n.dir}) catch return null;
         var tbuf: [256]u8 = undefined;
