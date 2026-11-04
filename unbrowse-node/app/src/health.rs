@@ -1,10 +1,12 @@
 //! Whether the node is alive, and whether it is ready, said apart as a probe would read them (`GET /v1/health`). A
-//! node that answers is alive. A local node (no sign-in yet) is ready once its root key and identity are: it needs no
-//! chain (R1.35). A signed-in one is ready once each part it needs to take part in the network is up: its chain, the
-//! Settlement contract on it, its root key, the identity that key makes, and the peer network.
+//! node that answers is alive. A local node (the owner keeps it off the network) is ready once its root key and
+//! identity are: it needs no chain (R1.35). A node on the network is ready once each part it needs to take part is up:
+//! its chain, the Settlement contract on it, its root key, the wallet that key is, and the peer network.
 //!
-//! The node joins the peer network, where it announces sites and serves bodies, only once its owner has signed in and
-//! its chain, Settlement and key are ready (`to_join`): a node no one signed in to is local (R1.35): a node that couldn't be paid, or couldn't sign what it serves, never offers to serve.
+//! The node joins the peer network on its own wallet, with no sign-in (spec §86), once its chain, Settlement and key
+//! are ready (`to_join`): a node that couldn't be paid, or couldn't sign what it serves, never offers to serve. Its
+//! first write, the identity registration, is paid from that wallet, so a node whose wallet holds no USDC yet says so
+//! here and joins once it does.
 
 use std::collections::BTreeMap;
 
@@ -56,15 +58,16 @@ fn keys(n: &Node) -> Result<String, String> {
     n.key().map(|_| "the root key is readable".to_string())
 }
 
+/// The wallet the root key is, on Arc: the node's own, which it joins, pays and earns with.
 fn identity(n: &Node) -> Result<String, String> {
-    chain::owner_address(n.key()?).map(|a| format!("{a:#x}"))
+    chain::owner_address(n.key()?).map(|a| format!("{a:#x}, this node's own wallet on Arc"))
 }
 
 fn network(n: &Node) -> Result<String, String> {
     if !crate::network_on() {
         return Ok("off: the owner keeps this node off the peer network".into());
     }
-    if !signed_in(n) {
+    if !on_network(n) {
         return Ok(LOCAL.into());
     }
     if update::below_minimum() {
@@ -73,22 +76,31 @@ fn network(n: &Node) -> Result<String, String> {
     if n.net.get().is_some() {
         return Ok("joined".into());
     }
-    to_join(n).and(Err("joining".into()))
+    to_join(n)?;
+    Err(match JOIN_ERROR.locked().clone() {
+        Some(e) => format!("joining: {e}"),
+        None => "joining".into(),
+    })
 }
 
-/// What a node whose owner hasn't signed in is: local, and ready as that (R1.35).
-pub const LOCAL: &str = "local: the owner hasn't signed in, so routes stay on this node and it joins no network (sign in to share and use others' routes)";
+/// What a node the owner keeps off the network is: local, and ready as that (R1.35).
+pub const LOCAL: &str = "local: the owner keeps this node off the network, so routes stay on this node (`unbrowse-node network on` joins on its own wallet; no sign-in needed)";
 
-/// Whether the owner has signed in on this node (`link::signed_in`): a local node joins nothing.
-fn signed_in(n: &Node) -> bool {
+/// Why the node's last try to join the peer network failed, said by `network` while it tries again: most often that its
+/// wallet holds no USDC yet for its identity's registration.
+pub static JOIN_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether the node is on the network (`link::on_network_since`): on its own wallet from its first run with the peer
+/// network on, or since its owner linked a wallet. A local node joins nothing.
+fn on_network(n: &Node) -> bool {
     let Some(me) = n.key().ok().and_then(|k| chain::owner_address(k).ok()) else { return false };
-    crate::link::load(&format!("{me:#x}")).is_some()
+    crate::link::on_network_since(&format!("{me:#x}")).is_some()
 }
 
-/// What must be ready before the node joins the peer network: the owner's sign-in, its chain, Settlement, and its root key. Else the first
-/// that isn't, and why.
+/// What must be ready before the node joins the peer network: that it is on the network, its chain, Settlement, and its
+/// root key. Else the first that isn't, and why.
 pub fn to_join(n: &Node) -> Result<(), String> {
-    if !signed_in(n) {
+    if !on_network(n) {
         return Err(LOCAL.into());
     }
     chain_up(n).map_err(|e| format!("waiting for the chain: {e}"))?;
@@ -99,10 +111,10 @@ pub fn to_join(n: &Node) -> Result<(), String> {
 
 /// Where the node stands now.
 pub fn of(n: &Node) -> Health {
-    // A local node needs no chain (R1.35): until the owner signs in, the chain and Settlement are said, never awaited.
-    let local = !signed_in(n);
+    // A local node needs no chain (R1.35): while it is off the network, the chain and Settlement are said, never awaited.
+    let local = !on_network(n);
     let needed = |r: Result<String, String>| match r {
-        Err(e) if local => Ok(format!("not needed until sign-in ({e})")),
+        Err(e) if local => Ok(format!("not needed while the node is off the network ({e})")),
         r => r,
     };
     let checks: BTreeMap<&'static str, Check> = [
@@ -128,16 +140,22 @@ mod tests {
     #[test]
     fn a_node_whose_chain_has_not_started_is_alive_but_not_ready() {
         let _home = store::scratch_home("health-start");
+        testchain::keep_local();
         let n = testchain::node("health");
         let h = of(&n);
         assert!(h.alive && h.ready, "a local node needs no chain to be ready: {h:?}");
-        assert!(h.checks["chain"].detail.starts_with("not needed until sign-in"), "{h:?}");
+        assert!(h.checks["chain"].detail.starts_with("not needed while the node is off the network"), "{h:?}");
         assert!(h.checks["keys"].ok && h.checks["identity"].ok, "{h:?}");
-        assert_eq!(to_join(&n).unwrap_err(), LOCAL, "no one signed in: the node is local");
-        assert!(h.checks["network"].ok, "local is a node's ready state before sign-in");
-        testchain::sign_in(&n);
+        assert!(h.checks["identity"].detail.ends_with("this node's own wallet on Arc"), "{h:?}");
+        assert_eq!(to_join(&n).unwrap_err(), LOCAL, "kept off the network: the node is local");
+        assert!(h.checks["network"].ok, "local is a node's ready state off the network");
+        // The peer network on, with no sign-in: the node is on the network with its own wallet (spec §86).
+        let mut s = store::load_settings();
+        s.peer_network = true;
+        store::save_settings(&s).unwrap();
+        assert!(crate::link::load(&crate::identity(&n).unwrap().address).is_none(), "no wallet linked");
         let h = of(&n);
-        assert!(h.alive && !h.ready, "signed in, it waits for its chain");
+        assert!(h.alive && !h.ready, "on the network, it waits for its chain");
         assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
         assert!(to_join(&n).unwrap_err().contains("waiting for the chain"));
         // Waiting on the Keychain: not ready on the key either.

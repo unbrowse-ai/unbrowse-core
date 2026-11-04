@@ -2009,7 +2009,7 @@ class OwnerCommands:
         return self.command("wallet_import", {"backup": backup, "passphrase": passphrase})
 
     def wallet_phrase(self) -> str:
-        """The root key as 24 words, for the owner to write down and keep off this machine."""
+        """The node's recovery phrase, for the owner to write down and keep off this machine. 12 words are seed words: they open this node's wallet, the same address, in any wallet app, and bring the node back. 24 words are an older node's key: they bring back this node only, and its wallet goes into a wallet app through wallet_export."""
         return self.command("wallet_phrase")
 
     def wallet_renew(self) -> WalletRenew:
@@ -2017,7 +2017,7 @@ class OwnerCommands:
         return self.command("wallet_renew")
 
     def wallet_restore(self, words: str) -> Restored:
-        """Brings back the root key its 24 words write out, keeping the key it replaces."""
+        """Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words."""
         return self.command("wallet_restore", {"words": words})
 
     def withdraw(self) -> str:

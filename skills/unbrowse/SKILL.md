@@ -219,6 +219,7 @@ report becomes a public GitHub issue. The node scrubs it and the reply shows exa
 - `no route does that yet: give url`: pass the url of a page that does it.
 - A read that fails is walked again by the node, and learned afresh from `url` if it still fails (`route_failed`
   says which route broke). A call that fails is never charged.
-- `this agent can't pay for routes yet`: the route is listed (paid) and your key isn't set up to pay yet (that happens
-  once the owner signs in and adds funds); ask the owner. `payment_refused` in a `do` reply says the same of a route
+- `this agent can't pay for routes yet`: the route is listed (paid) and your key isn't set up to pay yet: the node is
+  still setting up its payments, or needs funds, which the owner adds in the Unbrowse app (Money). No sign-in is
+  needed: the node joins on its own wallet. Ask the owner. `payment_refused` in a `do` reply says the same of a route
   the node passed over: its fee was past your daily limit, or the balance couldn't cover it.

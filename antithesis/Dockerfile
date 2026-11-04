@@ -55,8 +55,28 @@ RUN mkdir -p /symbols && ln -s /usr/local/bin/unbrowse-node /symbols/unbrowse-no
 ENV NO_COLOR=1 \
     UNBROWSE_TELEMETRY=0
 
+# ---- the fixture shop's TLS: a test CA and a certificate for shop.example.com under it ----
+# A route another node listed runs over HTTPS to a public address only (unbrowse-node/crates/learn/src/egress.rs), so the
+# shop serves HTTPS and the nodes trust this CA: in the OS store, and through UNBROWSE_TEST_EXTRA_ROOTS for the
+# Chrome-shaped transport, which reads it only in a build with the `antithesis` feature (learn `test-roots`).
+FROM ${PYTHON_IMAGE} AS harness-certs
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
+ && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends openssl \
+ && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /certs && cd /certs \
+ && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.pem -days 3650 \
+      -subj "/CN=Unbrowse Antithesis fixture CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+ && openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout shop.key -out shop.csr -subj "/CN=shop.example.com" \
+ && printf 'subjectAltName=DNS:shop.example.com\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > leaf.cnf \
+ && openssl x509 -req -in shop.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out shop.pem -days 365 -extfile leaf.cnf \
+ && openssl verify -CAfile ca.pem shop.pem \
+ && rm ca.key shop.csr leaf.cnf
+
 # ---- a node ----
 FROM node-base AS node
+COPY --from=harness-certs /certs/ca.pem /usr/local/share/ca-certificates/unbrowse-antithesis-ca.crt
+RUN update-ca-certificates
+ENV UNBROWSE_TEST_EXTRA_ROOTS=/usr/local/share/ca-certificates/unbrowse-antithesis-ca.crt
 COPY antithesis/node/entrypoint.sh /usr/local/bin/unbrowse-antithesis-node
 COPY antithesis/node/route-items.json antithesis/node/route-cart.json antithesis/node/route-lookup.json /opt/unbrowse-antithesis/
 ENTRYPOINT ["/usr/local/bin/unbrowse-antithesis-node"]
@@ -81,6 +101,7 @@ ENTRYPOINT ["/usr/local/bin/unbrowse-antithesis-chain"]
 FROM ${PYTHON_IMAGE} AS site
 ENV NO_COLOR=1 PYTHONUNBUFFERED=1
 COPY antithesis/site/site.py /opt/unbrowse-antithesis/site.py
+COPY --from=harness-certs /certs/shop.pem /certs/shop.key /opt/unbrowse-antithesis/
 ENTRYPOINT ["python3", "/opt/unbrowse-antithesis/site.py"]
 
 # ---- the workload ----

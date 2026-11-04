@@ -100,7 +100,9 @@ impl CaptureLog {
     /// Keeps `value` out of the log from now on: it is written as `name`, or as
     /// the name it already has, or as `secret:<n>`. Returns the name. A value of
     /// a few characters is too short to tell from anything else a page sends,
-    /// so it is named but not replaced.
+    /// so one nobody named is named but not replaced. One the node names (a card's
+    /// three-digit code, given with its reference) is a secret whatever its length,
+    /// and is replaced where it stands on its own: not inside a longer number or word.
     pub fn keep_secret(&mut self, value: &str, name: Option<&str>) -> String {
         if let Some((_, named)) = self.secrets.iter().find(|(v, _)| v == value) {
             return named.clone();
@@ -108,7 +110,7 @@ impl CaptureLog {
         self.named += 1;
         let _ = std::fs::write(&self.count, self.named.to_string());
         let named = name.map(String::from).unwrap_or_else(|| format!("secret:{}", self.named));
-        if value.chars().count() >= MIN_SECRET {
+        if !value.is_empty() && (value.chars().count() >= MIN_SECRET || name.is_some()) {
             self.secrets.push((value.to_string(), named.clone()));
         }
         named
@@ -244,9 +246,10 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
     match v {
         Value::String(s) => {
             for (secret, name) in secrets {
+                let short = secret.chars().count() < MIN_SECRET;
                 for (form, named) in forms(secret, name) {
                     if !form.is_empty() && s.contains(&form) {
-                        *s = s.replace(&form, &named);
+                        *s = if short { replace_standalone(s, &form, &named) } else { s.replace(&form, &named) };
                     }
                 }
             }
@@ -261,6 +264,27 @@ fn scrub(v: &mut Value, secrets: &[(String, String)]) {
         }
         _ => {}
     }
+}
+
+/// `text` with each `from` that stands on its own (no letter or digit just before or after it) said as `to`: a short
+/// secret such as a card's code, kept out of the log without renaming the same digits inside a longer number.
+fn replace_standalone(text: &str, from: &str, to: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = text[at..].find(from) {
+        let start = at + i;
+        let end = start + from.len();
+        out.push_str(&text[at..start]);
+        if word(text[..start].chars().next_back()) || word(text[end..].chars().next()) {
+            out.push_str(from);
+        } else {
+            out.push_str(to);
+        }
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// A secret and its name the ways a request writes them.
@@ -357,6 +381,22 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("553201"), "{text}");
         assert_eq!(text.matches("secret:1").count(), 3, "{text}");
+    }
+
+    /// A card's three-digit code the node names is kept out of the log wherever it stands on its own, as typed and as a
+    /// request sends it, while the same digits inside a longer number or word stay as they were.
+    #[test]
+    fn a_named_three_digit_code_never_reaches_the_log() {
+        let (mut log, path) = log();
+        assert_eq!(log.keep_secret("737", Some("vault:card:visa:cvv")), "vault:card:visa:cvv");
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "737" }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": {
+            "url": "https://pay.example/charge?order=17370&cvc=737",
+            "postData": { "text": serde_json::json!({ "cvc": "737", "sku": "a737b" }).to_string() } } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("cvc=737") && !text.contains(r#"\"cvc\":\"737\""#) && !text.contains(r#""value":"737""#), "{text}");
+        assert!(text.contains("order=17370") && text.contains("a737b"), "the digits inside other values stay: {text}");
+        assert!(text.contains("cvc=vault:card:visa:cvv"), "{text}");
     }
 
     /// A short value is named, but too short to replace without hiding what else a page sends.

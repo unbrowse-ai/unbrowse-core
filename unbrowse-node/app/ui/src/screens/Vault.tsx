@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
-import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { Login, Session, VaultImport } from "../core";
@@ -8,7 +8,7 @@ import { call } from "../core";
 import { useAction, useLive } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { ago, count, date } from "../lib/money";
+import { ago, count } from "../lib/money";
 
 export function Vault() {
   const sessions = useLive<Session[]>("sessions");
@@ -34,7 +34,6 @@ export function Vault() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Vault</PageHeaderTitle>
-            <PageHeaderDescription>Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.</PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
             <Button variant="secondary" onClick={() => setImporting(true)}>Import passwords</Button>
@@ -55,7 +54,7 @@ export function Vault() {
         </TableHeader>
         <TableBody>
           {(logins.data ?? []).length === 0 ? (
-            <TableRow><TableCell colSpan={5} className="type-body text-text-2">No logins yet. A derived password is made for each site from your vault key and is never stored anywhere.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={5} className="type-body text-text-2">No logins yet.</TableCell></TableRow>
           ) : (
             (logins.data ?? []).map((l) => {
               const key = `${l.site}|${l.account}`;
@@ -65,15 +64,15 @@ export function Vault() {
                   <TableCell className="type-label text-text-2">{l.account}</TableCell>
                   <TableCell className="type-label text-text-2">
                     {l.kind === "derived" ? `Derived, version ${l.counter + 1}` : "Stored in Keychain"}
-                    {l.code && <span className="block type-body-sm text-text-3">With its two-step code key</span>}
+                    {l.code && <span className="block type-body-sm text-text-3">Two-step code</span>}
                   </TableCell>
                   <TableCell>{shown?.key === key ? <code className="type-code-sm text-text-1 select-all">{shown.value}</code> : <span className="type-label text-text-3">Hidden</span>}</TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
-                      <Button size="xs" variant="secondary" onClick={() => reveal(l)}>{shown?.key === key ? "Hide" : "Show"}</Button>
-                      {l.kind === "derived" && <Button size="xs" variant="ghost" onClick={async () => { await act.run("rotate", "vault_rotate", { site: l.site, account: l.account }); setShown(null); logins.reload(); }}>Rotate</Button>}
-                      <Button size="xs" variant="ghost" onClick={() => setCoding(l)}>{l.code ? "Replace code key" : "Add code key"}</Button>
-                      <Button size="xs" variant="ghost" onClick={() => setRemoving(l)}>Remove</Button>
+                      <Button size="xs" variant="secondary" aria-label={`${shown?.key === key ? "Hide" : "Show"} the password for ${l.account} on ${l.site}`} onClick={() => reveal(l)}>{shown?.key === key ? "Hide" : "Show"}</Button>
+                      {l.kind === "derived" && <Button size="xs" variant="ghost" aria-label={`Rotate the password for ${l.account} on ${l.site}`} onClick={async () => { await act.run("rotate", "vault_rotate", { site: l.site, account: l.account }); setShown(null); logins.reload(); }}>Rotate</Button>}
+                      <Button size="xs" variant="ghost" aria-label={`${l.code ? "Replace code key" : "Add code key"} for ${l.account} on ${l.site}`} onClick={() => setCoding(l)}>{l.code ? "Replace code key" : "Add code key"}</Button>
+                      <Button size="xs" variant="ghost" aria-label={`Remove ${l.account} on ${l.site}`} onClick={() => setRemoving(l)}>Remove</Button>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -94,7 +93,7 @@ export function Vault() {
         </TableHeader>
         <TableBody>
           {(sessions.data ?? []).length === 0 ? (
-            <TableRow><TableCell colSpan={4} className="type-body text-text-2">No live sessions. The first call to a site walks it once and keeps the session here.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={4} className="type-body text-text-2">No live sessions.</TableCell></TableRow>
           ) : (
             (sessions.data ?? []).map((s) => (
               <TableRow key={s.host}>
@@ -102,7 +101,7 @@ export function Vault() {
                 <TableCell className="text-end data">{count(s.cookies)}</TableCell>
                 <TableCell className="text-end data">{ago(s.updated)}</TableCell>
                 <TableCell className="text-end">
-                  <Button size="xs" variant="secondary" onClick={() => setLeaving(s.host)}>Sign out of {s.host}</Button>
+                  <Button size="xs" variant="secondary" aria-label={`Sign out of ${s.host}`} onClick={() => setLeaving(s.host)}>Sign out</Button>
                 </TableCell>
               </TableRow>
             ))
@@ -118,7 +117,7 @@ export function Vault() {
         open={leaving != null}
         onOpenChange={(o) => !o && setLeaving(null)}
         title={`Sign out of ${leaving}?`}
-        description="The node drops this site's session. The next call your agents make walks the site in the browser once to sign in again."
+        description="Agents sign in again on their next call."
         footer={
           <>
             <Button variant="secondary" onClick={() => setLeaving(null)}>Keep session</Button>
@@ -132,7 +131,7 @@ export function Vault() {
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={`Remove ${removing?.account} on ${removing?.site}?`}
-        description={removing?.kind === "stored" ? "The stored password is deleted from your Keychain." : "Nothing is stored for a derived password; it can be made again by adding the login back."}
+        description={removing?.kind === "stored" ? "The password is deleted from your Keychain." : undefined}
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
@@ -170,7 +169,6 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       open
       onOpenChange={(o) => !o && onClose()}
       title="Add a login"
-      description={kind === "derived" ? "For a new or reset account: the password is made from your vault key, the site and a counter. Nothing is stored." : "For an account you already have: the password goes into your Keychain."}
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -179,14 +177,13 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       }
     >
       <SegmentedControl aria-label="Kind of login" value={kind} onValueChange={(v) => setKind(v as "derived" | "stored")}>
-        <SegmentedControlItem value="derived">Derived password</SegmentedControlItem>
-        <SegmentedControlItem value="stored">Stored password</SegmentedControlItem>
+        <SegmentedControlItem value="derived">New password</SegmentedControlItem>
+        <SegmentedControlItem value="stored">Existing password</SegmentedControlItem>
       </SegmentedControl>
       <Field label="Site" placeholder="github.com" value={site} onChange={(e) => setSite(e.target.value)} />
       <Field label="Account" placeholder="lewis@unbrowse.ai" value={account} onChange={(e) => setAccount(e.target.value)} />
       {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
       {error && <p className="type-body text-fail-text">{error}</p>}
-      <p className="type-body-sm text-text-2">Added {date(Date.now() / 1000)}. Agents see only a reference to it.</p>
     </Dialog>
   );
 }
@@ -213,7 +210,6 @@ function CodeKey({ login, onClose }: { login: Login; onClose: () => void }) {
       open
       onOpenChange={(o) => !o && onClose()}
       title={`Two-step code for ${login.account} on ${login.site}`}
-      description="Paste the key the site showed when you turned on two-step sign-in: the otpauth:// address behind its QR code, or the secret it let you copy. It goes into your Keychain. When the site asks for a code, the node makes it and types it; agents never see the key or a code."
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
@@ -261,7 +257,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
       open
       onOpenChange={(o) => !o && onClose()}
       title="Import passwords"
-      description="Export your passwords as a CSV from your browser or password manager, then choose the file. Each login goes into your Keychain; agents only ever get a reference to it."
+      description="Export your passwords as a CSV, then choose the file."
       footer={
         done ? (
           <Button onClick={onClose}>Done</Button>

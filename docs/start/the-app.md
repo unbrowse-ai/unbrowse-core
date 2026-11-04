@@ -24,22 +24,24 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`; the web window's `a
 | **Agent access** | The agents that can reach this node, each key's daily limit and expiry, and how an agent connects, with example requests to copy | `screens/access.zig`; `Access.tsx` |
 | **Activity** | Every call, walk and payment, with its result and its reference. Export it as CSV | `screens/activity.zig`; `Activity.tsx` |
 | **Leaderboard** | Contributors ranked by the paid fetches their routes served, counted from the network's listings and the usage it collected | `screens/board.zig`; `Leaderboard.tsx` |
-| **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig`; `Settings.tsx` |
+| **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the linked wallet, the backup key, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig`; `Settings.tsx` |
 
-The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), in three steps: Your node is ready;
-Sign in with email or Google; Add $X to start. The web window has no Live screen.
+The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), in two steps: Connect your agent
+(`unbrowse connect`, to copy); Add $X to start. There is no sign-in: the node uses its own wallet (spec §86). The web window has no Live screen.
 
 ## What the node asks you
 
-The node asks you for no confirmation (R1.31). Agents never wait for you over a fee: the node pays another
-contributor's fee itself, up to the per-fetch maximum, and each agent key stays within its daily limit (`agents.rs`, `api.rs`
-`call_entry`). A card goes into a checkout, or with a route that pays by card, with no prompt: what to ask you first is
-the agent's call, and the activity log names the card and the page. The window brings itself forward only when an
+Agents never wait for you over a fee: the node pays another contributor's fee itself, up to the per-fetch maximum,
+and each agent key stays within its daily limit (`agents.rs`, `api.rs` `call_entry`). A card is the exception: the
+first fill on a checkout waits for you to approve paying with that card on that site (one approval covers that
+checkout for 10 minutes), and every route call that pays by card waits for you (`api/browse.rs` `approve_checkout`,
+`api/call.rs` `approve_route_payment`). The window brings itself forward only when an
 agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
 
 | What | When | How long it waits |
 |---|---|---|
 | A page only you can pass | an agent's `ask_owner` (a sign-in the vault has no login for, a two-step code, a check that wants a person): the page shows on Browser | 5 minutes (`hands::ASK_WAIT`), or the agent's `--timeout` up to 1800 seconds |
+| A payment with a vault card | the first card fill on a checkout, and every route call that pays by card: the window shows the card, the site, and for a route what it does and sends | 5 minutes (`hands::ASK_WAIT`); no answer fills nothing |
 
 What you type on a page you take is never shown to the agent ([unbrowse-node/README.md](../../unbrowse-node/README.md#the-owners-hands-on-a-page)).
 

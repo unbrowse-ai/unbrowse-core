@@ -3,6 +3,7 @@ mod antithesis;
 mod agents;
 mod api;
 mod apischema;
+mod applinks;
 mod arc;
 mod autolist;
 mod autostake;
@@ -322,11 +323,11 @@ struct NewAgent {
     setup: String,
 }
 
-/// Creates the key and, once the owner has signed in, sets its cap and expiry on the chain (authorizeAgent), so the
-/// contract enforces them too. A local node writes nothing to the chain: signing in grants it (`agents::keep_granted`).
+/// Creates the key and, once the node is on the network, sets its cap and expiry on the chain (authorizeAgent), so the
+/// contract enforces them too. A local node writes nothing to the chain: joining grants it (`agents::keep_granted`).
 async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
-    if link::signed_in(node).is_none() {
+    if link::on_network(node).is_none() {
         node.events.emit("activity", ());
         return Ok(NewAgent { agent, setup });
     }
@@ -394,6 +395,17 @@ fn node_vault(node: St) -> Result<vault::Keep, String> {
     vault_keep(node.key().map(|k| k as &dyn KeyStore))
 }
 
+/// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
+async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, String> {
+    let keep = node_vault(node)?;
+    tokio::task::spawn_blocking(move || {
+        let mut apps = applinks::AppSites::new();
+        vault::import(&keep, &text, "You", &mut |a| apps.site(a))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
     vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
 }
@@ -412,13 +424,17 @@ fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
 
 // ---- the recovery phrase ----
 
-/// The root key as 24 words, for the owner to write down and keep off this machine. Shown in the window on the
-/// owner's ask; no agent can ask for it, and the shell never prints it.
+/// The node's recovery phrase, for the owner to write down and keep off this machine: 12 seed words for a node made
+/// from them, which open this node's wallet in any wallet app, or 24 words for an older node, which bring back this
+/// node only (its wallet goes into a wallet app through `wallet export`). The word count says which. Shown in the
+/// window on the owner's ask; no agent can ask for it, and the shell never prints it.
 fn wallet_phrase(node: St) -> Result<String, String> {
-    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
-    let words = unbrowse_core::recovery::phrase(&root);
-    log_key_event("Showed the recovery phrase");
-    Ok(words.to_string())
+    let phrase = unbrowse_core::recovery::phrase(node.key()?).map_err(|e| e.to_string())?;
+    log_key_event(match phrase {
+        unbrowse_core::recovery::Phrase::Seed(_) => "Showed the recovery phrase (12 seed words)",
+        unbrowse_core::recovery::Phrase::Key(_) => "Showed the recovery phrase (24 words of an older key)",
+    });
+    Ok(phrase.words().to_string())
 }
 
 #[derive(Serialize)]
@@ -428,7 +444,8 @@ struct RestoreView {
     previous: Option<String>,
 }
 
-/// Brings back the root key its 24 words write out. The key it replaces is kept in the Keychain first.
+/// Brings back the root key its words make: 12 seed words, or an older node's 24 words. The key it replaces is kept
+/// in the Keychain first.
 fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = restore_root(keys, &words)?;
@@ -523,7 +540,7 @@ fn log_key_event(what: &str) {
 
 const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this node's address, its owner, network and gas
        unbrowse-node wallet address [--copy]   the address alone, to pipe
-       unbrowse-node wallet restore            the 24 words on stdin (the recovery phrase is shown in the window, never here)
+       unbrowse-node wallet restore            the 12 or 24 words on stdin (the recovery phrase is shown in the window, never here)
        unbrowse-node wallet export <file>      an encrypted backup of this node's key, under the passphrase on stdin
        unbrowse-node wallet import <file>      the key in that backup, on this machine or a new one; the passphrase on stdin";
 
@@ -531,7 +548,8 @@ const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this 
 /// root key store with no node running, and never anything secret. `wallet address` prints the address alone, so it
 /// pipes; plain `wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
 /// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
-/// `wallet restore`: the root key from its 24 words, read from stdin, for a machine where no one opens the window.
+/// `wallet restore`: the root key from its 12 seed words or an older node's 24 words, read from stdin, for a machine
+/// where no one opens the window.
 /// Run it with the node stopped: a running node keeps the key it started with until it restarts.
 fn wallet_cli(args: &[String]) -> i32 {
     let (copy, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--copy");
@@ -662,10 +680,14 @@ fn wallet_show(bare: bool, copy: bool) -> i32 {
 
 /// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
 fn wallet_lines(me: &str) -> Vec<String> {
-    let mut out = vec![format!("this node's address: {me}"), "  it signs the node's writes and pays their gas: send gas here".into()];
+    let mut out = vec![
+        format!("this node's wallet: {me}"),
+        "  an Arc wallet made from the node's own key: the node joins the network with it, pays its gas and earns into it,".into(),
+        "  with no sign-in. Send USDC on Arc here. `unbrowse-node wallet export` writes it out for another wallet app.".into(),
+    ];
     out.push(match link::load(me) {
-        Some(l) => format!("owner wallet (linked): {}", l.owner),
-        None => "owner wallet: not signed in (`unbrowse-node sign-in`, or Sign in in the window)".into(),
+        Some(l) => format!("linked wallet: {} (withdrawals go there)", l.owner),
+        None => "linked wallet: none; the node pays and earns with its own wallet (`unbrowse-node sign-in` links another)".into(),
     });
     let mode = match chain::chosen() {
         Ok(m) => m,
@@ -1100,12 +1122,12 @@ const STARTING_FEE: f64 = 0.01;
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    // Listing needs the owner's sign-in, and a route learned before it stays on this node for good (R1.35, R2.8).
-    let Some(link) = link::signed_in(node) else {
-        return Err("sign in first: until you do, routes stay on this node (`unbrowse-node sign-in`)".into());
+    // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
+    let Some(since) = link::on_network(node) else {
+        return Err("this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into());
     };
-    if route.local_since(Some(link.linked)) {
-        return Err("this route was learned before you signed in, so it stays on this node".into());
+    if route.local_since(Some(since)) {
+        return Err("this route was learned while the node was off the network, so it stays on this node".into());
     }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
@@ -1395,10 +1417,10 @@ fn agent_new(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: signing in grants the key
+    // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: joining grants the key
     // (`agents::keep_granted`).
-    if link::signed_in_now().is_none() {
-        eprintln!("this agent uses this node's own and free routes now; once you sign in and add funds it pays for other people's routes too, up to its daily limit");
+    if link::on_network_now().is_none() {
+        eprintln!("this agent uses this node's own and free routes now; once the node is on the network and its wallet holds USDC it pays for other people's routes too, up to its daily limit");
         println!("{setup}");
         return 0;
     }
@@ -2121,12 +2143,14 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `sign-in`: signs the owner in to the network (R1.35), on the website with Privy, or with a wallet of their own:
+/// `sign-in`: links another wallet to this node, on the website with Privy, or with a wallet of their own. Never needed
+/// to join: the node is on the network with its own wallet (spec §86). A linked wallet receives withdrawals, and its
+/// deposit can pay for several nodes.
 /// - `sign-in` opens the website's sign-in and waits for it;
 /// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
-/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` signs in with what it signed.
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` links it with what it signed.
 ///
-/// Then it says what signing in does and shows which routes the node will share, which the first listing waits for.
+/// Then it says what linking does and shows which routes the node will share, which the first listing waits for.
 fn sign_in_cli(args: &[String]) -> i32 {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = (|| -> Result<(), String> {
@@ -2146,7 +2170,7 @@ fn sign_in_cli(args: &[String]) -> i32 {
                         return Err(e.to_string());
                     }
                     if st["owner"].is_string() {
-                        println!("signed in as {}", st["owner"].as_str().unwrap_or_default());
+                        println!("linked {} to this node", st["owner"].as_str().unwrap_or_default());
                         linked = true;
                         break;
                     }
@@ -2163,7 +2187,7 @@ fn sign_in_cli(args: &[String]) -> i32 {
             }
             ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
                 let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
-                println!("signed in as {}", st["owner"].as_str().unwrap_or(owner));
+                println!("linked {} to this node", st["owner"].as_str().unwrap_or(owner));
             }
             _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
         }
@@ -2412,7 +2436,8 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
     let json = vault::is_json(text);
     let passkeys = if json { passkey::count_in(text) } else { 0 };
     let keep = cli_vault_keep()?;
-    let logins = match vault::import(&keep, text, "You") {
+    let mut apps = applinks::AppSites::new();
+    let logins = match vault::import(&keep, text, "You", &mut |a| apps.site(a)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
         Err(_) if passkeys > 0 => vault::Imported::default(),
@@ -2739,11 +2764,13 @@ async fn join_peers(n: Arc<Node>, port: u16) {
         match peers::start(n.clone()).await {
             Ok(net) => {
                 let _ = n.net.set(net);
+                *health::JOIN_ERROR.locked() = None;
                 return;
             }
             Err(e) => {
                 eprintln!("peers: couldn't join the peer network yet, trying again in {}s: {e}", wait.as_secs());
-                // A node that couldn't pay to register its identity tries again at its next retry, or at once on a sign-in.
+                *health::JOIN_ERROR.locked() = Some(e.to_string());
+                // A node that couldn't pay to register its identity tries again at its next retry, or at once when its wallet is funded or linked.
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
@@ -3183,6 +3210,31 @@ mod tests {
         assert_eq!(done.previous.as_deref(), Some(theirs.as_str()));
         let kept = FileStore::new(store::home().join("devnet").join(format!("root.key.replaced.{theirs}")), None);
         assert_eq!(kept.get().unwrap().map(|k| unbrowse_core::backup::address_of(&k[..].try_into().unwrap()).unwrap().to_checksum()), Some(theirs));
+        assert!(kept.seed().unwrap().is_some(), "the replaced key's seed words are kept beside it");
+        assert!(other.seed().unwrap().is_none(), "a backup's key comes with no seed words");
+    }
+
+    /// 12 seed words restore the address any wallet app opens with them, over an older node's key, which is kept
+    /// beside the root key; the node then shows those 12 words. An older node's 24 words still bring it back.
+    #[test]
+    fn twelve_seed_words_restore_the_wallet_any_wallet_app_opens() {
+        let _home = store::scratch_home("seed-words");
+        let keys = unbrowse_core::MemoryStore::default();
+        keys.set(&[0x11; 32]).unwrap();
+        let older = load_or_create(&keys).unwrap().address.to_checksum();
+        let older_words = zeroize::Zeroizing::new(unbrowse_core::recovery::phrase(&keys).unwrap().words().to_string());
+        assert_eq!(older_words.split(' ').count(), 24, "an older node shows its 24 words");
+
+        let test_words = "test test test test test test test test test test test junk";
+        let done = restore_root(&keys, test_words).unwrap();
+        assert_eq!((done.address.as_str(), done.previous.as_deref()), ("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", Some(older.as_str())));
+        assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), test_words);
+
+        let done = restore_root(&keys, &older_words).unwrap();
+        assert_eq!(done.address, older);
+        assert_eq!(unbrowse_core::recovery::phrase(&keys).unwrap().words(), older_words.as_str());
+        let e = restore_root(&keys, "test test test test test test test test test test junk").err().unwrap();
+        assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
     /// "Earn from routes I use" starts at 0 and turning it on without a budget is refused by name (spec §76.1 item 3);

@@ -72,7 +72,7 @@ jobs:
       - name: Run Claude Code
         uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
         with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The hand-over's dispatch runs as the github-actions bot; the action refuses a bot's run otherwise.
           allowed_bots: github-actions
           prompt: |
@@ -96,10 +96,14 @@ jobs:
                call it.
             3. Update the tables in unbrowse-sdk/typescript/README.md and unbrowse-sdk/python/README.md, and
                skills/unbrowse/SKILL.md for anything an agent uses (agent primitives, never the owner's commands).
+               After changing the skill, `python3 integrations/sync-skills.py` rewrites the agent plugins' copies of
+               it. A primitive added or removed is also named in the plugins' tool lists:
+               integrations/openclaw/openclaw.plugin.json (contracts.tools, toolMetadata),
+               integrations/hermes/plugin.yaml (provides_tools) and integrations/hermes/tools.py (TOOL_NAMES).
             4. Run both SDKs' tests from the repository's root and make them pass:
                `npm --prefix unbrowse-sdk/typescript test`,
-               `python -m unittest discover -s unbrowse-sdk/python/tests -t unbrowse-sdk/python/tests`, and
-               `python unbrowse-sdk/codegen/generate.py --check`.
+               `python -m unittest discover -s unbrowse-sdk/python/tests -t unbrowse-sdk/python/tests`,
+               `python unbrowse-sdk/codegen/generate.py --check` and `python3 integrations/check.py`.
             5. `git checkout -b sdk-polish/<short sha>`, commit (no Co-Authored-By or "Generated with" trailers),
                `git push origin sdk-polish/<short sha>`, and open a pull request against main with `gh pr create`,
                saying what changed in the spec and what you added for it. You can't push anywhere else. If nothing

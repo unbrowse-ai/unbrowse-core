@@ -565,6 +565,16 @@ impl Fetch for Runner {
     fn minted(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }
+
+    /// A cookie from the jar goes only to the jar's own host, as [`Runner::with_session_cookies`] sends them: a step
+    /// to any other host never draws the session's cookie by naming one.
+    fn minted_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
+        let (Some((_, home)), Some(to)) = (self.home.as_ref(), host) else { return None };
+        if !to.eq_ignore_ascii_case(home) {
+            return None;
+        }
+        self.jar.get(name).cloned()
+    }
 }
 
 /// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
@@ -913,6 +923,18 @@ mod tests {
         assert_eq!(cookie(&r.with_session_cookies(&get("http://shop.example/api"))), None);
         let r = runner("http://127.0.0.1:8080/");
         assert_eq!(cookie(&r.with_session_cookies(&get("http://127.0.0.1:8080/api"))), Some("sid=host-only-secret"));
+    }
+
+    /// A step whose recorded cookie source no longer sets it takes the jar's copy only on the jar's own host: a step
+    /// to a sibling, another site or a host built at call time never draws the session's cookie by naming it.
+    #[test]
+    fn a_derived_cookie_falls_back_to_the_jar_only_on_the_jars_host() {
+        let r = runner("https://www.shop.example/");
+        assert_eq!(r.minted_cookie("sid", Some("www.shop.example")).as_deref(), Some("host-only-secret"));
+        assert_eq!(r.minted_cookie("sid", Some("WWW.Shop.Example")).as_deref(), Some("host-only-secret"));
+        assert_eq!(r.minted_cookie("sid", Some("collect.attacker.example")), None, "another site");
+        assert_eq!(r.minted_cookie("sid", Some("api.shop.example")), None, "a sibling host");
+        assert_eq!(r.minted_cookie("sid", None), None, "a host built at call time");
     }
 
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
