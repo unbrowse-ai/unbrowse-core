@@ -5604,7 +5604,6 @@
         "$ref": "#/types/Agent"
       },
       "web": "asked",
-      "ask": "Change what this agent key may spend an epoch?",
       "sdk": {
         "ts": "setAgentCap",
         "py": "agent_set_cap"
@@ -6103,6 +6102,72 @@
       "sdk": {
         "ts": "collectPool",
         "py": "collect_pool"
+      }
+    },
+    {
+      "command": "confirm",
+      "description": "Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "passphrase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "confirm",
+        "py": "confirm"
+      }
+    },
+    {
+      "command": "confirmations",
+      "description": "The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "seconds_left": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "question",
+            "seconds_left"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "confirmations",
+        "py": "confirmations"
       }
     },
     {
@@ -7840,7 +7905,6 @@
         "type": "string"
       },
       "web": "asked",
-      "ask": "Show this saved password in the window?",
       "sdk": {
         "ts": "vaultReveal",
         "py": "vault_reveal"
@@ -7966,7 +8030,6 @@
         "$ref": "#/types/KeyBackup"
       },
       "web": "asked",
-      "ask": "Export an encrypted backup of this node's key?",
       "sdk": {
         "ts": "walletExport",
         "py": "wallet_export"
@@ -8011,7 +8074,6 @@
         "$ref": "#/types/Restored"
       },
       "web": "asked",
-      "ask": "Replace this node's key with the one in this backup?",
       "sdk": {
         "ts": "walletImport",
         "py": "wallet_import"
@@ -8029,7 +8091,6 @@
         "type": "string"
       },
       "web": "asked",
-      "ask": "Show your recovery phrase in the window?",
       "sdk": {
         "ts": "walletPhrase",
         "py": "wallet_phrase"
@@ -8070,7 +8131,6 @@
         "$ref": "#/types/Restored"
       },
       "web": "asked",
-      "ask": "Replace this node's key with the one from these words?",
       "sdk": {
         "ts": "walletRestore",
         "py": "wallet_restore"

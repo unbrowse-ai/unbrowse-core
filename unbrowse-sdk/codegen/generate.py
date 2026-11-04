@@ -318,7 +318,7 @@ def ts_file(api: Schema) -> str:
         'export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["args"];',
         'export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];',
         "",
-        "/** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */",
+        "/** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */",
         f"export const OWNER_WEB = {ts_json({c['command']: c['web'] for c in api['owner']})} as const satisfies Record<keyof OwnerCommandTypes, \"sent\" | \"asked\" | \"never\">;",
         "",
         "/**",
@@ -645,7 +645,7 @@ def py_file(api: Schema) -> str:
         "",
         "# ---- the owner's commands ----",
         "",
-        "# What the web window's page may do with each command: send it, ask the owner first, or never.",
+        "# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.",
         "OWNER_WEB: Dict[str, str] = {",
     ]
     for c in api["owner"]:
@@ -681,28 +681,23 @@ def zig_str(s: str) -> str:
 
 
 def zig_file(api: Schema) -> str:
-    sent = [c["command"] for c in api["owner"] if c["web"] == "sent"]
-    asked = [(c["command"], c["ask"]) for c in api["owner"] if c["web"] == "asked"]
+    # The bridge sends a command the node asks the owner about ("asked") as it sends any other: the node opens its own
+    # dialog, so the owner answers once and the bridge keeps no question of its own.
+    sent = [c["command"] for c in api["owner"] if c["web"] in ("sent", "asked")]
     out = header(
         "//!",
         f"`{REGENERATE}`",
-        "Each owner command's `web` in the node's registry (`OWNER_COMMANDS` in app/src/commands.rs) says which list "
-        "it is in; door.zig judges the page's requests by them.",
+        "Each owner command's `web` in the node's registry (`OWNER_COMMANDS` in app/src/commands.rs) says whether "
+        "it is in the list; door.zig judges the page's requests by it.",
     ) + [
         "",
         "/// The owner commands the web window (app/ui) sends. Anything else the node",
         "/// answers (exporting a site's cookies, say) never leaves the app from here.",
+        "/// The node itself asks the owner before those that hand out a secret, put",
+        "/// a new key in its place or let an agent spend more.",
         "pub const sent = [_][]const u8{",
     ]
     out += [f"    {zig_str(c)}," for c in sent]
-    out += [
-        "};",
-        "",
-        "/// The commands that hand the page a secret, or put a new key in the node's",
-        "/// place, with the question the owner answers first.",
-        "pub const asked = [_]struct { []const u8, []const u8 }{",
-    ]
-    out += [f"    .{{ {zig_str(c)}, {zig_str(q)} }}," for c, q in asked]
     out += ["};", ""]
     return "\n".join(out)
 

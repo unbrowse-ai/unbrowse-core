@@ -653,6 +653,49 @@ fn guard_of(site: &str, at: &str) -> Option<Arc<Guard>> {
     all.iter().find(|g| g.site == site && g.at == at).cloned()
 }
 
+/// Whether an agent's script waits on `site` in the node's browser: the vault holds a passkey for it there, or the
+/// owner is enrolling one. A script runs in the page's own world, where no wrapper of `navigator.credentials` holds
+/// (`CredentialsContainer.prototype.get` is always there): it could ask the authenticator, which needs no one present,
+/// to sign a challenge of its own, and carry the assertion off the node for a lasting sign-in elsewhere. Passkeys are
+/// used only through the node's own flow: the site's page asks, from a click. An automatic enrolment a sign-in opened
+/// is closed by the script instead, so a passkey made after it is refused, never kept.
+pub fn holds_scripts(site: &str) -> bool {
+    holds_scripts_in(&store::home(), site)
+}
+
+fn holds_scripts_in(dir: &Path, site: &str) -> bool {
+    if allowed_in(dir, site).is_ok() && list_in(dir).iter().any(|p| fits(&p.site, site)) {
+        return true;
+    }
+    let watching: Vec<Arc<Guard>> = {
+        let mut all = GUARDS.locked();
+        all.retain(|g| g.alive.load(Ordering::SeqCst));
+        all.iter().filter(|g| g.at == Browser::Node.name() && fits(&g.site, site)).cloned().collect()
+    };
+    let mut held = false;
+    for g in watching {
+        let mut armed = g.armed.locked();
+        match *armed {
+            Some((until, How::Manual)) if until > now_ms() => held = true,
+            Some((_, How::Auto)) => *armed = None,
+            _ => {}
+        }
+    }
+    held
+}
+
+/// Refuses the node's authenticator to `site`'s browser while a tab an agent's script ran in is open there: what the
+/// script left behind (a timer, a listener) could ask the authenticator once it holds a passkey.
+fn no_script_left_behind(site: &str, browser: &Browser) -> Result<(), String> {
+    if matches!(browser, Browser::Node) && crate::browse::scripted_sites().iter().any(|s| fits(s, site)) {
+        return Err(format!(
+            "an agent's script ran in a tab of {}'s browser, and what it left there could ask for a passkey: the node brings no passkey to it until those tabs are closed",
+            site_of(site)
+        ));
+    }
+    Ok(())
+}
+
 /// Has a guard hold `site`'s passkeys in `browser`, once it is up: the one already watching, or a new one on its own
 /// thread for as long as the browser answers.
 fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
@@ -700,6 +743,9 @@ pub fn on_browse(site: &str, keys: &dyn KeyStore) {
     let home = store::home();
     if guard_of(site, "node").is_some() || !list_in(&home).iter().any(|p| fits(&p.site, site)) || allowed_in(&home, site).is_err() {
         return;
+    }
+    if let Err(e) = no_script_left_behind(site, &Browser::Node) {
+        return eprintln!("passkeys: {e}");
     }
     let Some(ws) = crate::browse::cdp_of(site) else { return };
     let Ok(sealer) = sealer(keys) else { return };
@@ -795,6 +841,7 @@ fn hold(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBuf) -> Res
 }
 
 fn start(site: &str, browser: &Browser, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
+    no_script_left_behind(site, browser)?;
     let ws = match browser {
         Browser::Node => Some(crate::browse::cdp_of(site).ok_or(format!("open {site} in the node's browser and sign in first: its browser isn't running"))?),
         Browser::At(_) => None,
@@ -1251,6 +1298,61 @@ mod tests {
             "signCount": 3,
             "userName": "me@example.com"
         })
+    }
+
+    /// External security review round 2, 2026-11-04, item 5. On a site the vault holds a passkey for, an agent's eval
+    /// could call `navigator.credentials.get` with a challenge of its own (through the prototype, past any wrapper) and
+    /// hand the assertion out: no agent script runs there, nor while the owner enrols one. A sign-in's automatic
+    /// enrolment window is closed by the script instead, so nothing the script makes is kept.
+    #[test]
+    fn no_agent_script_runs_where_a_passkey_is_in_reach() {
+        let (dir, keys) = (temp("scripts"), root());
+        let sealer = sealer(&keys).unwrap();
+        keep(&dir, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        assert!(holds_scripts_in(&dir, "example.com"), "the vault holds its passkey");
+        assert!(holds_scripts_in(&dir, "accounts.example.com"), "the same registrable site");
+        assert!(!holds_scripts_in(&dir, "example.org"));
+        // What an agent's browse command meets: its eval, and every other command that runs its script, is refused;
+        // a click, which the site's own sign-in answers, is not.
+        let home = crate::store::scratch_home("passkey-agent-script");
+        keep(&home, &sealer, &Secret::from_cdp(&credential()).unwrap(), How::Manual).unwrap();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let challenge = "navigator.credentials.get({publicKey:{challenge:Uint8Array.from([1,2,3]),rpId:'example.com'}})";
+        let refused = crate::browse::no_script_near_a_passkey("example.com", &args(&["eval", challenge])).unwrap_err();
+        assert!(refused.contains("passkey"), "{refused}");
+        assert!(crate::browse::no_script_near_a_passkey("example.com", &args(&["wait", "--fn", challenge])).is_err());
+        assert!(crate::browse::no_script_near_a_passkey("example.com", &args(&["click", "@e3"])).is_ok());
+        // The owner said never to the site: no authenticator comes there, so nothing holds its scripts.
+        set_never_in(&dir, "example.com", true).unwrap();
+        assert!(!holds_scripts_in(&dir, "example.com"));
+        // Enrolment windows, with no passkey kept yet.
+        let empty = temp("scripts-empty");
+        let guard = |site: &str, how: How| {
+            let g = Arc::new(Guard { site: site.into(), at: Browser::Node.name(), armed: Mutex::new(Some((now_ms() + 60_000, how))), alive: AtomicBool::new(true) });
+            GUARDS.locked().push(g.clone());
+            g
+        };
+        let manual = guard("enrol.example", How::Manual);
+        assert!(holds_scripts_in(&empty, "enrol.example"), "the owner is enrolling one");
+        let auto = guard("signin.example", How::Auto);
+        assert!(!holds_scripts_in(&empty, "signin.example"), "a sign-in's window is closed instead");
+        assert!(auto.armed.locked().is_none(), "closed: a passkey made now is refused");
+        for g in [manual, auto] {
+            g.alive.store(false, Ordering::SeqCst);
+        }
+        assert!(!holds_scripts_in(&empty, "enrol.example"), "no guard, no passkey: scripts run");
+    }
+
+    /// The authenticator never comes to a site's browser while a tab an agent's script ran in is open there: a timer
+    /// or listener the script left could ask it for a passkey once one is loaded.
+    #[test]
+    fn no_passkey_comes_to_a_browser_an_agent_script_ran_in() {
+        let (dir, keys) = (temp("scripted"), root());
+        crate::browse::mark_scripted("scripted-pk.example", "t1");
+        let Err(refused) = start("scripted-pk.example", &Browser::Node, sealer(&keys).unwrap(), dir.clone()) else { panic!("an authenticator came to a scripted browser") };
+        assert!(refused.contains("script ran"), "{refused}");
+        assert!(no_script_left_behind("scripted-pk.example", &Browser::At("9222".into())).is_ok(), "a browser the owner named is theirs");
+        assert!(no_script_left_behind("clean-pk.example", &Browser::Node).is_ok());
     }
 
     #[test]
