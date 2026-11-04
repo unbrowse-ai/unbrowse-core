@@ -60,7 +60,7 @@ POST https://telemetry.unbrowse.ai/v1/reports
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
 examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be
 left of it). A report with any other field, a URL with a query, or a route with anything but its shape is refused
-whole. The text is scrubbed again here ([src/report.js](src/report.js)), whatever the node did, after decoding and
+whole. The text is scrubbed again here ([src/scrub.js](src/scrub.js)), whatever the node did, after decoding and
 dropping hidden characters: query strings and fragments, logins in URLs, emails, IP addresses, numbers of nine digits
 or more however spaced, hex, tokens, values of fields named as secrets, and vault references; hosts keep only the
 site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page's path only its plain words.
@@ -83,10 +83,27 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   count and days, and today's counts. Never a report's text, which lives only in the public issue; never the install
   id itself, the caller's IP address or a header.
 
+## Code
+
+| File | Owns |
+|---|---|
+| [src/index.js](src/index.js) | the Worker's entry: which path goes where |
+| [src/http.js](src/http.js) | answers, and reading a JSON body within its size (the only headers read) |
+| [src/events.js](src/events.js), [src/schema.js](src/schema.js) | `POST /v1/events`, and what an event may hold (with the lists reports share) |
+| [src/relay.js](src/relay.js) | `POST /v1/reports`: open, count or hold, within the day's limits |
+| [src/report.js](src/report.js) | what a report may hold, its public form and its fingerprint |
+| [src/scrub.js](src/scrub.js) | the scrub, step for step the node's `report::scrub` |
+| [src/issue.js](src/issue.js) | the issue's title and body, and the "seen again" comment |
+| [src/github.js](src/github.js), [src/store.js](src/store.js) | GitHub's issues API, and what D1 keeps for reports |
+
+Checks speak one way: `checkEvent` / `checkReport` return the reason a value is refused, or null; `readBatch` /
+`readReport` return `{ error }` or `{ value }`. GitHub calls return `{ ok: true, value }` or `{ ok: false, reason }`.
+
 ## Test
 
 ```bash
-cd unbrowse-telemetry && node --test test/*.test.mjs
+cd unbrowse-telemetry && npm test     # node --test test/*.test.mjs; Node 22.13 or later (node:sqlite)
+npm run lint                          # ESLint (npx, nothing installed here) and the JSDoc types (tsc --checkJs)
 ```
 
 No dependencies: the tests run the worker's handler with Node's `Request`, a stand-in for D1 (the events tests), D1's
@@ -104,6 +121,11 @@ npx wrangler deploy                                   # serves telemetry.unbrows
 ```
 
 Until it is deployed, nodes' sends fail and are dropped: the node works the same.
+
+Anyone can post well-formed events, and the worker keeps no count of who sent what, so bound them at the edge, by IP:
+in the Cloudflare dashboard for `unbrowse.ai`, Security → WAF → Rate limiting rules, a rule matching
+`http.host eq "telemetry.unbrowse.ai" and http.request.uri.path eq "/v1/events"`, counting by IP, 30 requests per
+10 minutes (a node sends a batch a minute at most), action Block for 1 hour.
 
 ### Turning on bug reports
 

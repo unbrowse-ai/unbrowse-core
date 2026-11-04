@@ -1,10 +1,19 @@
 // What an event may hold: the same lists the node checks against (unbrowse-node/app/src/telemetry.rs), kept in
-// ../schema.json. Both sides' tests read that file, so neither list can drift from it.
+// ../schema.json. Both sides' tests read that file, so neither list can drift from it. The lists and shapes events and
+// reports share (the OS, the error class, the version, the install id) are defined here once; ./report.js imports them.
+//
+// Every module's checks speak the same way: `checkX(value)` returns the reason `value` is refused, or null; `readX(body)`
+// returns `{ error }` or `{ value }`, the value ready to use.
+
+/** One usage event, as the node sends it and D1 keeps it.
+ *  @typedef {{ event: string, version: string, os: string, install_id: string, outcome: string,
+ *              tool?: string, duration_ms?: number, error_class?: string }} Event */
+/** @template T @typedef {{ error: string, value?: undefined } | { error?: undefined, value: T }} Read */
 
 export const FIELDS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
 export const REQUIRED = ["event", "version", "os", "install_id", "outcome"];
 export const EVENTS = ["node_start", "tool_call"];
-export const TOOLS = [
+export const EVENT_TOOLS = [
   "unbrowse_search",
   "unbrowse_do",
   "unbrowse_browse",
@@ -33,9 +42,29 @@ export const MAX_DURATION_MS = 86_400_000;
 export const MAX_EVENTS = 100;
 export const MAX_BODY_BYTES = 65_536;
 
-const LISTS = { event: EVENTS, tool: TOOLS, outcome: OUTCOMES, error_class: ERROR_CLASSES, os: OSES };
+/** @type {Record<string, string[]>} */
+const LISTS = { event: EVENTS, tool: EVENT_TOOLS, outcome: OUTCOMES, error_class: ERROR_CLASSES, os: OSES };
 
-/** Whether a value looks like an address of any kind: a URL, a host, a host and port, an email or an IP address. */
+/** Whether a value is a JSON object: not null, not a list.
+ *  @param {unknown} v @returns {v is Record<string, any>} */
+export function isObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Whether a value is the node's version, `X.Y.Z` with an optional pre-release, at most 32 characters.
+ *  @param {unknown} s @returns {s is string} */
+export function isVersion(s) {
+  return typeof s === "string" && s.length <= 32 && /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(s);
+}
+
+/** Whether a value is an install id: 32 lowercase hex characters.
+ *  @param {unknown} s @returns {s is string} */
+export function isInstallId(s) {
+  return typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
+}
+
+/** Whether a value looks like an address of any kind: a URL, a host, a host and port, an email or an IP address.
+ *  @param {string} s */
 export function urlLike(s) {
   if (/[:@?#\\\s]/.test(s)) return true;
   const labels = s.split(".");
@@ -45,13 +74,20 @@ export function urlLike(s) {
   return labels.length === 4 && labels.every((l) => /^[0-9]+$/.test(l));
 }
 
-function isVersion(s) {
-  return s.length <= 32 && /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(s);
+/** Whether a string field's value is allowed: from its list, or of its shape.
+ *  @param {string} field @param {string} v */
+function fits(field, v) {
+  if (field in LISTS) return LISTS[field].includes(v);
+  if (field === "version") return isVersion(v);
+  if (field === "install_id") return isInstallId(v);
+  return false;
 }
 
-/** Checks one event: only the allowed fields, every required one, each value from its list or of its shape. */
-export function check(e) {
-  if (e === null || typeof e !== "object" || Array.isArray(e)) return "an event is an object";
+/** Checks one event: only the allowed fields, every required one, each value from its list or of its shape. Returns
+ *  the reason it is refused, or null.
+ *  @param {unknown} e @returns {string | null} */
+export function checkEvent(e) {
+  if (!isObject(e)) return "an event is an object";
   for (const k of Object.keys(e)) {
     if (!FIELDS.includes(k)) return `field not allowed: ${k}`;
   }
@@ -67,16 +103,15 @@ export function check(e) {
     }
     if (typeof v !== "string") return `${k} is a string`;
     if (urlLike(v)) return `${k} looks like an address`;
-    const fits =
-      k in LISTS ? LISTS[k].includes(v) : k === "version" ? isVersion(v) : k === "install_id" ? /^[0-9a-f]{32}$/.test(v) : false;
-    if (!fits) return `${k} is not an allowed value`;
+    if (!fits(k, v)) return `${k} is not an allowed value`;
   }
   return null;
 }
 
-/** Checks a whole batch, `{"events": [...]}`: one bad event refuses the batch. Returns the events, or the reason. */
-export function checkBatch(body) {
-  if (body === null || typeof body !== "object" || Array.isArray(body)) return { error: "the body is an object" };
+/** Reads a whole batch, `{"events": [...]}`: one bad event refuses the batch.
+ *  @param {unknown} body @returns {Read<Event[]>} */
+export function readBatch(body) {
+  if (!isObject(body)) return { error: "the body is an object" };
   for (const k of Object.keys(body)) {
     if (k !== "events") return { error: `field not allowed: ${k}` };
   }
@@ -84,8 +119,8 @@ export function checkBatch(body) {
   if (!Array.isArray(events) || events.length === 0) return { error: "events is a list of at least one event" };
   if (events.length > MAX_EVENTS) return { error: `at most ${MAX_EVENTS} events a batch` };
   for (let i = 0; i < events.length; i++) {
-    const why = check(events[i]);
+    const why = checkEvent(events[i]);
     if (why) return { error: `event ${i}: ${why}` };
   }
-  return { events };
+  return { value: events };
 }
