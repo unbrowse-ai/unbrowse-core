@@ -2,24 +2,31 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../dist/index.js";
-import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
+import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../src/index.js";
+import { nodeAddress, nodePort, ownerToken } from "../src/local.js";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
 const TOKEN = "owner-token";
-const seen = [];
-const streams = [];
-let server;
-let base;
+/** A request the fake node took, its JSON body parsed: the wire record the client sent. */
+type Seen = { method?: string; url: string; headers: http.IncomingHttpHeaders; body: any };
+/** An owner command's arguments, as the client sent them on the wire. */
+type Args = Record<string, any>;
+/** The command an owner entry in agent-api.json describes. */
+type OwnerEntry = { command: string; sdk: { ts: string }; input: { required?: string[]; allOf?: unknown } };
+const seen: Seen[] = [];
+const streams: http.ServerResponse[] = [];
+let server: http.Server;
+let base: string;
 
-let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
-const COMMANDS = {
-  earn_from_use: (a) => {
+let settings: Record<string, unknown> = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
+const COMMANDS: Record<string, (a: Args) => unknown> = {
+  earn_from_use: (a: Args) => {
     // As the node does: on needs a budget above 0, which it never picks.
     if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0)."];
     settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
@@ -27,22 +34,22 @@ const COMMANDS = {
   },
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
   settings: () => settings,
-  save_settings: (a) => a.settings,
-  activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
-  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_usdc: a.cap_usdc, cap_unb: a.cap_usdc, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
-  vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
+  save_settings: (a: Args) => a.settings,
+  activity: (a: Args) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
+  agent_create: (a: Args) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_usdc: a.cap_usdc, cap_unb: a.cap_usdc, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
+  vault_add: (a: Args) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
-  vault_code: (a) => ({ site: a.site, account: a.account, kind: "stored", counter: 0, created: 1, code: true }),
+  vault_code: (a: Args) => ({ site: a.site, account: a.account, kind: "stored", counter: 0, created: 1, code: true }),
   wallet_phrase: () => "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
   wallet_restore: () => ({ address: "0xNew", previous: "0xOld" }),
   browsers: () => ({ using: "/Applications/Chromium.app/Contents/MacOS/Chromium", chosen: null, found: [{ name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium", downloaded: false }], downloading: false, download_error: null }),
-  choose_browser: (a) => ({ using: a.path, chosen: a.path, found: [], downloading: false, download_error: null }),
+  choose_browser: (a: Args) => ({ using: a.path, chosen: a.path, found: [], downloading: false, download_error: null }),
   download_browser: () => ({ using: null, chosen: null, found: [], downloading: true, download_error: null }),
   hands: () => ({ browsers: [{ site: "linkedin.com", url: "https://www.linkedin.com/login", held: false, walk: "hands:linkedin.com" }], asks: [{ id: "ask-1", site: "linkedin.com", why: "sign in", agent: "claude", asked_at: 1, expires_at: 301 }], watching: null }),
-  hands_watch: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: false }),
-  hands_input: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: true }),
-  hands_give_back: (a) => ({ site: a.site, answered: 1 }),
+  hands_watch: (a: Args) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: false }),
+  hands_input: (a: Args) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: true }),
+  hands_give_back: (a: Args) => ({ site: a.site, answered: 1 }),
   hands_stop: () => ({}),
   claim_now: () => 2,
   deposit: () => "0xdeposit",
@@ -52,10 +59,10 @@ const COMMANDS = {
   post_bond: () => "0xbond",
   request_unbond: () => "0xunbond-ask",
   unbond: () => "0xunbond",
-  set_pricing: (a) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
+  set_pricing: (a: Args) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
-  passkey_never: (a) => a.site,
-  passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
+  passkey_never: (a: Args) => a.site,
+  passkey_enrol: (a: Args) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
   money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
@@ -66,16 +73,16 @@ const COMMANDS = {
     throw [400, "the chain isn't up"];
   },
   // Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.
-  bounty_post: (a) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
-  bounty_report: (a) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
-  bounty_verify: (a) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
-  bounty_decline: (a) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
-  bounty_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
-  bounty_show: (a) => bountyView(a.id),
-  bounty_list: (a) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
+  bounty_post: (a: Args) => ({ id: 7, did: "posted", txs: ["0xpost"], note: `${a.amount} UNB on "${a.intent}"` }),
+  bounty_report: (a: Args) => ({ id: a.id, did: "reported", txs: ["0xreport"], note: `report 2: ${a.route}` }),
+  bounty_verify: (a: Args) => ({ id: a.id, did: "released", txs: ["0xrelease"], note: "released on report 2" }),
+  bounty_decline: (a: Args) => ({ id: a.id, did: "declined", txs: ["0xd1", "0xd2"], note: a.report == null ? "Declined 2 reports" : `Declined report ${a.report}` }),
+  bounty_withdraw: (a: Args) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
+  bounty_show: (a: Args) => bountyView(a.id),
+  bounty_list: (a: Args) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
 };
 
-function bountyView(id) {
+function bountyView(id: number) {
   return {
     id, intent: "index facebook", intent_id: "0xi", poster: "0xP", mine: id === 7, state: "open", amount: 2000, open_on_intent: 4000, since: 3, epoch: 10,
     withdraw: "waiting", exit_at: 33, unanswered: 1, silence_deadline: 39, burnable: false, entry: null, route: null, builder: null,
@@ -85,12 +92,12 @@ function bountyView(id) {
 
 before(async () => {
   server = http.createServer((req, res) => {
-    const url = new URL(req.url, "http://x");
+    const url = new URL(req.url ?? "/", "http://x");
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
-      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      seen.push({ method: req.method, url: req.url ?? "", headers: req.headers, body });
       const auth = req.headers.authorization;
       // A request without a token stands for one a proxy in front of the node would have signed.
       if (auth !== undefined && auth !== `Bearer ${TOKEN}`) return reply(res, 401, { error: "the owner's token only" });
@@ -110,13 +117,15 @@ before(async () => {
       if (!run) return reply(res, 404, { error: `no command ${cmd}` });
       try {
         reply(res, 200, run(body ?? {}));
-      } catch ([status, error]) {
+      } catch (thrown) {
+        // A command refuses as the node does: a status and its reason.
+        const [status, error] = thrown as [number, string];
         reply(res, status, { error });
       }
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  base = `http://127.0.0.1:${server.address().port}`;
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(() => {
@@ -125,7 +134,7 @@ after(() => {
   server.close();
 });
 
-function reply(res, status, json) {
+function reply(res: http.ServerResponse, status: number, json: unknown) {
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(json));
 }
@@ -142,7 +151,7 @@ test("the node's address reads from its identity, with nothing of the chain's wa
   }
 });
 const last = () => seen[seen.length - 1];
-const until = async (check, ms = 3000) => {
+const until = async (check: () => boolean, ms = 3000) => {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out waiting");
@@ -194,7 +203,7 @@ test("named methods send the node's own argument names", async () => {
 
 test("money moves by the node's current commands: the deposit in USDC, the bond in UNB, vested earnings out", async () => {
   const o = owner();
-  const sent = [];
+  const sent: [string, unknown][] = [];
   const note = () => sent.push([last().url, last().body]);
   await o.deposit(2.5), note();
   await o.requestWithdraw(1), note();
@@ -216,7 +225,7 @@ test("money moves by the node's current commands: the deposit in USDC, the bond 
   const p = await o.setPricing({ fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
   assert.equal(p.auto, true);
-  assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
+  assert.equal(typeof (o as unknown as Record<string, unknown>).pledge, "undefined", "the pledge commands are gone, as they are from the node");
 });
 
 test("money reads one balance in dollars, as decimal strings, with each agent's daily limit", async () => {
@@ -226,7 +235,7 @@ test("money reads one balance in dollars, as decimal strings, with each agent's 
   assert.equal(m.balance, "12.50");
   assert.equal(m.needed_to_start, "0.00");
   assert.deepEqual(m.agents[0], { index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" });
-  assert.match(m.add_funds_url, /\/fund\/#node=0xabc&chain=5042002&min=0\.00&nonce=/);
+  assert.match(m.add_funds_url ?? "", /\/fund\/#node=0xabc&chain=5042002&min=0\.00&nonce=/);
 });
 
 test("passkeys and updates read as the node keeps them", async () => {
@@ -243,11 +252,12 @@ test("passkeys and updates read as the node keeps them", async () => {
 // (`OWNER_COMMANDS` in unbrowse-node/app/src/commands.rs), read from the node's agent-api.json when this package sits in
 // its repository.
 test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
-  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
   const answered = new Set(api.owner.map((c) => c.command));
   assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
-  // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js).
-  const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../dist/${f}`, import.meta.url), "utf8")).join("\n");
+  // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js), read
+  // as compiled beside this test, where no type arguments stand between `command` and its name.
+  const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8")).join("\n");
   const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(sent.length > 40);
   assert.deepEqual(sent.filter((c) => !answered.has(c)), [], "commands the node doesn't answer");
@@ -255,8 +265,8 @@ test("every command the client sends is one the node answers", { skip: !existsSy
 
 // The other way round: every command the node answers has the method its entry names, and that method reaches it.
 test("every command the node answers has its method", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, async () => {
-  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
-  const o = owner();
+  const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const o = owner() as unknown as Record<string, () => Promise<unknown>>;
   for (const c of api.owner) {
     assert.equal(typeof o[c.sdk.ts], "function", `UnbrowseOwner has no ${c.sdk.ts}() for ${c.command}`);
   }
@@ -268,7 +278,8 @@ test("every command the node answers has its method", { skip: !existsSync(nodeAp
 });
 
 function nodeApi() {
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "agent-api.json");
+  // Compiled to build/test/: the repository's root is four folders up.
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "unbrowse-node", "agent-api.json");
 }
 
 test("the owner takes over a site's page, drives it and gives it back", async () => {
@@ -306,8 +317,9 @@ test("the per-fetch maximum is set by sending the settings back with it", async 
 
 test("Earn from routes I use needs a budget, and the node never picks one", async () => {
   const o = owner();
-  await assert.rejects(o.earnFromUse(true), (e) => e.code === "bad_request" && /needs a budget/.test(e.message));
-  await assert.rejects(o.setAutoStake(undefined), (e) => /needs a budget/.test(e.message));
+  await assert.rejects(o.earnFromUse(true), (e: unknown) => e instanceof UnbrowseError && e.code === "bad_request" && /needs a budget/.test(e.message));
+  // @ts-expect-error a caller in plain JavaScript may leave the budget out
+  await assert.rejects(o.setAutoStake(undefined), (e: unknown) => e instanceof UnbrowseError && /needs a budget/.test(e.message));
   const saved = await o.setAutoStake(5000);
   assert.ok(seen.some((r) => r.url === "/owner/earn_from_use" && r.body.on === true && r.body.budget_unb === 5000));
   assert.equal(saved.auto_stake_unb, 5000);
@@ -321,21 +333,21 @@ test("without a token nothing is signed, for a proxy that signs it", async () =>
 
 test("refusals throw with the node's reason", async () => {
   await assert.rejects(owner().identity(), (e) => e instanceof UnbrowseError && e.code === "unavailable" && /Keychain/.test(e.message));
-  await assert.rejects(owner().wallet(), (e) => e.code === "bad_request" && e.message === "the chain isn't up");
-  await assert.rejects(owner().command("nope"), (e) => e.code === "not_found" && e.message === "no command nope");
-  await assert.rejects(owner("wrong").nodeInfo(), (e) => e.code === "unauthorized");
+  await assert.rejects(owner().wallet(), (e: unknown) => e instanceof UnbrowseError && e.code === "bad_request" && e.message === "the chain isn't up");
+  await assert.rejects(owner().command("nope"), (e: unknown) => e instanceof UnbrowseError && e.code === "not_found" && e.message === "no command nope");
+  await assert.rejects(owner("wrong").nodeInfo(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized");
 });
 
 test("a walk's picture comes back as a JPEG", async () => {
   const jpeg = await owner().frame("learn-1");
   assert.equal(last().url, "/owner/frame?walk=learn-1");
   assert.deepEqual([...new Uint8Array(await jpeg.arrayBuffer())], [0xff, 0xd8, 0xff, 0xd9]);
-  await assert.rejects(owner().frame("none"), (e) => e.code === "not_found");
+  await assert.rejects(owner().frame("none"), (e: unknown) => e instanceof UnbrowseError && e.code === "not_found");
 });
 
 test("events arrive by name, whole, however the stream is cut", async () => {
   const stream = owner().events();
-  const got = [];
+  const got: [string, unknown][] = [];
   let opened = 0;
   stream.on("open", () => opened++);
   stream.on("activity", (p) => got.push(["activity", p]));
@@ -343,7 +355,7 @@ test("events arrive by name, whole, however the stream is cut", async () => {
   stream.on("eye", (p) => got.push(["eye", p]));
   await until(() => opened === 1);
   const s = streams[streams.length - 1];
-  assert.equal(seen.find((r) => r.url === "/owner/events").headers.accept, "text/event-stream");
+  assert.equal(seen.find((r) => r.url === "/owner/events")?.headers.accept, "text/event-stream");
   s.write(": keep-alive\n\n");
   s.write("event: activity\ndata: null\n\n");
   s.write('event: call\ndata: {"phase":"start","rou');
@@ -359,7 +371,7 @@ test("events arrive by name, whole, however the stream is cut", async () => {
 });
 
 test("a stream that drops comes back and says so, until it is closed", async () => {
-  const errors = [];
+  const errors: UnbrowseError[] = [];
   const stream = owner().events({ onError: (e) => errors.push(e) });
   let opened = 0;
   const off = stream.on("open", () => opened++);
@@ -376,7 +388,7 @@ test("a stream that drops comes back and says so, until it is closed", async () 
 });
 
 test("a stream refused by the node reports why and keeps trying", async () => {
-  const errors = [];
+  const errors: UnbrowseError[] = [];
   const stream = owner("wrong").events({ onError: (e) => errors.push(e) });
   await until(() => errors.length >= 1);
   stream.close();
@@ -385,16 +397,16 @@ test("a stream refused by the node reports why and keeps trying", async () => {
 
 test("one listener's failure leaves the others listening", async () => {
   const stream = owner().events();
-  const got = [];
+  const got: number[] = [];
   stream.on("activity", () => {
     throw new Error("a broken screen");
   });
   stream.on("activity", () => got.push(1));
   let opened = false;
   stream.on("open", () => (opened = true));
-  const swallowed = [];
+  const swallowed: unknown[] = [];
   const logged = console.error;
-  console.error = (e) => swallowed.push(e);
+  console.error = (e: unknown) => swallowed.push(e);
   try {
     await until(() => opened);
     streams[streams.length - 1].write("event: activity\ndata: null\n\nevent: activity\ndata: null\n\n");
@@ -403,7 +415,7 @@ test("one listener's failure leaves the others listening", async () => {
     console.error = logged;
     stream.close();
   }
-  assert.equal(swallowed[0].message, "a broken screen");
+  assert.equal((swallowed[0] as Error).message, "a broken screen");
 });
 
 test("local reads the token and port where the node keeps them", () => {

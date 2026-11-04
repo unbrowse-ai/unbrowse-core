@@ -426,7 +426,8 @@ bodies use the API's snake case; results come back camel-cased.
 
 ```bash
 npm install
-npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
+npm test   # builds dist/, then type-checks the tests (test/*.test.ts) with the source and runs them against fake nodes
+           # that answer in the API's shapes; the `unbrowse` command is run as dist/cli.js, as the package installs it
 npm run gen   # rewrites src/generated.ts from the node's agent-api.json (gen:check fails when it's stale)
 ```
 

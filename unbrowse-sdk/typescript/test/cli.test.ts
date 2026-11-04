@@ -7,9 +7,10 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir } from "../src/cli.js";
 
-const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+// The command as the package installs it: the built bin, run as its own process.
+const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
@@ -102,7 +103,7 @@ function fakeApp() {
 
 test("the programs run from inside the app the package brings", () => {
   const { app, bin, said } = fakeApp();
-  const env = { ...process.env, UNBROWSE_APP: app };
+  const env: NodeJS.ProcessEnv = { ...process.env, UNBROWSE_APP: app };
   delete env.UNBROWSE_BIN;
   process.env.UNBROWSE_APP = app;
   try {

@@ -2,6 +2,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { readFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import Default, {
   Unbrowse,
   UnbrowseNode,
@@ -15,14 +17,18 @@ import Default, {
   NodeTimeoutError,
   BrowserMissingError,
   UnprocessableEntityError,
-} from "../dist/index.js";
+} from "../src/index.js";
 
+// Compiled to build/test/: the repository's root is four folders up.
+const NODE_API = new URL("../../../../unbrowse-node/agent-api.json", import.meta.url);
 const TOKEN = "agent-token";
-const seen = [];
-let server;
-let base;
+/** A request the fake node took, its JSON body parsed: the wire record the client sent. */
+type Seen = { method?: string; url: string; headers: http.IncomingHttpHeaders; body: any };
+const seen: Seen[] = [];
+let server: http.Server;
+let base: string;
 
-const lastSite = new Map();
+const lastSite = new Map<string, string>();
 
 // What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status
 // a browser that couldn't do it always had.
@@ -37,8 +43,9 @@ const MISSING = {
 // A node from before the browser was optional: whoami says nothing of the browser, and a 422 carries no code.
 const OLD_TOKEN = "old-node-token";
 
-function answer(req, body) {
-  const url = new URL(req.url, "http://x");
+/** The fake node: a status and the JSON it answers. `body` is the request's, as the client sent it on the wire. */
+function answer(req: http.IncomingMessage, body: any): [number, unknown] {
+  const url = new URL(req.url ?? "/", "http://x");
   const old = req.headers.authorization === `Bearer ${OLD_TOKEN}`;
   if (req.headers.authorization !== `Bearer ${TOKEN}` && !old) return [401, { error: "unknown, revoked or expired agent key" }];
   const route = `${req.method} ${url.pathname}`;
@@ -121,7 +128,7 @@ function answer(req, body) {
       // Like the node, a command naming no site acts on the site its own session browsed last.
       const site = verb === "open" ? new URL(arg).hostname : body.site || lastSite.get(body.session) || "last.example";
       lastSite.set(body.session, site);
-      const reply = { site, output: `${verb} done` };
+      const reply: Record<string, unknown> = { site, output: `${verb} done` };
       if (verb === "click") {
         reply.learned = [{ route_id: "send-message", what: "send a message", inputs: ["text"], write: true }];
         reply.note = "A route does this now";
@@ -144,14 +151,14 @@ before(async () => {
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
-      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      seen.push({ method: req.method, url: req.url ?? "", headers: req.headers, body });
       const [status, json] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(json));
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  base = `http://127.0.0.1:${server.address().port}`;
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(() => server.close());
@@ -185,7 +192,7 @@ test("search returns network routes with their fee, and says which are over the 
   assert.equal(over.remote, true);
   assert.equal(over.fee, 0.4);
   assert.equal(over.contributor, "0xdef");
-  assert.match(over.overMax, /maximum of 0\.05 USDC/);
+  assert.match(over.overMax ?? "", /maximum of 0\.05 USDC/);
   assert.equal(under.overMax, undefined);
   assert.deepEqual(await node().search("nothing here"), []);
 });
@@ -215,18 +222,19 @@ test("do answers with another contributor's route the node paid for itself", asy
 test("do offers the site's routes listed in other words", async () => {
   const r = await node().do("find python libraries", { url: "https://pypi.org/search/?q=numpy" });
   assert.equal(r.how, "learned");
-  assert.deepEqual(r.networkOffers.entries, [{ entryId: "0x" + "d".repeat(64), what: "search PyPI packages", feeUsdc: 0.01 }]);
-  assert.match(r.networkOffers.next, /unbrowse_call/);
+  assert.deepEqual(r.networkOffers?.entries, [{ entryId: "0x" + "d".repeat(64), what: "search PyPI packages", feeUsdc: 0.01 }]);
+  assert.match(r.networkOffers?.next ?? "", /unbrowse_call/);
   const none = await node().do("search hotels", { url: "https://hotels.example/" });
+  assert.equal(none.how, "browse");
   assert.equal(none.networkOffers, null);
 });
 
 test("do says which routes it passed over for costing more than the owner's maximum", async () => {
   const r = await node().do("search hotels", { url: "https://hotels.example/" });
   assert.equal(r.how, "browse");
-  assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
-  assert.equal(r.networkSkipped.maxFetchUsdc, 0.05);
-  assert.match(r.networkSkipped.why, /over the owner's maximum/);
+  assert.deepEqual(r.networkSkipped?.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
+  assert.equal(r.networkSkipped?.maxFetchUsdc, 0.05);
+  assert.match(r.networkSkipped?.why ?? "", /over the owner's maximum/);
 });
 
 test("do says when it learned the route, and which route failed first", async () => {
@@ -246,8 +254,8 @@ test("do hands over the page when it needs hands", async () => {
 });
 
 test("do without a url or a route, or with routes on two sites, throws", async () => {
-  await assert.rejects(node().do("send a message"), (e) => e.code === "not_found" && /give url/.test(e.message));
-  await assert.rejects(node().do("search stories"), (e) => e.code === "conflict");
+  await assert.rejects(node().do("send a message"), (e: unknown) => e instanceof UnbrowseError && e.code === "not_found" && /give url/.test(e.message));
+  await assert.rejects(node().do("search stories"), (e: unknown) => e instanceof UnbrowseError && e.code === "conflict");
 });
 
 test("call sends inputs as strings, and nothing about payment", async () => {
@@ -280,13 +288,13 @@ test("a call that does not pass resolves with what to do next", async () => {
 
 test("refusals throw UnbrowseError with the node's reason and a code from the status", async () => {
   await assert.rejects(node().call("paused"), (e) => e instanceof UnbrowseError && e.status === 503 && e.code === "unavailable" && e.message === "the node is paused by its owner");
-  await assert.rejects(node().call("nope"), (e) => e.code === "not_found");
-  await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), (e) => e.code === "unauthorized");
-  await assert.rejects(node().do(""), (e) => e.code === "bad_request");
+  await assert.rejects(node().call("nope"), (e: unknown) => e instanceof UnbrowseError && e.code === "not_found");
+  await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized");
+  await assert.rejects(node().do(""), (e: unknown) => e instanceof UnbrowseError && e.code === "bad_request");
 });
 
 test("each refusal is its own UnbrowseError subclass, named for itself", async () => {
-  const is = (Cls, code) => (e) => e instanceof Cls && e instanceof UnbrowseError && e.name === Cls.name && e.code === code;
+  const is = (Cls: typeof UnbrowseError, code: string) => (e: unknown) => e instanceof Cls && e instanceof UnbrowseError && e.name === Cls.name && e.code === code;
   await assert.rejects(node().call("paused"), is(NodeUnavailableError, "unavailable"));
   await assert.rejects(node().call("nope"), is(NotFoundError, "not_found"));
   await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), is(AuthenticationError, "unauthorized"));
@@ -303,23 +311,23 @@ test("Unbrowse is UnbrowseNode under the familiar name, and the default export",
 
 test("no token fails before reaching the node", async () => {
   const before = seen.length;
-  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e) => e.code === "unauthorized" && /UNBROWSE_AGENT_TOKEN/.test(e.message));
+  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized" && /UNBROWSE_AGENT_TOKEN/.test(e.message));
   assert.equal(seen.length, before);
 });
 
 test("a node that isn't running is unreachable, not a crash", async () => {
   const closed = http.createServer();
-  await new Promise((r) => closed.listen(0, "127.0.0.1", r));
-  const port = closed.address().port;
+  await new Promise<void>((r) => closed.listen(0, "127.0.0.1", r));
+  const port = (closed.address() as AddressInfo).port;
   await new Promise((r) => closed.close(r));
   await assert.rejects(new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${port}` }).whoami(), (e) => e instanceof NodeConnectionError && !(e instanceof NodeTimeoutError) && e.code === "unreachable" && e.status === 0);
 });
 
 test("a node too slow to answer times out", async () => {
   const slow = http.createServer(() => {});
-  await new Promise((r) => slow.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
   try {
-    const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${slow.address().port}`, timeoutMs: 100 });
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${(slow.address() as AddressInfo).port}`, timeoutMs: 100 });
     await assert.rejects(n.whoami(), (e) => e instanceof NodeTimeoutError && e instanceof NodeConnectionError && e.code === "timeout");
   } finally {
     slow.closeAllConnections();
@@ -365,7 +373,7 @@ test("do can keep a call off the browser, and won't ask that of a node that can'
   assert.equal(last().body.browser, "if_present");
   await assert.rejects(node().do("list new arrivals", { url: "https://shop.example/new", browser: "never" }), (e) => e instanceof BrowserMissingError && /browser: never/.test(e.message));
   const before = seen.length;
-  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("search HN stories", { browser: "never" }), (e) => e.code === "unsupported" && /from before/.test(e.message));
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("search HN stories", { browser: "never" }), (e: unknown) => e instanceof UnbrowseError && e.code === "unsupported" && /from before/.test(e.message));
   assert.ok(!seen.slice(before).some((r) => r.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
 });
 
@@ -391,8 +399,8 @@ test("a browser keeps to its site and goal, and gathers what it learned", async 
   const opened = await b.open("https://chat.example.com/inbox");
   assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: b.session });
   assert.equal(b.site, "chat.example.com");
-  assert.equal(opened.routeForGoal.routeId, "send-message");
-  assert.equal(b.routeForGoal.routeId, "send-message");
+  assert.equal(opened.routeForGoal?.routeId, "send-message");
+  assert.equal(b.routeForGoal?.routeId, "send-message");
 
   await b.snapshot({ interactive: true, depth: 3, selector: "#main" });
   assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message", session: b.session });
@@ -462,7 +470,7 @@ test("a report goes in the API's names and comes back saying it was scrubbed and
   assert.equal(r.issue, null);
   assert.equal(r.newIssue, false);
   assert.deepEqual(r.scrubbed, { query: 1 });
-  assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
+  assert.equal((r.contents as { url?: string } | null)?.url, "https://github.com/superdesigndev/treg");
 });
 
 test("a judgment goes in the API's names and says what the route now holds", async () => {
@@ -479,11 +487,10 @@ test("a judgment goes in the API's names and says what the route now holds", asy
 // The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and reach its
 // route: a primitive added to the node fails this until the SDK has it, and says how to call it here.
 test("every primitive the node has is reachable from the SDK", async () => {
-  const { readFileSync } = await import("node:fs");
-  const manifest = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
+  const manifest: { primitives: { tool: string; method: string; path: string; sdk: string[] }[] } = JSON.parse(readFileSync(NODE_API, "utf8"));
   const node = new UnbrowseNode({ token: TOKEN, baseUrl: base });
   // How to call each SDK method once; browser() opens nothing until it's used, so it's reached through browse().
-  const calls = {
+  const calls: Record<string, () => Promise<unknown>> = {
     search: () => node.search("x"),
     do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
     browse: () => node.browse(["snapshot"]),
@@ -499,7 +506,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
   };
   for (const p of manifest.primitives) {
     for (const m of p.sdk) {
-      assert.equal(typeof node[m], "function", `the SDK has no ${m}() for ${p.tool}`);
+      assert.equal(typeof (node as unknown as Record<string, unknown>)[m], "function", `the SDK has no ${m}() for ${p.tool}`);
       assert.ok(calls[m], `add how to call ${m}() to this test (${p.tool})`);
       const before = seen.length;
       await calls[m]().catch(() => {});

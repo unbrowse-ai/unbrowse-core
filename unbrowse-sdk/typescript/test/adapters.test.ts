@@ -1,27 +1,36 @@
 // The framework adapters (unbrowse/ai-sdk, unbrowse/langchain, unbrowse/mastra, unbrowse/openai-agents) against a fake
-// node answering in the shapes app/src/api.rs produces, as client.test.mjs's does: the tools each gives and their
+// node answering in the shapes app/src/api.rs produces, as client.test.ts's does: the tools each gives and their
 // schemas, one call through each tool, failures answered as the tool's result, and each framework's own tool-calling
 // path with a scripted model, so no model API is called.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
-import { Unbrowse } from "../dist/index.js";
-import * as aiSdk from "../dist/adapters/ai-sdk.js";
-import * as langchain from "../dist/adapters/langchain.js";
-import * as mastra from "../dist/adapters/mastra.js";
-import * as openaiAgents from "../dist/adapters/openai-agents.js";
+import { Unbrowse, type UnbrowseOptions } from "../src/index.js";
+import type { UnbrowseToolsOptions } from "../src/adapters/core.js";
+import * as aiSdk from "../src/adapters/ai-sdk.js";
+import * as langchain from "../src/adapters/langchain.js";
+import * as mastra from "../src/adapters/mastra.js";
+import * as openaiAgents from "../src/adapters/openai-agents.js";
 
+// Compiled to build/test/: the repository's root is four folders up.
+const NODE_API = new URL("../../../../unbrowse-node/agent-api.json", import.meta.url);
 const TOKEN = "agent-token";
-const seen = [];
-let server;
-let base;
+/** A request the fake node took, its JSON body parsed: the wire record the client sent. */
+type Seen = { method?: string; url: string; body: any };
+/** What a tool answers the model: the node's own JSON, or `{ error, code, hint }`, read field by field. */
+type Answer = any;
+const seen: Seen[] = [];
+let server: http.Server;
+let base: string;
 
 const HN = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
-const call = (q) => ({ ok: true, ms: 212, data: { hits: [{ title: q }] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is" });
+const call = (q: string) => ({ ok: true, ms: 212, data: { hits: [{ title: q }] }, error: null, paid_usdc: null, possible_commit: false, retry: "as_is" });
 
-function answer(req, body) {
-  const url = new URL(req.url, "http://x");
+/** The fake node: a status and the JSON it answers. `body` is the request's, as the client sent it on the wire. */
+function answer(req: http.IncomingMessage, body: any): [number, unknown] {
+  const url = new URL(req.url ?? "/", "http://x");
   if (req.headers.authorization !== `Bearer ${TOKEN}`) return [401, { error: "unknown, revoked or expired agent key" }];
   switch (`${req.method} ${url.pathname}`) {
     case "GET /v1/whoami":
@@ -54,115 +63,146 @@ before(async () => {
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       const body = raw ? JSON.parse(raw) : undefined;
-      seen.push({ method: req.method, url: req.url, body });
+      seen.push({ method: req.method, url: req.url ?? "", body });
       const [status, out] = answer(req, body);
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(out));
     });
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  base = `http://127.0.0.1:${server.address().port}`;
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(() => server.close());
 
 const node = () => new Unbrowse({ token: TOKEN, baseUrl: base, session: "s1" });
 const last = () => seen[seen.length - 1];
-const manifest = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
-const mcp = (tool) => manifest.primitives.find((p) => p.tool === tool);
+const manifest: { primitives: { tool: string; description: string; input: { properties: Record<string, unknown>; required?: string[] } }[] } = JSON.parse(readFileSync(NODE_API, "utf8"));
+const mcp = (tool: string) => {
+  const p = manifest.primitives.find((x) => x.tool === tool);
+  assert.ok(p, `agent-api.json has no ${tool}`);
+  return p;
+};
 const DEFAULT = ["unbrowse_do", "unbrowse_search", "unbrowse_call", "unbrowse_logins", "unbrowse_whoami"];
 
-const MODULES = { "ai-sdk": aiSdk, langchain, mastra, "openai-agents": openaiAgents };
+/** A tool as the model is offered it: its description and its input's JSON Schema. */
+type Described = { description: string; schema: { properties: Record<string, unknown>; required?: string[] } };
+/** One adapter's tools, as the tests below drive them: by name, and one call through a tool giving what the model reads. */
+type Driven = { names: string[]; describe(name: string): Described; run(name: string, input: object): Promise<Answer> };
+type Adapter = (opts?: UnbrowseToolsOptions, client?: UnbrowseOptions) => Driven;
 
-// Each adapter, as the tests below drive it: its tools by name, and one call through a tool giving the text the model reads.
-const ADAPTERS = {
-  "ai-sdk": {
-    tools: (opts) => aiSdk.unbrowseTools(node(), opts),
-    names: (t) => Object.keys(t),
-    describe: (t, name) => ({ description: t[name].description, schema: t[name].inputSchema.jsonSchema }),
-    run: async (t, name, input) => t[name].execute(input, { toolCallId: "c1", messages: [] }),
+const named = <T extends { name: string }>(tools: T[], name: string): T => {
+  const t = tools.find((x) => x.name === name);
+  assert.ok(t, `no tool ${name}`);
+  return t;
+};
+const keyed = <T>(tools: Record<string, T>, name: string): T => {
+  const t = tools[name];
+  assert.ok(t, `no tool ${name}`);
+  return t;
+};
+
+// A framework fills the rest of a call's context in a real run; the tools read none of it.
+const NO_CONTEXT = {} as never;
+
+const ADAPTERS: Record<string, Adapter> = {
+  "ai-sdk": (opts, client) => {
+    const t = aiSdk.unbrowseTools(client ?? node(), opts);
+    return {
+      names: Object.keys(t),
+      describe: (name) => ({ description: String(keyed(t, name).description ?? ""), schema: (keyed(t, name).inputSchema as { jsonSchema: Described["schema"] }).jsonSchema }),
+      run: async (name, input) => keyed(t, name).execute?.(input, { toolCallId: "c1", messages: [], ...(NO_CONTEXT as object) } as never),
+    };
   },
-  langchain: {
-    tools: (opts) => langchain.unbrowseTools(node(), opts),
-    names: (t) => t.map((x) => x.name),
-    describe: (t, name) => { const x = t.find((y) => y.name === name); return { description: x.description, schema: x.schema }; },
-    run: async (t, name, input) => JSON.parse(await t.find((x) => x.name === name).invoke(input)),
+  langchain: (opts, client) => {
+    const t = langchain.unbrowseTools(client ?? node(), opts);
+    return {
+      names: t.map((x) => x.name),
+      describe: (name) => ({ description: named(t, name).description, schema: named(t, name).schema as Described["schema"] }),
+      run: async (name, input) => JSON.parse(await named(t, name).invoke(input)),
+    };
   },
-  mastra: {
-    tools: (opts) => mastra.unbrowseTools(node(), opts),
-    names: (t) => Object.keys(t),
+  mastra: (opts, client) => {
+    const t = mastra.unbrowseTools(client ?? node(), opts);
     // Mastra keeps a JSON Schema as a standard schema, which gives the JSON Schema back.
-    describe: (t, name) => ({ description: t[name].description, schema: t[name].inputSchema["~standard"].jsonSchema.input({ target: "draft-07" }) }),
-    run: async (t, name, input) => t[name].execute(input, {}),
+    type Standard = { "~standard": { jsonSchema: { input(o: { target: string }): Described["schema"] } } };
+    return {
+      names: Object.keys(t),
+      describe: (name) => ({ description: keyed(t, name).description, schema: (keyed(t, name).inputSchema as unknown as Standard)["~standard"].jsonSchema.input({ target: "draft-07" }) }),
+      run: async (name, input) => keyed(t, name).execute?.(input, NO_CONTEXT),
+    };
   },
-  "openai-agents": {
-    tools: (opts) => openaiAgents.unbrowseTools(node(), opts),
-    names: (t) => t.map((x) => x.name),
-    describe: (t, name) => { const x = t.find((y) => y.name === name); return { description: x.description, schema: x.parameters }; },
-    run: async (t, name, input) => JSON.parse(await t.find((x) => x.name === name).invoke({}, JSON.stringify(input))),
+  "openai-agents": (opts, client) => {
+    const t = openaiAgents.unbrowseTools(client ?? node(), opts);
+    return {
+      names: t.map((x) => x.name),
+      describe: (name) => ({ description: named(t, name).description, schema: named(t, name).parameters as Described["schema"] }),
+      run: async (name, input) => JSON.parse(String(await named(t, name).invoke(NO_CONTEXT, JSON.stringify(input)))),
+    };
   },
 };
 
-for (const [fw, a] of Object.entries(ADAPTERS)) {
+for (const [fw, tools] of Object.entries(ADAPTERS)) {
   test(`${fw}: the five tools by default, browse only when asked`, () => {
-    assert.deepEqual(a.names(a.tools()), DEFAULT);
-    assert.deepEqual(a.names(a.tools({ include: [...aiSdk.DEFAULT_TOOLS, "browse"] })), [...DEFAULT, "unbrowse_browse"]);
-    assert.deepEqual(a.names(a.tools({ include: ["unbrowse_do", "report"] })), ["unbrowse_do", "unbrowse_report"]);
-    assert.throws(() => a.tools({ include: ["scrape"] }), /no Unbrowse tool scrape/);
+    assert.deepEqual(tools().names, DEFAULT);
+    assert.deepEqual(tools({ include: [...aiSdk.DEFAULT_TOOLS, "browse"] }).names, [...DEFAULT, "unbrowse_browse"]);
+    assert.deepEqual(tools({ include: ["unbrowse_do", "report"] }).names, ["unbrowse_do", "unbrowse_report"]);
+    // @ts-expect-error a name the tools don't have, as a caller in plain JavaScript may pass
+    assert.throws(() => tools({ include: ["scrape"] }), /no Unbrowse tool scrape/);
   });
 
   test(`${fw}: each tool has the MCP server's description and input schema`, () => {
-    const t = a.tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
-    for (const name of a.names(t)) {
-      const { description, schema } = a.describe(t, name);
+    const t = tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
+    for (const name of t.names) {
+      const { description, schema } = t.describe(name);
       const p = mcp(name);
       assert.ok(description.endsWith(p.description), `${name} carries the node's description`);
       for (const [k, v] of Object.entries(p.input.properties)) assert.deepEqual(schema.properties[k], v, `${name}.${k}`);
       assert.deepEqual(schema.required ?? [], p.input.required ?? []);
     }
-    const { description } = a.describe(t, "unbrowse_do");
+    const { description } = t.describe("unbrowse_do");
     assert.match(description, /before you write a scraper/, "unbrowse_do says to call it before a scraper");
     assert.match(description, /inaccessible/);
   });
 
   test(`${fw}: one call through each tool reaches the node and answers its JSON`, async () => {
-    const t = a.tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
+    const t = tools({ include: ["do", "search", "call", "logins", "whoami", "browse"] });
 
-    const r = await a.run(t, "unbrowse_do", { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" } });
+    const r = await t.run("unbrowse_do", { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" } });
     assert.equal(r.how, "called");
     assert.equal(r.result.data.hits[0].title, "42");
     assert.equal(last().url, "/v1/do");
     assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "42" }, session: "s1" });
 
-    assert.equal((await a.run(t, "unbrowse_search", { query: "hn" })).routes[0].id, "hn-search");
+    assert.equal((await t.run("unbrowse_search", { query: "hn" })).routes[0].id, "hn-search");
     assert.equal(last().url, "/v1/routes?q=hn");
 
-    const c = await a.run(t, "unbrowse_call", { route_id: "hn-search", inputs: { q: "zig" } });
+    const c = await t.run("unbrowse_call", { route_id: "hn-search", inputs: { q: "zig" } });
     assert.equal(c.data.hits[0].title, "zig");
     assert.equal(c.retry, "as_is", "the node's own snake-case answer, as MCP gives it");
 
-    assert.equal((await a.run(t, "unbrowse_logins", {})).logins[0].ref, "vault:example.com:me");
-    assert.equal((await a.run(t, "unbrowse_whoami", {})).node, "lewis-mac");
+    assert.equal((await t.run("unbrowse_logins", {})).logins[0].ref, "vault:example.com:me");
+    assert.equal((await t.run("unbrowse_whoami", {})).node, "lewis-mac");
 
-    assert.equal((await a.run(t, "unbrowse_browse", { do: ["open", "https://chat.example.com"], session: "b" })).output, "open done");
+    assert.equal((await t.run("unbrowse_browse", { do: ["open", "https://chat.example.com"], session: "b" })).output, "open done");
     assert.equal(last().body.session, "s1:b", "a session the model names is one of this client's");
   });
 
   test(`${fw}: a failed call is the tool's answer, not a crash`, async () => {
-    const t = a.tools();
-    assert.deepEqual(await a.run(t, "unbrowse_do", { goal: "post a listing" }), { error: "no route does that yet: give url, a page that does it, and the node learns it", code: "not_found" });
-    const missing = await a.run(t, "unbrowse_call", { route_id: "" });
+    const t = tools();
+    assert.deepEqual(await t.run("unbrowse_do", { goal: "post a listing" }), { error: "no route does that yet: give url, a page that does it, and the node learns it", code: "not_found" });
+    const missing = await t.run("unbrowse_call", { route_id: "" });
     assert.deepEqual(missing, { error: "unbrowse_call needs route_id", code: "bad_request" });
-    const noBrowser = await a.run(t, "unbrowse_do", { goal: "read a page", url: "https://example.com/page" });
+    const noBrowser = await t.run("unbrowse_do", { goal: "read a page", url: "https://example.com/page" });
     assert.equal(noBrowser.code, "browser_missing");
     assert.match(noBrowser.hint, /still calls the routes the node has/);
-    const named = await a.run(t, "unbrowse_do", { goal: "learn a page", url: "https://example.com/page" });
+    const named = await t.run("unbrowse_do", { goal: "learn a page", url: "https://example.com/page" });
     assert.equal(named.code, "browser_missing");
     assert.match(named.hint, /`unbrowse browser install` on the node's machine/, "the node's own way to get it");
-    const fetching = await a.run(t, "unbrowse_do", { goal: "learn a page soon", url: "https://example.com/page" });
+    const fetching = await t.run("unbrowse_do", { goal: "learn a page soon", url: "https://example.com/page" });
     assert.match(fetching.hint, /fetching its browser now: try again in a minute/);
-    const unreachable = MODULES[fw].unbrowseTools({ token: TOKEN, baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 });
-    assert.equal((await a.run(unreachable, "unbrowse_whoami", {})).code, "unreachable", "a node that isn't running");
+    const unreachable = tools({}, { token: TOKEN, baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 });
+    assert.equal((await unreachable.run("unbrowse_whoami", {})).code, "unreachable", "a node that isn't running");
   });
 }
 
@@ -180,11 +220,11 @@ test("ai-sdk: generateText calls unbrowse_do through the tool set", async () => 
   });
   const r = await generateText({ model, tools: aiSdk.unbrowseTools(node()), stopWhen: isStepCount(3), prompt: "What's on HN about rust?" });
   assert.equal(r.text, "The top story is rust.");
-  const result = r.steps[0].toolResults[0];
-  assert.equal(result.toolName, "unbrowse_do");
-  assert.equal(result.output.how, "called");
+  const result = r.steps[0]?.toolResults[0];
+  assert.equal(result?.toolName, "unbrowse_do");
+  assert.equal((result?.output as Answer)?.how, "called");
   // The model was offered the tools with the node's schemas.
-  const offered = model.doGenerateCalls[0].tools.map((t) => t.name);
+  const offered = model.doGenerateCalls[0]?.tools?.map((t) => t.name);
   assert.deepEqual(offered, DEFAULT);
 });
 
@@ -193,11 +233,11 @@ test("langchain: a chat model's tool call runs through the tool and comes back a
   const { AIMessage, HumanMessage } = await import("@langchain/core/messages");
   // A chat model that answers with one scripted tool call, and records the tools it was bound to.
   class Scripted extends BaseChatModel {
-    bound = [];
+    bound: { name: string }[] = [];
     _llmType() {
       return "scripted";
     }
-    bindTools(tools) {
+    bindTools(tools: { name: string }[]) {
       this.bound = tools;
       return this;
     }
@@ -210,10 +250,12 @@ test("langchain: a chat model's tool call runs through the tool and comes back a
   const model = new Scripted({});
   const ai = await model.bindTools(tools).invoke([new HumanMessage("What's on HN about rust?")]);
   assert.deepEqual(model.bound.map((t) => t.name), DEFAULT);
-  const msg = await tools.find((t) => t.name === ai.tool_calls[0].name).invoke(ai.tool_calls[0]);
+  const [toolCall] = ai.tool_calls ?? [];
+  assert.ok(toolCall, "the model called a tool");
+  const msg = await named(tools, toolCall.name).invoke({ ...toolCall, type: "tool_call" });
   assert.equal(msg.constructor.name, "ToolMessage");
   assert.equal(msg.tool_call_id, "c1");
-  assert.equal(JSON.parse(msg.content).how, "called");
+  assert.equal(JSON.parse(String(msg.content)).how, "called");
 });
 
 test("mastra: an agent's generate calls unbrowse_do", async () => {
@@ -226,12 +268,13 @@ test("mastra: an agent's generate calls unbrowse_do", async () => {
       { content: [{ type: "text", text: "The top story is rust." }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] },
     ],
   });
-  const agent = new Agent({ id: "hn", name: "hn", instructions: "Answer from websites with Unbrowse.", model, tools: mastra.unbrowseTools(node()) });
+  // The AI SDK's own mock model, which Mastra runs, though its types name only Mastra's model shapes.
+  const agent = new Agent({ id: "hn", name: "hn", instructions: "Answer from websites with Unbrowse.", model: model as never, tools: mastra.unbrowseTools(node()) });
   const r = await agent.generate("What's on HN about rust?", { maxSteps: 3 });
   assert.equal(r.text, "The top story is rust.");
-  const results = r.steps.flatMap((s) => s.toolResults ?? []);
-  assert.equal(results[0].payload.toolName, "unbrowse_do");
-  assert.equal(results[0].payload.result.how, "called");
+  const results: Answer[] = r.steps.flatMap((s: { toolResults?: unknown[] }) => s.toolResults ?? []);
+  assert.equal(results[0]?.payload.toolName, "unbrowse_do");
+  assert.equal(results[0]?.payload.result.how, "called");
 });
 
 test("openai-agents: run() calls unbrowse_do through the function tool", async () => {
@@ -240,8 +283,8 @@ test("openai-agents: run() calls unbrowse_do through the function tool", async (
   let n = 0;
   const model = {
     async getResponse() {
-      if (n++ === 0) return { usage: new Usage(), output: [{ type: "function_call", callId: "c1", name: "unbrowse_do", arguments: JSON.stringify({ goal: "search HN stories" }), status: "completed" }] };
-      return { usage: new Usage(), output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "The top story is rust." }] }] };
+      if (n++ === 0) return { usage: new Usage(), output: [{ type: "function_call" as const, callId: "c1", name: "unbrowse_do", arguments: JSON.stringify({ goal: "search HN stories" }), status: "completed" as const }] };
+      return { usage: new Usage(), output: [{ type: "message" as const, role: "assistant" as const, status: "completed" as const, content: [{ type: "output_text" as const, text: "The top story is rust." }] }] };
     },
     async *getStreamedResponse() {
       throw new Error("not streamed");
@@ -251,5 +294,6 @@ test("openai-agents: run() calls unbrowse_do through the function tool", async (
   const r = await run(agent, "What's on HN about rust?");
   assert.equal(r.finalOutput, "The top story is rust.");
   const output = r.newItems.find((i) => i.type === "tool_call_output_item");
-  assert.equal(JSON.parse(output.output).how, "called");
+  assert.ok(output && "output" in output, "the tool's answer is among the run's items");
+  assert.equal(JSON.parse(String(output.output)).how, "called");
 });

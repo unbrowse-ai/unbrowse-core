@@ -4,13 +4,14 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Unbrowse, NodeConnectionError } from "../dist/index.js";
+import { Unbrowse, NodeConnectionError } from "../src/index.js";
 
-let dir;
-let program;
+let dir: string;
+let program: string;
 
 // The token is made of parts at runtime, as the node derives one; it is no real key.
 const TOKEN = ["stub", "agent", Date.now().toString(36)].join("-");
@@ -41,15 +42,15 @@ http.createServer((req, res) => {
 process.on("SIGTERM", () => { log("stopped"); process.exit(0); });
 `;
 
-async function freePort() {
+async function freePort(): Promise<number> {
   const s = http.createServer();
-  await new Promise((r) => s.listen(0, "127.0.0.1", r));
-  const port = s.address().port;
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const port = (s.address() as AddressInfo).port;
   await new Promise((r) => s.close(r));
   return port;
 }
 
-async function answers(port) {
+async function answers(port: number): Promise<boolean> {
   try {
     await fetch(`http://127.0.0.1:${port}/v1/node/proof?challenge=00`);
     return true;
@@ -67,7 +68,7 @@ before(() => {
 
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const home = (name) => {
+const home = (name: string): string => {
   const h = join(dir, name);
   rmSync(h, { recursive: true, force: true });
   return h;
@@ -94,7 +95,7 @@ test("start uses a node that is running already, and close leaves it running", a
   const first = await Unbrowse.start({ program, home: h, port, env: { STUB_TOKEN: TOKEN } });
   const second = await Unbrowse.start({ program, home: h, port, env: { STUB_TOKEN: TOKEN } });
   assert.equal((await second.whoami()).node, "stub");
-  assert.equal(readFileSync(join(h, "stub.log"), "utf8").match(/started/g).length, 1, "only one node was started");
+  assert.equal(readFileSync(join(h, "stub.log"), "utf8").match(/started/g)?.length, 1, "only one node was started");
   await second.close();
   assert.equal(await answers(port), true, "a node the client didn't start keeps running");
   await first.close();
