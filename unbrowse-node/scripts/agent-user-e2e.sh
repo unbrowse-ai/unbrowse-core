@@ -16,6 +16,12 @@ fail() { echo "FAIL: $*" >&2; "$bin" agent-user remove --yes >/dev/null 2>&1 || 
 "$bin" agent-user install --yes || fail "install"
 [ "$(stat -c %a "$UNBROWSE_HOME" 2>/dev/null || stat -f %Lp "$UNBROWSE_HOME")" = 700 ] || fail "the node's folder isn't 0700"
 id unbrowse-agent || fail "no user"
+# No login shell (external security review round 3, 2026-11-04).
+shell=$(getent passwd unbrowse-agent 2>/dev/null | cut -d: -f7)
+[ -n "$shell" ] || shell=$(dscl . -read /Users/unbrowse-agent UserShell 2>/dev/null | awk '{print $2}')
+case "$shell" in */nologin | */false) ;; *) fail "the agent user has a login shell: $shell" ;; esac
+# What it runs gets sudo's own terminal, never the owner's.
+sudo grep -qx 'Defaults>unbrowse-agent use_pty' /etc/sudoers.d/unbrowse-agent || fail "the sudoers rule doesn't give the agent a terminal of its own"
 # No admin and no shared group.
 groups unbrowse-agent | grep -Eqw 'sudo|wheel|admin|staff' && fail "the agent user is in an admin or shared group: $(groups unbrowse-agent)"
 "$bin" agent-user status || fail "status found something of the owner's the agent user can read"
