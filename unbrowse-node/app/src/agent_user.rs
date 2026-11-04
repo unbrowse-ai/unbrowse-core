@@ -207,7 +207,7 @@ pub fn run_argv(program: &[String]) -> Vec<String> {
 }
 
 /// How `run` starts `program` as the agent user on Windows. The owner's PowerShell reads the agent user's password on
-/// stdin and starts a second PowerShell as that user, which reads the agent's settings from its folder (a process
+/// stdin and starts a second PowerShell as that user (`ProcessStartInfo` with its logon), which reads the agent's settings from its folder (a process
 /// started with another user's logon gets that user's environment, not this one's) and runs the program with its
 /// arguments as they are. The inner script goes as `-EncodedCommand`, so no argument is read as script again.
 pub fn run_windows_script(program: &[String]) -> String {
@@ -223,9 +223,13 @@ pub fn run_windows_script(program: &[String]) -> String {
         let utf16: Vec<u8> = inner.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         base64::engine::general_purpose::STANDARD.encode(utf16)
     };
+    // Any failure stops the script with an error, so a program that never started is never taken for one that ran.
     format!(
-        "$p = ConvertTo-SecureString ([Console]::In.ReadLine()) -AsPlainText -Force; $c = New-Object System.Management.Automation.PSCredential('{NAME}', $p); \
-         $r = Start-Process -Credential $c -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}' -WorkingDirectory {dir} -NoNewWindow -Wait -PassThru; exit $r.ExitCode",
+        "$ErrorActionPreference = 'Stop'; $p = ConvertTo-SecureString ([Console]::In.ReadLine()) -AsPlainText -Force; \
+         $i = New-Object System.Diagnostics.ProcessStartInfo; $i.FileName = 'powershell'; \
+         $i.Arguments = '-NoProfile -NonInteractive -EncodedCommand {encoded}'; $i.UserName = '{NAME}'; $i.Domain = $env:COMPUTERNAME; \
+         $i.Password = $p; $i.UseShellExecute = $false; $i.LoadUserProfile = $true; $i.WorkingDirectory = {dir}; \
+         $r = [System.Diagnostics.Process]::Start($i); $r.WaitForExit(); exit $r.ExitCode",
         dir = quote(&home(Os::Windows).to_string_lossy()),
     )
 }
@@ -241,15 +245,27 @@ pub fn owner_secrets(data: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// How `status` asks, as the agent user, which of `paths` it can read: the probe prints each one it could.
+/// The probe's last line, once it has tried every path: without it, the probe never ran to the end.
+pub const PROBED: &str = "unbrowse-agent-probe-done";
+
+/// How `status` asks, as the agent user, which of `paths` it can read: the probe prints each one it could, then
+/// [`PROBED`]. A path it can't read is the answer hoped for, never a failure of the probe.
 pub fn probe_argv(paths: &[PathBuf]) -> Vec<String> {
-    let mut argv: Vec<String> =
-        ["sudo", "-n", "-u", NAME, "sh", "-c", "for f; do if [ -d \"$f\" ]; then ls \"$f\" >/dev/null 2>&1 && echo \"$f\"; else head -c 1 \"$f\" >/dev/null 2>&1 && echo \"$f\"; fi; done", "sh"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+    let script = format!(
+        "for f; do if [ -d \"$f\" ]; then ls \"$f\" >/dev/null 2>&1 && echo \"$f\"; else head -c 1 \"$f\" >/dev/null 2>&1 && echo \"$f\"; fi; done; echo {PROBED}"
+    );
+    let mut argv: Vec<String> = ["sudo", "-n", "-u", NAME, "sh", "-c", &script, "sh"].iter().map(|s| s.to_string()).collect();
     argv.extend(paths.iter().map(|p| p.to_string_lossy().to_string()));
     argv
+}
+
+/// What the probe's output says: the paths it could read, or `None` when it didn't run to the end.
+pub fn probed(stdout: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    match lines.split_last() {
+        Some((last, read)) if *last == PROBED => Some(read.iter().map(|l| l.to_string()).collect()),
+        _ => None,
+    }
 }
 
 /// Files in the owner's home that hold one of `tokens` (live agent keys' tokens): an agent set up as the owner's user,
@@ -388,13 +404,34 @@ mod tests {
         assert_eq!(&argv[..4], ["sudo", "-u", NAME, "-H"]);
         assert_eq!(argv.last().unwrap(), "a; rm -rf ~", "one argument, never read as script");
         let win = run_windows_script(&["claude".into(), "it's".into()]);
-        assert!(win.contains("-Credential") && win.contains("-EncodedCommand"), "{win}");
+        assert!(win.contains("$i.UserName = 'unbrowse-agent'") && win.contains("-EncodedCommand"), "{win}");
+        assert!(win.starts_with("$ErrorActionPreference = 'Stop'"), "a program that never started fails the run: {win}");
         assert!(!win.contains("it's") && !win.contains("claude"), "the program goes encoded, never as script text: {win}");
-        let encoded = win.split("'-EncodedCommand','").nth(1).unwrap().split('\'').next().unwrap();
+        let encoded = win.split("-EncodedCommand ").nth(1).unwrap().split('\'').next().unwrap();
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
         let inner = String::from_utf16(&bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
         assert!(inner.contains("& 'claude' 'it''s'"), "{inner}");
+    }
+
+    /// The probe runs to the end whatever it can't read, and lists only what it could: a last path it can't read
+    /// (the answer hoped for) is never taken for the probe failing. Run here as this user, without the `sudo -u`.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_lists_what_it_could_read_and_runs_to_the_end() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-agent-user-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("open"), "x").unwrap();
+        let paths = [dir.clone(), dir.join("open"), dir.join("not-there")];
+        let argv = probe_argv(&paths);
+        assert_eq!(&argv[..4], ["sudo", "-n", "-u", NAME]);
+        let out = std::process::Command::new(&argv[4]).args(&argv[5..]).output().unwrap();
+        assert!(out.status.success(), "the probe ran to the end: {out:?}");
+        let read = probed(&String::from_utf8_lossy(&out.stdout)).expect("its last line");
+        assert_eq!(read, [dir.to_string_lossy().to_string(), dir.join("open").to_string_lossy().to_string()]);
+        assert_eq!(probed("half a probe\n"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The migration finds every file in the owner's home that holds a live agent key's token (an agent set up as the
