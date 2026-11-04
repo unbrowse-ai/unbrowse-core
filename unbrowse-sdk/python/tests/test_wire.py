@@ -7,7 +7,7 @@ import unittest
 
 import support  # noqa: F401 - puts this tree's src on the path
 
-from unbrowse import client, wire
+from unbrowse import _args, wire
 from unbrowse.models import account, browse, call, do, feedback, route
 
 
@@ -84,10 +84,10 @@ class Enums(unittest.TestCase):
         return set(typing.get_args(typing.get_type_hints(record)[field]))
 
     def test_each_enum_the_client_spells_out_is_the_manifests(self):
-        self.assertEqual(set(typing.get_args(client.BrowserMode)), self.options(wire.DoArgs, "browser"))
-        self.assertEqual(set(typing.get_args(client.Verdict)), self.options(wire.JudgeArgs, "verdict"))
-        self.assertEqual(set(typing.get_args(client.ReportKind)), self.options(wire.ReportArgs, "kind"))
-        self.assertEqual(set(typing.get_args(client.ReportTool)), self.options(wire.ReportArgs, "tool"))
+        self.assertEqual(set(typing.get_args(_args.BrowserMode)), self.options(wire.DoArgs, "browser"))
+        self.assertEqual(set(typing.get_args(_args.Verdict)), self.options(wire.JudgeArgs, "verdict"))
+        self.assertEqual(set(typing.get_args(_args.ReportKind)), self.options(wire.ReportArgs, "kind"))
+        self.assertEqual(set(typing.get_args(_args.ReportTool)), self.options(wire.ReportArgs, "tool"))
         self.assertEqual(set(typing.get_args(browse.OwnerAnswer)), self.options(wire.BrowseReply, "owner") - {type(None)})
         self.assertEqual(set(typing.get_args(do.DoHow)), {"called", "learned", "network", "browse"})
 

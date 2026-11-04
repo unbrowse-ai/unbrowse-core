@@ -18,7 +18,8 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
 
 from .._deprecated import deprecated
-from ..client import UnbrowseNode, input_string
+from .._args import input_string
+from ..client import UnbrowseNode
 from ..errors import BrowserMissingError, UnbrowseError
 from ._tools import TOOLS
 

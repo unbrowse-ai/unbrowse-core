@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import threading
 import uuid
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union, cast
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 from . import _generated as wire
 from ._generated import PRIMITIVES, primitive_request
 from ._deprecated import deprecated
 from ._http import DEFAULT_TIMEOUT, node_url, send, warn_if_cleartext
+from ._args import BrowserMode, ReportKind, ReportTool, Value, Verdict, add_do_options, do_page, input_string, input_strings
 from .browser import Browser
 from .errors import error_for, no_token
 from .local import node_address
@@ -35,28 +36,6 @@ from .errors import PaymentRequiredError as PaymentRequiredError
 from .errors import PermissionDeniedError as PermissionDeniedError
 from .errors import UnbrowseError as UnbrowseError
 from .errors import UnprocessableEntityError as UnprocessableEntityError
-
-Value = Union[str, int, float, bool]
-"""An input's value: sent as a string, a bool as JavaScript writes it."""
-
-BrowserMode = Literal["auto", "if_present", "never"]
-"""Whether ``do`` may use the node's browser (see ``do``)."""
-
-_BROWSER_MODES = ("auto", "if_present", "never")
-
-Verdict = Literal["right", "wrong"]
-"""What ``judge`` says of a route's answer."""
-
-ReportKind = Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
-"""What kind of problem ``report`` is about (see ``report``)."""
-
-ReportTool = Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]
-"""The tool a ``report`` is about.
-
-``BrowserMode``, ``Verdict``, ``ReportKind`` and ``ReportTool`` are the manifest's own enums (``wire.DoArgs.browser``,
-``wire.JudgeArgs.verdict``, ``wire.ReportArgs.kind`` and ``.tool``), which the generator writes inline rather than by
-name; tests/test_client.py checks each against them, so they can't drift."""
-
 
 class UnbrowseNode:
     """The Unbrowse node on this machine, as an agent sees it. Say what you want with ``do``: the node calls the route
@@ -257,8 +236,8 @@ class UnbrowseNode:
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _warn_pay_args_deprecated(pays_usd, pays)
-        args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": _strings(inputs), "session": self.session}
-        _add_options(args, browser, fields)
+        args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": input_strings(inputs), "session": self.session}
+        add_do_options(args, browser, fields)
         return DoResult.of(self.primitive("unbrowse_do", args))
 
     def _require_browser_option(self) -> None:
@@ -290,8 +269,8 @@ class UnbrowseNode:
         the node says which it is only in its answer, so give a goal that only reads when the node may be that old.
         ``browser="never"`` is refused before sending to a node that can't honour it, as ``do`` refuses it.
         """
-        args: wire.DoArgs = {"goal": goal, "pages": [_page(p) for p in pages], "inputs": _strings(inputs), "session": self.session}
-        _add_options(args, browser, fields)
+        args: wire.DoArgs = {"goal": goal, "pages": [do_page(p) for p in pages], "inputs": input_strings(inputs), "session": self.session}
+        add_do_options(args, browser, fields)
         r = self.primitive("unbrowse_do", args)
         if r.get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
@@ -317,7 +296,7 @@ class UnbrowseNode:
         paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
         """
         _warn_pay_args_deprecated(pays_usd, pays)
-        args: wire.CallArgs = {"route_id": route_id, "inputs": _strings(inputs)}
+        args: wire.CallArgs = {"route_id": route_id, "inputs": input_strings(inputs)}
         if fields:
             args["fields"] = list(fields)
         return CallResult.of(self.primitive("unbrowse_call", args))
@@ -454,49 +433,6 @@ def _auto_start_options(auto_start: Union[bool, Mapping[str, Any]], named: Optio
     if isinstance(auto_start, Mapping):
         opts.update(auto_start)
     return opts
-
-
-def _check_browser(browser: Optional[str]) -> None:
-    # Checked here as well as typed: a caller without a type checker gets the reason, not the node's. A wrong value is
-    # a mistake in the calling code, so it's a ValueError, never an UnbrowseError (see errors.UnbrowseError).
-    if browser is not None and browser not in _BROWSER_MODES:
-        raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
-
-
-def _add_options(args: wire.DoArgs, browser: Optional[BrowserMode], fields: Optional[Sequence[str]]) -> None:
-    """``do``'s and ``do_pages``' options, checked and sent only when they say something: ``auto`` is what the node does
-    unasked. ``primitive`` refuses ``never`` on a node that can't honour it."""
-    _check_browser(browser)
-    if browser == "if_present" or browser == "never":
-        args["browser"] = browser
-    if fields:
-        args["fields"] = list(fields)
-
-
-def _page(p: Union[str, Mapping[str, Any]]) -> wire.DoArgsPagesItem:
-    """One of ``do_pages``' pages as the node takes it: a url alone, or with a goal and inputs of its own."""
-    if isinstance(p, str) and p:
-        return {"url": p}
-    if not isinstance(p, Mapping) or not isinstance(p.get("url"), str) or not p["url"]:
-        raise ValueError(f"each page is a url, or a mapping with a url, not {p!r}")
-    page: wire.DoArgsPagesItem = {"url": p["url"]}
-    if p.get("goal"):
-        page["goal"] = str(p["goal"])
-    if p.get("inputs"):
-        page["inputs"] = _strings(p["inputs"])
-    return page
-
-
-def _strings(inputs: Optional[Mapping[str, Value]]) -> Dict[str, str]:
-    return {k: input_string(v) for k, v in (inputs or {}).items()}
-
-
-def input_string(v: Value) -> str:
-    """An input's value as the node takes it, a string. A bool goes as JavaScript writes it, so both SDKs and the
-    framework adapters send the same thing."""
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    return str(v)
 
 
 def _warn_pay_args_deprecated(pays_usd: Optional[float], pays: bool) -> None:
