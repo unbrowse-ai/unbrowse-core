@@ -10,7 +10,7 @@ unbrowse do "<what you want>" --url "<a page that does it>"
 ```
 
 The node's browser walks that page once, keeps the call that answers the goal, works out which of its values are your
-inputs, and saves it as a route (`api/goal.rs` `do_goal`, `learn.rs`). The next ask with the same goal is a call. How the
+inputs, and saves it as a route (`api/goal.rs` `do_goal`, `learn/`). The next ask with the same goal is a call. How the
 walk becomes a route: [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever).
 
 Pick a URL that **already shows the thing**: a results page for a query, an item's page for its id. A value in the
@@ -35,7 +35,7 @@ unbrowse browse fill @e4 vault:example.com:me
 unbrowse browse click @e5
 ```
 
-The commands an agent may send are the page-driving ones (`browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
+The commands an agent may send are the page-driving ones (`web/browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
 `click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `focus`, `scroll`, `upload`,
 `get`, `is`, `find`, `wait`, `back`, `forward`, `reload`, `eval`, `screenshot`, `close`, and `ask_owner`. None of them
 picks another browser, profile or session. `--site` names the site's browser to use.
@@ -47,7 +47,7 @@ driving the flow.
 
 The node learns from the site's own calls, never from yours: the requests an `eval` script makes (a `fetch` of your
 own) are not learned, and its reply says so; driving the page (`click`, `fill`, `press`) is what teaches a route. A
-step that needs the owner says so instead of reporting done (`browse.rs` `came_to`): a click after which the page has
+step that needs the owner says so instead of reporting done (`web/browse.rs` `came_to`): a click after which the page has
 the same address and the same text, and a page that landed on a sign-in naming the one asked for to come back to,
 answer `needs_owner: true` with `next: ["ask_owner", …]`.
 
@@ -66,7 +66,7 @@ answer `needs_owner: true` with `next: ["ask_owner", …]`.
 ## Keeping a site out
 
 Add a site to **Settings**, **Mapping** (the `excluded` setting) and the node never learns from it: a walk or a browse
-there is refused before the browser opens (`browse.rs` `excluded`, `learn.rs`), no route calls it, and no heal walks
+there is refused before the browser opens (`web/browse.rs` `excluded`, `learn/`), no route calls it, and no heal walks
 it again (`run.rs` `call_with`). A host excludes its whole site's browser. A route that reaches an excluded site is
 never shared ([SHARING.md §4](../SHARING.md#4-automatic-sharing)).
 

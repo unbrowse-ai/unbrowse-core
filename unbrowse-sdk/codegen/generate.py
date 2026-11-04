@@ -686,7 +686,7 @@ def zig_file(api: Schema) -> str:
     out = header(
         "//!",
         f"`{REGENERATE}`",
-        "Each owner command's `web` in the node's registry (`OWNER_COMMANDS` in app/src/commands.rs) says which list "
+        "Each owner command's `web` in the node's registry (`OWNER_COMMANDS` in app/src/owner/commands.rs) says which list "
         "it is in; door.zig judges the page's requests by them.",
     ) + [
         "",

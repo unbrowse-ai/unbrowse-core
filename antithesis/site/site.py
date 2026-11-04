@@ -1,11 +1,11 @@
-"""The fixture shop the nodes share a route to, as the five-node test's shop (unbrowse-node/app/src/share.rs `shop`).
+"""The fixture shop the nodes share a route to, as the five-node test's shop (unbrowse-node/app/src/share/tests.rs `shop`).
 
 `GET /api/items?q=` answers every search with one item, and `POST /api/cart?q=` adds it to the caller's cart (the
 route that writes). Each remembers the request line and the cookie that came with it, so the workload can tell which
 node called and under whose session. `GET /` is the page the routes were learned from.
 
 The shop serves HTTPS on :443 under the harness's test CA (antithesis/Dockerfile `harness-certs`), because a route
-another node listed goes over HTTPS to a public address only (unbrowse-node/crates/learn/src/egress.rs). Plain HTTP on
+another node listed goes over HTTPS to a public address only (unbrowse-node/crates/learn/src/call/egress.rs). Plain HTTP on
 :8080 is a side door for the harness alone: `GET /_seen` (what the shop remembers; no route calls it) and `GET /` (the
 healthcheck). The API isn't there, so a route that ran over plain HTTP would be seen failing, never succeeding.
 

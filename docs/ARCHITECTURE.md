@@ -163,14 +163,14 @@ Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK
 (`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
 request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
 
-**At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
+**At start** (`app/src/main.rs` `main`, then `cli::run` and `node/serve.rs` `run`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
 the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
 picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
 macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network once the chain, Settlement and the key are ready (`health::to_join`) and
 runs the claim loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
 
 **On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
-`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session),
+`agents.json` and `vault.json` (small indexes, no secret in them; `store/`), `jars/<host>.json` (each site's session),
 `profiles/` (each site's browser profile), `devnet/` (the local chain), `versions/` (unpacked releases) and
 `owner.token` (readable only by the owner).
 
@@ -312,7 +312,7 @@ sequenceDiagram
 
 Providers that fail or serve mismatched bytes are set aside for that body on a doubling schedule. libp2p carries it
 (Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Holding a route on chain (`holdRoute`) isn't needed to be paid
-for serving it: since #60 a line pays the server it names (`share.rs`, `api/call.rs` `bill`).
+for serving it: since #60 a line pays the server it names (`share/`, `api/call.rs` `bill`).
 
 The whole network, its protocols, their bounds and timeouts, NAT, light mode and what a node does when the chain or a
 peer stops answering: [NETWORK.md](NETWORK.md).
@@ -344,7 +344,7 @@ starts: [MONEY.md](MONEY.md). Neither Arc network file names a deployment yet.
 
 ### Writing to the chain
 
-Every chain call the node makes goes through `app/src/rpc.rs`, which replaces alloy's `ProviderBuilder` under the same
+Every chain call the node makes goes through `app/src/chain/rpc.rs`, which replaces alloy's `ProviderBuilder` under the same
 name:
 
 - **Timeouts.** Each request is bounded to 30 s and each connect to 10 s; a sent write is waited on for 60 s

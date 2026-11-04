@@ -154,7 +154,7 @@ services:
 networks:
   default:
     # A public-range subnet (11.0.0.0/8 is allocated, unrouted here): a route another node listed may only reach a
-    # public internet address (unbrowse-node/crates/learn/src/egress.rs `Egress::Foreign`), so the shop must resolve to
+    # public internet address (unbrowse-node/crates/learn/src/call/egress.rs `Egress::Foreign`), so the shop must resolve to
     # one for the paid paths to run at all. Nothing here leaves the harness network.
     ipam:
       config:

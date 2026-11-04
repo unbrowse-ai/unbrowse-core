@@ -25,7 +25,7 @@ eye shows the same in short. The route then appears on **My routes**.
 ## Healing
 
 A site changes. When a route's call fails, the node re-walks the route's root page in that site's browser, recomputes
-the chain from what it sees, and retries once (`crates/learn/src/client.rs`; `run.rs` `call_with`). Live shows it as
+the chain from what it sees, and retries once (`crates/learn/src/call/client.rs`; `run.rs` `call_with`). Live shows it as
 "Re-walking". One re-walk runs per site at a time: other calls that fail meanwhile fail rather than open another
 browser. If a read still fails after the heal, `unbrowse_do` learns the goal afresh from its URL and says which route
 broke in `route_failed`.

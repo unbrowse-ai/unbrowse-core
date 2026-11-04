@@ -52,7 +52,7 @@ also serves other nodes and joins a peer network should not hold every account y
   or an older node's 24 words, which bring back that node only.
   [ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault).
 - The ERC-8004 identity: the node registers one for its key and publishes its peer ID, addresses and version
-  (`app/src/erc8004.rs` `ensure`, `publish`); peers are admitted against it
+  (`app/src/chain/erc8004.rs` `ensure`, `publish`); peers are admitted against it
   ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
 - Agent keys: `app/src/agents.rs`, `authorizeAgent` / `revokeAgent` on Settlement, each with a token derived from its
   key. The key the node makes for itself is capped at 5 USDC an epoch (`agent.key_cap`, spec §76.1 item 2: 100 fetches
@@ -80,8 +80,8 @@ also serves other nodes and joins a peer network should not hold every account y
   wallet's grant runs out, the node asks once in the activity log and both windows show Renew, which opens the page in
   its renewal mode (`wallet_renew`, `nodes renew`): one step for all of them (§76.2 item 3). Grants keep their 30-day
   expiry, and the node never asks for one without an expiry (`chain::authorize_call`).
-- The vault, sessions and session import: `app/src/vault.rs`, `jars/<host>.json`, `app/src/import.rs` (`session`,
-  `session_from`), passkeys in `app/src/passkey.rs`. The root [README](../../README.md#website-passkeys-on-by-default)
+- The vault, sessions and session import: `app/src/vault.rs`, `jars/<host>.json`, `app/src/web/import.rs` (`session`,
+  `session_from`), passkeys in `app/src/web/passkey.rs`. The root [README](../../README.md#website-passkeys-on-by-default)
   states the passkey risk and how to turn it off.
 - Linking a wallet of the owner's to the node, which is optional (the node joins on its own wallet, spec §86): with
   Privy on Unbrowse's site, or the owner's own wallet, `app/src/link.rs`

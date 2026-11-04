@@ -6,8 +6,8 @@ paths, and for owners who want to know what leaves their machine. How the bytes 
 [NETWORK.md](NETWORK.md); what listing and fetching cost, and where a fee goes, is in [MONEY.md](MONEY.md).
 
 The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (signed listings and roots),
-`autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api/goal.rs` (`network_goal`,
-`api/call.rs` `call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
+`autolist.rs` (automatic sharing), `share/` (serving, fetching, keeping, delisting), `api/goal.rs` (`network_goal`,
+`api/call.rs` `call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `node/market.rs` (`list_route`,
 `delist_route`). The protocol is §2, §3, §5 and §7 in the papers (R2.1 to R2.28, R3.1 to R3.12, R5.1 to R5.22, R7.1 to
 R7.20).
 
@@ -95,7 +95,7 @@ listing not yet under one (`post_pending`, which also retries a post that failed
 its leaf list in the node's **book**, `~/.unbrowse/listings-<chain id>-<settlement>.json`: one book per deployment, so
 a new devnet or another network starts with none. Listing the same body again changes nothing.
 
-**Listing a route** (`main.rs` `list_route`, the owner's command and automatic sharing alike):
+**Listing a route** (`node/market.rs` `list_route`, the owner's command and automatic sharing alike):
 
 1. Refuse the owner's own routes and another contributor's bodies; compile the body (`of_route`), refusing what can't
    be shared, before anything is written.
@@ -265,7 +265,7 @@ standing. The window shows the same in Settings ("Share routes I learn") and on 
 
 ## 5. A delist reaches kept copies
 
-Delisting (`delistEntry`, `main.rs` `delist_route`) is the contributor's way to withdraw a route, so it has to reach
+Delisting (`delistEntry`, `node/market.rs` `delist_route`) is the contributor's way to withdraw a route, so it has to reach
 every node that kept the body, not only those that fetch it afresh (`share::still_listed`):
 
 - A kept route that **reads** asks the chain at most once every 10 minutes (`LIVE_FOR`) and keeps running while the
@@ -306,7 +306,7 @@ background pass) and those whose entries it is about to pick (`network_goal`, a 
 
 A node has one detail fee for every route it lists, set on Settlement (`setFee`). It starts at 0.01 USDC and, with auto
 pricing on (the default), moves at most once an epoch with its paid fetches and the median fee other contributors list
-for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
+for the same sites, between the owner's floor and ceiling (`node/market.rs` `reprice`, `peers::market_fee`). Each fee splits
 55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.
 The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-where-money-flows).
 
@@ -390,7 +390,7 @@ to the next entry (each demotes it locally for 2 hours) and its evidence decays.
 (`the_default_follows_passed_independent_use`) that takes 22 epochs. The evidence cap (`ranking.evidence_cap`) is left
 unset: with `F` at 0, any cap would freeze the default.
 
-Tests (`rank/reputation.rs`, `api.rs`, `chain/`):
+Tests (`rank/reputation.rs`, `api/`, `chain/`):
 - `the_default_follows_passed_independent_use`
 - `a_sybil_ring_paying_itself_does_not_move_the_default`
 - `unverified_entries_still_get_explored`

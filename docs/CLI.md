@@ -38,7 +38,7 @@ To restart it, `unbrowse restart` (below). It answers `GET /v1/health` meanwhile
 Every command below except the node itself runs and exits. Those that change a setting write
 `~/.unbrowse/settings.json`; a running node reads most settings again on every pass, and the command says when one
 takes effect only at the next start. Those marked **running node** send an owner command (§6) to the node over
-`/owner/<cmd>` with the token in `~/.unbrowse/owner.token` (`main.rs` `owner_call`), and say "start the node first"
+`/owner/<cmd>` with the token in `~/.unbrowse/owner.token` (`cli/mod.rs` `owner_call`), and say "start the node first"
 when it isn't running.
 
 Exit codes: 0 done, 1 failed (the reason on stderr), 2 a usage error (the usage line on stderr). A first word the node
@@ -156,7 +156,7 @@ the risk. Enrolling and using need the running node; the rest reads and writes t
 | Command | What it does and prints |
 |---|---|
 | `session list` | Each host the node holds a session for, and its cookie count |
-| `session import <host>` | Copies the browser chosen in Settings' cookies for one host into the node's session and its browser profile (`import.rs`); prints the count and how many profiles took them |
+| `session import <host>` | Copies the browser chosen in Settings' cookies for one host into the node's session and its browser profile (`web/import.rs`); prints the count and how many profiles took them |
 | `session import <host> --from <file \| ->` | The same from a cookie file: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a `Cookie:` header; says to delete the file |
 | `session forget <host>` | Drops the host's session |
 
@@ -271,7 +271,7 @@ exits 1 when the reply has an `error`.
 
 An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
 
-`unb browse` takes the page-driving commands only (`app/src/browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
+`unb browse` takes the page-driving commands only (`app/src/web/browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
 `click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `focus`, `scroll`,
 `scrollintoview`, `upload`, `get`, `is`, `find`, `wait`, `back`, `forward`, `reload`, `eval`, `screenshot`, `close`,
 and `ask_owner <what you need> [--timeout <seconds>]`; none picks another browser, profile or session. A vault value
@@ -287,7 +287,7 @@ against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/READ
 ## 5. The agent API and MCP tools
 
 On `127.0.0.1` only, each request with an agent's token as `Authorization: Bearer`. Each primitive is one entry in
-`PRIMITIVES` (`app/src/api.rs`); the HTTP route and the MCP tool are both made from it and run the same code, and
+`PRIMITIVES` (`app/src/api/mod.rs`); the HTTP route and the MCP tool are both made from it and run the same code, and
 [`agent-api.json`](../unbrowse-node/agent-api.json) is written from that list
 (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`). The tests of `unb`
 and both SDKs read that file, so a primitive added fails them until each surface has it.
@@ -324,7 +324,7 @@ Every request must name this node's own host and port (`own_host_only`).
 ## 6. Owner commands
 
 The window, the web window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
-owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
+owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`owner/mod.rs` `owner`). `GET /owner/events`
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
@@ -439,7 +439,7 @@ JPEG. An unknown command is refused.
 | `restart` | | `restart` |
 
 The native window's bridge (`unbrowse-node/window/src/door.zig`) passes on only commands in this list;
-`every_command_the_bridge_passes_on_is_one_the_node_answers` in `main.rs` checks it.
+`the_bridge_sends_and_asks_exactly_what_the_registry_says` in `owner/commands.rs` checks it.
 
 ---
 
@@ -452,7 +452,7 @@ setting where both exist.
 |---|---|
 | `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse`. A dev build (or a Linux node keeping its key in a file) in any other folder makes a root key of its own; only `~/.unbrowse` takes over the Keychain's |
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
-| `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
+| `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/chain/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
 | `UNBROWSE_SITE` | The site tried first for sign-in, its relay and the linked owner's events (`https://…`, no path) |
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
@@ -474,10 +474,10 @@ setting where both exist.
 | `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
 | `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | `unb`'s node and agent token (§4) |
 | `UNBROWSE_WRITE_AGENT_API` | `1` makes the manifest test rewrite `agent-api.json` |
-| `TYPESAFE_API_KEY`, `TYPESAFE_API_BASE`, `TYPESAFE_MODEL` | The key, endpoint and model of the decision model the learner may ask (`learn.rs` `clef`, `crates/learn/src/judge.rs`); else the Keychain item `network.unbrowse.clef` |
-| `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL` | A test: learn from a recorded walk log (`learn.rs`) |
+| `TYPESAFE_API_KEY`, `TYPESAFE_API_BASE`, `TYPESAFE_MODEL` | The key, endpoint and model of the decision model the learner may ask (`app/src/learn/inputs.rs` `clef`, `crates/learn/src/route/judge.rs`); else the Keychain item `network.unbrowse.clef` |
+| `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL` | A test: learn from a recorded walk log (`app/src/learn/`) |
 | `UNBROWSE_MINT_DEBUG`, `UNBROWSE_TLS_DEBUG`, `UNBROWSE_WIRE_DEBUG` | Debug output from the mint, the TLS stack and the wire (`crates/learn`) |
-| `UNBROWSE_ALPS_OLD` | Sends ALPS under its old codepoint (`crates/learn/src/http.rs`) |
+| `UNBROWSE_ALPS_OLD` | Sends ALPS under its old codepoint (`crates/learn/src/call/http.rs`) |
 
 `unbrowse` reads `UNBROWSE_APP` and `UNBROWSE_BIN` to find the app and the programs (§3).
 
@@ -515,10 +515,10 @@ source and fails if this page doesn't name it:
 
 | Surface | Read from |
 |---|---|
-| top-level commands | the `Some("<command>")` checks in `main()` before the node starts |
-| subcommands | every `usage: unbrowse-node …` line in `main.rs`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
-| owner commands | the match arms of `pub async fn owner` in `main.rs` |
-| agent API | `agent-api.json`, and every `.route("…")` in `api.rs` |
+| top-level commands | the `Some("<command>")` checks in `cli::run` (`cli/mod.rs`) before the node starts |
+| subcommands | every `usage: unbrowse-node …` line in `cli/`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
+| owner commands | the match arms of `pub async fn owner` in `owner/mod.rs` |
+| agent API | `agent-api.json`, and every `.route("…")` in `api/mod.rs` |
 | `unb` | the `Some("<command>")` arms in `bin/unb.rs` |
 | environment | every `env::var("…")`, `var_os("…")` and `env("…")` in `app/src` and `crates/*/src` |
 | build flags and features | every `option_env!("…")`, and the `[features]` table of `app/Cargo.toml` |
@@ -527,10 +527,10 @@ It found 187 names, every one on this page. The script was kept outside the repo
 
 ```bash
 cd unbrowse-node/app/src
-grep -o 'Some("[a-z-]*")' main.rs | sort -u          # commands, with the match arms of each *_cli
-grep -o '"usage: unbrowse-node[^"]*"' main.rs         # every usage line
-sed -n '/pub async fn owner(/,/OwnerError::Unknown/p' main.rs | grep -o '^        "[a-z_]*"'
-grep -o '\.route("[^"]*"' api.rs; cat ../../agent-api.json
+grep -o 'Some("[a-z-]*")' cli/*.rs | sort -u         # commands, with the match arms of each *_cli
+grep -o '"usage: unbrowse-node[^"]*"' cli/*.rs        # every usage line
+sed -n '/pub async fn owner(/,/OwnerError::Unknown/p' owner/mod.rs | grep -o '^        "[a-z_]*"'
+grep -o '\.route("[^"]*"' api/mod.rs; cat ../../agent-api.json
 grep -rhoE '(env::var|var_os|env)\("[A-Z_0-9]+"' . ../../crates | sort -u
 grep -rhoE 'option_env!\("[A-Z_]+"' . | sort -u
 ```

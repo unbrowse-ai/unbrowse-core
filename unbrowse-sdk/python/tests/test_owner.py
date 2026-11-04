@@ -1,4 +1,4 @@
-"""A fake node's owner door, answering as app/src/commands.rs does: POST /owner/{cmd}, GET /owner/events, GET
+"""A fake node's owner door, answering as app/src/owner/commands.rs does: POST /owner/{cmd}, GET /owner/events, GET
 /owner/frame. The answers are in the shapes agent-api.json gives each command."""
 
 import json

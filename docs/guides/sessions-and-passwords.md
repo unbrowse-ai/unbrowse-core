@@ -23,7 +23,7 @@ Delete an export once it's in: it holds every secret in plain text.
 
 An import reads the file you chose. The one thing it fetches is for a login saved in an Android app: the app's Play
 Store listing and the `/.well-known/assetlinks.json` of the sites it links to, public pages with no login in the
-request, so the login comes in under the website that names the app as sharing its logins (`app/src/applinks.rs`).
+request, so the login comes in under the website that names the app as sharing its logins (`app/src/web/applinks.rs`).
 An app no site claims is left out and counted. A stored password goes beside the root key: the system's
 keystore, or sealed in `~/.unbrowse/vault.sealed.json` on a node whose root key is a file (`app/src/vault.rs`). A
 derived password is made from the root key when it is typed and never stored, so the backup key brings it back on
@@ -32,7 +32,7 @@ own frame are on that login's site.
 
 ## A site's session
 
-`session import <host>` (`app/src/import.rs` `session`):
+`session import <host>` (`app/src/web/import.rs` `session`):
 
 1. finds the profile of the browser chosen in Settings;
 2. copies only its cookie files (`Local State`, `Default/Cookies`, `Default/Network/Cookies`) into a throwaway
@@ -50,7 +50,7 @@ not hold every live session from every browser. This is the cookie counterpart o
 
 **A limit.** A browser can lock its cookies to itself (app-bound encryption), so a copied profile can't decrypt them.
 The node then says so and points to the other two ways: export the cookies to a file and import that with `--from`
-(`import.rs` `session_from`: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a
+(`web/import.rs` `session_from`: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a
 `Cookie:` header), or sign in through Unbrowse once.
 
 ## Sign in through Unbrowse

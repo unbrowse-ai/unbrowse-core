@@ -32,11 +32,11 @@ The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), 
 ## What the node asks you
 
 Agents never wait for you over a fee: the node pays another contributor's fee itself, up to the per-fetch maximum,
-and each agent key stays within its daily limit (`agents.rs`, `api.rs` `call_entry`). A card is the exception: the
+and each agent key stays within its daily limit (`agents.rs`, `api/call.rs` `call_entry`). A card is the exception: the
 first fill on a checkout waits for you to approve paying with that card on that site (one approval covers that
-checkout for 10 minutes), and every route call that pays by card waits for you (`api/browse.rs` `approve_checkout`,
+checkout for 10 minutes), and every route call that pays by card waits for you (`api/drive.rs` `approve_checkout`,
 `api/call.rs` `approve_route_payment`). The window brings itself forward only when an
-agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
+agent asks for your hands (`api/drive.rs` `ask_owner`, `web/hands.rs`):
 
 | What | When | How long it waits |
 |---|---|---|

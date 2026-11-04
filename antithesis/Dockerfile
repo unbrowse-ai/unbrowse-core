@@ -56,7 +56,7 @@ ENV NO_COLOR=1 \
     UNBROWSE_TELEMETRY=0
 
 # ---- the fixture shop's TLS: a test CA and a certificate for shop.example.com under it ----
-# A route another node listed runs over HTTPS to a public address only (unbrowse-node/crates/learn/src/egress.rs), so the
+# A route another node listed runs over HTTPS to a public address only (unbrowse-node/crates/learn/src/call/egress.rs), so the
 # shop serves HTTPS and the nodes trust this CA: in the OS store, and through UNBROWSE_TEST_EXTRA_ROOTS for the
 # Chrome-shaped transport, which reads it only in a build with the `antithesis` feature (learn `test-roots`).
 FROM ${PYTHON_IMAGE} AS harness-certs

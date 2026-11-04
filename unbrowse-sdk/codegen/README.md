@@ -1,7 +1,7 @@
 # The SDKs' generated layers
 
 The node writes its API to `unbrowse-node/agent-api.json` from its own registries: the agent primitives, each with the
-description MCP lists it with (`PRIMITIVES` in `app/src/api.rs`), the owner's commands (`OWNER_COMMANDS` in `app/src/commands.rs`) and the records
+description MCP lists it with (`PRIMITIVES` in `app/src/api/mod.rs`), the owner's commands (`OWNER_COMMANDS` in `app/src/owner/commands.rs`) and the records
 they answer (`app/src/apischema.rs`). `generate.py` writes from that file what can be written mechanically, so the SDKs
 and the web window can't drift from what the node runs:
 

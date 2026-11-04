@@ -72,7 +72,7 @@ itself. When you want it anyway:
 
 | Where | How |
 |---|---|
-| A shell | `unbrowse-node wallet` prints the address, your linked account, the network and what the address holds there, and how to add more when it's short. `unbrowse-node wallet address` prints the address alone, to pipe. `--copy` on either puts it on the clipboard with `pbcopy`, `wl-copy` or `xclip`, or `clip` (`main.rs` `wallet_cli`, `copy_to_clipboard`). Both read the key store, so they work with no node running, and print nothing secret |
+| A shell | `unbrowse-node wallet` prints the address, your linked account, the network and what the address holds there, and how to add more when it's short. `unbrowse-node wallet address` prints the address alone, to pipe. `--copy` on either puts it on the clipboard with `pbcopy`, `wl-copy` or `xclip`, or `clip` (`cli/wallet.rs` `wallet_cli`, `copy_to_clipboard`). Both read the key store, so they work with no node running, and print nothing secret |
 | The web window | Money, Advanced: the Identity panel, with your linked account (`screens/Money.tsx`). It has a copy button (`parts/Address.tsx`) |
 | The native window | the sidebar, shortened, with Copy address (`window/src/shell.zig`, `wallet.zig` `shortAddress`); Money's Identity panel (`wallet.zig` `identity`) |
 
@@ -152,7 +152,7 @@ The Money screen never offers to withdraw the balance: what you add is for your 
 from it, and Cash out sends what is available to your linked wallet, or keeps it in the node's own (§4).
 
 `unbrowse money` prints the same from a shell: the balance, what starts the node, each agent's daily limit and
-what it spent today, earnings, and the link that adds funds (`main.rs` `money_cli`, `money.rs`).
+what it spent today, earnings, and the link that adds funds (`cli/money.rs` `money_cli`, `money.rs`).
 
 **Not live yet.** Neither Arc network file names a deployment yet (`unbrowse-node/app/networks/arc-testnet.json`,
 `arc-mainnet.json`: `"deployment": null`), so the app says "Payments aren't open on this network yet": a node still
@@ -162,7 +162,7 @@ learns and calls routes for its agents, and paid routes and earnings start once 
 **Advanced: what the balance is made of.** USDC is what works underneath. The balance is the USDC at the node's
 address, plus its deposit in the Settlement contract, plus your account's deposit while it pays for this node's agents
 (`money.rs`). On Arc, USDC is also the network's gas, so the same USDC pays both. The node's background pass moves the
-USDC its address holds into its deposit, up to `deposit_floor_usdc` (0.5), always leaving the gas it keeps (`main.rs`
+USDC its address holds into its deposit, up to `deposit_floor_usdc` (0.5), always leaving the gas it keeps (`node/background.rs`
 `top_up`, `chain::top_up`). A deposit is one call with no approval first: the key signs USDC's EIP-3009 authorisation
 for Settlement to pull it (`chain::deposit`). The registration is an ERC-8004 identity in Arc's IdentityRegistry
 (`identity_usdc`, 0.05 USDC). `funding` reports each part (`fund_usdc`), and USDC on another chain arrives through
@@ -205,7 +205,7 @@ first fills your UNB bond toward its target (up to half of each claim); the rest
 | When | What to do |
 |---|---|
 | It signs in on a live network | Money, Add funds: card, Apple Pay, bank or USDC. The screen says how much starts the node ("Add $X to start"); that covers its registration and its network fees. On Arc testnet, test USDC is free from Circle's faucet, https://faucet.circle.com (`arc::ARC_TESTNET.faucet`), sent to the node's address (`unbrowse-node wallet address --copy`); on Arc mainnet it is real money |
-| Your agents keep paying fees | Add funds again when the balance runs low. While the deposit is below `deposit_floor_usdc` (0.5), the node moves new money into it itself, once a pass, always leaving `gas_reserve_usdc` (0.25) for network fees (`main.rs` `top_up`, `chain::top_up`). Adding to the deposit by hand is under Advanced |
+| Your agents keep paying fees | Add funds again when the balance runs low. While the deposit is below `deposit_floor_usdc` (0.5), the node moves new money into it itself, once a pass, always leaving `gas_reserve_usdc` (0.25) for network fees (`node/background.rs` `top_up`, `chain::top_up`). Adding to the deposit by hand is under Advanced |
 | You want the earnings | Money, Cash out, once they are available; they go to your linked wallet, or stay in the node's own |
 
 In test mode nothing here applies: the local devnet pays its own fees, and test funds (Money, Advanced) are minted

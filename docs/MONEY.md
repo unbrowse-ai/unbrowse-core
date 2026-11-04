@@ -6,8 +6,8 @@ running a node and an operator running a network. Every gas figure here was meas
 The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean): `LeanSettlement.sol`, the
 stand-in pool `Pool.sol` and the test tokens. Each one's functions, events and invariants are in the
 [contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
-`chain/` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
-the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
+`chain/` (every Settlement write), `chain/erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
+the network, holding) and `owner/` and `node/background.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - [1. Three balances](#1-three-balances)
@@ -90,7 +90,7 @@ A value already on chain isn't written again. A devnet that forks nothing has no
 | Delist a credited entry | `delistEntry` | 34,618 | 0.0009 | Owner (`delist_route`); a listing no claim has shown is withdrawn between nodes, at no cost |
 | Relist after delisting | `relistEntry` | 58,379 | 0.0015 | Owner (`list_route` of a delisted body) |
 | Set the starting fee (optional) | `setFee(0.01)` | 45,424 | 0.0011 | Only a wallet that wants an on-chain fee; a listing lists its own price |
-| Auto-reprice | `setFee(next)` | 28,292 | 0.0007 | Node, at most once an epoch, when auto pricing is on (the default) and a route is listed (`main.rs` `reprice`) |
+| Auto-reprice | `setFee(next)` | 28,292 | 0.0007 | Node, at most once an epoch, when auto pricing is on (the default) and a route is listed (`node/market.rs` `reprice`) |
 | Set the fee by hand | `setFee` | 28,292–45,380 | ≤ 0.0011 | Owner (`set_pricing`) |
 | Hold another's route | `RouteStakes.holdRoute` | 45,891 | 0.0011 | Node, each minute, when `hold_routes` is on (off by default), up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`) |
 | Release a hold | `releaseHold` | 24,783 | 0.0006 | Node, when `hold_routes` is turned off or light mode is on; owner (`hold_route`) |

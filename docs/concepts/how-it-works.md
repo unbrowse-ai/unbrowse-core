@@ -58,12 +58,12 @@ relearning is the network's own redundancy (spec R7.17).
 **Built.**
 
 - The five steps: `mint()` and `walk_har()` in `unbrowse-browser/core/src/session.rs`, then `build()` /
-  `build_full()` (`graph.rs`) and `RouteClient` (`client.rs`) in `unbrowse-node/crates/learn`, driven by
-  `unbrowse-node/app/src/learn.rs`.
+  `build_full()` (`route/graph.rs`) and `RouteClient` (`call/client.rs`) in `unbrowse-node/crates/learn`, driven by
+  `unbrowse-node/app/src/learn/`.
   [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever) walks them with a diagram, and
   [§4](../ARCHITECTURE.md#4-the-door) explains how a route gets past a site's bot-wall.
 - Replaying with the node's jar and walking the page again when the site has drifted: `app/src/run.rs` (`call`).
-- Driving the node's browser by hand, with capture on, so the flow becomes a route: `app/src/browse.rs`, which runs the
+- Driving the node's browser by hand, with capture on, so the flow becomes a route: `app/src/web/browse.rs`, which runs the
   engine's own command-line tool, one browser session per site.
 - The order `do` tries things in: the node's own routes, then other contributors' listings for the page's site, then
   the walk (`app/src/api/goal.rs` `network_goal`, R3.1). The agent API is on `127.0.0.1:7788`
@@ -78,6 +78,6 @@ relearning is the network's own redundancy (spec R7.17).
 **Not built yet.**
 
 - Checking a recording again in a cookieless context before it is shared, and honouring robots rules while learning
-  (R2.12). A robots parser exists (`crates/learn/src/robots.rs`), but nothing in the node calls it.
+  (R2.12). A robots parser exists (`crates/learn/src/door/robots.rs`), but nothing in the node calls it.
 
 Next: [Three parties, one node](the-node.md).

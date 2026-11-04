@@ -1,5 +1,5 @@
 // The framework adapters (unbrowse/ai-sdk, unbrowse/langchain, unbrowse/mastra, unbrowse/openai-agents) against a fake
-// node answering in the shapes app/src/api.rs produces, as client.test.ts's does: the tools each gives and their
+// node answering in the shapes app/src/api/mod.rs produces, as client.test.ts's does: the tools each gives and their
 // schemas, one call through each tool, failures answered as the tool's result, and each framework's own tool-calling
 // path with a scripted model, so no model API is called.
 import { test, before, after } from "node:test";

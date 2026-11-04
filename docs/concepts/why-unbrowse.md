@@ -69,9 +69,9 @@ route again. The network degrades to slow, never to broken.
 
 - Learning a route from one walk and replaying it without a browser: the pipeline in
   [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever), `unbrowse-node/crates/learn`
-  (`build`, `RouteClient`) and `unbrowse-node/app/src/learn.rs`.
+  (`build`, `RouteClient`) and `unbrowse-node/app/src/learn/`.
 - Sharing routes with other nodes and paying for them in USDC, automatically: [SHARING.md](../SHARING.md),
-  `unbrowse-node/app/src/autolist.rs`, `share.rs`, and the fee split in
+  `unbrowse-node/app/src/autolist.rs`, `share/`, and the fee split in
   `unbrowse-settlement/src/lean/LeanSettlement.sol` (`_claim`), described in
   [MONEY.md §3](../MONEY.md#3-where-money-flows).
 - Falling back to the browser and relearning when no route serves: `api/goal.rs` `network_goal`, then the walk.

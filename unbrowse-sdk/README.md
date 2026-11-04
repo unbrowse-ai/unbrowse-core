@@ -9,7 +9,7 @@ page needs it, and the node learns routes from that too.
 | TypeScript (Node 20.3+, Bun, Deno) | `unbrowse` | [typescript/](typescript) |
 | Python 3.9+ | `unbrowse` | [python/](python) |
 
-Both wrap the same agent API (`app/src/api.rs` in `unbrowse-node`) with the same verbs, and neither has
+Both wrap the same agent API (`app/src/api/mod.rs` in `unbrowse-node`) with the same verbs, and neither has
 dependencies. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` from the setup the Unbrowse app shows when it
 makes an agent key. The client is `Unbrowse` (also exported as `UnbrowseNode`), and each kind of failure is its own
 `UnbrowseError` subclass (`AuthenticationError`, `NotFoundError`, `NodeConnectionError`, ...), the same names in both.

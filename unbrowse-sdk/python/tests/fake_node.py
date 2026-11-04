@@ -1,4 +1,4 @@
-"""A fake node answering in the shapes app/src/api.rs produces, so a client is checked against the wire format. Shared by
+"""A fake node answering in the shapes app/src/api/mod.rs produces, so a client is checked against the wire format. Shared by
 test_client.py, test_browser.py and test_adapters.py."""
 
 import unittest
@@ -27,7 +27,7 @@ OLD_TOKEN = "old-node-token"
 
 
 def answer(method, path, query, headers, body, last_site):
-    """What the node answers a request, as app/src/api.rs does. ``last_site`` is each session's last site."""
+    """What the node answers a request, as app/src/api/mod.rs does. ``last_site`` is each session's last site."""
     old = headers.get("authorization") == f"Bearer {OLD_TOKEN}"
     if headers.get("authorization") != f"Bearer {TOKEN}" and not old:
         return 401, {"error": "unknown, revoked or expired agent key"}

@@ -1,6 +1,6 @@
 # Node settings
 
-The node's settings live in `~/.unbrowse/settings.json`: the `Settings` struct in `unbrowse-node/app/src/store.rs`,
+The node's settings live in `~/.unbrowse/settings.json`: the `Settings` struct in `unbrowse-node/app/src/store/settings.rs`,
 with its defaults in `impl Default for Settings`. The window's **Settings** screen changes them (each control saves
 itself, through the `save_settings` owner command), and so do the commands below. A running node reads most of them
 again on every pass; the table says which wait for the next start. A field an older file lacks reads its default.
@@ -11,7 +11,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 | `map_while_browsing` | `true` | Walks can be kept as routes. Off: browsing teaches nothing, and `unbrowse_do` with no route is refused (`api/goal.rs` `do_goal`) | Settings, Map while browsing |
 | `peer_network` | `true` | Advertise the node and find other nodes' routes. Off: from the next start, the node keeps to itself ([NETWORK.md §10](../NETWORK.md#10-opting-out)) | Settings, Join the peer network (web window); `network on\|off` |
 | `light` | `false` | Light mode: on the peer network the node only asks, and seeds no body it fetched ([NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set)) | `network light\|full`, next start |
-| `private_network` | `false` | Let the node's calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused before anything is sent (`crates/learn/src/egress.rs`) | Settings, Reach private networks |
+| `private_network` | `false` | Let the node's calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused before anything is sent (`crates/learn/src/call/egress.rs`) | Settings, Reach private networks |
 | `hold_routes` | `false` | Hold and serve other nodes' routes, for the serving share (`peers.rs` `hold_tick`) | Settings, Serve routes for others |
 | `storage_gb` | `4` | The bound on routes held for others (`peers::max_held`) | no control |
 | `auto_update` | `true` | Fetch newer releases and restart into them, in a release build ([updates.md](../guides/updates.md)) | Settings, Keep up to date |
@@ -28,12 +28,12 @@ again on every pass; the table says which wait for the next start. A field an ol
 | `claim_gas_share` | `0.1` | The node claims a batch by itself once its gas is at most this share of what it pays (`chain::claim_due`) | no control |
 | `chain` | a new file: the build's `UNBROWSE_DEFAULT_CHAIN`, else `devnet`; a file without the field reads `devnet` | `devnet` or an Arc network's name. Next start. `UNBROWSE_CHAIN` wins over it | `chain <name>` |
 | `terms_accepted` | none | The TERMS.md and PRIVACY.md version the owner acknowledged; the window shows a new one once | Welcome; `terms accept` |
-| `passkeys` | `true` | Keep website passkeys and sign in with them (`passkey.rs`). `UNBROWSE_PASSKEYS` wins over it | `passkey on\|off` |
+| `passkeys` | `true` | Keep website passkeys and sign in with them (`web/passkey.rs`). `UNBROWSE_PASSKEYS` wins over it | `passkey on\|off` |
 | `passkeys_never` | `[]` | Sites never to enrol a passkey on or sign in to with one | `passkey never\|allow <site>` |
 | `signed_in_calls` | `true` | Nothing reads it | no control |
 
 `save_settings` refuses a per-fetch maximum, deposit floor or gas reserve that isn't a sum of USDC, zero or more, and
-a claim gas share that isn't a number, zero or more (`main.rs` `save_settings`). The commands are in
+a claim gas share that isn't a number, zero or more (`owner/mod.rs` `save_settings`). The commands are in
 [CLI.md §2](../CLI.md#2-unbrowse-node-commands).
 
 ## Kept in their own files

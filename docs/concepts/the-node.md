@@ -50,14 +50,14 @@ identity, and they share its record, bond and earnings (R1.12, R7.22). See [Iden
 **Built.**
 
 - The node and its parts: [ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-pieces) and
-  [§5](../ARCHITECTURE.md#5-runtime-agent-node-site-window); `unbrowse-node/app/src/main.rs` (startup and the owner
-  commands), `api.rs` (the agent API and MCP).
+  [§5](../ARCHITECTURE.md#5-runtime-agent-node-site-window); `unbrowse-node/app/src/node/` (startup) and `owner/` (the owner
+  commands), `api/` (the agent API and MCP).
 - The split, exactly as above, in USDC: `LeanSettlement._claim` and `_payHolders`
   (`unbrowse-settlement/src/lean/LeanSettlement.sol`), described in [MONEY.md §3](../MONEY.md#3-where-money-flows). On
   Arc the fee token is Arc's own USDC, 6 decimals ([MONEY.md §6](../MONEY.md#6-decimals)).
 - A server that is the payer, its agent, or any key the payer authorised is paid nothing, so a payer can't name
   itself to win back the serving share (`_payHolders`).
-- Serving: a node seeds the bodies it lists and the ones it fetched and kept (`share.rs` `provide`, `keep`); holding
+- Serving: a node seeds the bodies it lists and the ones it fetched and kept (`share/providing.rs` `provide`, `keep`); holding
   others' routes for their sites is opt-in (`hold_routes`, `peers::hold_tick`). [NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set).
 - Light mode, which pays and learns but seeds nothing it fetched and holds nobody's routes (R1.11): `network light`,
   [NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set). Unlike the spec's light node, it still serves

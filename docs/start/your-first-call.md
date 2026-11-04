@@ -11,7 +11,7 @@ Every call comes from an agent key. Make one in the window (**Money**, **Add age
 unbrowse agent new my-agent            # [limit] [days]: daily limit in $ (default 5), expiry in days (default 30)
 ```
 
-`agent new` derives the key from the root key, lets it pay up to its daily limit once the node is on the network (`main.rs`
+`agent new` derives the key from the root key, lets it pay up to its daily limit once the node is on the network (`cli/agents.rs`
 `agent_new`, `chain::authorize`), and prints its setup once (`agents.rs` `create`):
 
 ```sh

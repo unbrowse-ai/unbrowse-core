@@ -10,7 +10,7 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 | `http://127.0.0.1:7788/v1/*` | the same primitives as HTTP |
 
 Each request carries `Authorization: Bearer <token>`. Both surfaces are made from one list, `PRIMITIVES` in
-`unbrowse-node/app/src/api.rs`, and written out as [`agent-api.json`](../../unbrowse-node/agent-api.json):
+`unbrowse-node/app/src/api/mod.rs`, and written out as [`agent-api.json`](../../unbrowse-node/agent-api.json):
 
 | MCP tool | HTTP | What it does |
 |---|---|---|
@@ -62,7 +62,7 @@ skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
 
 Before it sends the token, `unb` asks the node to prove it is the node the token is for (`GET /v1/node/proof`), so a
 process that took the port never sees it. Every request must also name the node's own host and port
-(`api.rs` `own_host_only`), so a web page in a browser can't reach it by another name.
+(`api/mod.rs` `own_host_only`), so a web page in a browser can't reach it by another name.
 
 Not built: plugins that connect an agent for you (no `integrations/` directory in this repository).
 

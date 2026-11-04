@@ -116,33 +116,33 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain/tests.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
 | `a_new_devnet_forks_arc_testnet` | `app/src/chain/tests.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
 | `a_node_starts_on_arc_testnet` | `app/src/chain/tests.rs` | Arc testnet's RPC, read only | |
-| `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
-| `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
+| `the_table_matches_the_live_chains` | `app/src/chain/arc.rs` | every Arc RPC, read only | |
+| `arc_blocks_are_final_as_they_are_made` | `app/src/chain/arc.rs` | every Arc RPC, read only | |
 | `signing_in_takes_a_local_node_onto_the_network` | `app/src/link.rs` | Anvil | free |
-| `a_batch_is_one_transaction_where_multicall3from_runs` | `app/src/rpc.rs` | Anvil | free |
+| `a_batch_is_one_transaction_where_multicall3from_runs` | `app/src/chain/rpc.rs` | Anvil | free |
 | `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` | `app/src/health.rs` | Anvil | free |
-| `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
+| `one_erc8004_identity_per_owner` | `app/src/chain/erc8004.rs` | Anvil and a stand-in registry | free |
 | `node_on_network_after_first_publish_fails` | `app/src/peers.rs` | the same | free |
 | `holding_on_chain_converges_to_held_json` | `app/src/peers.rs` | Anvil | free |
 | `a_node_finds_another_nodes_route_by_naming_its_site` | `app/src/peers.rs` | Anvil forking Arc testnet | 8598 |
 | `the_node_lists_what_it_uses_within_its_cap_on_a_local_chain` | `app/src/autolist.rs` | Anvil | free |
-| `a_delisted_entrys_kept_body_stops_running_within_the_bound` | `app/src/share.rs` | Anvil | free |
-| `the_nodes_own_listed_route_is_free_to_its_own_agents` | `app/src/share.rs` | Anvil | free |
-| `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
-| `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
+| `a_delisted_entrys_kept_body_stops_running_within_the_bound` | `app/src/share/tests.rs` | Anvil | free |
+| `the_nodes_own_listed_route_is_free_to_its_own_agents` | `app/src/share/tests.rs` | Anvil | free |
+| `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share/tests.rs` | Anvil and a relay it cuts | free |
+| `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share/tests.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
 | `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
 | `the_node_honours_a_sites_policy_from_the_chain` | `app/src/witness.rs` | the same: a domain bound by five witness nodes on Anvil, its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
-| `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
-| `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
-| `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
+| `owner_key_writes_never_share_a_nonce` | `app/src/chain/rpc.rs` | Anvil | free |
+| `background_pass_completes_after_chain_faults_stop` | `app/src/chain/rpc.rs` | Anvil | free |
+| `boot_failures_heal_without_restart` | `app/src/chain/rpc.rs` | Anvil and a relay | free |
 | `a_socket_never_follows_a_public_name_inside` | `app/src/socket.rs` | DNS | |
-| `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/egress.rs` | DNS | |
-| `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/egress.rs` | the internet | |
-| `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/main.rs` | the internet and Chrome | |
+| `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/call/egress.rs` | DNS | |
+| `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/call/egress.rs` | the internet | |
+| `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/owner/mod.rs` | the internet and Chrome | |
 | `measure_false_positives` | `app/src/leak.rs` | a node's real routes and bodies and the test banks (`UNBROWSE_MEASURE_ROUTES`, `_BODIES`, `_BANKS`); prints counts and shapes, never a value: the detector README's rates | |
 | `drive_route_with_a_synthetic_credential` | `app/src/leak.rs` | `UNBROWSE_DRIVE_ROUTE`: writes a route record holding a made-up credential, for a devnet drive of the leak path | |
-| `pick_from_a_recorded_walk` | `app/src/learn.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
+| `pick_from_a_recorded_walk` | `app/src/learn/tests.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
 | `reports_this_machines_keystore_round_trip` | `crates/core/src/keystore.rs` | the machine's real keystore | |
 | `root_key_survives_a_restart_in_the_keychain` | `crates/core/tests/keychain.rs` | writes to the user's Keychain | |
 
@@ -221,7 +221,7 @@ still at stake, and that the backlog moves only on DNSSEC. In the node, `witness
 `a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
 and the ignored Anvil test above. The site policy the node honours (R4.17) has `sitepolicy.rs`
 `a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
-and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
+and `a_policy_is_read_at_most_once_an_epoch`, `share/tests.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
 ignored Anvil test `the_node_honours_a_sites_policy_from_the_chain`.
 
 **The gas scripts** start their own Anvil, deploy the node's embedded artifacts, and print each receipt's `gasUsed`.

@@ -1,4 +1,4 @@
-// A fake node's owner door, answering as app/src/api.rs does: POST /owner/{cmd}, GET /owner/events, GET /owner/frame.
+// A fake node's owner door, answering as app/src/api/mod.rs does: POST /owner/{cmd}, GET /owner/events, GET /owner/frame.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";

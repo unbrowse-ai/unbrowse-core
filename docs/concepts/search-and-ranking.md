@@ -38,7 +38,7 @@ the network does **not** do is re-run every call to prove its answer.
 **Built.**
 
 - **Words.** The node ranks by BM25 over what each route does, its site, its path, and the names of its answer's
-  fields, with its own routes and other nodes' scored as one list (`unbrowse-node/app/src/rank.rs` `scores`,
+  fields, with its own routes and other nodes' scored as one list (`unbrowse-node/app/src/rank/mod.rs` `scores`,
   `ranked`; `unbrowse_search`).
 - **Scope by site.** `unbrowse_do` with a url asks the peer network for the page's site and tries listings whose
   description says the goal's words (`api/goal.rs` `network_goal`, `goal_words`).

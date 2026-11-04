@@ -20,7 +20,7 @@ in [MONEY.md](MONEY.md).
 
 ## 1. Today
 
-A node lists a route with three things (`main.rs` `list_route`):
+A node lists a route with three things (`node/market.rs` `list_route`):
 
 1. **`listEntry(entryId, domain, description)`** on Settlement, where `entryId = keccak256("unbrowse/entry/<route
    id>")`. It writes the entry (contributor, domain hash, live, tenure) and, the first time, joins the wallet to the

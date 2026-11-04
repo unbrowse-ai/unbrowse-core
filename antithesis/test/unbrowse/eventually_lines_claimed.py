@@ -14,7 +14,7 @@ import helper_chain as C
 import helper_nodes as N
 
 USDC_UNITS = 10**6
-PASSES = 6  # a background pass a minute (main.rs `claim_loop`), with room for a slow one
+PASSES = 6  # a background pass a minute (node/background.rs `claim_loop`), with room for a slow one
 
 
 def owed():

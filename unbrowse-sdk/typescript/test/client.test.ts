@@ -1,4 +1,4 @@
-// A fake node answering in the shapes app/src/api.rs produces, so the client is checked against the wire format.
+// A fake node answering in the shapes app/src/api/mod.rs produces, so the client is checked against the wire format.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";

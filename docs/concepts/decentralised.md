@@ -52,7 +52,7 @@ That is said plainly, not called solved.
 **Built.**
 
 - The swarm, admission, fixed positions, joining with no bootstrap list, and failure behaviour:
-  `unbrowse-node/crates/net` (`admission.rs` `admit`, `position.rs`, `node.rs`) and `app/src/peers.rs`, `erc8004.rs`.
+  `unbrowse-node/crates/net` (`admission.rs` `admit`, `position.rs`, `node.rs`) and `app/src/peers.rs`, `chain/erc8004.rs`.
   [NETWORK.md](../NETWORK.md) is the whole story; [§12](../NETWORK.md#12-failure-behaviour) is what happens when the
   chain or a peer stops answering.
 - The version gate and signed updates: `app/src/update.rs` (`verify`, `network_minimum`, `below_minimum`), with the
@@ -60,7 +60,7 @@ That is said plainly, not called solved.
   [OPERATIONS.md §2](../OPERATIONS.md#2-cutting-a-release)).
 - Settlement has no upgrade path and no function that moves a deposit, bond or earnings except to its owner
   (`unbrowse-settlement/src/lean/LeanSettlement.sol`; the [contracts reference](../../unbrowse-settlement/README.md)).
-- Arc as the chain: the networks the node knows are in `app/src/arc.rs` and `app/networks/*.json`; fees are Arc's own
+- Arc as the chain: the networks the node knows are in `app/src/chain/arc.rs` and `app/networks/*.json`; fees are Arc's own
   USDC ([ARCHITECTURE.md §8](../ARCHITECTURE.md#8-on-chain-the-money)).
 
 **Differs from the papers.**

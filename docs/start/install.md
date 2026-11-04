@@ -49,7 +49,7 @@ README says, or from a terminal: `xattr -dr com.apple.quarantine /Applications/U
 | Need | Why | Without it |
 |---|---|---|
 | A Chromium browser, and the browser program | only to learn a page or browse one: the node walks and browses in a Chromium (`app/src/browsers.rs`): the one chosen in Settings, else the Chrome for Testing it downloaded, else Chrome, else any other Chromium browser installed | search, calls and the owner's commands work; a goal that needs the browser fetches it first (`fetch_browser`) or answers `browser_missing` ([the-browser.md](../guides/the-browser.md)) |
-| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc testnet and doesn't need it |
+| Foundry's Anvil at `~/.foundry/bin/anvil` | only for test mode: the local devnet, which a build from source runs on by default, is an Anvil the node starts (`chain/mod.rs` `start_devnet`) | the node says "Anvil isn't installed (~/.foundry/bin/anvil); run foundryup"; a release runs on Arc testnet and doesn't need it |
 | GTK 4, or 3 | the window, on Linux | the node runs; only the window doesn't open ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md#the-window-doesnt-open-linux)) |
 
 A browser counts as Chromium by what the program is, never by a list of names: it opens web links and carries
@@ -97,7 +97,7 @@ commands (`unbrowse agent new`, `vault`, `session`, `wallet restore` and the res
 - **Where it keeps things.** `~/.unbrowse`, or `UNBROWSE_HOME` (`store::home`).
 - **What happens at start**, in order: [ARCHITECTURE.md §5](../ARCHITECTURE.md#5-runtime-agent-node-site-window).
 - **Pausing.** A paused node answers agents with HTTP 503, "the node is paused by its owner" (`api/goal.rs` `do_goal`,
-  `api/call.rs` `do_call`; `browse.rs`), and lists nothing by itself (`share.rs`). Pause and resume it in Settings.
+  `api/call.rs` `do_call`; `web/browse.rs`), and lists nothing by itself (`share/`). Pause and resume it in Settings.
 - **Restarting.** `unbrowse restart` restarts the running node once no call is under way ([CLI.md §2](../CLI.md)).
 - **Staying current.** A release build updates itself; a build from source never does ([updates.md](../guides/updates.md)).
 
