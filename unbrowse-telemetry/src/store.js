@@ -27,18 +27,11 @@ const COMMENTED = "UPDATE report_issues SET last_comment_day = ? WHERE fingerpri
 // By report_limits_by_day, not by reading the table.
 const FORGET_BEFORE = "DELETE FROM report_limits WHERE day < ?";
 
-/** Runs a statement, once more if it fails the first time; true when it ran.
+/** Runs a statement, once more if it fails the first time; true when it ran, false when both tries failed.
  *  @param {Statement} stmt */
 async function runTwice(stmt) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      await stmt.run();
-      return true;
-    } catch {
-      // tried again, then given up
-    }
-  }
-  return false;
+  const ran = () => stmt.run().then(() => true, () => false);
+  return (await ran()) || ran();
 }
 
 /** The first row a statement answers; a statement with RETURNING always answers one.
