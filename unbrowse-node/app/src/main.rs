@@ -588,6 +588,17 @@ fn wallet_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Whether the shell may write a backup of the key: it reads the key from its store with no node and no token, so a
+/// key the OS keystore keeps from other programs (the macOS Keychain lets this program read it, and no other) goes
+/// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`root_in_file`)
+/// is open to this user's programs already, and the dialog would guard nothing.
+fn shell_export_allowed(key_in_file: bool) -> Result<(), String> {
+    if key_in_file {
+        return Ok(());
+    }
+    owner_dialog::ask_blocking("Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+}
+
 /// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
 /// keeps the key it started with until it restarts). The passphrase is the first line on stdin, so it is never an
 /// argument a shell's history keeps. An export never writes over a file, and only its owner can read what it writes.
@@ -600,6 +611,12 @@ fn backup_cli(export: bool, file: &str) -> i32 {
     }
     let pass = line.trim_end_matches(['\n', '\r']);
     let path = std::path::Path::new(file);
+    if export {
+        if let Err(e) = shell_export_allowed(root_in_file()) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
     let done = root_store().and_then(|keys| {
         if export {
             if root_address(keys.as_ref())?.is_none() {
@@ -3189,6 +3206,23 @@ mod tests {
         assert!(!is_host("a/b.com"));
         assert!(forget_session("../../etc/passwd".into()).is_err());
         assert!(store::load_route("../x").is_none());
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. `unbrowse-node wallet export` reads the key from its
+    /// store with no node and no token, so another program running as the owner's user could run it: a key the OS
+    /// keystore keeps goes out of the shell only on the owner's yes in the node's own dialog.
+    #[test]
+    fn the_shell_writes_a_backup_of_a_keystore_key_only_on_the_owners_yes() {
+        owner_dialog::answer_in_test(None);
+        assert!(shell_export_allowed(false).unwrap_err().contains("dialog"), "no screen: no backup");
+        owner_dialog::answer_in_test(Some(false));
+        assert!(shell_export_allowed(false).is_err(), "the owner said no");
+        owner_dialog::answer_in_test(Some(true));
+        assert!(shell_export_allowed(false).is_ok());
+        assert_eq!(owner_dialog::asked_in_test().len(), 3);
+        owner_dialog::answer_in_test(None);
+        assert!(shell_export_allowed(true).is_ok(), "a key in a file is this user's to read already");
+        assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
     }
 
     /// A backup exported on one machine restores on another (a second data dir): the same address, agent keys and

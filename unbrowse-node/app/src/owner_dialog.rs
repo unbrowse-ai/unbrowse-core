@@ -8,9 +8,9 @@
 //! refuses and says so.
 //!
 //! What this does not stop: a program running as the same user that can press buttons in other programs' windows (an
-//! X11 session lets any client do it; macOS needs it granted Accessibility first), or reads the node's key where it is
-//! kept in a file (`root.key`, on a Linux machine without a working keyring). Closing those needs the agents to run as
-//! another OS user than the node.
+//! X11 session lets any client do it; macOS needs it granted Accessibility first), or reads the node's key where its
+//! store lets this user's programs read it (`root.key`, on a Linux machine without a working keyring, or a Linux
+//! Secret Service collection). Closing those needs the agents to run as another OS user than the node.
 
 /// How long a dialog waits for the owner before it counts as no.
 const WAIT_SECS: u64 = 120;
@@ -25,6 +25,18 @@ pub async fn ask(question: String) -> Result<(), String> {
     #[cfg(not(test))]
     {
         tokio::task::spawn_blocking(move || ask_now(&question)).await.map_err(|e| e.to_string())?
+    }
+}
+
+/// [`ask`], from code with no async runtime (the shell's commands).
+pub fn ask_blocking(question: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        test_answer(question)
+    }
+    #[cfg(not(test))]
+    {
+        ask_now(question)
     }
 }
 
