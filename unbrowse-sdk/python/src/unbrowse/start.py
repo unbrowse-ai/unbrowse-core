@@ -13,11 +13,12 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import IO, Deque, Dict, Literal, Mapping, NamedTuple, Optional, Union
+from typing import IO, Any, Deque, Dict, Literal, Mapping, NamedTuple, Optional, Union
 
+from ._deprecated import deprecated
 from ._http import node_url
 from .errors import error_for, no_token
-from .local import loopback, node_home, node_port
+from .local import loopback, node_address, node_home, node_port
 from .programs import node_program
 
 Output = Literal["ignore", "inherit"]
@@ -38,7 +39,7 @@ _KEPT_LINES = 20
 _SHOWN_LINES = 8
 
 
-def _answers(base_url: str) -> bool:
+def _node_answers(base_url: str) -> bool:
     """Whether anything answers HTTP at ``base_url``."""
     try:
         # The address went through node_url, which takes http(s) only.
@@ -66,8 +67,10 @@ class Started:
         """The last lines the node wrote (none when its output went to this process's own)."""
         return "\n".join(list(self._output)[-_SHOWN_LINES:])
 
-    said = recent_output
-    """The name ``recent_output`` had before."""
+    def said(self) -> str:
+        """Deprecated: ``recent_output``, under the name it had before."""
+        deprecated("Started.said()", "call recent_output()")
+        return self.recent_output()
 
     def _at_exit(self) -> None:
         # A script that ends without close() doesn't leave the node it started running.
@@ -124,7 +127,7 @@ def _agent_token(program: Path, env: Mapping[str, str], deadline: float) -> str:
         time.sleep(_TOKEN_POLL)
 
 
-class Brought(NamedTuple):
+class FoundNode(NamedTuple):
     """The node a client talks to (``ensure_node``): its address, a token for it, and the process to stop when this
     started it. Unpacks as ``url, token, started``."""
 
@@ -134,11 +137,12 @@ class Brought(NamedTuple):
 
 
 def _node_url(home: Union[str, Path, None], port: Optional[int], base_url: Optional[str], node_dir: Path) -> str:
-    # A home or port named here means that node, whatever UNBROWSE_NODE says.
     if base_url:
         return node_url(base_url)
-    named = None if home or port else os.environ.get("UNBROWSE_NODE")
-    return node_url(named or loopback(port or node_port(node_dir)))
+    # A home or port named here means that node, whatever UNBROWSE_NODE says; else the address every client uses.
+    if home or port:
+        return node_url(loopback(port or node_port(node_dir)))
+    return node_url(node_address(node_dir))
 
 
 def _node_env(node_dir: Path, port: Optional[int], env: Optional[Mapping[str, Optional[str]]]) -> Dict[str, str]:
@@ -163,7 +167,7 @@ def _start_and_wait(url: str, found: Optional[Path], node_env: Mapping[str, str]
             "unreachable",
         )
     started = _launch(found, node_env, output)
-    while not _answers(url):
+    while not _node_answers(url):
         if started.exited or time.monotonic() > deadline:
             started.stop()
             why = started.recent_output()
@@ -175,7 +179,8 @@ def _start_and_wait(url: str, found: Optional[Path], node_env: Mapping[str, str]
 def _token_for(token: Optional[str], own: bool, found: Optional[Path], node_env: Mapping[str, str], deadline: float) -> str:
     """The token to use: the one given, else the environment's for a node this didn't start or name, else one read from
     the node program."""
-    # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
+    # A node this started, or one named here by its home or port, gives its own token: a token in the environment may
+    # be another node's.
     tok = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
     if tok:
         return tok
@@ -193,25 +198,32 @@ def ensure_node(
     ready_timeout: float = 60.0,
     env: Optional[Mapping[str, Optional[str]]] = None,
     output: Output = "ignore",
-) -> Brought:
+) -> FoundNode:
     """Finds the node a client talks to, starting one when none answers: its address, a token for it, and the process
-    to stop when this started it. The options are ``Unbrowse.start``'s."""
+    to stop when this started it. The options are ``Unbrowse.start``'s; ``START_OPTIONS`` names them."""
     node_dir = Path(home) if home else node_home()
     url = _node_url(home, port, base_url, node_dir)
     deadline = time.monotonic() + ready_timeout
     found = node_program(program)
     node_env = _node_env(node_dir, port, env)
-    started = None if _answers(url) else _start_and_wait(url, found, node_env, output, deadline)
+    started = None if _node_answers(url) else _start_and_wait(url, found, node_env, output, deadline)
     try:
-        tok = _token_for(token, started is not None or home is not None, found, node_env, deadline)
+        tok = _token_for(token, started is not None or home is not None or port is not None, found, node_env, deadline)
     except Exception:
         if started is not None:
             started.stop()
         raise
-    return Brought(url, tok, started)
+    return FoundNode(url, tok, started)
 
 
-bring = ensure_node
-"""The name ``ensure_node`` had before."""
+START_OPTIONS = ("home", "port", "program", "token", "base_url", "ready_timeout", "env", "output")
+"""The options ``ensure_node`` takes, as ``Unbrowse.start`` and ``auto_start`` pass them."""
 
-__all__ = ["ensure_node", "bring", "Brought", "node_program", "Started"]
+
+def bring(**options: Any) -> FoundNode:
+    """Deprecated: ``ensure_node``, under the name it had before."""
+    deprecated("unbrowse.start.bring()", "call ensure_node()")
+    return ensure_node(**options)
+
+
+__all__ = ["ensure_node", "FoundNode", "START_OPTIONS", "Started", "bring"]

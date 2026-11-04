@@ -313,8 +313,8 @@ class ClientTest(AgainstFakeNode):
                 before = len(self.fake.seen)
                 try:
                     calls[m]()
-                except Exception:
-                    pass
+                except UnbrowseError:
+                    pass  # the fake refuses some of these calls; what matters here is that each reached its route
                 want = p["path"].replace("{id}", "hn-search")
                 reached = [(r["method"], urlparse(r["url"]).path) for r in self.fake.since(before)]
                 self.assertIn((p["method"], want), reached, f"{m}() reaches {p['method']} {want}")
@@ -322,6 +322,57 @@ class ClientTest(AgainstFakeNode):
     def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
         self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
 
+    def test_do_pages_sends_each_page_as_the_node_takes_it_and_reads_each_answer(self):
+        node = self.node()
+        r = node.do_pages("price of a coin", ["https://coins.example/btc", {"url": "https://coins.example/eth", "goal": "price of ether", "inputs": {"vs": "usd", "n": 2}}, {"url": "https://coins.example/sol", "goal": "", "inputs": {}}], inputs={"days": 1}, fields=["hits[].points"])
+        self.assertEqual(self.last()["body"], {
+            "goal": "price of a coin",
+            "pages": [{"url": "https://coins.example/btc"}, {"url": "https://coins.example/eth", "goal": "price of ether", "inputs": {"vs": "usd", "n": "2"}}, {"url": "https://coins.example/sol"}],
+            "inputs": {"days": "1"},
+            "session": node.session,
+            "fields": ["hits[].points"],
+        })
+        self.assertEqual([(p.url, p.how, p.data["goal"]) for p in r.pages], [("https://coins.example/btc", "called", "price of a coin"), ("https://coins.example/eth", "called", "price of ether"), ("https://coins.example/sol", "called", "price of a coin")])
+        self.assertEqual((r.count, r.ms, [f.path for f in r.fields["hn-search"]]), ({"called": 3}, 30, ["hits[].points"]))
+
+    def test_do_pages_on_a_node_from_before_pages_says_so_and_never_holds_on_one_without_the_option(self):
+        old_pages = UnbrowseNode(token=TOKEN, base_url=self.base, session="before-pages")
+        with self.assertRaises(UnbrowseError) as c:
+            old_pages.do_pages("search HN stories", ["https://hn.algolia.com/?q=a"])
+        self.assertEqual(c.exception.code, "unsupported")
+        before = len(self.fake.seen)
+        with self.assertRaises(UnbrowseError) as c:
+            UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do_pages("search HN stories", ["https://hn.algolia.com/?q=a"], browser="never")
+        self.assertEqual(c.exception.code, "unsupported")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in self.fake.since(before)), "never isn't sent where it can't hold")
+
+    def test_verify_candidates_and_a_stake_come_back_as_the_nodes_records(self):
+        node = self.node()
+        self.assertEqual(node.candidates()["routes"][0]["entries"], ["0x02"])
+        self.assertEqual(self.last()["url"], "/v1/verify")
+        v = node.verify("0x01", "0x02", 0)
+        self.assertEqual(self.last()["body"], {"route": "0x01", "entry": "0x02", "amount": 0}, "an amount of 0 is sent: it takes the stake off")
+        self.assertEqual((v["staked"], v["note"]), (0, "staked"))
+
+    def test_an_answer_that_isnt_json_is_an_unbrowse_error_not_a_crash(self):
+        with self.assertRaises(UnbrowseError) as c:
+            self.node().call("no-json")
+        self.assertEqual((c.exception.code, c.exception.status), ("bad_gateway", 0))
+
+    def test_a_primitive_by_name_is_checked_before_anything_is_sent(self):
+        node, before = self.node(), len(self.fake.seen)
+        with self.assertRaisesRegex(ValueError, "no agent primitive 'unbrowse_scrape'"):
+            node.primitive("unbrowse_scrape", {})
+        with self.assertRaisesRegex(TypeError, "unbrowse_call needs route_id"):
+            node.primitive("unbrowse_call", {"inputs": {}})
+        self.assertEqual(len(self.fake.seen), before)
+        self.assertEqual(node.primitive("unbrowse_whoami", {})["node"], "lewis-mac")
+
+    def test_the_default_address_follows_the_nodes_port(self):
+        from support import environment
+
+        with environment(UNBROWSE_NODE=None, UNBROWSE_PORT="7801"):
+            self.assertEqual(UnbrowseNode(token=TOKEN).base_url, "http://127.0.0.1:7801")
 
 if __name__ == "__main__":
     unittest.main()

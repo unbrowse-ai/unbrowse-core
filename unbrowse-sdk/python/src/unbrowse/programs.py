@@ -41,15 +41,17 @@ def bin_dir() -> Optional[Path]:
 
 
 def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
-    """The ``unbrowse-node`` program on this machine: ``program``, else ``UNBROWSE_BIN``'s, else this package's."""
+    """The ``unbrowse-node`` program on this machine: ``program`` when it's named (None when it isn't there: a program
+    asked for by path is never swapped for another), else ``UNBROWSE_BIN``'s, else this package's."""
+    if program:
+        named = Path(program)
+        return named if named.exists() else None
     d = bin_dir()
-    for p in (Path(program) if program else None, d / exe("unbrowse-node") if d else None):
-        if p is not None and p.exists():
-            return p
-    return None
+    found = d / exe("unbrowse-node") if d else None
+    return found if found is not None and found.exists() else None
 
 
-def missing(what: str) -> str:
+def missing_programs_hint(what: str) -> str:
     """What to say when the programs aren't here."""
     return (
         f"{what} comes in the wheel for this machine, and this one is the client alone. Install unbrowse on a "
@@ -73,4 +75,4 @@ def skill_dir() -> Optional[Path]:
     return None
 
 
-__all__ = ["HERE", "WINDOWS", "exe", "app_bundle", "bin_dir", "node_program", "missing", "skill_dir"]
+__all__ = ["HERE", "WINDOWS", "exe", "app_bundle", "bin_dir", "node_program", "missing_programs_hint", "skill_dir"]

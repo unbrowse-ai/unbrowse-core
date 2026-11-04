@@ -24,7 +24,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .programs import WINDOWS, app_bundle, bin_dir, exe, missing, skill_dir
+from ._deprecated import deprecated
+from .programs import WINDOWS, app_bundle, bin_dir, exe, missing_programs_hint, skill_dir
 
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
@@ -55,7 +56,7 @@ class CliError(Exception):
         self.status = status
 
 
-def route(args: List[str]) -> Tuple[str, List[str]]:
+def program_for(args: List[str]) -> Tuple[str, List[str]]:
     """Which program a command goes to, and with what."""
     if args and args[0] == "start":
         return "unbrowse-node", args[1:]
@@ -70,9 +71,12 @@ def install_skill(to: Optional[str] = None) -> Path:
     if source is None:
         raise CliError("this package carries no skill")
     dest = Path(to) if to else Path.home() / ".claude" / "skills" / "unbrowse"
-    # Replaced whole: a file an earlier skill of this name left would read as part of this one.
-    shutil.rmtree(dest, ignore_errors=True)
-    shutil.copytree(source, dest)
+    try:
+        # Replaced whole: a file an earlier skill of this name left would read as part of this one.
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.copytree(source, dest)
+    except OSError as e:
+        raise CliError(f"can't put the skill in {dest} ({e.strerror or e})") from None
     return dest
 
 
@@ -100,9 +104,9 @@ def _open_bundle(app: Path) -> int:
 
 
 def _open_window(d: Optional[Path]) -> int:
-    window = d / exe("unbrowse-window") if d else None
-    if d is None or window is None or not window.exists():
-        raise CliError(f"there's no Unbrowse app here. {missing('The window')}")
+    if d is None or not (d / exe("unbrowse-window")).exists():
+        raise CliError(f"there's no Unbrowse app here. {missing_programs_hint('The window')}")
+    window = d / exe("unbrowse-window")
     make_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would, so nothing waits for it.
     try:
@@ -113,7 +117,9 @@ def _open_window(d: Optional[Path]) -> int:
 
 
 def _detached() -> Dict[str, Any]:
-    # Popen's options for a process that outlives this one: its own session, or on Windows its own process group.
+    # Popen's options for a process that outlives this one: its own session, or on Windows its own process group. The
+    # platform is tested as sys.platform here, not WINDOWS, because that's the form a type checker reads to know the
+    # Windows-only flags exist.
     if sys.platform == "win32":
         return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
@@ -138,7 +144,7 @@ def run(program: str, args: List[str]) -> int:
             return subprocess.call([path, *args])  # nosec B603 - the package's own program, with the user's own words
         os.execv(path, [path, *args])  # nosec B606 - exec of the package's own program, with the user's own words
     except OSError as e:
-        raise CliError(f"can't run {program} ({e.strerror}). {missing(program)}", 127) from None
+        raise CliError(f"can't run {program} ({e.strerror}). {missing_programs_hint(program)}", 127) from None
     return 0  # not reached: execv replaced this process
 
 
@@ -155,7 +161,7 @@ def _dispatch(args: List[str]) -> int:
     if args[0] == "skill":
         print(f"the unbrowse skill is in {install_skill(args[1] if len(args) > 1 else None)}")
         return 0
-    program, rest = route(args)
+    program, rest = program_for(args)
     return run(program, rest)
 
 
@@ -169,7 +175,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return e.status
 
 
-__all__ = ["main", "route", "install_skill", "open_app", "run", "CliError"]
+def route(args: List[str]) -> Tuple[str, List[str]]:
+    """Deprecated: ``program_for``, under the name it had before."""
+    deprecated("unbrowse.cli.route()", "call program_for()")
+    return program_for(args)
+
+
+def missing(what: str) -> str:
+    """Deprecated: ``programs.missing_programs_hint``, under the name it had here before."""
+    deprecated("unbrowse.cli.missing()", "call unbrowse.programs.missing_programs_hint()")
+    return missing_programs_hint(what)
+
+
+__all__ = ["main", "program_for", "install_skill", "open_app", "run", "CliError"]
 
 
 if __name__ == "__main__":

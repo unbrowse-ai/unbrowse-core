@@ -285,6 +285,10 @@ class OwnerTest(unittest.TestCase):
         finally:
             door.close()
 
+    def test_the_default_address_follows_the_nodes_port_as_the_agent_clients_does(self):
+        with environment(UNBROWSE_NODE=None, UNBROWSE_PORT="7802"):
+            self.assertEqual(UnbrowseOwner(token=TOKEN).base_url, "http://127.0.0.1:7802")
+
     def test_a_walks_picture_comes_back_as_a_jpeg(self):
         self.assertEqual(self.owner().frame("learn-1"), bytes([0xFF, 0xD8, 0xFF, 0xD9]))
         self.assertEqual(self.last()["url"], "/owner/frame?walk=learn-1")

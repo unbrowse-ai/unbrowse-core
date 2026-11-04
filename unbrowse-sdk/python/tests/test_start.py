@@ -8,14 +8,18 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
+from unittest import mock
 from pathlib import Path
 
-import support  # noqa: F401 - puts this tree's src on the path
+from support import environment
 
-from unbrowse import NodeConnectionError, Unbrowse
+import unbrowse.start as start
+from unbrowse import BadRequestError, NodeConnectionError, Unbrowse, UnbrowseNode
+from unbrowse.local import DEFAULT_PORT
 
 # The token is made of parts at runtime, as the node derives one; it is no real key.
 TOKEN = "-".join(["stub", "agent", format(int(time.time()), "x")])
@@ -140,6 +144,16 @@ class StartTest(unittest.TestCase):
         finally:
             os.environ.pop("UNBROWSE_BIN") if was is None else os.environ.__setitem__("UNBROWSE_BIN", was)
 
+    def test_a_node_named_by_its_port_gives_its_own_token_not_the_environments(self):
+        port, h = free_port(), self.home("by-port")
+        first = Unbrowse.start(program=self.program, home=h, port=port, env={"STUB_TOKEN": TOKEN})
+        try:
+            with environment(UNBROWSE_HOME=str(h), UNBROWSE_AGENT_TOKEN="another-nodes-token", STUB_TOKEN=TOKEN):
+                again = start.ensure_node(program=self.program, port=port)
+            self.assertEqual((again.url, again.token, again.started), (f"http://127.0.0.1:{port}", TOKEN, None))
+        finally:
+            first.close()
+
     def test_a_node_that_exits_before_it_answers_is_said_with_what_it_wrote(self):
         broken = self.dir / "broken-node"
         broken.write_text(f"#!{sys.executable}\nimport sys\nprint('settings written by a newer node', file=sys.stderr)\nsys.exit(1)\n")
@@ -147,6 +161,89 @@ class StartTest(unittest.TestCase):
         with self.assertRaises(NodeConnectionError) as c:
             Unbrowse.start(program=broken, home=self.home("broken"), port=free_port(), ready_timeout=10)
         self.assertIn("newer node", c.exception.message)
+
+
+class FindingTheNode(unittest.TestCase):
+    """ensure_node's choices, with the probe and the launch stood in for, so no program runs."""
+
+    def test_a_named_home_or_port_means_that_node_whatever_the_environment_says(self):
+        with environment(UNBROWSE_NODE="http://elsewhere:1", UNBROWSE_PORT=None), tempfile.TemporaryDirectory() as home, mock.patch.object(start, "_node_answers", return_value=True):
+            self.assertEqual(start.ensure_node(token="t").url, "http://elsewhere:1")
+            self.assertEqual(start.ensure_node(port=7801, token="t").url, "http://127.0.0.1:7801")
+            self.assertEqual(start.ensure_node(home=home, token="t").url, f"http://127.0.0.1:{DEFAULT_PORT}")
+            self.assertEqual(start.ensure_node(home=home, port=7801, base_url="http://given:2/", token="t").url, "http://given:2")
+
+    def test_a_started_node_gets_its_home_and_port_and_env_on_top(self):
+        launched = {}
+
+        def launch(program, env, output):
+            launched.update(env)
+            stub = mock.Mock(exited=False)
+            return stub
+
+        with tempfile.TemporaryDirectory() as d:
+            program = Path(d, "unbrowse-node")
+            program.write_text("")
+            answers = iter([False, True])
+            with environment(KEEP_ME="1", DROP_ME="1"), mock.patch.object(start, "_node_answers", lambda url: next(answers)), mock.patch.object(start, "_launch", launch):
+                found = start.ensure_node(home=d, port=7801, program=program, token="t", env={"DROP_ME": None, "ADDED": "yes"})
+        self.assertEqual((launched["UNBROWSE_HOME"], launched["UNBROWSE_PORT"], launched["KEEP_ME"], launched["ADDED"]), (d, "7801", "1", "yes"))
+        self.assertNotIn("DROP_ME", launched)
+        self.assertEqual((found.url, found.token), ("http://127.0.0.1:7801", "t"))
+
+    def test_the_old_names_still_answer_and_say_what_to_use(self):
+        with mock.patch.object(start, "_node_answers", return_value=True), self.assertWarns(DeprecationWarning):
+            self.assertEqual(start.bring(port=7801, token="t").url, "http://127.0.0.1:7801")
+        started = start.Started(mock.Mock(poll=mock.Mock(return_value=0), stdout=None), __import__("collections").deque(["up"]))
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(started.said(), "up")
+        started.stop()
+
+    def test_an_auto_start_option_start_doesnt_take_is_refused_when_the_client_is_made(self):
+        with self.assertRaisesRegex(TypeError, "prt"):
+            UnbrowseNode(auto_start={"prt": 7801})
+
+
+class AutoStart(unittest.TestCase):
+    def test_requests_from_several_threads_start_one_node(self):
+        started = []
+
+        def slow_start(**opts):
+            started.append(opts)
+            time.sleep(0.2)
+            # A node address nothing answers at: each request then fails as unreachable, after the one start.
+            return start.FoundNode("http://127.0.0.1:9", "tok", None)
+
+        node = UnbrowseNode(auto_start={"port": 9})
+
+        def ask():
+            try:
+                node.whoami()
+            except NodeConnectionError:
+                pass
+
+        with mock.patch("unbrowse.client.ensure_node", slow_start):
+            threads = [threading.Thread(target=ask) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(started), 1)
+        self.assertEqual(node.base_url, "http://127.0.0.1:9")
+
+    def test_a_start_that_fails_is_tried_again_on_the_next_request(self):
+        calls = []
+
+        def failing(**opts):
+            calls.append(opts)
+            raise BadRequestError("no", 0, "bad_request")
+
+        node = UnbrowseNode(auto_start=True, token="t", base_url="http://127.0.0.1:9")
+        with mock.patch("unbrowse.client.ensure_node", failing):
+            for _ in range(2):
+                with self.assertRaises(BadRequestError):
+                    node.whoami()
+        self.assertEqual(calls, [{"base_url": "http://127.0.0.1:9", "token": "t"}] * 2)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ import json
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
 
-from ..client import UnbrowseNode
+from .._deprecated import deprecated
+from ..client import UnbrowseNode, input_string
 from ..errors import BrowserMissingError, UnbrowseError
 from ._tools import TOOLS
 
@@ -50,12 +51,7 @@ def _browser_hint(e: UnbrowseError) -> str:
     )
 
 
-def node_of(node: Optional[UnbrowseNode] = None) -> UnbrowseNode:
-    """The client the tools use: the one given, or ``Unbrowse()``, which reads UNBROWSE_NODE and UNBROWSE_AGENT_TOKEN."""
-    return node if node is not None else UnbrowseNode()
-
-
-def chosen(include: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+def tool_specs(include: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """The tools ``include`` asks for, by name with or without ``unbrowse_``, in its order (default ``DEFAULT_TOOLS``).
     An unknown name raises, naming the ones there are."""
     out = []
@@ -94,8 +90,7 @@ def _tool_args(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[st
         # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
         if k not in props or v is None:
             continue
-        # A map of strings (a route's inputs) takes a number or a list the model wrote as its JSON.
-        args[k] = {n: x if isinstance(x, str) else json.dumps(x) for n, x in v.items()} if _is_string_map(props[k]) and isinstance(v, dict) else v
+        args[k] = _input_strings(v) if _is_string_map(props[k]) and isinstance(v, dict) else v
     # Every page this client opens is in its own session, as the MCP server keeps each client's: a session the model
     # names is one of this client's.
     if "session" in props:
@@ -117,10 +112,29 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
         return tool_error(e)
 
 
+def _input_strings(given: Dict[str, Any]) -> Dict[str, str]:
+    # A map of strings (a route's inputs): a scalar the model wrote goes as the client sends it (input_string), a list
+    # or a record as its JSON.
+    return {n: input_string(x) if isinstance(x, (str, int, float, bool)) else json.dumps(x) for n, x in given.items()}
+
+
 def make_tools(make: Callable[[UnbrowseNode, Dict[str, Any]], T], node: Optional[UnbrowseNode] = None, include: Optional[Iterable[str]] = None) -> List[T]:
-    """Each tool ``include`` asks for, made by an adapter's ``make`` against ``node`` (default ``Unbrowse()``)."""
-    client = node_of(node)
-    return [make(client, spec) for spec in chosen(include)]
+    """Each tool ``include`` asks for, made by an adapter's ``make`` against ``node`` (default ``Unbrowse()``, which
+    reads UNBROWSE_NODE and UNBROWSE_AGENT_TOKEN)."""
+    client = node if node is not None else UnbrowseNode()
+    return [make(client, spec) for spec in tool_specs(include)]
+
+
+def chosen(include: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    """Deprecated: ``tool_specs``, under the name it had before."""
+    deprecated("unbrowse.adapters.chosen()", "call tool_specs()")
+    return tool_specs(include)
+
+
+def node_of(node: Optional[UnbrowseNode] = None) -> UnbrowseNode:
+    """Deprecated: ``make_tools`` makes the default client itself."""
+    deprecated("unbrowse.adapters.node_of()", "pass node to make_tools, or leave it out for Unbrowse()")
+    return node if node is not None else UnbrowseNode()
 
 
 def as_text(v: Any) -> str:
@@ -128,4 +142,4 @@ def as_text(v: Any) -> str:
     return v if isinstance(v, str) else json.dumps(v)
 
 
-__all__ = ["DEFAULT_TOOLS", "TOOLS", "chosen", "node_of", "run_tool", "tool_error", "make_tools", "as_text"]
+__all__ = ["DEFAULT_TOOLS", "TOOLS", "tool_specs", "run_tool", "tool_error", "make_tools", "as_text", "chosen", "node_of"]

@@ -260,3 +260,6 @@ class Browser:
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""
         return self.run("close")
+
+
+__all__ = ["Browser"]

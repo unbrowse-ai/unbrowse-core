@@ -11,8 +11,9 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 from . import _generated as wire
 from ._generated import OwnerCommands
 from ._deprecated import deprecated
-from ._http import DEFAULT_NODE, DEFAULT_TIMEOUT, node_url, send
+from ._http import DEFAULT_TIMEOUT, node_url, send
 from .errors import AuthenticationError, error_for
+from .local import node_address
 
 # ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
 BOUNTY_UNIT = 1000
@@ -44,14 +45,14 @@ class UnbrowseOwner(OwnerCommands):
 
     ``token`` defaults to ``UNBROWSE_OWNER_TOKEN``: the node writes a fresh one to ``~/.unbrowse/owner.token`` every
     start, which ``unbrowse.local.owner_token()`` reads. With none, requests go unsigned, for a proxy in front of the
-    node that signs them; a node that refuses one raises ``AuthenticationError`` saying where the token is. ``base_url`` defaults to ``UNBROWSE_NODE``, then http://127.0.0.1:7788; ``timeout``
+    node that signs them; a node that refuses one raises ``AuthenticationError`` saying where the token is. ``base_url`` defaults to ``unbrowse.local.node_address()``: ``UNBROWSE_NODE``, else 127.0.0.1 on the node's port; ``timeout``
     (seconds) to 330.
 
     The owner's token can do anything on the node, the vault included. Keep it on this machine.
     """
 
     def __init__(self, token: Optional[str] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
-        self.base_url = node_url(base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE)
+        self.base_url = node_url(base_url or node_address())
         self._token = token or os.environ.get("UNBROWSE_OWNER_TOKEN")
         self.timeout = timeout
 
@@ -90,10 +91,10 @@ class UnbrowseOwner(OwnerCommands):
             deprecated("agent_create(cap_unb=...)", "pass cap_usdc (the amount is USDC)")
         cap = cap_usdc if cap_usdc is not None else cap_unb
         lacking: List[str] = [n for n, v in (("cap_usdc", cap), ("days", days)) if v is None]
-        if lacking:
+        if cap is None or days is None:
             raise TypeError(f"agent_create() missing required argument{'s' if len(lacking) > 1 else ''}: {' and '.join(lacking)}")
         # The cap goes under its old name too, the one a node from before the rename reads; the amount is USDC either way.
-        return cast(wire.NewAgent, self.command("agent_create", {"name": name, "cap_usdc": cap, "cap_unb": cap, "days": days}))
+        return super().agent_create(name, cap, days, cap_unb=cap)
 
     def set_max_fetch(self, usdc: float) -> wire.Settings:
         """Set the most the node pays, in USDC, to fetch one route another contributor lists (0 uses only free routes and
@@ -157,3 +158,6 @@ class UnbrowseOwner(OwnerCommands):
                     name = value
                 elif field == "data":
                     data.append(value)
+
+
+__all__ = ["UnbrowseOwner", "BOUNTY_UNIT", "check_bounty_amount"]

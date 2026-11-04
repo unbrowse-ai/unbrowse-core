@@ -2,7 +2,7 @@
 
 Unbrowse on your machine: the node, the agent skill, and the Python client for the node. Say what you want
 from a website and get the site's own answer back. The client has no browser on the calling side and no dependencies.
-Python 3.9+.
+Python 3.9+ (the framework adapters need 3.10+).
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
 The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
@@ -72,7 +72,8 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 ```
 
 `UnbrowseNode(token=None, base_url=None, timeout=330)`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `base_url` to
-`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
+`UNBROWSE_NODE`, then 127.0.0.1 on the node's port (`UNBROWSE_PORT`, else `api_port` in its settings, else 7788),
+which `unbrowse.local.node_address()` reads and `Unbrowse.start()` and `UnbrowseOwner` use too; `timeout` is in seconds (`do` may walk a page, which can take a
 minute). `base_url` must be an `http://` or `https://` address: anything else (`file:`, a bare `host:port`) raises
 `ValueError` when the client is made. The client is synchronous; in async code, wrap calls in `asyncio.to_thread`. An
 `auto_start` client used from several threads at once starts one node.
@@ -145,7 +146,8 @@ elif r.network_skipped:
 
 A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
-maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.
+maximum is set on the node: `unbrowse max-fetch 0.1`, the window's Settings, or `UnbrowseOwner.set_max_fetch(0.1)` (see
+the owner's client below).
 
 ## Drive the browser by hand
 
@@ -263,8 +265,9 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcp_server()` returns the config agent frameworks take:
+The node is also an MCP server (Streamable HTTP) with one tool per agent primitive: `unbrowse_do`, `unbrowse_browse`,
+`unbrowse_search`, `unbrowse_call`, `unbrowse_logins`, `unbrowse_judge`, `unbrowse_verify_candidates`,
+`unbrowse_verify`, `unbrowse_whoami` and `unbrowse_report`. `mcp_server()` returns the config agent frameworks take:
 
 ```python
 node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "headers": {"Authorization": "Bearer …"}}
@@ -366,14 +369,18 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
 | `search(query)` | `GET /v1/routes?q=` |
-| `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
-| `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
+| `capabilities()` | `GET /v1/whoami` (what the node can do: its browser, and whether it takes `do`'s `browser`) |
+| `do(goal, url=None, inputs=None, *, browser=None, fields=None)` | `POST /v1/do` |
+| `do_pages(goal, pages, inputs=None, *, browser=None, fields=None)` | `POST /v1/do` (`pages`) |
+| `call(route_id, inputs=None, *, fields=None)` | `POST /v1/routes/:id/call` |
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
-| `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
-| `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
+| `candidates()` | `GET /v1/verify` (routes to verify for their pools) |
+| `verify(route, entry, amount)` | `POST /v1/verify` (stake UNB on a route, checked through an entry; 0 takes it off) |
+| `judge(route_id, verdict, *, url=None, why=None, what=None, fields=None, writes=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
+| `report(kind, summary, expected, got, *, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcp_server()` | `POST /mcp` |
-| `primitive(tool, args)` | any agent primitive by its MCP tool's name, answering the node's own JSON (the adapters' way in) |
+| `primitive(tool, args)` | any agent primitive in the manifest by its MCP tool's name, answering the node's own JSON (the adapters' way in) |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

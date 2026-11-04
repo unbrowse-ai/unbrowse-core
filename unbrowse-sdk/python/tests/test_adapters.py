@@ -12,7 +12,7 @@ from support import manifest
 import fake_node
 from fake_node import TOKEN, AgainstFakeNode, FakeNode
 from unbrowse import UnbrowseNode
-from unbrowse.adapters import DEFAULT_TOOLS, TOOLS, chosen, run_tool
+from unbrowse.adapters import DEFAULT_TOOLS, TOOLS, chosen, node_of, run_tool, tool_specs
 
 try:
     import langchain_core  # noqa: F401
@@ -66,11 +66,16 @@ class CoreTest(Server):
     """What every adapter shares, without a framework."""
 
     def test_the_five_tools_by_default_browse_only_when_asked(self):
-        self.assertEqual([t["name"] for t in chosen()], DEFAULT)
-        self.assertEqual([t["name"] for t in chosen([*DEFAULT_TOOLS, "browse"])], [*DEFAULT, "unbrowse_browse"])
-        self.assertEqual([t["name"] for t in chosen(["unbrowse_do", "report"])], ["unbrowse_do", "unbrowse_report"])
+        self.assertEqual([t["name"] for t in tool_specs()], DEFAULT)
+        self.assertEqual([t["name"] for t in tool_specs([*DEFAULT_TOOLS, "browse"])], [*DEFAULT, "unbrowse_browse"])
+        self.assertEqual([t["name"] for t in tool_specs(["unbrowse_do", "report"])], ["unbrowse_do", "unbrowse_report"])
         with self.assertRaisesRegex(ValueError, "no Unbrowse tool scrape"):
-            chosen(["scrape"])
+            tool_specs(["scrape"])
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(chosen(["do"]), tool_specs(["do"]), "the old name still answers the same")
+        node = self.node()
+        with self.assertWarns(DeprecationWarning):
+            self.assertIs(node_of(node), node)
 
     def test_every_tool_is_the_mcp_servers(self):
         self.assertEqual([t["name"] for t in TOOLS.values()], list(mcp()))

@@ -20,29 +20,27 @@ CODES: Dict[int, str] = {
 
 
 class UnbrowseError(Exception):
-    """Why a request failed. ``code`` is read from the HTTP status, since the node answers ``{"error": "<why>"}``:
+    """Why a request failed. ``code`` names the failure and ``status`` is the HTTP status it came with.
 
-    - ``bad_request`` (400): a call the node couldn't run with these inputs
-    - ``unauthorized`` (401): no token, or a key that is unknown, revoked or expired
-    - ``payment_required`` (402): a paid route this key isn't authorised for, past its cap, or costing more to fetch
-      than the owner's per-fetch maximum (the message names both)
-    - ``forbidden`` (403): the owner turned learning off, or excluded the site
-    - ``not_found`` (404): no such route; or nothing does the goal yet and no ``url`` was given
-    - ``conflict`` (409): routes on more than one site do the goal: give ``url`` to say which
-    - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
-    - ``browser_missing`` (422, named by the node): the goal needs the node's browser and the node has none (or the
-      call said ``browser="never"``); ``BrowserMissingError`` says what's missing and how to get it
-    - ``unavailable`` (503): the node is paused by its owner, or waiting for Keychain access
-    - ``http_<status>``: any other status the node answers with, as a plain ``UnbrowseError``
+    The node answers a refusal as ``{"error": "<why>", "code": "<code>"}``. A code it names (``browser_missing``) wins;
+    a node from before codes names none, so the code is read from the status (``CODES``), and a status ``CODES``
+    doesn't name is ``http_<status>``. Each code with a class of its own raises that subclass, whose docstring says
+    what it means (``CLASSES``); any other is a plain ``UnbrowseError``.
 
     A failure found on this side, before or without an HTTP answer, is classed the same way. Its ``status`` is the
     one the node would have answered, or 0 when no answer is meant:
 
     - ``unauthorized`` (401): the client has no token to send, or couldn't get one from the node it started
     - ``unreachable`` / ``timeout`` (0): the node isn't running, or didn't answer in time
-    - ``bad_request`` (0): an argument the client checks before sending (a bounty stake that isn't whole thousands)
+    - ``bad_request`` (0): a rule of the node's that the client checks before sending, so nothing is spent on a call
+      the node would refuse (a bounty stake that isn't whole thousands)
     - ``unsupported`` (0): the node is too old for what was asked (``do``'s ``browser="never"``, ``do_pages``), as a
       plain ``UnbrowseError``; updating the node fixes it
+    - ``bad_gateway`` (0): the node answered something that isn't JSON
+
+    A mistake in the calling code itself is Python's own error, never an ``UnbrowseError``: ``ValueError`` for a value
+    no call takes (a ``browser`` mode, a ``base_url`` that isn't http(s), an agent primitive the manifest doesn't
+    name), ``TypeError`` for an argument left out or not taken.
     """
 
     def __init__(self, message: str, status: int, code: str, body: Any = None):

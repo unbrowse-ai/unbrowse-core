@@ -51,11 +51,22 @@ def answer(method, path, query, headers, body, last_site):
                 {"id": "0x" + "b" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xfed", "fee": 0.02, "remote": True},
             ]}
         return 200, {"routes": [HN]}
+    # A node from before pages reads past them, as a session named "before-pages" stands for here.
+    if route == "POST /v1/do" and body.get("pages") and body.get("session") != "before-pages":
+        # As the node answers several pages: each page's own way, in the order asked, and the fields each route adds.
+        pages = [{"url": p["url"], "how": "called", "ms": 7, "ok": True, "route_id": "hn-search", "data": {"goal": p.get("goal") or body["goal"], "inputs": {**body.get("inputs", {}), **p.get("inputs", {})}}} for p in body["pages"]]
+        return 200, {"how": "pages", "ms": 30, "count": {"called": len(pages)}, "pages": pages, "fields": {"hn-search": [{"path": "hits[].points", "kind": "number", "example": "3"}]}, "pending": []}
+    if route == "GET /v1/verify":
+        return 200, {"budget": 5000, "stake": 0, "check_budget": 1.0, "check_spent": 0.0, "risk": "a fraud proof can take it", "routes": [{"route": "0x01", "net_per_unb": 0.002, "entries": ["0x02"]}]}
+    if route == "POST /v1/verify":
+        return 200, {"route": body["route"], "entry": body["entry"], "staked": body["amount"], "stake_tx": None, "check": None, "note": "staked"}
+    if route == "POST /v1/routes/no-json/call":
+        return 200, None
     if route == "POST /v1/do":
         goal = body.get("goal")
         if not goal:
             return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
-        call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is"}
         if goal == "search HN stories":
             return 200, {"how": "called", "route": HN, "result": call}
         if goal == "search HN comments":
@@ -63,7 +74,7 @@ def answer(method, path, query, headers, body, last_site):
             return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
         if goal == "search flights":
             entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
-            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
+            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_usdc=0.02, network={"entry_id": entry["id"], "cached": False})}
         if goal == "search hotels":
             skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
@@ -81,12 +92,12 @@ def answer(method, path, query, headers, body, last_site):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is"}
     if route == "POST /v1/routes/list-rows/call":
         truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
         return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
     if route == "POST /v1/routes/post-listing/call":
-        return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
+        return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_usdc": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
     if route == "GET /v1/logins":
