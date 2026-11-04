@@ -162,7 +162,7 @@ pub(super) async fn checked_through<P: Provider>(
 /// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
 /// lapse at the next close, or has lapsed, is checked only if its expected pool take over the next window (`expected`,
 /// `autostake::expected_take`) beats the check's price. Otherwise it lapses, and earns nothing until a check pays.
-/// Spec §90: no repeated refresh-check loop. A node only runs an initial check when stake was placed on a route the
+/// Spec §91: no repeated refresh-check loop. A node only runs an initial check when stake was placed on a route the
 /// wallet has never checked yet (`r.lapse == 0`); ongoing checks come as a side effect of active/passive use by
 /// frequent and recent users who stake on routes that work.
 pub fn check_due(r: &RouteStake, _epoch: u64, _expected: f64, _price: f64) -> bool {
