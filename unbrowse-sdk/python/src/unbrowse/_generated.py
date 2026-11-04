@@ -91,6 +91,52 @@ class BoardRow(TypedDict):
     sites: int
 
 
+class BountyAnswer(TypedDict):
+    answered: BountyAnswerAnswered
+    next: str
+
+
+class BountyAnswerAnswered(TypedDict):
+    route_id: str
+    intent_id: Optional[str]
+    bounty: Optional[int]
+    report: Optional[int]
+    does: bool
+
+
+class BountyAsks(TypedDict):
+    judge: List[BountyAsksJudgeItem]
+    release: List[BountyAsksReleaseItem]
+    owed: List[BountyAsksOwedItem]
+    next: str
+
+
+class BountyAsksJudgeItem(TypedDict):
+    route_id: str
+    intent_id: str
+    intent: str
+    open_unb: float
+
+
+class BountyAsksOwedItem(TypedDict):
+    bounty: int
+    report: int
+    intent: str
+    entry: str
+    answer_by: int
+    epochs_left: int
+
+
+class BountyAsksReleaseItem(TypedDict):
+    bounty: int
+    report: int
+    intent: str
+
+
+class BountyAuto(TypedDict):
+    on: bool
+
+
 class BountyDone(TypedDict):
     id: int
     did: Literal["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]
@@ -204,6 +250,7 @@ class CallResult(_CallResultRequired, total=False):
     fields: Optional[Fields]
     ignored_inputs: List[str]
     inputs: List[str]
+    bounties: BountyAsks
     network: CallResultNetwork
 
 
@@ -621,6 +668,12 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
     writes: bool
     """true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."""
+    intent: str
+    """A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."""
+    bounty: int
+    """Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report."""
+    report: int
+    """The report on that bounty, with bounty."""
 
 
 class JudgeResult(TypedDict):
@@ -1119,6 +1172,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     gas_reserve_usdc: float
     claim_gas_share: float
     witness: bool
+    bounty_auto: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -1168,6 +1222,7 @@ class _SettingsRequired(TypedDict):
     gas_reserve_usdc: float
     claim_gas_share: float
     witness: bool
+    bounty_auto: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -1447,7 +1502,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
-    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
@@ -1490,6 +1545,7 @@ OWNER_WEB: Dict[str, str] = {
     "agents_spend": "sent",
     "backing": "sent",
     "board": "sent",
+    "bounty_auto": "sent",
     "bounty_decline": "sent",
     "bounty_list": "sent",
     "bounty_post": "sent",
@@ -1643,6 +1699,10 @@ class OwnerCommands:
     def board(self) -> List[BoardRow]:
         """The contributors' leaderboard, from the chain's own logs."""
         return self.command("board")
+
+    def bounty_auto(self, on: Optional[bool] = None) -> BountyAuto:
+        """Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
+        return self.command("bounty_auto", _args({}, on=on))
 
     def bounty_decline(self, id: int, report: Optional[int] = None) -> BountyDone:
         """Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn."""

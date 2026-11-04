@@ -39,6 +39,8 @@ pub const Settings = struct {
     auto_stake_unb: f64 = 0,
     /// The most USDC the node spends a day on checks of routes its agent picked to verify but doesn't use.
     check_budget_usdc: f64 = 0.10,
+    /// The node takes the bounty steps for the owner as its agent judges (spec §88): on unless turned off.
+    bounty_auto: bool = true,
 };
 
 /// Where the node's updates stand (update.rs).

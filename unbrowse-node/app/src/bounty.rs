@@ -9,6 +9,7 @@
 //!   unbrowse-node bounty withdraw <bounty id>          ask to withdraw it, then, once the wait is over, take it back
 //!   unbrowse-node bounty list [--mine] [--json]      every stake, newest first
 //!   unbrowse-node bounty show <bounty id> [--json]     one stake: amount, reports, silence deadline, withdrawal
+//!   unbrowse-node bounty auto [on|off]                 whether the node takes these steps for you (spec §88), on by default
 
 use std::sync::Arc;
 
@@ -60,6 +61,27 @@ pub async fn withdraw(node: &Arc<Node>, id: u64) -> Result<chain::BountyDone, St
     r
 }
 
+/// Whether the node takes the bounty steps for its owner (spec §88, `autobounty`): `on` sets it, none only reads it.
+pub fn auto(on: Option<bool>) -> Result<Value, String> {
+    let mut s = store::load_settings();
+    if let Some(on) = on {
+        s.bounty_auto = on;
+        store::save_settings(&s)?;
+        if on {
+            crate::autobounty::kick();
+        }
+    }
+    Ok(json!({ "on": s.bounty_auto }))
+}
+
+/// What `bounty auto` and `bounty list` say of it.
+pub fn auto_line(on: bool) -> &'static str {
+    match on {
+        true => "Bounty steps: on. The node reports your listed routes your agent says do an open bounty, releases your bounties when your agent uses a reported route and says it does, and declines unanswered reports before their window ends (spec §88). `bounty auto off` stops it.",
+        false => "Bounty steps: off. The node reports, releases and declines nothing by itself; answer each report with `bounty verify` or `bounty decline` within 30 epochs, or the stake can be burned. `bounty auto on` turns them back on.",
+    }
+}
+
 pub async fn list(node: &Arc<Node>, mine: bool) -> Result<Vec<chain::BountyView>, String> {
     chain::bounty_list(&node.chain, node.key()?, mine).await
 }
@@ -68,7 +90,7 @@ pub async fn show(node: &Arc<Node>, id: u64) -> Result<chain::BountyView, String
     chain::bounty_show(&node.chain, node.key()?, id).await
 }
 
-const USAGE: &str = "usage: unbrowse-node bounty post <intent…> <amount> | bounty report <bounty id> <route> | bounty verify <bounty id> <report id> | bounty decline <bounty id> [report id] | bounty withdraw <bounty id> | bounty list [--mine] [--json] | bounty show <bounty id> [--json]";
+const USAGE: &str = "usage: unbrowse-node bounty post <intent…> <amount> | bounty report <bounty id> <route> | bounty verify <bounty id> <report id> | bounty decline <bounty id> [report id] | bounty withdraw <bounty id> | bounty list [--mine] [--json] | bounty show <bounty id> [--json] | bounty auto [on|off]";
 
 /// What a `bounty` command line asks the node: the owner command and its arguments, and whether to print JSON. A usage
 /// error, or an amount the bounties would refuse, is said here, before anything reaches the node.
@@ -90,6 +112,9 @@ pub fn request(args: &[String]) -> Result<(&'static str, Value, bool), String> {
         ["list"] => ("bounty_list", json!({ "mine": false })),
         ["list", "--mine"] => ("bounty_list", json!({ "mine": true })),
         ["show", d] => ("bounty_show", json!({ "id": id(d)? })),
+        ["auto"] => ("bounty_auto", json!({ "on": null })),
+        ["auto", "on"] => ("bounty_auto", json!({ "on": true })),
+        ["auto", "off"] => ("bounty_auto", json!({ "on": false })),
         _ => return Err(USAGE.into()),
     };
     Ok((cmd, body, json_out))
@@ -151,7 +176,13 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         Ok(v) => {
+            if cmd == "bounty_list" {
+                if let Ok(a) = crate::owner_call_within("bounty_auto", json!({ "on": null }), std::time::Duration::from_secs(30)) {
+                    println!("{}\n", auto_line(a["on"] != false));
+                }
+            }
             match cmd {
+                "bounty_auto" => println!("{}", auto_line(v["on"] != false)),
                 "bounty_list" if v.as_array().is_some_and(Vec::is_empty) => println!("No bounty stakes yet."),
                 "bounty_list" => v.as_array().into_iter().flatten().for_each(|d| print!("{}", describe(d))),
                 "bounty_show" => print!("{}", describe(&v)),
@@ -193,6 +224,9 @@ mod tests {
             ("list", "bounty_list", json!({ "mine": false })),
             ("list --mine", "bounty_list", json!({ "mine": true })),
             ("show 3 --json", "bounty_show", json!({ "id": 3 })),
+            ("auto", "bounty_auto", json!({ "on": null })),
+            ("auto on", "bounty_auto", json!({ "on": true })),
+            ("auto off", "bounty_auto", json!({ "on": false })),
         ];
         for (line, cmd, body) in cases {
             let (c, b, _) = request(&words(line)).unwrap_or_else(|e| panic!("{line}: {e}"));

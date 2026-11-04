@@ -1115,6 +1115,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "bounty_show",
         run: |node, a| Box::pin(async move { out(bounty::show(node, arg(a, "id")?).await?) }),
     },
+    OwnerCommand {
+        name: "bounty_auto",
+        description: "Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+        input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
+        returns: || r("BountyAuto"),
+        web: Web::Sent,
+        sdk_ts: "bountyAuto",
+        sdk_py: "bounty_auto",
+        run: |_, a| Box::pin(async move { out(bounty::auto(arg::<Option<bool>>(a, "on")?)?) }),
+    },
     // ---- the owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back ----
     OwnerCommand {
         name: "hands",
@@ -1520,6 +1530,8 @@ mod tests {
             ("sessions", json!({})),
             ("forget_session", json!({ "host": "b.example" })),
             ("settings", json!({})),
+            ("bounty_auto", json!({ "on": false })),
+            ("bounty_auto", json!({ "on": null })),
             ("save_settings", json!({ "settings": serde_json::to_value(store::load_settings()).unwrap() })),
             ("routes", json!({})),
             ("delete_route", json!({ "id": "dropped" })),
