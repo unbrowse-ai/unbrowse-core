@@ -259,7 +259,7 @@ const fn items(name: &'static str, file: &'static str) -> Format {
     Format { name, file, shape: Shape::Items, steps: V1 }
 }
 
-// The node's own records (`app/src/store.rs`).
+// The node's own records (`app/src/store/`).
 pub const SETTINGS: Format = fields("settings", "settings.json");
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.

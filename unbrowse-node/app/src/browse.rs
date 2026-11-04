@@ -650,11 +650,21 @@ fn browsed(session: &str, site: &str) {
     }
 }
 
+/// Where a command acts and for whom: the site it names (none for the one its page is on), who sent it, and the
+/// session whose own tab it drives. The three always travel together.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub site: Option<&'a str>,
+    pub who: &'a str,
+    pub session: &'a str,
+}
+
 /// Runs one command in the node's browser for `who`, in `session`'s own tab of the site's browser, and returns what
 /// the browser printed (a snapshot, a value, a confirmation). The first page of a site opens headless in the site's
 /// profile: no window appears unless the door needs a person. `close` closes the session's tab, and the browser with
 /// it once no other session has a tab there.
-pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
+pub fn act(args: &[String], to: Target) -> Result<String, String> {
+    let Target { site, who, session } = to;
     let (site, opened) = site_for(args, site, session)?;
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
@@ -847,7 +857,8 @@ fn frame_site(r: &crate::vault::Ref) -> String {
 /// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
 /// frame inside the right page gets nothing. The password goes to
 /// the browser over its own socket, never on a command line, and the walk record says the login's name instead.
-pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+pub fn fill_from_vault(args: &[String], to: Target, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let Target { site, who, session } = to;
     let settings = store::load_settings();
     if settings.paused {
         return Err("the node is paused by its owner".into());
@@ -962,7 +973,8 @@ pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), Stri
 /// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
 /// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
 /// browser says back says the reference where the page shows the number, the expiry or the code.
-pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+pub fn fill_card(args: &[String], to: Target, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let Target { site, who, session } = to;
     let settings = store::load_settings();
     if settings.paused {
         return Err("the node is paused by its owner".into());
@@ -1920,7 +1932,7 @@ mod tests {
         while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent", "1:").unwrap_err();
+        let refused = act(&args(&["snapshot", "-i"]), Target { site: Some("busy.example"), who: "agent", session: "1:" }).unwrap_err();
         assert!(refused.contains("waiting on the owner"), "{refused}");
         crate::hands::answer("busy.example", crate::hands::Answer::Done);
         assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
@@ -1934,7 +1946,7 @@ mod tests {
         while !crate::hands::asks().iter().any(|a| a.site == "closed.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = act(&args(&["open", "https://closed.example/"]), Some("closed.example"), "agent", "1:");
+        let _ = act(&args(&["open", "https://closed.example/"]), Target { site: Some("closed.example"), who: "agent", session: "1:" });
         assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
         assert!(crate::hands::busy("closed.example").is_none());
     }
@@ -1997,9 +2009,9 @@ mod tests {
         let session = "1:scripted";
         let tab = tab_of(session);
         mark_scripted("scripted.example", &tab);
-        let refused = fill_from_vault(&args(&["fill", "@e1", "vault:scripted.example:me"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
+        let refused = fill_from_vault(&args(&["fill", "@e1", "vault:scripted.example:me"]), Target { site: Some("scripted.example"), who: "agent", session }, &keys).unwrap_err();
         assert!(refused.contains("script ran in this tab"), "{refused}");
-        let refused = fill_card(&args(&["fill", "@e1", "vault:card:visa:number"]), Some("scripted.example"), "agent", session, &keys).unwrap_err();
+        let refused = fill_card(&args(&["fill", "@e1", "vault:card:visa:number"]), Target { site: Some("scripted.example"), who: "agent", session }, &keys).unwrap_err();
         assert!(refused.contains("script ran in this tab"), "{refused}");
         assert!(no_secret_after_a_script("scripted.example", &tab_of("1:other")).is_ok(), "another session's tab");
         scripts_closed("scripted.example", Some(&tab));

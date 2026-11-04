@@ -127,6 +127,7 @@ impl Walk {
         let (n, session, who) = (&self.node, &self.session, &self.who);
         let eye = |e| self.eye(e);
         let named = Some(site).filter(|s| !s.is_empty());
+        let to = crate::browse::Target { site: named, who, session };
         let on = crate::browse::site(args, named, session)?;
         // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
         // keeps its own, and is learned under it below.
@@ -152,9 +153,9 @@ impl Walk {
         let tab = crate::browse::tab_of(session);
         let before = if self.verb.clicks() { crate::browse::look(&on, &tab) } else { None };
         let done = match (crate::browse::card_fill(args), crate::browse::vault_fill(args)) {
-            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(args, named, who, session, keys)),
-            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(args, named, who, session, keys)),
-            (None, None) => crate::browse::act(args, named, who, session),
+            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(args, to, keys)),
+            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(args, to, keys)),
+            (None, None) => crate::browse::act(args, to),
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
