@@ -491,8 +491,10 @@ Found while measuring.
 - **The fee credit,** added and removed again on 31 October 2026, is gone from Settlement, so §2's figures, measured
   before it, are again its cost.
 - **The forge gas report:** `forge test --match-path 'test/lean/*' --gas-report` in `unbrowse-settlement`: 263 tests
-  with the 6-decimal runs, all passing. It gave each function's range: `listEntry` 26,570–180,219, `claim` up to 2,373,765, `claimBatch` up
-  to 4,070,364, `postBond` and `requestUnbond` up to about 2.8 million after a long quiet spell. The 64-line batch is
+  with the 6-decimal runs, all passing. Its ranges were taken on the contracts as they stood then: `listEntry` 26,570–180,219,
+  `claim` up to 2,373,765, `claimBatch` up to 4,070,364, `postBond` and `requestUnbond` up to about 2.8 million after a
+  long quiet spell. `listEntry`, `claim`, `postBond` and `requestUnbond` have since gone (spec §76's claim path, and the
+  stake-only bond of spec §85), so only the `claimBatch` figure still names a function a node calls. The 64-line batch is
   `test_claimBatch_64LinesWithAServerFitWellUnderABlock`, which logs 4,345,767.
 - **The gas price:** read-only `eth_gasPrice` (25 gwei) and `eth_feeHistory` (base fee 20 gwei in each of the last 20
   blocks) from Arc testnet's RPC on 30 October 2026. No transaction was sent to any live chain.

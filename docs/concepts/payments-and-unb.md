@@ -153,8 +153,6 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 
 | | The papers | The code |
 |---|---|---|
-| A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain/claims.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
-| A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | not recorded: a voucher carries only `cumulative` and `receiptsRoot` |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
 | Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
@@ -166,14 +164,14 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 **Not built yet.**
 
 - Capacity (R6.12): `Bond.capacity` exists as arithmetic, and nothing calls it.
-- The credential-leak proof (R6.15 (b)): only equivocation, two conflicting listings signed by one key, can be proven
-  (`FraudCourt`).
-- A moved identity leaving (R6.21), skill calls and execute prices (§4.3). Pay on fetch (R4.30) and the relayer
-  (R1.7) are retired by spec §79, not missing.
-- DNSSEC domain proofs: escrow is paid to whoever the admin binds a domain to (`bindDomain`, `claimEscrow`).
+- A moved identity leaving (R6.21), and execute prices (§4.3). Pay on fetch (R4.30) and the relayer (R1.7) are
+  retired by spec §79, not missing.
+- `fraud.detector` and `fraud.proof_system` (the pinned leak detector and its proving system) are OPEN (owner): the
+  contract fixes them at deployment (`FraudCourt.DETECTOR`, the verifier), so the leak proof is built but unfixed.
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
   UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time
   (`UNBROWSE_ARC_MAINNET_UNB`, [OPERATIONS.md §3](../OPERATIONS.md#3-deploying-a-networks-contracts)).
-- Nothing is deployed on Arc testnet or mainnet yet (`unbrowse-node/app/networks/*.json`, `"deployment": null`).
+- Arc mainnet is not deployed yet (`unbrowse-node/app/networks/arc-mainnet.json`, `"deployment": null`); Arc testnet's
+  contracts are recorded in `arc-testnet.json`.
 
 Related: [Three parties, one node](the-node.md) · [MONEY.md](../MONEY.md).
