@@ -40,7 +40,9 @@ pub struct Share {
     /// The entries that served nothing, on R7.12's.
     dark: Mutex<Dark>,
     /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
-    listings: Mutex<HashMap<FixedBytes<32>, listing::Proven>>,
+    /// Listings of one body are one entry (R2.4) and only accumulate (R2.16), so an entry keeps each contributor's
+    /// listing of each route, the newest version of it, and the last one read last.
+    listings: Mutex<HashMap<FixedBytes<32>, Vec<listing::Proven>>>,
     /// When the chain last showed each entry whose body this node keeps as live: a read route runs from its kept body
     /// for `LIVE_FOR` after that without asking the chain again.
     live: Mutex<HashMap<FixedBytes<32>, Instant>>,
@@ -71,12 +73,25 @@ impl Share {
         }
     }
 
-    /// Keeps a listing this node checked, the newest version of each entry (its body's, `SignedListing::entry`).
+    /// Keeps a listing this node checked under its entry (its body's, `SignedListing::entry`): beside the other
+    /// listings of the same body, in place of an older version of the same contributor's listing of the same route.
     pub fn saw(&self, p: &listing::Proven) {
         let mut all = self.listings.locked();
         let id = p.listing.entry();
-        if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
-            all.insert(id, p.clone());
+        let kept = all.entry(id).or_default();
+        let same = |k: &listing::Proven| k.listing.agent_id == p.listing.agent_id && k.listing.route_id == p.listing.route_id;
+        match kept.iter().position(same) {
+            Some(i) if kept[i].listing.version > p.listing.version => {}
+            Some(i) => {
+                kept.remove(i);
+                kept.push(p.clone());
+            }
+            None => {
+                if kept.len() >= LISTINGS_PER_ENTRY {
+                    kept.remove(0);
+                }
+                kept.push(p.clone());
+            }
         }
         // Republishing restores a withdrawn listing (R2.16).
         let mut withdrawn = self.withdrawn.locked();
@@ -99,6 +114,7 @@ impl Share {
         let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
         let all = self.listings.locked();
         all.values()
+            .flatten()
             .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !self.withdrawn(p.listing.entry()))
             .cloned()
             .collect()
@@ -107,11 +123,19 @@ impl Share {
     /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
     pub(crate) fn entry_on(&self, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
         let all = self.listings.locked();
-        all.iter().find(|(_, p)| chain::route_key(&p.listing.route_id).ok() == Some(key)).map(|(e, _)| *e)
+        all.iter().find(|(_, ps)| ps.iter().any(|p| chain::route_key(&p.listing.route_id).ok() == Some(key))).map(|(e, _)| *e)
     }
 
+    /// The listing of `entry` this node read last: any listing of an entry names its body, which is all a fetch needs.
     pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
-        self.listings.locked().get(&entry).cloned()
+        self.listings.locked().get(&entry).and_then(|ps| ps.last().cloned())
+    }
+
+    /// The listing of `entry` whose words are `description`, else the one read last.
+    pub(crate) fn known_as(&self, entry: FixedBytes<32>, description: &str) -> Option<listing::Proven> {
+        let all = self.listings.locked();
+        let ps = all.get(&entry)?;
+        ps.iter().rev().find(|p| p.listing.terms.description == description).or(ps.last()).cloned()
     }
 
     /// The epoch an entry that served nothing comes back in, while it is off the ranking.
@@ -163,6 +187,9 @@ impl Share {
         }
     }
 }
+
+/// The most listings one entry keeps (`Share::saw`): the oldest read goes first past it.
+const LISTINGS_PER_ENTRY: usize = 32;
 
 /// How long an entry the chain showed live is taken to still be live, for a read route run from its kept body: a delist
 /// reaches a node that keeps the body within this long, and a route called often reads the chain once in it.
@@ -1073,6 +1100,45 @@ fn carries_the_callers(class: &Class) -> bool {
 mod tests {
     use super::*;
     use crate::sync::Shared;
+
+    /// Two listings of one body are one entry (R2.4) and both stand (R2.16): a node keeps each, so a goal finds the one
+    /// whose words it says (R2.22) whichever was read last. A newer version of a contributor's listing of a route
+    /// replaces its older one; an older one read late changes nothing.
+    #[test]
+    fn listings_that_share_a_body_are_each_known() {
+        let said = |route: &str, words: &str, version: u64| listing::Proven {
+            listing: listing::SignedListing {
+                route_id: route.into(),
+                site: "shop.example.com".into(),
+                content_id: format!("sha256:{}", "8b".repeat(32)),
+                agent_id: "7".into(),
+                version,
+                supersedes: None,
+                terms: listing::Terms { description: words.into(), response: None, price: listing::Price::default() },
+                sig: String::new(),
+            },
+            leaf: FixedBytes::ZERO,
+            root: FixedBytes::ZERO,
+            index: 0,
+            proof: vec![],
+        };
+        let share = Share::default();
+        share.saw(&said("route-cart", "Add an item to the cart", 1));
+        share.saw(&said("route-lookup", "Look up items", 1));
+        let words = |share: &Share| {
+            let mut w: Vec<_> = share.known_on("https://shop.example.com/").into_iter().map(|p| (p.listing.terms.description, p.listing.version)).collect();
+            w.sort();
+            w
+        };
+        assert_eq!(words(&share), [("Add an item to the cart".to_string(), 1), ("Look up items".to_string(), 1)]);
+        let entry = said("route-cart", "", 1).listing.entry();
+        assert_eq!(share.known(entry).unwrap().listing.route_id, "route-lookup", "the one read last");
+        assert_eq!(share.known_as(entry, "Add an item to the cart").unwrap().listing.route_id, "route-cart");
+        assert_eq!(share.entry_on(chain::route_key("route-cart").unwrap()), Some(entry));
+        share.saw(&said("route-cart", "Add one item to the cart", 2));
+        share.saw(&said("route-cart", "Add an item to the cart", 1));
+        assert_eq!(words(&share), [("Add one item to the cart".to_string(), 2), ("Look up items".to_string(), 1)]);
+    }
 
     /// A change is told once a site, every page of a site under its registrable name, each entry once, in notices that
     /// fit the bound the network reads within.

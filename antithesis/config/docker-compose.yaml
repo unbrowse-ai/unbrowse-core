@@ -151,6 +151,15 @@ services:
       unbrowse-node-3:
         condition: service_healthy
 
+networks:
+  default:
+    # A public-range subnet (11.0.0.0/8 is allocated, unrouted here): a route another node listed may only reach a
+    # public internet address (unbrowse-node/crates/learn/src/egress.rs `Egress::Foreign`), so the shop must resolve to
+    # one for the paid paths to run at all. Nothing here leaves the harness network.
+    ipam:
+      config:
+        - subnet: 11.77.0.0/24
+
 volumes:
   chain-state:
   shared:
