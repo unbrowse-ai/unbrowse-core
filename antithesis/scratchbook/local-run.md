@@ -351,3 +351,9 @@ Five profiles found something new; the corpus is in `explore/corpus.tsv`. The fr
   `storage_gb` on one node was tried and taken out again: it only cost that node coverage. Reaching it needs the node
   clock moved forward (Antithesis can't either without that). `store::over_bound` has no unit test by name: a gap.
 - **R1.28:** filed as issue #199, to land after #197 and #198, which both rewrite `LeanSettlement.sol`.
+- **Measured (2026-11-04):**
+  - Confirming explore: 4 runs, 0 failures, 28 reached, 8 on the frontier.
+  - Cut-heavy soak (seed 3030, 6 cuts, 1 crash, 10 min): passed. The registry-read and hold-bookkeeping assertions
+    were still not reached. Six chain cuts did not get there, so a cut alone is not their trigger. Not diagnosed yet:
+    when a node reads the registry for a peer (probably only when a new peer connects), and when the background pass
+    sends a hold.
