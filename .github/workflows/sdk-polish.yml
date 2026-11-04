@@ -90,7 +90,8 @@ jobs:
                List the primitives, owner commands and types that were added, removed or changed.
             2. Where a new or changed agent primitive or owner command deserves a friendlier form than the generated
                method, add it in the hand-written layer: unbrowse-sdk/typescript/src/client.ts, owner.ts, types.ts,
-               owner-types.ts, and unbrowse-sdk/python/src/unbrowse/client.py, models.py, owner.py. Keep every
+               owner-types.ts, convert.ts, args.ts, and unbrowse-sdk/python/src/unbrowse/client.py, owner.py,
+               _args.py, models/. Keep every
                existing public name, signature and field working. A new agent primitive needs its SDK methods (its
                `sdk` names) in both clients, and each client's test that every primitive is reachable needs how to
                call it.

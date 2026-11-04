@@ -1,6 +1,6 @@
 """Starting the node for a client (``Unbrowse.start``, ``auto_start``), against a stub ``unbrowse-node``: a small program
 that answers as the node does (the proof, whoami with no browser) on UNBROWSE_PORT, and ``agent token`` as the node's
-CLI does, exiting 3 until its first key is made. The same as the TypeScript package's test/start.test.mjs."""
+CLI does, exiting 3 until its first key is made. The same as the TypeScript package's test/start.test.ts."""
 
 import shutil
 import socket
