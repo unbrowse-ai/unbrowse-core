@@ -2217,7 +2217,7 @@ fn agent_user_status() -> Result<String, String> {
     let paths = agent_user::owner_secrets(&data);
     let readable: Vec<String> = if cfg!(windows) {
         let list = paths.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''"))).collect::<Vec<_>>().join(",");
-        let probe = format!("foreach ($f in @({list})) {{ try {{ if (Test-Path -PathType Container $f) {{ Get-ChildItem $f -ErrorAction Stop | Out-Null }} else {{ Get-Content $f -TotalCount 1 -ErrorAction Stop | Out-Null }}; Write-Output $f }} catch {{}} }}");
+        let probe = format!("foreach ($f in @({list})) {{ try {{ if (Test-Path -PathType Container $f) {{ Get-ChildItem $f -ErrorAction Stop | Out-Null }} else {{ Get-Content $f -TotalCount 1 -ErrorAction Stop | Out-Null }}; Write-Output $f }} catch {{}} }}; Write-Output '{}'", agent_user::PROBED);
         // Written in the agent's own folder, which the owner reads too: the owner's temp folder is closed to it.
         let out = agent_user::home(agent_user::Os::Windows).join("probe.txt");
         let _ = std::fs::remove_file(&out);
@@ -2225,14 +2225,15 @@ fn agent_user_status() -> Result<String, String> {
         if code != 0 {
             return Err(format!("couldn't run the check as {} (exit {code})", agent_user::NAME));
         }
-        std::fs::read_to_string(&out).unwrap_or_default().lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect()
+        let text: String = std::fs::read_to_string(&out).unwrap_or_default().lines().map(|l| format!("{}\n", l.trim_start_matches('\u{feff}').trim())).filter(|l| l.trim() != "").collect();
+        agent_user::probed(&text).ok_or_else(|| format!("the check as {} didn't run to the end", agent_user::NAME))?
     } else {
         let argv = agent_user::probe_argv(&paths);
         let out = std::process::Command::new(&argv[0]).args(&argv[1..]).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("couldn't run the check as {}: {} (is the sudoers rule there? `agent-user install` writes it)", agent_user::NAME, String::from_utf8_lossy(&out.stderr).trim()));
+        match agent_user::probed(&String::from_utf8_lossy(&out.stdout)) {
+            Some(read) if out.status.success() => read,
+            _ => return Err(format!("couldn't run the check as {}: {} (is the sudoers rule there? `agent-user install` writes it)", agent_user::NAME, String::from_utf8_lossy(&out.stderr).trim())),
         }
-        String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
     };
     if !readable.is_empty() {
         return Err(format!("{} can read these of the owner's:\n  {}\n`unbrowse-node agent-user install` makes them the owner's alone again", agent_user::NAME, readable.join("\n  ")));
