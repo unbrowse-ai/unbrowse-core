@@ -31,7 +31,7 @@ gas_of() { cast receipt --rpc-url $RPC "$1" gasUsed; }
 row() { printf '%-58s %10s\n' "$1" "$2" >&3; }
 send() { # label key to sig args...
   local label=$1 k=$2; shift 2
-  local tx; tx=$(cast send --rpc-url $RPC --private-key "$k" --json "$@" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["transactionHash"]) if d["status"]=="0x1" else sys.exit("reverted: "+json.dumps(d))')
+  local tx; tx=$(cast send --rpc-url $RPC --private-key "$k" --json "$@" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["transactionHash"]) if d.get("status")=="0x1" else sys.exit("reverted: "+json.dumps(d))') || { echo "$label failed" >&2; exit 1; }
   row "$label" "$(gas_of $tx)"
 }
 quiet() { shift; cast send --rpc-url $RPC --private-key "$1" "${@:2}" >/dev/null; }
@@ -40,8 +40,8 @@ create() { # label artifact [ctor-sig args...] -> prints address
   local code; code=$(python3 -c "import json;print(json.load(open('$ART/$art.json'))['bytecode']['object'])")
   local args=""
   if [ $# -gt 0 ]; then args=$(cast abi-encode "$@" | sed 's/^0x//'); fi
-  local j; j=$(cast send --rpc-url $RPC --private-key $K0 --json --create "${code}${args}")
-  local tx; tx=$(echo "$j" | python3 -c 'import json,sys;print(json.load(sys.stdin)["transactionHash"])')
+  local j; j=$(cast send --rpc-url $RPC --private-key $K0 --json --create "${code}${args}") || { echo "$label: deploy reverted" >&2; exit 1; }
+  local tx; tx=$(echo "$j" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["transactionHash"]) if d.get("status")=="0x1" else sys.exit("deploy reverted: "+json.dumps(d))') || exit 1
   row "$label" "$(gas_of $tx)"
   cast receipt --rpc-url $RPC $tx contractAddress
 }
@@ -54,6 +54,13 @@ EU=$(printf '%0*d' "$USDC_DECIMALS" 0)
 CENT=$(python3 -c "print(10**$USDC_DECIMALS // 100)"); CENT95=$(python3 -c "print(10**$USDC_DECIMALS * 95 // 10000)")
 SEED=1000000$E18
 SEED_USDC=1000000$EU
+# The open values (R10.11) the constructors refuse zero of, as the node's devnet stand-ins take them (`DEVNET_OPEN`):
+# `fraud.juror_stake` in whole UNB, `domain.deposit` and `domain.witness_fee` in whole USDC, `domain.minority_loss`
+# as a share of an answer deposit (0.25, in whole basis points). `chain deploy` takes each from the owner.
+JUROR_STAKE=1000$E18
+DOMAIN_DEPOSIT=100$EU
+DOMAIN_WITNESS_FEE=1$EU
+DOMAIN_MINORITY_LOSS_BPS=2500
 
 row "== deploy (chain::deploy_as, as unbrowse-node chain deploy sends it) ==" ""
 USDC=$(create "deploy test USDC" USDC "constructor(uint8)" $USDC_DECIMALS)
@@ -69,12 +76,13 @@ send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint2
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
 # The leak proof's verifier: SP1's mock shape on a local chain.
 VERIFIER=$(create "deploy the mock leak verifier" SP1MockVerifier)
-# The route stakes and the domain proofs name the Settlement deployed straight after them: the deployer's next
-# contract but one.
-NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 2 )) $A0 | awk '{print $NF}')
-STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT 86400 $VERIFIER 0x$(printf '%064d' 0) 0)
-DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64)" $NEXT $ANCHORS 14 86400)
-SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address)" $USDC $UNB 86400 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS)
+# The route stakes, the domain proofs and the bounties name the Settlement deployed straight after them, the deployer's
+# next contract but three (bounties ship in every deployment: R8.11 decided, owner, 4 November 2026).
+NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 3 )) $A0 | awk '{print $NF}')
+STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT 86400 $VERIFIER 0x$(printf '%064d' 0) $JUROR_STAKE)
+DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64,uint256,uint256,uint256)" $NEXT $ANCHORS 14 86400 $DOMAIN_DEPOSIT $DOMAIN_WITNESS_FEE $DOMAIN_MINORITY_LOSS_BPS)
+BOUNTIES=$(create "deploy Bounties" Bounties "constructor(address,address)" $NEXT $UNB)
+SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB 86400 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
 
 LISTINGS=$(cast call --rpc-url $RPC $SET "listings()(address)")
@@ -111,9 +119,9 @@ send "postRoot (another root)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR2")
 quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR3")
 quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LS1")
 send "postRoot (the reserve's root, R2.20: the earner sends no transaction)" $K6 $SET "postRoot(bytes32)" $(leaf_of "$LE1")
-send "holdRoute (another contributor's entry)" $K3 $LISTINGS "holdRoute(bytes32)" $(entry r1)
-send "releaseHold" $K3 $LISTINGS "releaseHold(bytes32)" $(entry r1)
-send "holdRoute again" $K3 $LISTINGS "holdRoute(bytes32)" $(entry r1)
+send "holdRoute (another contributor's route)" $K3 $STAKES "holdRoute(bytes32)" $(route r1)
+send "releaseHold" $K3 $STAKES "releaseHold(bytes32)" $(route r1)
+send "holdRoute again" $K3 $STAKES "holdRoute(bytes32)" $(route r1)
 
 row "== a payer: deposit, agent key, claims (owner key) ==" ""
 send "(devnet) mint USDC to the payer" $K0 $USDC "faucet(address,uint256)" $PAYER 100$EU
@@ -123,7 +131,7 @@ send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
 EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
-LINE_T="(uint256,bytes32,uint256,bool,address[])"
+LINE_T="(uint256,bytes32,uint256,bool,address[],uint256)"
 V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
 SHOWN_T="($L_T,bytes,bytes32,uint256,bytes32[])"
 # The voucher's counts (R3.13): every line so far and the passed ones. Each claim below is one line under its own
@@ -139,7 +147,7 @@ voucher_of() { # index line cumulative -> voucher, and its signature in $SIG
 }
 claim_one() { # label index entry amount holders cumulative [passed]
   local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 passed=${7:-true}
-  local line="($idx,$ent,$amt,$passed,$holders)"
+  local line="($idx,$ent,$amt,$passed,$holders,0)"
   voucher_of $idx "$line" $cum
   # One line is a batch of one: claimBatch is the one claim of lines on credited entries.
   send "$label" $K4 $SET "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$V]" "[$SIG]" "[$line]" "[[]]"
@@ -148,7 +156,7 @@ show_and_claim_one() { # label index listing key amount holders cumulative sende
   local label=$1 idx=$2 l=$3 k=$4 amt=$5 holders=$6 cum=$7 from=$8 terms=${9:-$TERMS_HEX}
   local cid; cid=$(echo "$l" | cut -d, -f3 | tr -d '"')
   local ent; ent=$(cast call --rpc-url $RPC $LISTINGS "entryIdOf(string)(bytes32)" "$cid")
-  local line="($idx,$ent,$amt,true,$holders)"
+  local line="($idx,$ent,$amt,true,$holders,0)"
   voucher_of $idx "$line" $cum
   local shown="($l,$(sig_of "$l" $k),$(leaf_of "$l"),0,[])"
   send "$label" $from $LISTINGS "showAndClaim($SHOWN_T[],bytes[],$V_T[],bytes[],$LINE_T[],bytes32[][])" "[$shown]" "[$terms]" "[$V]" "[$SIG]" "[$line]" "[[]]"

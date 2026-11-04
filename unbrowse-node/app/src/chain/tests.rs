@@ -81,10 +81,11 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     assert_eq!((e.contributor, e.site.as_str(), e.what.as_str(), e.fee, e.ended_epoch), (c_addr, "shop.example", "Search items", 0.25, None));
     assert_eq!(h.canary_operator, Some(LeanSettlement::new(d.settlement, &ProviderBuilder::new().connect_http(url())).platform().call().await.unwrap()));
 
-    // The standings from it: the entry is its route's only one, unverified, with no default.
+    // The standings from it: the entry is its route's only one, so it is the default (R5.17: a new route's default
+    // is its earliest live listing), and unverified, below ranking.unverified_uses counted uses.
     let st = standings(d.clone()).await.unwrap();
     let s = st.of(test_entry("route-rep")).unwrap();
-    assert!(s.unverified && !s.default && s.live);
+    assert!(s.unverified && s.default && s.live);
 
     // Delisted, it ends; read again, no line is counted twice.
     delist_entry(&chain, &contributor, test_entry("route-rep"), "Search items").await.unwrap();
