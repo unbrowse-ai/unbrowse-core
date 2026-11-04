@@ -700,7 +700,7 @@ runs over the chain and plain HTTPS, never the swarm: a witness learns of reques
 `roundOf`, not from peers.
 
 - **Who.** A node whose wallet's own stake counts (R6.27) enlists itself (`Domains.enlist(pledge, routes)`), pledging
-  all of that stake on the routes it counts on, and stays on the list while the `witness` setting is on (the default).
+  all of that stake on the routes it counts on, and stays on the list while the `witness` setting is on (off by default since the external security review round 3, 2026-11-04: the owner turns it on with `unbrowse-node domain witness on`).
   The draw weighs a witness by its pledge and its answer deposit is 10% of it (spec §85 item 6). The pass enlists
   again when it must or gains much: its pledge is more than counts, the stake it enlisted with is about to lapse and
   its checks renewed it, or what counts has doubled; each enlisting passes it over for requests already made, so it
