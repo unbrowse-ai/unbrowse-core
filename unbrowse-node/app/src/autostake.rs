@@ -136,7 +136,7 @@ pub fn window_delta(snaps: Option<&BTreeMap<u64, String>>, now: u64, acc_now: U2
 }
 
 /// Frecency weight for a paid passed use `age` epochs ago (0 = current epoch): recent calls carry higher weight so
-/// stake naturally follows the routes this node's agents use most frequently and recently (spec §90).
+/// stake naturally follows the routes this node's agents use most frequently and recently (spec §91).
 pub fn frecency_weight(age: u64) -> u64 {
     chain::CHECK_EVERY.saturating_sub(age)
 }
