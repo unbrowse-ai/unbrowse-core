@@ -360,6 +360,20 @@ pub(crate) fn mark_scripted(site: &str, tab: &str) {
     }
 }
 
+/// The sites with a tab open that an agent's script ran in.
+pub(crate) fn scripted_sites() -> Vec<String> {
+    SCRIPTED.locked().iter().map(|(site, _)| site.clone()).collect()
+}
+
+/// Refuses an agent's script where a passkey is in reach (`passkey::holds_scripts`): it could have the node's
+/// authenticator sign a challenge of its own and carry the assertion off the node.
+pub(crate) fn no_script_near_a_passkey(site: &str, args: &[String]) -> Result<(), String> {
+    if runs_script(args) && crate::passkey::holds_scripts(site) {
+        return Err("the node keeps a passkey for this site (or the owner is enrolling one), so no agent script runs on its pages: a script could use the passkey outside the site's own sign-in. Use snapshot, get and click instead; the owner can keep passkeys off this site with `unbrowse-node passkey never <site>`".into());
+    }
+    Ok(())
+}
+
 /// Forgets the scripts of `tab` on `site` (every tab, for `None`): the tab closed, and what they left went with it.
 fn scripts_closed(site: &str, tab: Option<&str>) {
     SCRIPTED.locked().retain(|(a, b)| !(a == site && tab.is_none_or(|t| t == b)));
@@ -711,6 +725,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     excluded(&settings, &site)?;
     let tab = tab_of(session);
     no_script_near_a_login(&site, &tab, args)?;
+    no_script_near_a_passkey(&site, args)?;
     if runs_script(args) {
         mark_scripted(&site, &tab);
     }
