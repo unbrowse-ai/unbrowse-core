@@ -45,7 +45,7 @@ pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
     let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
     store::remember_stake(route_id);
-    log("Staked UNB on a route", "bond", None, &tx, Some(format!("Stake counts from the epoch after this node checks the route, and while it checks it every {CHECK_EVERY} epochs")));
+    log("Staked UNB on a route", "bond", None, &tx, Some("Stake counts from the epoch after this node checks or uses the route (ongoing checks come from frequent/recent users)".into()));
     Ok(tx)
 }
 
@@ -162,14 +162,11 @@ pub(super) async fn checked_through<P: Provider>(
 /// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
 /// lapse at the next close, or has lapsed, is checked only if its expected pool take over the next window (`expected`,
 /// `autostake::expected_take`) beats the check's price. Otherwise it lapses, and earns nothing until a check pays.
-pub fn check_due(r: &RouteStake, epoch: u64, expected: f64, price: f64) -> bool {
-    if r.staked <= 0.0 {
-        return false;
-    }
-    if r.lapse == 0 {
-        return true;
-    }
-    r.lapse <= epoch + 1 && expected > price
+/// Spec §91: no repeated refresh-check loop. A node only runs an initial check when stake was placed on a route the
+/// wallet has never checked yet (`r.lapse == 0`); ongoing checks come as a side effect of active/passive use by
+/// frequent and recent users who stake on routes that work.
+pub fn check_due(r: &RouteStake, _epoch: u64, _expected: f64, _price: f64) -> bool {
+    r.staked > 0.0 && r.lapse == 0
 }
 
 /// The route an entry serves, by its key.
@@ -219,15 +216,16 @@ pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Re
     Ok(d.usdc_f(total))
 }
 
-/// UNB this wallet holds unstaked and may stake with no top-up: its own UNB out of the bond and UNB delegated to it
-/// and not yet staked, less what is staked, cooling or frozen.
+/// UNB this wallet holds unstaked and may stake on routes (R6.23, R6.24, spec §§85, 89): its own liquid UNB in the
+/// wallet (`stakeOn` pulls a top-up directly from it) plus any unassigned bond on legacy deployments.
 pub async fn free_bond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let b = LeanSettlement::new(d.settlement, &p).bondOf(me).call().await.map_err(|e| e.to_string())?;
     let delegated = RouteStakes::new(stakes_of(&p, &d).await?, &p).delegated(me).call().await.map_err(|e| e.to_string())?;
-    Ok(unb_f((b.filled + delegated).saturating_sub(b.bond)))
+    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    Ok(unb_f((b.filled + delegated).saturating_sub(b.bond) + unb_held))
 }
 
 // ── delegation (R6.30)

@@ -1989,7 +1989,7 @@ class OwnerCommands:
         return self.command("sites")
 
     def stake_route(self, id: str, amount: float) -> str:
-        """Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
+        """Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, checked as a side effect of use (ongoing checks come from frequent and recent users who stake on working routes)."""
         return self.command("stake_route", {"id": id, "amount": amount})
 
     def unbond(self) -> str:
