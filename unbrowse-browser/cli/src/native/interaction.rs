@@ -140,6 +140,7 @@ pub async fn fill(
     value: &str,
     iframe_sessions: &HashMap<String, String>,
     on_site: Option<&str>,
+    kind: Option<SecretField>,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
@@ -152,13 +153,19 @@ pub async fn fill(
 
     if let Some(site) = on_site {
         let frame_id = parse_ref(selector_or_ref).and_then(|r| ref_map.get(&r)).and_then(|e| e.frame_id.clone());
-        let origin = element_origin(client, &effective_session_id, &object_id, frame_id.as_deref())
+        let facts = element_facts(client, &effective_session_id, &object_id, frame_id.as_deref())
             .await
             .unwrap_or_default();
-        if !origin_on_site(&origin, site) {
+        let origin = facts.origin.as_str();
+        if !origin_on_site(origin, site) {
             return Err(format!(
                 "the field is in a document from {origin}, not on {site}: nothing was filled"
             ));
+        }
+        if let Some(kind) = kind {
+            if let Err(why) = kind.takes(&facts) {
+                return Err(format!("{why}: nothing was filled"));
+            }
         }
         return write_into_element(client, &effective_session_id, &object_id, value).await;
     }
@@ -1483,7 +1490,7 @@ mod tests {
 /// `window.origin` and `ownerDocument` say (the first is replaceable, the second a prototype getter), so a frame could
 /// claim any site it likes; an isolated world shares the DOM but none of the page's script. If the element turns out
 /// not to be in the frame the world was made in, reading it fails, and an origin that can't be read is on no site.
-async fn element_origin(client: &CdpClient, session: &str, object_id: &str, frame_id: Option<&str>) -> Result<String, String> {
+async fn element_facts(client: &CdpClient, session: &str, object_id: &str, frame_id: Option<&str>) -> Result<FieldFacts, String> {
     let described = client.send_command("DOM.describeNode", Some(json!({ "objectId": object_id })), Some(session)).await?;
     let backend = described["node"]["backendNodeId"].as_i64().ok_or("the field has no node")?;
     let frame = match frame_id {
@@ -1506,7 +1513,7 @@ async fn element_origin(client: &CdpClient, session: &str, object_id: &str, fram
             "Runtime.callFunctionOn",
             Some(json!({
                 "objectId": isolated,
-                "functionDeclaration": "function() { return this.ownerDocument.defaultView.origin; }",
+                "functionDeclaration": "function() { return { origin: this.ownerDocument.defaultView.origin, tag: (this.localName || '').toLowerCase(), type: String(this.type || '').toLowerCase(), autocomplete: String(this.getAttribute('autocomplete') || '').toLowerCase(), editable: !!this.isContentEditable, max_length: typeof this.maxLength === 'number' ? this.maxLength : -1 }; }",
                 "returnByValue": true,
             })),
             Some(session),
@@ -1515,7 +1522,76 @@ async fn element_origin(client: &CdpClient, session: &str, object_id: &str, fram
     if origin.get("exceptionDetails").is_some() {
         return Err("the field's origin couldn't be read".into());
     }
-    origin["result"]["value"].as_str().map(str::to_string).ok_or_else(|| "the field's origin couldn't be read".into())
+    let v = &origin["result"]["value"];
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    Ok(FieldFacts {
+        origin: v["origin"].as_str().ok_or("the field's origin couldn't be read")?.to_string(),
+        tag: text("tag"),
+        kind: text("type"),
+        autocomplete: text("autocomplete"),
+        editable: v["editable"].as_bool().unwrap_or(true),
+        max_length: v["max_length"].as_i64().unwrap_or(-1),
+    })
+}
+
+/// What a field is, read in the isolated world beside its origin: its element, its `type`, its `autocomplete`
+/// tokens, whether it is free-form editable content, and its `maxLength` (-1 for none).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldFacts {
+    pub origin: String,
+    pub tag: String,
+    pub kind: String,
+    pub autocomplete: String,
+    pub editable: bool,
+    pub max_length: i64,
+}
+
+/// The kind of secret a site-bound fill carries, which decides the fields it may go into. A secret goes only into a
+/// field made to hold it: a password into a password field, so a comment box or a search field on the right site
+/// never takes one and posts it; a one-time code into a short input or one the page marks for a code; a card's
+/// value into an input, never free-form text or editable content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretField {
+    Password,
+    Code,
+    Card,
+}
+
+impl SecretField {
+    /// The kind a fill command names (`"field"`), if it names one this engine knows.
+    pub fn parse(s: &str) -> Option<SecretField> {
+        match s {
+            "password" => Some(SecretField::Password),
+            "code" => Some(SecretField::Code),
+            "card" => Some(SecretField::Card),
+            _ => None,
+        }
+    }
+
+    /// Whether a field with these facts may take this kind of secret; Err says why not.
+    pub fn takes(self, f: &FieldFacts) -> Result<(), String> {
+        if f.tag != "input" || f.editable {
+            let what = if f.editable { "piece of editable content" } else if f.tag.is_empty() { "thing with no element" } else { f.tag.as_str() };
+            return Err(format!("the field is a {what}, not an input made for a secret"));
+        }
+        match self {
+            SecretField::Password if f.kind == "password" => Ok(()),
+            SecretField::Password => Err(format!("the field is an input of type {}, not a password field", if f.kind.is_empty() { "text" } else { f.kind.as_str() })),
+            SecretField::Code => {
+                let marked = f.autocomplete.split_whitespace().any(|t| t == "one-time-code");
+                let short = (1..=12).contains(&f.max_length);
+                match f.kind.as_str() {
+                    "password" | "tel" | "number" => Ok(()),
+                    "text" | "" if marked || short => Ok(()),
+                    _ => Err("the field is neither marked for a one-time code nor short enough to be one".into()),
+                }
+            }
+            SecretField::Card => match f.kind.as_str() {
+                "text" | "" | "tel" | "number" | "password" | "month" => Ok(()),
+                other => Err(format!("the field is an input of type {other}, not one a card's value goes into")),
+            },
+        }
+    }
 }
 
 /// Whether a serialized origin (`https://login.example.com`) is on `site`: the site's own host or a host under it.
@@ -1544,7 +1620,46 @@ pub fn origin_on_site(origin: &str, site: &str) -> bool {
 
 #[cfg(test)]
 mod origin_tests {
-    use super::origin_on_site;
+    use super::{origin_on_site, FieldFacts, SecretField};
+
+    fn field(tag: &str, kind: &str, autocomplete: &str, editable: bool, max_length: i64) -> FieldFacts {
+        FieldFacts { origin: "https://github.com".into(), tag: tag.into(), kind: kind.into(), autocomplete: autocomplete.into(), editable, max_length }
+    }
+
+    /// A vault password goes only into a password field: a comment box, a search input or editable content on the
+    /// login's own site takes nothing, so a page can't be made to post it.
+    #[test]
+    fn a_password_goes_only_into_a_password_field() {
+        assert!(SecretField::Password.takes(&field("input", "password", "current-password", false, -1)).is_ok());
+        assert!(SecretField::Password.takes(&field("input", "password", "", false, -1)).is_ok());
+        for (what, f) in [
+            ("a comment box", field("textarea", "textarea", "", false, -1)),
+            ("a search input", field("input", "search", "", false, -1)),
+            ("a text input", field("input", "text", "username", false, -1)),
+            ("editable content", field("div", "", "", true, -1)),
+            ("an input made editable content", field("input", "password", "", true, -1)),
+            ("no element", field("", "", "", false, -1)),
+        ] {
+            assert!(SecretField::Password.takes(&f).is_err(), "{what}");
+        }
+    }
+
+    /// A one-time code goes into a short input or one marked for a code, never free text; a card's value goes into
+    /// an input, never a textarea or editable content.
+    #[test]
+    fn a_code_and_a_card_go_only_into_inputs_made_for_them() {
+        assert!(SecretField::Code.takes(&field("input", "text", "one-time-code", false, -1)).is_ok());
+        assert!(SecretField::Code.takes(&field("input", "text", "", false, 6)).is_ok());
+        assert!(SecretField::Code.takes(&field("input", "tel", "", false, -1)).is_ok());
+        assert!(SecretField::Code.takes(&field("input", "text", "", false, -1)).is_err(), "a free text input");
+        assert!(SecretField::Code.takes(&field("textarea", "textarea", "one-time-code", false, -1)).is_err());
+        assert!(SecretField::Code.takes(&field("input", "search", "", false, 6)).is_err());
+        assert!(SecretField::Card.takes(&field("input", "text", "cc-number", false, 19)).is_ok());
+        assert!(SecretField::Card.takes(&field("textarea", "textarea", "", false, -1)).is_err());
+        assert!(SecretField::Card.takes(&field("div", "", "", true, -1)).is_err());
+        assert_eq!(SecretField::parse("password"), Some(SecretField::Password));
+        assert_eq!(SecretField::parse("anything else"), None);
+    }
 
     #[test]
     fn a_field_is_on_its_site_only_from_that_site_or_under_it() {

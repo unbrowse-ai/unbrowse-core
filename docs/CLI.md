@@ -165,7 +165,7 @@ the risk. Enrolling and using need the running node; the rest reads and writes t
 | Command | What it does and prints |
 |---|---|
 | `reports` | Bug reports on or off, and whether telemetry or `UNBROWSE_REPORTS` set it, what a report holds, and how to stop them |
-| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. Reports are off whenever telemetry is |
+| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. With no choice saved, reports are off. Reports are off whenever telemetry is |
 
 ### share
 
@@ -183,9 +183,9 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 
 | Command | What it does and prints |
 |---|---|
-| `sign-in` | **Running node.** Signs the owner in to the network (R1.35): opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what signing in does and shows which routes the node will share (the first listing waits for that). Until the owner signs in the node is local: it learns and calls routes, joins no network, writes nothing to the chain and lists nothing |
-| `sign-in --wallet <address>` | **Running node.** Starts a sign-in with a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
-| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Signs in with what the wallet signed, then the same as `sign-in` |
+| `sign-in` | **Running node.** Links a wallet of the owner's to the node, which is optional: the node joins the network with its own wallet (spec §86), and a linked wallet receives withdrawals and can pay for several nodes. Opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what linking does and shows which routes the node will share (the first listing waits for that) |
+| `sign-in --wallet <address>` | **Running node.** Starts linking a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
+| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Links the wallet with what it signed, then the same as `sign-in` |
 
 ### telemetry
 
@@ -214,7 +214,7 @@ password is the window's alone.
 | `vault remove <site> <account>` | Removes the login |
 | `vault rotate <site> <account>` | A new derived password; the old one is gone |
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
-| `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. Prints counts and what it left out; says to delete the export |
+| `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app. Prints counts and what it left out; says to delete the export |
 | `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
 | `vault card remove <label>` | Removes the card |
 
@@ -224,7 +224,7 @@ password is the window's alone.
 |---|---|
 | `wallet [--copy]` | The node's address; the linked owner wallet or that it isn't linked; the network; the gas the address holds there (read with a 5 s bound) and, on a live chain when it's short of one write at twice the gas price, where to get gas. With no node running. `--copy` puts the address on the clipboard and says which tool did it |
 | `wallet address [--copy]` | The address alone, to pipe |
-| `wallet restore` | The root key from its 24 words on stdin, for a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
+| `wallet restore` | The root key from its words on stdin: 12 seed words, or an older node's 24 words. For a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
 | `wallet export <file>` | An encrypted backup of this node's key (spec §76.1 item 1.4), under the passphrase read from the first line of stdin (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. Never writes over a file; only its owner can read it |
 | `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
 | `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
@@ -334,7 +334,7 @@ JPEG. An unknown command is refused.
 | `link_status` | | The linked owner, and whether a sign-in is waited on |
 | `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
-| `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
+| `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
 | `unlink` | | Forgets the owner's signature |
 | `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB points). Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
@@ -367,7 +367,7 @@ JPEG. An unknown command is refused.
 | `passkey_remove` | `{id}` | Deletes one |
 | `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
 | `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
-| `wallet_phrase` | | The 24-word recovery phrase |
+| `wallet_phrase` | | The recovery phrase: 12 seed words, which open this node's wallet in any wallet app, or an older node's 24 words, which bring back this node only |
 | `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
 | `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
 | `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |

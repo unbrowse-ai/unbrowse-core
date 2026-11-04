@@ -47,9 +47,10 @@ also serves other nodes and joins a peer network should not hold every account y
 **Built.**
 
 - The root key and everything derived from it: `unbrowse-node/crates/core/src/derive.rs` (`RootKey::agent`,
-  `vault_key`, `password`), the keystore and the file fallback in `keystore.rs`, the 24-word recovery phrase in
-  `recovery.rs`. [ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault), with the caveat that the phrase is not a
-  standard seed phrase.
+  `vault_key`, `password`), the keystore and the file fallback in `keystore.rs`, a new node's 12 seed words in
+  `seed.rs`, and the recovery phrase in `recovery.rs`: 12 seed words, which open the node's wallet in any wallet app,
+  or an older node's 24 words, which bring back that node only.
+  [ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault).
 - The ERC-8004 identity: the node registers one for its key and publishes its peer ID, addresses and version
   (`app/src/erc8004.rs` `ensure`, `publish`); peers are admitted against it
   ([NETWORK.md §2](../NETWORK.md#2-who-counts-admission)).
@@ -67,7 +68,7 @@ also serves other nodes and joins a peer network should not hold every account y
   AES-128-CTR) under a passphrase of 10 characters or more, so it also opens in any wallet that imports a keystore
   file, and restores the node on a new machine; the key it replaces is kept beside the root key
   (`crates/core/src/backup.rs`).
-- One wallet, several nodes (spec §76.1 item 1.7): each node signed in with the same wallet asks it to grant its agent
+- One wallet, several nodes (spec §76.1 item 1.7): each node linked to the same wallet asks it to grant its agent
   keys against the wallet's own deposit (`unbrowse-node nodes grant`, `wallet_grant`: one `authorizeAgent` call each,
   which the wallet sends, since a grant is the payer's own). Once the chain has a grant, that key's vouchers name the
   wallet as payer from the next voucher epoch it hasn't begun, so the nodes share one deposit, each key with its own
@@ -82,8 +83,9 @@ also serves other nodes and joins a peer network should not hold every account y
 - The vault, sessions and session import: `app/src/vault.rs`, `jars/<host>.json`, `app/src/import.rs` (`session`,
   `session_from`), passkeys in `app/src/passkey.rs`. The root [README](../../README.md#website-passkeys-on-by-default)
   states the passkey risk and how to turn it off.
-- Signing in to Unbrowse's site with Privy and linking the owner's wallet to the node: `app/src/link.rs`
-  ([ONBOARDING.md §2](../ONBOARDING.md#2-sign-in-and-link-your-wallet)).
+- Linking a wallet of the owner's to the node, which is optional (the node joins on its own wallet, spec §86): with
+  Privy on Unbrowse's site, or the owner's own wallet, `app/src/link.rs`
+  ([ONBOARDING.md §2](../ONBOARDING.md#2-linking-a-wallet-optional)).
 
 **Differs from the papers.**
 

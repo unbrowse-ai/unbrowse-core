@@ -66,12 +66,11 @@ if [ ! -f "$STATE/setup-done" ]; then
   UNBROWSE_HOME="$home" UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC="$RPC" unbrowse-node chain deploy --pool 1000 1000
   # The built-in file reads registrations from Arc testnet's own height; this chain starts at block 0.
   jq '.registry_from = 0' "$home/networks/arc-testnet.json" > "$STATE/arc-testnet.json"
-  unb=$(jq -r .deployment.unb "$STATE/arc-testnet.json")
 
+  # Gas and test USDC only. No UNB: there is no faucet and no opening bond (spec §76 R9.17, §85 R6.4).
   for owner in $OWNERS; do
     cast rpc --rpc-url "$RPC" anvil_setBalance "$owner" 0x3635c9adc5dea00000 >/dev/null
     send "$USDC" 'faucet(address,uint256)' "$owner" 1000000000
-    send "$unb" 'faucet(address,uint256)' "$owner" 300000000000000000000000
   done
   touch "$STATE/setup-done"
   echo "chain: set up; Settlement $(jq -r .deployment.settlement "$STATE/arc-testnet.json")"

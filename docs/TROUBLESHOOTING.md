@@ -75,7 +75,7 @@ stored; when it doesn't, the key is kept in `~/.unbrowse/root.key` (readable by 
 
 **An install that already hit it.** The key in the keyring can't be recovered from the keyring.
 
-- **If you saved the 24-word recovery phrase:** back up `~/.unbrowse`, then restore —
+- **If you saved the recovery phrase (12 or 24 words):** back up `~/.unbrowse`, then restore —
   `unbrowse-node wallet restore` and paste the words (they're read from standard input, never from the command line).
 - **If you exported an encrypted backup:** `unbrowse-node wallet import <file>`, with the node stopped, and type its
   passphrase.
@@ -116,14 +116,17 @@ but nothing shows, it may be on another workspace. Closing the window leaves the
 
 ## The recovery phrase gives a different address in MetaMask
 
-**By design.** The 24 words are the node's root key written straight out as BIP-39 *entropy*. Other wallets treat any
-24 words as a *seed*, hash it and derive a key along a path (`m/44'/60'/0'/0/0`), so they arrive at a different key.
-The phrase restores the key into another Unbrowse node (`unbrowse-node wallet restore`); it doesn't import into other
-wallets.
+**Only for a node made before seed words: 24 words.** A node made now shows 12 seed words, and its key is made from
+them at the standard path (`m/44'/60'/0'/0/0`), so MetaMask, Rabby or any EVM wallet opens the same address with them.
 
-To use the address elsewhere, import the raw 32-byte private key instead. The node has no export for it; on a node that
-keeps its key in a file it is the hex in `~/.unbrowse/root.key`. Whoever holds it controls the wallet: treat it like
-the phrase.
+An older node's key wasn't made from seed words, and it keeps that key: its address is its identity on chain. Its 24
+words are the key written straight out as BIP-39 *entropy*. Other wallets treat any phrase as *seed words*, hash it
+and derive a key along that path, so they arrive at a different key. The 24 words restore the key into an Unbrowse
+node (`unbrowse-node wallet restore`); they don't import into other wallets.
+
+To open an older node's wallet elsewhere, export its key (`unbrowse-node wallet export <file>`, or Settings, Security
+in the window): an encrypted Ethereum keystore file that any wallet importing one opens. Whoever holds it and its
+passphrase controls the wallet: treat it like the phrase.
 
 ## "Settlement isn't deployed on arc-testnet yet"
 

@@ -27,7 +27,10 @@ OWNER = {
 }
 PLATFORM = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
 NODE_HOST = "127.0.0.1:7788"
-SITE = "http://shop.example.com:8080"
+# The shop as a route reaches it (HTTPS, under the harness CA), and the plain-HTTP side door only the workload uses
+# to read who called (`/_seen`): the workload never needs to trust the CA.
+SITE = "https://shop.example.com"
+SEEN = "http://shop.example.com:8080/_seen"
 ROUTE = "route-items"
 STATE = "/state/workload.db"
 

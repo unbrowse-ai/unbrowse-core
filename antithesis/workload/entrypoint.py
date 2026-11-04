@@ -2,7 +2,7 @@
 """The workload container's entrypoint: gives the three nodes their roles, then tells Antithesis setup is complete
 and stays up so test commands can run here.
 
-  node-1  the contributor: posts its opening bond, sets its fee, lists the shop's three routes (a search; one that
+  node-1  the contributor: sets its fee and lists the shop's three routes (a search; one that
           writes; and the same call as the one that writes, listed again in a search's words, so two entries list
           byte-identical bodies under one content id).
   node-2  a caller, and the seeder: deposits and makes an agent key with a cap.
@@ -57,7 +57,7 @@ def main():
     # ERC-8004 metadata lands: a peer the registry doesn't list yet is asked again within seconds, so the callers
     # finding the listing below is a-site-listed-by-nodes-booting-together-is-found, not a wait.
     if not N.recall("roles"):
-        # No bond is posted: it starts at zero and fills as stake from node-1's own claims (R6.8, spec §85).
+        # No opening bond: a bond starts at zero and fills only as stake on routes (spec §85, R6.4, R6.8).
         once("fee", lambda: must("node-1", "set_pricing", {"fee": FEE, "auto": False, "floor": 0.1, "ceiling": 1.0}))
         entries = N.recall("entries", {})
         for route in ("route-items", "route-cart", "route-lookup"):

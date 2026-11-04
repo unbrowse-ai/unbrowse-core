@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/quartz/ui/empty-state";
-import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { Empty, EmptyHeader, EmptyTitle } from "@/components/quartz/ui/empty-state";
+import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import type { FrameNote, Hands, HandsAsk, HandsInput, HandsPage } from "../core";
@@ -50,7 +50,6 @@ export function Browser() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Browser</PageHeaderTitle>
-            <PageHeaderDescription>Your node's browsers, one for each site agents use. Click and type on the page to use it yourself: sign in, enter a code, pass a check. Agents wait while you have the page, and never see what you type.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
@@ -65,7 +64,6 @@ export function Browser() {
         <Empty>
           <EmptyHeader>
             <EmptyTitle>No browser open</EmptyTitle>
-            <EmptyDescription>A site's browser opens when an agent browses it (unbrowse_browse). When a page needs you, the agent asks and it shows here.</EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
@@ -90,12 +88,11 @@ function AskCard({ ask }: { ask: HandsAsk }) {
     <Panel>
       <PanelHeader>
         <PanelTitle>{ask.agent} asks you to {ask.why}</PanelTitle>
-        <PanelMeta><Status status="waiting" /></PanelMeta>
+        <PanelMeta>
+          <Status status="waiting" className="data">{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</Status>
+        </PanelMeta>
       </PanelHeader>
-      <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2 data">
-          Do it on the page below, then give it back. The agent waits {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} more; what you type stays on this machine and is never shown to it.
-        </p>
+      <PanelBody className="p-4">
         <div className="flex flex-wrap gap-2">
           <Button pending={busy} onClick={() => give(true)}>Done, give it back</Button>
           <Button variant="secondary" disabled={busy} onClick={() => give(false)}>Can't do it</Button>
@@ -110,7 +107,6 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
   const [page, setPage] = useState<HandsPage | null>(null);
   const [pic, setPic] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [focused, setFocused] = useState(false);
   const walk = useRef("");
   const fetching = useRef<{ busy: boolean; again: boolean }>({ busy: false, again: false });
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -211,10 +207,8 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
             ref={surface}
             role="application"
             tabIndex={0}
-            aria-label={`${site}'s page. Click to use it; typing goes to the page.`}
+            aria-label={`${site}'s page. Click to take it from the agents; typing goes to the page, Command-V pastes.`}
             className="w-full overflow-hidden rounded-lg outline-none focus-visible:focus-ring"
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
             onClick={(e) => {
               const f = at(e.clientX, e.clientY);
               if (f) send({ kind: "click", x: f[0], y: f[1], clicks: e.detail >= 2 ? 2 : 1 });
@@ -242,15 +236,7 @@ function Page({ site, url, held, asked }: { site: string; url: string; held: boo
         ) : (
           <p className="w-full rounded-lg bg-well p-6 type-body text-text-3">Waiting for the page's picture.</p>
         )}
-        {error ? (
-          <p className="w-full type-body text-fail-text">{error}</p>
-        ) : (
-          <p className="w-full type-body-sm text-text-2">
-            {focused
-              ? "Typing goes to the page. Enter, Tab, Backspace and the arrows too; Command-V pastes."
-              : "Click the page to use it. Your first click takes it from the agents until you give it back."}
-          </p>
-        )}
+        {error && <p className="w-full type-body text-fail-text">{error}</p>}
       </PanelBody>
     </Panel>
   );

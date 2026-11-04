@@ -551,6 +551,8 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
         listed_as: listing.terms.description.clone(),
         fetched_at: store::now(),
     });
+    // Someone else's body writes when any of its steps does, not only its target (`store::route_writes`).
+    route.write = store::route_writes(&route);
     Ok(route)
 }
 
@@ -883,6 +885,34 @@ mod tests {
         let mut again = back.clone();
         again.fetched = None;
         assert_eq!(content_id(&canonical(&of_route(&again).unwrap())), listing.content_id);
+    }
+
+    /// A body that sends an account-changing request before a read target is a write: every step of someone else's body
+    /// runs on this node's session, so a goal that only reads never runs it (`call_entry`, `reads_only`). The same
+    /// steps learned by this node itself are its own walk, labelled by their target as before.
+    #[test]
+    fn a_body_that_writes_before_its_target_is_a_write() {
+        let r = route_of(serde_json::json!([
+            { "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/account/email", "fields": [], "needs_browser": false,
+              "body": { "kind": "json", "template": { "notify": false }, "types": {} } },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "fields": [], "needs_browser": false }
+        ]));
+        assert!(!r.write, "this node's own walk is labelled by its target");
+        let recipe = of_route(&r).unwrap();
+        let bytes = canonical(&recipe);
+        let listing = crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            content_id: content_id(&bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "List items".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
+        assert!(back.write, "someone else's body that POSTs to the account before its read target writes");
+        assert!(store::route_writes(&back));
     }
 
     /// A listing names the site whose escrow takes the site share (R4.13). A body whose call goes to another site than

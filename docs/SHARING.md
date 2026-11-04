@@ -208,7 +208,7 @@ Another contributor's route that writes runs, paid for without the owner, only f
 change (`writes_goal`: buy, post, send, cancel and the like). For a goal that only reads, a fetched body that turns out
 to write is billed as a passed fetch (the server did its work) and kept for a goal that asks for a change, and nothing
 runs (`call_entry`, `reads_only`). A kept body that writes never answers a read. A route that pays with a vault card
-runs with no confirmation from the node (R1.31): what to ask its user is the agent's call.
+waits for the owner on every call, in the window (`api/call.rs` `approve_route_payment`).
 
 ---
 

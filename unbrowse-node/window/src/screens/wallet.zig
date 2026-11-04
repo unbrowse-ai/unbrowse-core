@@ -148,8 +148,8 @@ fn earningsSummary(a: *App, c: *ui.Context, m: types.Money) void {
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
-    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0 or !signed, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
-    look.small(c, if (signed) "Cash out sends it to your account." else "Sign in first: earnings cash out to your account.");
+    if (look.primary(c, "Cash out", .{ .disabled = num(m.earnings.available) <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
+    look.small(c, if (signed) "Cash out sends it to your linked wallet." else "Cash out sends it to this node's own wallet.");
 }
 
 /// Advanced: where the balance sits, in USDC on Arc, and the chain's day.
@@ -317,7 +317,7 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     defer p.end();
     look.panelBody(c);
     {
-        const it = look.item(c, "node-address", "This node's address", "Signs the node's writes and pays their network fees. USDC sent here counts in your balance.");
+        const it = look.item(c, "node-address", "This node's wallet", "An Arc wallet made from this node's own key. The node joins the network with it, pays its network fees and earns into it, with no sign-in. USDC sent here counts in your balance.");
         defer it.end();
         const me = if (a.store.get(.identity)) |i| i.address else "";
         look.mono(c, if (me.len > 0) me else "Reading the key", null);
@@ -327,13 +327,13 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     look.rule(c);
     {
         const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
-        const it = look.item(c, "owner-wallet", "Your account", if (owner.len > 0) "" else "Not signed in: your node stays local until you sign in");
+        const it = look.item(c, "owner-wallet", "Linked wallet", if (owner.len > 0) "Earnings cash out here" else "None, and none is needed: your node uses its own wallet");
         defer it.end();
         if (owner.len > 0) look.mono(c, owner, null);
         it.right();
-        copyButton(a, c, "Copy", owner, "Copied your account's address");
+        copyButton(a, c, "Copy", owner, "Copied the linked wallet's address");
         if (owner.len > 0) {
-            if (look.ghost(c, "Sign out", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
+            if (look.ghost(c, "Unlink", .{ .disabled = a.store.isBusy("unlink") })) a.store.act(.generic, "unlink", "unlink", "{}");
         }
     }
     signIn(a, c);
@@ -346,10 +346,10 @@ fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) v
     }
 }
 
-/// Signing in to the network (R1.35), while the owner hasn't: a button that opens the website's sign-in in the owner's
-/// browser (`link_start`), and, while the node waits for it, that it is waiting, with a way to start again. Why the
-/// last one failed shows under it. The node says when the sign-in lands (its `identity` event), and the window reads
-/// `link_status` again then. Nothing when signed in.
+/// Linking a wallet, which is optional: the node is on the network with its own wallet (spec §86). A button that opens
+/// the website's sign-in in the owner's browser (`link_start`), and, while the node waits for it, that it is waiting,
+/// with a way to start again. Why the last one failed shows under it. The node says when the link lands (its
+/// `identity` event), and the window reads `link_status` again then. Nothing once a wallet is linked.
 pub fn signIn(a: *App, c: *ui.Context) void {
     const l = a.store.get(.link_status) orelse return;
     if (l.owner != null) return;
@@ -357,10 +357,10 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     const b = look.pad(c);
     defer b.end();
     if (l.waiting) {
-        look.body(c, "Waiting for you to sign in in your browser…");
+        look.body(c, "Waiting for you to finish in your browser…");
         look.small(c, "Sign in with email or Google on the page that opened. Closed it? Start again.");
     } else {
-        look.body(c, "Sign in to use other people's routes and earn from yours. Until you do, your node is local: nothing leaves this computer.");
+        look.body(c, "Your node is on the network with its own wallet already. Linking yours, with email or Google, is optional: earnings then cash out to it.");
     }
     if (l.@"error") |e| look.failText(c, e);
     const r = ui.div(c).row().gap(8);
@@ -368,7 +368,7 @@ pub fn signIn(a: *App, c: *ui.Context) void {
     const busy = a.store.isBusy("link_start");
     if (l.waiting) {
         if (look.secondary(c, "Start again", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
-    } else if (look.primary(c, "Sign in", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
+    } else if (look.secondary(c, "Link a wallet", .{ .loading = busy })) a.store.act(.generic, "link_start", "link_start", "{}");
 }
 
 /// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
@@ -390,15 +390,25 @@ pub fn shortAddress(a: *App, c: *ui.Context) void {
     copyButton(a, c, "Copy address", me, "Copied the node's address");
 }
 
-/// The root key as 24 words: shown only while asked for, never kept anywhere but on screen, wiped on hide.
+/// The node's recovery phrase: 12 seed words for a node made from them, which open its wallet in any wallet app, or 24
+/// words for an older node, which bring back this node only. The word count says which. Shown only while asked for,
+/// never kept anywhere but on screen, wiped on hide.
 pub fn recovery(a: *App, c: *ui.Context) void {
-    const p = look.panel(c, "Backup key as 24 words", "Settings, Security");
+    const p = look.panel(c, "Recovery phrase", "Settings, Security");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    look.body(c, "These 24 words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
-    look.small(c, "They bring back this node, here or on another computer. Another wallet app reading them makes a different address.");
+    look.body(c, "These words are your node's backup key. Everything comes from it: its balance, every agent, every derived password. Write them down and keep them off this computer: anyone with them has all of it.");
+    if (a.phrase) |words| {
+        var count = std.mem.tokenizeScalar(u8, words, ' ');
+        var shown: usize = 0;
+        while (count.next()) |_| shown += 1;
+        look.small(c, if (shown == 12)
+            "These 12 words are a standard wallet's seed words. They open this node's wallet, the same address, in MetaMask, Rabby or any other wallet app, and bring this node back here or on another computer."
+        else
+            "These 24 words are an older node's key. They bring back this node only: another wallet app reading them makes a different address. To open this node's wallet in a wallet app, export an encrypted backup of its key and import that.");
+    } else look.small(c, "A node made with seed words shows 12, which open its wallet in any wallet app. An older node shows 24, which bring back this node only.");
     if (a.phrase) |words| {
         const grid = ui.div(c).row().wFull().gap(12).p(12).rounded(10).border(look.x(c).frame);
         defer grid.end();
@@ -434,13 +444,13 @@ pub fn recovery(a: *App, c: *ui.Context) void {
 
 fn restoreKey(a: *App, c: *ui.Context) void {
     const d = kit.dialog(c, "restorekey", &a.dialog_open, .{
-        .title = "Restore from the 24 words",
+        .title = "Restore from your words",
         .description = "Restoring replaces this node's key. The current one is kept in this computer's keychain, not deleted.",
         .ok = "",
         .cancel = "",
     }) orelse return;
     {
-        const f = look.field(c, "The 24 words", .{});
+        const f = look.field(c, "Your 12 or 24 words", .{});
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
         f.end();
     }
