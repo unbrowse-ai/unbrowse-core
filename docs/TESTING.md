@@ -220,7 +220,7 @@ block is fixed by the request, the same five are drawn whoever draws and wheneve
 a hash that is gone burns the deposit). Since spec §85 item 6 they also check the stake-weighted draw: dust-stake
 wallets are almost never drawn, so a majority of witnesses costs a majority of pledged stake; each answer deposit is
 10% of its witness's pledge and a re-check deposits the largest one held; a witness that pledges again after a request,
-or whose stake lapsed, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
+or that took itself off the witness list, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
 fees are USDC, a failed request's rest joining the burn buffer. `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
 that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
 still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
