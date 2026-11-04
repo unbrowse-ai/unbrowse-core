@@ -200,7 +200,7 @@
           "file": "unbrowse-node/app/src/rank/reputation.rs",
           "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 1,
-          "note": "epochs a payer's record counts lines over ('a payer with a record', \u00a75 terms)"
+          "note": "epochs a payer's record counts lines over ('a payer with a record', §5 terms)"
         }
       ]
     },
@@ -302,7 +302,7 @@
           "file": "unbrowse-settlement/src/lean/Bond.sol",
           "pattern": "uint(?:64|256) (?:public|private|internal) constant WITHHOLD_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
-          "note": "bps; withheld from every claim of a listing wallet and staked on its routes (spec \u00a785)"
+          "note": "bps; withheld from every claim of a listing wallet and staked on its routes (spec §85)"
         }
       ]
     },
@@ -314,21 +314,6 @@
           "pattern": "uint(?:64|256) (?:public|private|internal) constant ENTRY_SHARE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
           "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "route_pool.check_every",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/RoutePool.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant CHECK_EVERY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/chain/stake.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CHECK_EVERY: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
         }
       ]
     },

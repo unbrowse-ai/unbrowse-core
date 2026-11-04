@@ -57,17 +57,21 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
         if learning && (closes || leaves) {
-            if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
-                crate::browse::note_learned(&on, &session, &r.id);
+            if let Some((r, sent)) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
+                crate::browse::credit_learned(&on, &session, &r.id, sent);
             }
         }
         if closes {
             crate::browse::set_goal(&on, &session, "");
         }
+        // From here, a call the browser sends is this session's step's, until another session's command starts.
+        crate::browse::note_acted(&on, &session, started);
         // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
         // once a command has started its browser.
         if let Ok(keys) = n.key() {
             crate::passkey::on_browse(&on, keys);
+            // A page may show a vault password before any is filled: the reply hides it all the same.
+            crate::browse::know_vault(&on, keys);
         }
         // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
         let tab = crate::browse::tab_of(&session);
@@ -91,8 +95,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             let sends = !matches!(verb2.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
             let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
             crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
-            if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
-                crate::browse::note_learned(&on, &session, &r.id);
+            if let Some((r, sent)) = learn::learn_now(&on, &who2, &eye2) {
+                crate::browse::credit_learned(&on, &session, &r.id, sent);
             }
         } else if before.is_some() && done.is_ok() {
             // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
@@ -130,8 +134,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             // learned when the agent leaves it, under the goal it was opened for, and reported then.
             if !leaves {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
-                    crate::browse::note_learned(&on, &session, &r.id);
+                if let Some((r, sent)) = learn::learn_auto(&on, None, &who, &eye) {
+                    crate::browse::credit_learned(&on, &session, &r.id, sent);
                 }
             }
             n.events.emit("activity", ());

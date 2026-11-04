@@ -192,7 +192,7 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
     <Section title="Earn from routes I use">
       <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
         <li>Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.</li>
-        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.</li>
+        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.</li>
         <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
         <li>Your agent may also check routes it doesn't use, spending at most {usd(s.check_budget_usdc ?? 0.1)} a day on checks.</li>
       </ul>

@@ -135,12 +135,22 @@ pub fn window_delta(snaps: Option<&BTreeMap<u64, String>>, now: u64, acc_now: U2
     old.map(|o| acc_now.saturating_sub(o)).unwrap_or(U256::ZERO)
 }
 
-/// The routes the node's agents paid for in the last `check_every` epochs, by route key, with their paid passed uses
-/// on another identity's entry at at least its fee (§74.1 item 1), and the entry each went through last.
+/// Frecency weight for a paid passed use `age` epochs ago (0 = current epoch): recent calls carry higher weight so
+/// stake naturally follows the routes this node's agents use most frequently and recently (spec §91).
+pub fn frecency_weight(age: u64) -> u64 {
+    chain::CHECK_EVERY.saturating_sub(age)
+}
+
+/// The routes the node's agents paid for recently, by route key, weighted by frecency (frequency × recency of paid
+/// passed uses on another identity's entry at at least its fee, §74.1 item 1, §90).
 async fn uses(node: &Node, me: Address, now: u64) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for a in agents::list() {
         for e in now.saturating_sub(chain::CHECK_EVERY - 1)..=now {
+            let w = frecency_weight(now.saturating_sub(e));
+            if w == 0 {
+                continue;
+            }
             let Ok(lines) = chain::receipts(a.index, e) else { continue };
             for l in lines.iter().filter(|l| l.passed) {
                 let Some(entry) = l.entry else { continue };
@@ -149,7 +159,7 @@ async fn uses(node: &Node, me: Address, now: u64) -> BTreeMap<String, u64> {
                     continue;
                 }
                 let Ok(route) = chain::entry_route(&node.chain, entry).await else { continue };
-                *out.entry(format!("{route:#x}")).or_default() += 1;
+                *out.entry(format!("{route:#x}")).or_default() += w;
             }
         }
     }
@@ -518,6 +528,18 @@ mod tests {
     }
 
     /// Stake follows use: the budget splits by paid passed uses, and nothing is staked with no budget or no use.
+    #[test]
+    fn frecency_weights_recent_and_frequent_uses() {
+        assert_eq!(frecency_weight(0), 4);
+        assert_eq!(frecency_weight(1), 3);
+        assert_eq!(frecency_weight(3), 1);
+        assert_eq!(frecency_weight(4), 0);
+        // A route used today (weight 4) gets more stake than one used 3 epochs ago (weight 1).
+        let t = targets(&m(&[("recent", frecency_weight(0)), ("older", frecency_weight(3))]), 1_000.0);
+        assert_eq!(t.get("recent"), Some(&800.0));
+        assert_eq!(t.get("older"), Some(&200.0));
+    }
+
     #[test]
     fn stake_follows_paid_use() {
         let t = targets(&m(&[("r1", 3), ("r2", 1)]), 1_000.0);

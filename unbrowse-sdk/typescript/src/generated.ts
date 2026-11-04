@@ -1799,7 +1799,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"sites">>("sites");
   }
 
-  /** Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on. */
+  /** Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, checked as a side effect of use (ongoing checks come from frequent and recent users who stake on working routes). */
   stakeRoute(id: string, amount: number): Promise<string> {
     return this.command<OwnerResult<"stake_route">>("stake_route", { id, amount });
   }
