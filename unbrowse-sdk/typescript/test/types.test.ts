@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type * as W from "../src/generated.js";
 import type { AnswerKind, BrowserState, Card, Cut, Login, Retry, RouteInput } from "../src/types.js";
-import type { RequestSort, ScoredRequest, Sort, WalkEvent, Eye } from "../src/owner-types.js";
+import type { ScoredRequest } from "../src/owner-types.js";
 
 /** Compiles only when `A` and `B` are the same type. */
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -21,9 +21,7 @@ test("the hand-written records are the wire's, field for field", () => {
   assert.equal(same<Required<RouteInput>, Required<W.RouteInput>>(true), true);
 });
 
-test("the earlier names of the walk's event types are the same types", () => {
-  assert.equal(same<Sort, RequestSort>(true), true);
-  assert.equal(same<Eye, WalkEvent>(true), true);
+test("a scored request reads as the learner sends it", () => {
   const scored: ScoredRequest = { index: 1, method: "GET", host: "x.example", path: "/", score: 0.5, noise: false };
   assert.equal(scored.score, 0.5);
 });
