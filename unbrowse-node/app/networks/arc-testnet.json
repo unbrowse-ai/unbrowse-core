@@ -12,6 +12,7 @@
     "dnssec": "0xda1828b0f3b91934d938e6f4a8e5835aa6569f2b",
     "domains": "0x007060736c8610a6d48e6fdb7b4a219fb8a23cc5",
     "escrow_wait": 14,
+    "bounties": null,
     "chain_id": 5042002,
     "block": 70452126,
     "code": "0x7ab6ad875c835797094ed655a894a773e065d74697df91e36b724c0e5d76b1ff"

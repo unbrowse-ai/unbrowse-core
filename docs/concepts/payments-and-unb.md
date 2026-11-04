@@ -76,15 +76,19 @@ A bounty is a **bounty stake**: UNB a holder locks on a route that doesn't exist
 
 - **Posting.** Anyone holding UNB posts any multiple of **1,000 UNB**. No fee, no deadline; stakes on one intent stack,
   each keeping its poster (R8.1 to R8.3). There is no reserve or founder pool: the founder posts as any holder (R8.12).
-- **Reporting.** A builder names its live entry against the intent. Nobody judges it (R8.4).
-- **Release.** Only the poster's own passed paid call to that entry releases its stake: a claimed line under the poster's
-  voucher, marked passed. Nobody else's calls count (R8.26).
+- **Reporting.** A builder names its live entry against one bounty stake. Nobody judges it. A builder holds one live
+  report per stake (R8.4).
+- **Release.** Only the poster's named call releases its stake: a passed paid call to that entry whose signed receipt
+  line names the stake and the report. The stake is released when that line is claimed. A call that names nothing
+  releases nothing, nobody else's calls count, and a declined report is never released (R8.26, R8.31, spec §84).
 - **The split** of a stake `x` (R8.9, R8.10, R8.27): the builder's part, **50%** (`bounty.builder_share`), less
-  5% of `x` burned and 5% to the platform, fills the builder's bond first; any excess vests 14 epochs and burns on a fraud
-  proven before then (R8.11). The other **50%** goes into the poster's bond, staked on that route in its name: ordinary
+  5% of `x` burned and 5% to the platform, is staked on the reported route in the builder's name: its bond, which leaves
+  only by unstaking and which a fraud proof forfeits (R8.10, R8.11). The other **50%** goes into the poster's bond, staked
+  on that route in its name: ordinary
   route stake, earning from the route's pool while it checks, and taken back with `unstakeFrom`.
-- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6). The
-  respond window keeps running: a stake with an unanswered report can't be withdrawn until the poster declines it.
+- **Withdrawing** an unreleased stake waits the 30-epoch unstake period; a release due inside it still pays (R8.6).
+  Reports filed before the request still owe an answer, and one batch decline answers them all. Reports filed after it
+  neither hold the withdrawal up nor can burn the stake.
 - **A failed route** (its entry goes dark, or the builder is taken down or convicted): the poster's stake still on it
   comes back to the bounty and moves on to the next reported route the poster verifies by use (R8.5). That is a release
   of what remains: the next builder nets 40% of it, 5% burns, 5% to the platform, the rest stays staked on the new
@@ -166,8 +170,6 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
   (`FraudCourt`).
 - A moved identity leaving (R6.21), skill calls and execute prices (§4.3). Pay on fetch (R4.30) and the relayer
   (R1.7) are retired by spec §79, not missing.
-- Bounties ship in no deployment by default: `Bounties.sol` is built and tested, but the node deploys Settlement
-  without it until the owner decides (R8.11 OPEN). `DeployLean` deploys it with `BOUNTIES=true`.
 - DNSSEC domain proofs: escrow is paid to whoever the admin binds a domain to (`bindDomain`, `claimEscrow`).
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test
   UNB whose deployer can mint (`UNB.sol` `faucet`); on Arc mainnet the operator names the bond token at deploy time
