@@ -46,6 +46,14 @@ impl OwnerCommand {
     pub async fn run(&self, node: &Arc<Node>, a: &Value) -> Result<Value, OwnerError> {
         (self.run)(node, a).await
     }
+
+    /// Whether `a` gives every argument this command's input requires: one that doesn't is refused by name before it
+    /// does anything, with no dialog first.
+    pub fn has_its_arguments(&self, a: &Value) -> bool {
+        let input = (self.input)();
+        let parts = input["allOf"].as_array().cloned().unwrap_or_else(|| vec![input.clone()]);
+        parts.iter().filter_map(|p| p["required"].as_array()).flatten().filter_map(Value::as_str).all(|k| a.get(k).is_some_and(|v| !v.is_null()))
+    }
 }
 
 /// The arguments object: these properties, `required` among them always given. Anything else is read past.
@@ -102,6 +110,21 @@ fn amount() -> Value {
 
 fn passkey_browser_args() -> Value {
     args(json!({ "site": s(), "cdp": { "type": ["string", "null"] }, "minutes": { "type": ["integer", "null"] } }), &["site"])
+}
+
+/// The owner commands that hand out a secret the node can never take back: the recovery phrase, a vault password, a
+/// backup of the node's key. The node runs one only on the owner's yes in a dialog it opens itself
+/// (`owner_dialog`), whoever sent it: the owner's token is a file this user's other programs can read. Answers the
+/// question the dialog asks for `cmd` with its arguments `a`, or `None` for a command that needs no such yes.
+pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
+    let said = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("?").chars().take(120).collect::<String>();
+    let only = "Allow it only if you asked for this yourself just now.";
+    match cmd {
+        "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
+        "wallet_export" => Some(format!("Something on this computer is asking Unbrowse for a backup of this node's key, which opens its wallet. {only}")),
+        "vault_reveal" => Some(format!("Something on this computer is asking Unbrowse to show the saved password for {} on {}. {only}", said("account"), said("site"))),
+        _ => None,
+    }
 }
 
 pub static OWNER_COMMANDS: &[OwnerCommand] = &[
@@ -1514,6 +1537,8 @@ mod tests {
             note: None,
         });
         agents::create(node.key().unwrap(), "first", 1.0, 30, 7788).unwrap();
+        // The owner says yes to every dialog the node opens for a secret (`asks_the_owner`).
+        crate::owner_dialog::answer_in_test(Some(true));
         let phrase = rt.block_on(owner(&node, "wallet_phrase", json!({}))).ok().unwrap();
         let passphrase = ["a long ", "pass", "phrase"].concat();
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
@@ -1607,6 +1632,43 @@ mod tests {
         all.sort();
         assert_eq!(covered, all, "every command is exercised here or named in UNEXERCISED");
         assert!(UNEXERCISED.iter().all(|(n, _)| !exercised.iter().any(|(e, _)| e == n)), "a command is in both lists");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. Another program running as the owner's user can read
+    /// `owner.token`; holding it never hands out the recovery phrase, a vault password or a backup of the node's key.
+    /// Each waits on the owner's yes in a dialog the node opens itself, which nothing sent with the token answers: no
+    /// dialog, or a no, and nothing comes back.
+    #[test]
+    fn the_owners_token_alone_never_hands_out_a_secret() {
+        let home = store::scratch_home("owner-token-alone");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(owner(&node, "vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2-secret" }))).ok().unwrap();
+        let secrets = [
+            ("wallet_phrase", json!({})),
+            ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
+            ("wallet_export", json!({ "passphrase": "a long passphrase" })),
+        ];
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            for (name, a) in &secrets {
+                match rt.block_on(owner(&node, name, a.clone())) {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} handed out {v} with no yes from the owner"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        }
+        let asked = crate::owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 6, "every try asked the owner: {asked:?}");
+        assert!(asked.iter().any(|q| q.contains("me on a.example")), "the dialog names the login: {asked:?}");
+        // The owner's yes, and only it, hands each out.
+        crate::owner_dialog::answer_in_test(Some(true));
+        for (name, a) in &secrets {
+            assert!(rt.block_on(owner(&node, name, a.clone())).is_ok(), "{name} with the owner's yes");
+        }
+        // Commands that hand out nothing the node can't take back ask nothing.
+        assert!(asks_the_owner("vault_list", &json!({})).is_none());
+        assert!(asks_the_owner("wallet_restore", &json!({ "words": "x" })).is_none());
     }
 
     /// A name the registry doesn't list is unknown, as it always was.
