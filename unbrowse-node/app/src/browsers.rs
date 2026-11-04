@@ -522,7 +522,7 @@ pub fn fetch_allowed() -> bool {
 
 /// How a call may use the browser: `unbrowse_do`'s `browser`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Use {
+pub enum BrowserUse {
     /// As the node does by default: the browser when the goal needs it, fetched first when it isn't here and the owner
     /// lets the node fetch it.
     Auto,
@@ -533,12 +533,12 @@ pub enum Use {
     Never,
 }
 
-impl Use {
-    pub fn parse(s: &str) -> Result<Use, String> {
+impl BrowserUse {
+    pub fn parse(s: &str) -> Result<BrowserUse, String> {
         match s.trim() {
-            "" | "auto" => Ok(Use::Auto),
-            "if_present" => Ok(Use::IfPresent),
-            "never" => Ok(Use::Never),
+            "" | "auto" => Ok(BrowserUse::Auto),
+            "if_present" => Ok(BrowserUse::IfPresent),
+            "never" => Ok(BrowserUse::Never),
             other => Err(format!("browser is auto, if_present or never, not {other}")),
         }
     }
@@ -615,11 +615,11 @@ enum Step {
     Declined,
 }
 
-fn step(how: Use, lacking: &[&str], fetch: bool) -> Step {
+fn step(how: BrowserUse, lacking: &[&str], fetch: bool) -> Step {
     match how {
-        Use::Never => Step::Declined,
+        BrowserUse::Never => Step::Declined,
         _ if lacking.is_empty() => Step::Ready,
-        Use::Auto if fetch => Step::Fetch,
+        BrowserUse::Auto if fetch => Step::Fetch,
         _ => Step::Missing,
     }
 }
@@ -630,7 +630,7 @@ const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// Makes the browser ready for `need`, as `how` allows: fetched first when it lacks a part, `how` is `Auto` and the
 /// owner lets the node fetch it (`fetch_browser`). Blocking: run it off the async threads.
-pub fn ensure(node: &Arc<crate::node::Node>, need: Need, how: Use) -> Result<(), Missing> {
+pub fn ensure(node: &Arc<crate::node::Node>, need: Need, how: BrowserUse) -> Result<(), Missing> {
     apply();
     match step(how, &lacking(need), fetch_allowed()) {
         Step::Ready => return Ok(()),
@@ -716,17 +716,17 @@ mod addon_tests {
     fn a_call_uses_fetches_or_refuses_the_browser_as_it_may() {
         let none: &[&str] = &[];
         let lacks: &[&str] = &["program", "chromium"];
-        assert_eq!(step(Use::Auto, none, true), Step::Ready);
-        assert_eq!(step(Use::IfPresent, none, false), Step::Ready);
-        assert_eq!(step(Use::Auto, lacks, true), Step::Fetch);
-        assert_eq!(step(Use::Auto, lacks, false), Step::Missing, "the owner turned fetching off");
-        assert_eq!(step(Use::IfPresent, lacks, true), Step::Missing, "if_present never fetches");
-        assert_eq!(step(Use::Never, none, true), Step::Declined, "never, even with the browser here");
-        assert_eq!(step(Use::Never, lacks, true), Step::Declined);
-        assert_eq!(Use::parse("").unwrap(), Use::Auto);
-        assert_eq!(Use::parse("if_present").unwrap(), Use::IfPresent);
-        assert_eq!(Use::parse("never").unwrap(), Use::Never);
-        assert!(Use::parse("sometimes").unwrap_err().contains("auto, if_present or never"));
+        assert_eq!(step(BrowserUse::Auto, none, true), Step::Ready);
+        assert_eq!(step(BrowserUse::IfPresent, none, false), Step::Ready);
+        assert_eq!(step(BrowserUse::Auto, lacks, true), Step::Fetch);
+        assert_eq!(step(BrowserUse::Auto, lacks, false), Step::Missing, "the owner turned fetching off");
+        assert_eq!(step(BrowserUse::IfPresent, lacks, true), Step::Missing, "if_present never fetches");
+        assert_eq!(step(BrowserUse::Never, none, true), Step::Declined, "never, even with the browser here");
+        assert_eq!(step(BrowserUse::Never, lacks, true), Step::Declined);
+        assert_eq!(BrowserUse::parse("").unwrap(), BrowserUse::Auto);
+        assert_eq!(BrowserUse::parse("if_present").unwrap(), BrowserUse::IfPresent);
+        assert_eq!(BrowserUse::parse("never").unwrap(), BrowserUse::Never);
+        assert!(BrowserUse::parse("sometimes").unwrap_err().contains("auto, if_present or never"));
     }
 
     /// The answer an agent gets says what's missing and how to get it, under its own code.

@@ -98,11 +98,11 @@ pub fn decay() -> f64 {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub entries: Vec<Listed>,
-    pub uses: Vec<Use>,
+    pub uses: Vec<PassedUse>,
     pub links: Vec<Link>,
     /// Failed uses the chain shows: failed lines claimed past their payer's free-failure cap (R4.22), which a claim
     /// marks failed. A failed line within the cap is never claimed, so it never reaches the chain.
-    pub failures: Vec<Failure>,
+    pub failures: Vec<FailedUse>,
     /// The disclosed canary operator (R5.9): the platform.
     pub canary_operator: Option<Address>,
     pub canary_commitments: Vec<CanaryCommitment>,
@@ -133,7 +133,7 @@ pub struct Listed {
 
 /// A claimed line: a passed use, paid from the payer's deposit.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Use {
+pub struct PassedUse {
     pub entry: B256,
     pub payer: Address,
     /// The agent key that signed the line's voucher.
@@ -154,7 +154,7 @@ pub enum Link {
 
 /// A payer's report that a use of an entry failed.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Failure {
+pub struct FailedUse {
     pub entry: B256,
     pub payer: Address,
     pub epoch: u64,
@@ -485,9 +485,9 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
 
     // The evidence, epoch by epoch, in one order whatever order the chain's logs came in: the weights and sums are the
     // same on every node.
-    let mut uses: Vec<&Use> = h.uses.iter().filter(|u| index.contains_key(&u.entry)).collect();
+    let mut uses: Vec<&PassedUse> = h.uses.iter().filter(|u| index.contains_key(&u.entry)).collect();
     uses.sort_by(|a, b| (a.epoch, a.entry, a.payer, a.agent).cmp(&(b.epoch, b.entry, b.payer, b.agent)).then(a.amount.total_cmp(&b.amount)));
-    let mut failures: Vec<&Failure> = h.failures.iter().filter(|f| index.contains_key(&f.entry)).collect();
+    let mut failures: Vec<&FailedUse> = h.failures.iter().filter(|f| index.contains_key(&f.entry)).collect();
     failures.sort_by_key(|f| (f.epoch, f.entry, f.payer));
     let mut records: HashMap<Address, Record> = HashMap::new();
     // epoch => (entry, weight, whether its payer isn't linked to the entry's contributor) for each use that counts in
@@ -783,11 +783,11 @@ pub(crate) fn history_with_default(site: &str, what: &str, entries: &[(B256, Add
         let agent = at(j + 1_000_000);
         for e in 0..3 {
             for k in 0..7 {
-                h.uses.push(Use { entry: strangers[k % 3], payer: at(j), agent, amount: 0.01, epoch: e });
+                h.uses.push(PassedUse { entry: strangers[k % 3], payer: at(j), agent, amount: 0.01, epoch: e });
             }
         }
         for e in 5..=10 {
-            h.uses.push(Use { entry: default, payer: at(j), agent, amount: 0.01, epoch: e });
+            h.uses.push(PassedUse { entry: default, payer: at(j), agent, amount: 0.01, epoch: e });
         }
     }
     h
@@ -834,7 +834,7 @@ mod tests {
 
         fn pay(&mut self, payer: u64, entry: B256, epoch: u64) {
             // Each payer signs with an agent key of its own.
-            self.h.uses.push(Use { entry, payer: wallet(payer), agent: wallet(payer + 1_000_000), amount: FEE, epoch });
+            self.h.uses.push(PassedUse { entry, payer: wallet(payer), agent: wallet(payer + 1_000_000), amount: FEE, epoch });
         }
 
         /// Three strangers' entries on three sites, which payers build their records on.
@@ -1202,8 +1202,8 @@ mod tests {
         s.honest_payers(PAYERS, PAYERS + 2);
         let x = s.list(1, 1, "shop.example", "search items", 1);
         for _ in 0..5 {
-            s.h.failures.push(Failure { entry: x, payer: wallet(PAYERS), epoch: 4 });
-            s.h.failures.push(Failure { entry: x, payer: wallet(PAYERS + 1), epoch: 4 });
+            s.h.failures.push(FailedUse { entry: x, payer: wallet(PAYERS), epoch: 4 });
+            s.h.failures.push(FailedUse { entry: x, payer: wallet(PAYERS + 1), epoch: 4 });
         }
         assert_eq!(standings(&s.h, 5, &NoProofYet).of(x).unwrap().fails, 0.0, "nobody is verified yet");
         let verified = standings(&s.h, 5, &Only(wallet(PAYERS)));
@@ -1235,10 +1235,10 @@ mod tests {
         // Past the penalty, it counts again, once it has a record in the window again.
         let mut later = cheat.clone();
         for k in 0..RECORD_LINES {
-            later.uses.push(Use { entry: id(901 + k % 3), payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: 4 + CANARY_PENALTY - 1 });
+            later.uses.push(PassedUse { entry: id(901 + k % 3), payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: 4 + CANARY_PENALTY - 1 });
         }
         for e in 4 + CANARY_PENALTY..4 + CANARY_PENALTY + 2 {
-            later.uses.push(Use { entry: x, payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: e });
+            later.uses.push(PassedUse { entry: x, payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: e });
         }
         assert_eq!(standings(&later, 4 + CANARY_PENALTY + 2, &NoProofYet).of(x).unwrap().counted_uses, 60);
         // A reveal that doesn't match the first commitment, or comes from anyone but the operator, changes nothing.

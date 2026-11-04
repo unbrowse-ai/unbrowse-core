@@ -754,7 +754,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "earnings",
         sdk_py: "earnings",
-        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
+        run: |node, _| Box::pin(async move { out(earnings::read(&node.chain, chain::owner_address(node.key()?)?).await?) }),
     },
     OwnerCommand {
         name: "collect_earnings",

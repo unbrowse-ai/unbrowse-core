@@ -46,64 +46,43 @@ mod judge;
 mod peers;
 mod mcp;
 mod window;
-pub(crate) use search::*;
-use browse::*;
-pub(crate) use goal::*;
-use pages::*;
-pub use call::*;
-use judge::*;
-use peers::*;
-use mcp::*;
-pub use window::*;
+mod events;
+mod fail;
+
+// What the parts give each other (by `super::*`) and the rest of the node (`pub(crate)`), each item by name.
+pub(crate) use search::entries;
+pub(crate) use goal::{do_goal, goal_words};
+pub(crate) use call::{call_entry, heal_frames};
+#[cfg(test)]
+pub(crate) use call::do_call;
+pub(crate) use window::owner_token;
+pub(crate) use events::Events;
+pub(crate) use fail::Fail;
+use search::{do_search, is_network_entry, listed_text, reputation_json, standings, NETWORK_WAIT_ALONE, Ranking, STANDINGS_WAIT};
+use browse::{do_browse, ready, BrowseStep};
+use goal::{bind_inputs, fits, inputs_for, over_max, route_matches_site};
+use pages::{do_pages, has_value, pages_arg, records};
+use call::do_call_fields;
+use judge::do_judge;
+use peers::{node_proof, reserve_leaf, reserve_roots, retired_remote_call, serve_remote_receipt};
+use mcp::{mcp, strings};
+use window::{owner_command, owner_events, owner_frame, owner_only, write_owner_token, Door};
+use fail::{refuse, reply};
 
 #[cfg(test)]
 mod tests;
 
 type Reply = (StatusCode, Json<Value>);
-type Fail = (StatusCode, String);
-
-/// The status a primitive fails with, inside the node, when what it needed was the browser (`browsers::Missing`): it
-/// goes to agents as 422 with `"code": "browser_missing"` and what the browser lacked (`answer_of`), never as itself.
-pub(crate) const BROWSER_MISSING: StatusCode = StatusCode::FAILED_DEPENDENCY;
-
-/// A primitive's failure for a goal that needed the browser.
-fn browser_missing(m: crate::browsers::Missing) -> Fail {
-    (BROWSER_MISSING, m.message)
-}
-
-/// What an agent is answered for a failure: `{"error": why}` with its status, and for the browser missing, 422 with its
-/// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was.
-fn answer_of(status: StatusCode, msg: &str) -> (StatusCode, Value) {
-    if status == BROWSER_MISSING {
-        let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
-        body["error"] = json!(msg);
-        return (StatusCode::UNPROCESSABLE_ENTITY, body);
-    }
-    (status, json!({ "error": msg }))
-}
-
-fn refuse(status: StatusCode, msg: &str) -> Reply {
-    let (status, body) = answer_of(status, msg);
-    (status, Json(body))
-}
-
-fn reply(r: Result<Value, Fail>) -> Reply {
-    match r {
-        Ok(v) => (StatusCode::OK, Json(v)),
-        Err((s, m)) => refuse(s, &m),
-    }
-}
-
 fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
+        .ok_or(Fail::Status(StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
     if !node.unlocked() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::node::WAITING_FOR_KEY.into()));
+        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, crate::node::WAITING_FOR_KEY.into()));
     }
-    agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into()))
+    agents::by_token(node.keys.as_ref(), token).ok_or(Fail::Status(StatusCode::UNAUTHORIZED, STALE_KEY.into()))
 }
 
 /// What an agent whose key no longer opens the node hears: a key is made from the owner's root key, so one made before
@@ -115,41 +94,6 @@ fn route_json(r: &store::Route) -> Value {
     json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
             "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
             "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret, "kind": i.kind() })).collect::<Vec<_>>() })
-}
-
-/// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
-#[derive(Clone)]
-pub struct Events(tokio::sync::broadcast::Sender<(String, Value)>);
-
-impl Default for Events {
-    fn default() -> Self {
-        Events(tokio::sync::broadcast::channel(256).0)
-    }
-}
-
-impl Events {
-    /// Sends `event` to everyone watching. A payload that doesn't serialise is said in the log and not sent, rather
-    /// than sent as a null a watcher can't tell from a real one; with nobody watching, the send has no one to reach.
-    pub fn emit<T: serde::Serialize>(&self, event: &str, payload: T) {
-        match serde_json::to_value(payload) {
-            // An error here means nobody is watching.
-            Ok(v) => drop(self.0.send((event.to_string(), v))),
-            Err(e) => eprintln!("events: dropped a {event} event whose payload doesn't serialise: {e}"),
-        }
-    }
-
-    /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.
-    pub fn watchers(&self) -> usize {
-        self.0.receiver_count()
-    }
-
-    /// The same, also written to the log in a dev build, so a run can be checked headless.
-    pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
-        if crate::node::DEV {
-            eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
-        }
-        self.emit(event, payload);
-    }
 }
 
 // ---- the agent API: every primitive, once ----
@@ -323,7 +267,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("Candidates"),
         sdk: &["candidates"],
         cli: "verify-candidates",
-        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
+        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| Fail::Status(StatusCode::BAD_GATEWAY, e)) }),
     },
     Primitive {
         tool: "unbrowse_verify",
@@ -345,7 +289,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "verify",
         run: |node, _, args| Box::pin(async move {
             let amount = number_arg(&args, "amount")?;
-            crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
+            crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))
         }),
     },
     Primitive {
@@ -410,7 +354,7 @@ fn text_arg(args: &Value, k: &str) -> String {
 /// A number argument (`mistyped_arg` has refused one of another type). Required where it is read, so absent it is
 /// refused too: an amount is never read as 0, which can mean "take it off".
 fn number_arg(args: &Value, k: &str) -> Result<f64, Fail> {
-    args.get(k).and_then(Value::as_f64).ok_or_else(|| (StatusCode::BAD_REQUEST, format!("{k} is a number")))
+    args.get(k).and_then(Value::as_f64).ok_or_else(|| Fail::Status(StatusCode::BAD_REQUEST, format!("{k} is a number")))
 }
 
 /// The first argument the primitive requires that `args` lacks: absent, null, or an empty string.
@@ -455,10 +399,10 @@ fn typed_http_arg(schema: &Value, k: &str, v: String) -> Value {
 /// name (an MCP tool, or an HTTP route template).
 async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str) -> Result<Value, Fail> {
     if let Some(k) = missing_arg(p, &args) {
-        return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     if let Some((k, ty)) = mistyped_arg(p, &args) {
-        return Err((StatusCode::BAD_REQUEST, format!("{} takes {k} as a {ty}", p.tool)));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("{} takes {k} as a {ty}", p.tool)));
     }
     let started = std::time::Instant::now();
     let r = (p.run)(node, a, args.clone()).await;
@@ -468,19 +412,28 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     // What the agent's next report is probably about; and the node's own error, which it reports itself.
     if p.tool != "unbrowse_report" {
         report::observe(&a.address, p.tool, &args, &r);
-        if let Err((StatusCode::INTERNAL_SERVER_ERROR, m)) = &r {
+        if let Err(Fail::Status(StatusCode::INTERNAL_SERVER_ERROR, m)) = &r {
             report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
         }
     }
     r
 }
 
+/// One HTTP request for a primitive, as the router took it apart: its headers (the agent's token), the values its
+/// path named, its query and its body.
+pub(crate) struct HttpCall<'a> {
+    pub(crate) headers: HeaderMap,
+    pub(crate) path: HashMap<String, String>,
+    pub(crate) query: HashMap<String, String>,
+    pub(crate) body: &'a [u8],
+}
+
 /// The HTTP side of a primitive: the path's values, the query and the JSON body, merged under the tool's argument
 /// names (the path's win), then run as the tool would be.
-pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers: HeaderMap, path: HashMap<String, String>, query: HashMap<String, String>, body: &[u8]) -> Reply {
+pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, HttpCall { headers, path, query, body }: HttpCall<'_>) -> Reply {
     let a = match agent(&node, &headers) {
         Ok(a) => a,
-        Err((s, m)) => return refuse(s, &m),
+        Err(f) => return reply(Err(f)),
     };
     let mut args = match body.iter().all(u8::is_ascii_whitespace) {
         true => serde_json::Map::new(),
@@ -549,7 +502,7 @@ pub(crate) struct DoBody {
     /// The browsing session a page this opens belongs to (`browse_session`).
     #[serde(default)]
     session: String,
-    /// Whether this may use the browser (`browsers::Use`): `auto`, `if_present` or `never`; empty is `auto`.
+    /// Whether this may use the browser (`browsers::BrowserUse`): `auto`, `if_present` or `never`; empty is `auto`.
     #[serde(default)]
     browser: String,
     /// The answer's fields to get besides the route's defaults, by path, or `*` for all of it (`unbrowse_learn::fields`).
@@ -586,19 +539,24 @@ async fn health(State(node): State<Arc<Node>>) -> Json<crate::health::Health> {
     Json(crate::health::of(&node))
 }
 
-pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
-    let token = owner.clone();
-    let door = Door { node: node.clone(), owner: Arc::new(owner) };
-    let owner = Router::new()
+/// The owner's routes, each behind the owner's token (`owner_only`).
+fn owner_router(door: Door) -> Router {
+    Router::new()
         .route("/owner/events", get(owner_events))
         .route("/owner/frame", get(owner_frame))
         .route("/owner/{cmd}", post(owner_command).layer(axum::middleware::from_fn(counted)))
-        .with_state(door);
+        .route_layer(axum::middleware::from_fn_with_state(door.clone(), owner_only))
+        .with_state(door)
+}
+
+pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
+    let token = owner.clone();
+    let owner = owner_router(Door { node: node.clone(), owner: Arc::new(owner) });
     // Every agent primitive's route, made from the one list the MCP tools are made from.
     let mut app = Router::new();
     for p in PRIMITIVES {
         let h = move |State(node): State<Arc<Node>>, path: Option<Path<HashMap<String, String>>>, Query(query): Query<HashMap<String, String>>, headers: HeaderMap, body: axum::body::Bytes| async move {
-            answer_http(p, node, headers, path.map(|Path(p)| p).unwrap_or_default(), query, &body).await
+            answer_http(p, node, HttpCall { headers, path: path.map(|Path(p)| p).unwrap_or_default(), query, body: &body }).await
         };
         app = app.route(p.path, if p.method == "GET" { get(h) } else { post(h) });
     }

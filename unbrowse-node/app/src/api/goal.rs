@@ -9,13 +9,13 @@ use super::*;
 /// never tried again another way: it may have landed.
 pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
     let goal = body.goal.trim().to_string();
     if goal.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
     }
-    let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let browser = crate::browsers::BrowserUse::parse(&body.browser).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))?;
     let url = body.url.trim().to_string();
     let routes = store::load_routes();
     // A route learned on another page holds that page's item: it does this url only where the two differ in what the
@@ -42,7 +42,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
-        return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
+        return Err(Fail::Status(StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
@@ -97,16 +97,16 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             }
             Ok(r) => fail(r["error"].clone()),
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
-            Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
+            Err(Fail::Status(StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
             // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
-            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
+            Err(Fail::Status(StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
             Err(e) if n == 0 => return Err(e),
-            Err((_, e)) => fail(json!(e)),
+            Err(f) => fail(json!(f.into_message())),
         };
         failed = failed.or(this);
     }
     if url.is_empty() {
-        return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
+        return Err(Fail::Status(StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
     }
     // Other contributors' routes for the page's site come before the browser (R3.1). The node pays their fee itself,
     // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
@@ -134,13 +134,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         if let Some(u) = &unpaid {
             why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
         }
-        return Err((StatusCode::FORBIDDEN, why));
+        return Err(Fail::Status(StatusCode::FORBIDDEN, why));
     }
     // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
     // said it, and one the browser can't change ends here.
     let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
         learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
-        learn::Plain::Refused(why) => return Err((StatusCode::BAD_GATEWAY, why)),
+        learn::Plain::Refused(why) => return Err(Fail::Status(StatusCode::BAD_GATEWAY, why)),
         learn::Plain::Page(refusal) => (None, refusal),
     };
     let learned = match plain {
@@ -370,8 +370,8 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             }
             // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
             // so in plain words (`payment_refused`), not only among the entries tried.
-            Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
-            Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
+            Err(Fail::Status(StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
+            Err(f) => failures.push(json!({ "entry_id": entry, "error": f.message() })),
         }
     }
     Ok((None, failures, skipped))

@@ -3,9 +3,9 @@
 use super::*;
 
 /// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
-pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
+pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::BrowserUse) -> Result<(), Fail> {
     let n = node.clone();
-    tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
+    tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await?.map_err(Fail::from)
 }
 
 /// One command an agent sends the node's browser: its words (`["click", "@e3"]`), the site it names (empty for the
@@ -77,7 +77,7 @@ struct Stepped {
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, step: BrowseStep) -> Result<Value, Fail> {
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.
-    ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
+    ready(node, crate::browsers::Need::Hands, crate::browsers::BrowserUse::Auto).await?;
     let session = browse_session(a, &step.session);
     if step.args.first().map(String::as_str) == Some("ask_owner") {
         return ask_owner(node, a, &step.args, &step.site, &session).await;
@@ -97,7 +97,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, step: BrowseStep) -> 
         started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0),
     };
     let (w, args, site) = (walk.clone(), step.args.clone(), step.site.clone());
-    let out = tokio::task::spawn_blocking(move || w.act(&args, &site)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out = tokio::task::spawn_blocking(move || w.act(&args, &site)).await?;
     node.events.emit("activity", ());
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
@@ -108,7 +108,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, step: BrowseStep) -> 
     if let Some(on) = on {
         walk.clone().after_reply(on);
     }
-    let stepped = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let stepped = out.map_err(|e| Fail::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(walk.reply(&step.args, stepped))
 }
 
@@ -295,10 +295,10 @@ pub(super) fn browse_session(a: &Agent, named: &str) -> String {
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
 pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
     if crate::hands::asks().iter().any(|x| x.site == on) {
-        return Err((StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
+        return Err(Fail::Status(StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
     }
     let why = format!("approve paying with {} on {}", pay.card, pay.merchant);
     let (card, merchant) = (pay.card.clone(), pay.merchant.clone());
@@ -313,10 +313,10 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     .await;
     match answer {
         crate::hands::Answer::Done => Ok(()),
-        crate::hands::Answer::Declined => Err((StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
+        crate::hands::Answer::Declined => Err(Fail::Status(StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
         crate::hands::Answer::NoAnswer => {
             node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
-            Err((StatusCode::REQUEST_TIMEOUT, format!("the owner didn't answer whether to pay with {card} on {merchant}, so nothing was filled: tell the user, and try again when they're there")))
+            Err(Fail::Status(StatusCode::REQUEST_TIMEOUT, format!("the owner didn't answer whether to pay with {card} on {merchant}, so nothing was filled: tell the user, and try again when they're there")))
         }
     }
 }
@@ -333,13 +333,12 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         crate::browse::to_front(&browser, &session2);
         Ok((browser, on))
     })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    .await?
+    .map_err(|e| Fail::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     if crate::browse::card_granted(&on, &card.label, session) {
         return Ok(());
     }
-    let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let shown = card.shown().map_err(|e| Fail::Status(StatusCode::NOT_FOUND, e))?;
     ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
     // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
     // asks again.
@@ -353,9 +352,9 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
 /// page is now, never what was typed. The session the owner earned stays in the site's profile.
 pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
-    let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (why, wait) = crate::hands::parse_ask(args).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))?;
     let (named, session2) = (site.trim().to_string(), session.to_string());
     let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
@@ -364,18 +363,17 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         crate::browse::to_front(&on, &session2);
         Ok(on)
     })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    .await?
+    .map_err(|e| Fail::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     if crate::hands::asks().iter().any(|x| x.site == on) {
-        return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
+        return Err(Fail::Status(StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
     // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
     // the agent hears so now, not after a wait nobody can answer.
     let watching = node.events.clone();
     crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|e| Fail::Status(StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity::new(a.name.clone(), on.clone(), format!("Asked you to take over the page: {why}"), "hands", "waiting"));
     let events = node.events.clone();
     // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.

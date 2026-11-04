@@ -689,7 +689,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         if session != HEAL {
             sweep(&site, &tab);
         }
-        let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
+        let out = Said::from_output(run(&site, Some(&tab), &script_timeout_first(args))?);
         if out.ok {
             let mut opened = OPENED.locked();
             if !opened.contains(&site) {
@@ -742,7 +742,7 @@ struct Said {
 }
 
 impl Said {
-    fn of(o: std::process::Output) -> Said {
+    fn from_output(o: std::process::Output) -> Said {
         Said { ok: o.status.success(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
     }
 }
@@ -782,7 +782,7 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
     let what = if running { closing(labels.as_deref(), tab, others(site, tab)) } else { Closing::Browser };
     match what {
         Closing::Tab => {
-            let out = Said::of(run(site, None, &["tab", "close", tab])?);
+            let out = Said::from_output(run(site, None, &["tab", "close", tab])?);
             if out.ok {
                 TABS.locked().retain(|h| !(h.site == site && h.tab == tab));
                 scripts_closed(site, Some(tab));
@@ -796,7 +796,7 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
             Ok(Said { ok: true, out: format!("This session has no tab open in {site}'s browser, so nothing was closed: other sessions' tabs stay open."), err: String::new() })
         }
         Closing::Browser => {
-            let out = Said::of(run(site, Some(tab), &["close"])?);
+            let out = Said::from_output(run(site, Some(tab), &["close"])?);
             closed(&sockets(), site);
             OPENED.locked().retain(|s| s != site);
             TABS.locked().retain(|h| h.site != site);
@@ -1210,8 +1210,8 @@ fn gate(name: &str) -> std::sync::Arc<Mutex<()>> {
     g
 }
 
-/// Holds `gate` once it is free, waiting up to `most`.
-fn hold(gate: &Mutex<()>, most: std::time::Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+/// Locks `gate` once it is free, waiting up to `most`.
+fn lock_within(gate: &Mutex<()>, most: std::time::Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
     let since = std::time::Instant::now();
     loop {
         match gate.try_lock() {
@@ -1226,7 +1226,7 @@ fn hold(gate: &Mutex<()>, most: std::time::Duration) -> Option<std::sync::MutexG
 /// Waits this command's turn at `site`'s browser. The browser runs one command at a time; waiting here instead of
 /// at its socket keeps another session's long command from running out the time this one's answer is given.
 fn take_turn<'a>(gate: &'a Mutex<()>, site: &str) -> Result<std::sync::MutexGuard<'a, ()>, String> {
-    hold(gate, TURN_WAIT).ok_or_else(|| format!("{site}'s browser was busy with other sessions' commands for {} s: try again shortly", TURN_WAIT.as_secs()))
+    lock_within(gate, TURN_WAIT).ok_or_else(|| format!("{site}'s browser was busy with other sessions' commands for {} s: try again shortly", TURN_WAIT.as_secs()))
 }
 
 /// Runs one command of the browser CLI on `site`'s browser, in `tab`, in its turn. The first command, which starts the

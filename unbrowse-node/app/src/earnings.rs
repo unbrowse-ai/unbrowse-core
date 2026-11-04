@@ -97,7 +97,7 @@ pub fn tranche(e: u64, vest: u64, now: u64, outs: &[u64]) -> u8 {
     }
 }
 
-pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
+pub async fn read(chain: &Chain, me: Address) -> Result<Earnings, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(chain::url());
     let s = LeanSettlement::new(d.settlement, &p);

@@ -1,4 +1,10 @@
 use super::*;
+use super::browse::browse_session;
+use super::fail::Fail;
+use super::search::{merged, network_route_json, with_network};
+use super::goal::{holds_goal, page_routes, path_inputs, payment_refused, read_only_goal, reads_only, route_can_reuse_for_url, routes_for, superseded, takes_all, writes_goal, Skipped};
+use super::mcp::{in_mcp_session, mcp_answer, tools};
+use super::window::picture_type;
 
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
 #[test]
@@ -57,7 +63,7 @@ fn a_node_without_its_browser_says_so() {
     let (n, h) = (node.clone(), headers.clone());
     let (status, Json(r)) = rt.block_on(async move {
         let body = json!({ "do": ["open", "https://example.com/"] }).to_string();
-        tokio::time::timeout(std::time::Duration::from_secs(20), answer_http(prim("unbrowse_browse"), n, h, HashMap::new(), HashMap::new(), body.as_bytes())).await.expect("no wait")
+        tokio::time::timeout(std::time::Duration::from_secs(20), answer_http(prim("unbrowse_browse"), n, HttpCall { headers: h, path: HashMap::new(), query: HashMap::new(), body: body.as_bytes() })).await.expect("no wait")
     });
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
     assert_eq!(r["code"], "browser_missing", "{r}");
@@ -76,7 +82,7 @@ fn a_node_without_its_browser_says_so() {
     assert_eq!(said["code"], "browser_missing", "{said}");
 
     let (n, h) = (node.clone(), headers.clone());
-    let (status, Json(w)) = rt.block_on(async move { answer_http(prim("unbrowse_whoami"), n, h, HashMap::new(), HashMap::new(), b"").await });
+    let (status, Json(w)) = rt.block_on(async move { answer_http(prim("unbrowse_whoami"), n, HttpCall { headers: h, path: HashMap::new(), query: HashMap::new(), body: b"" }).await });
     assert_eq!(status, StatusCode::OK);
     assert_eq!((w["browser"].clone(), w["browser_fetch"].clone()), (json!("missing"), json!(false)), "{w}");
     crate::apischema::check(&(prim("unbrowse_whoami").returns)(), &w, &crate::apischema::types()).unwrap_or_else(|e| panic!("whoami answered {w}: {e}"));
@@ -84,7 +90,7 @@ fn a_node_without_its_browser_says_so() {
     let (n, h) = (node.clone(), headers.clone());
     let (status, Json(d)) = rt.block_on(async move {
         let body = json!({ "goal": "list items", "url": "https://example.com/", "browser": "sometimes" }).to_string();
-        answer_http(prim("unbrowse_do"), n, h, HashMap::new(), HashMap::new(), body.as_bytes()).await
+        answer_http(prim("unbrowse_do"), n, HttpCall { headers: h, path: HashMap::new(), query: HashMap::new(), body: body.as_bytes() }).await
     });
     assert_eq!(status, StatusCode::BAD_REQUEST, "{d}");
     assert!(d["error"].as_str().unwrap().contains("auto, if_present or never"), "{d}");
@@ -160,21 +166,23 @@ async fn only_the_owners_token_takes_over_a_page() {
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
     });
-    let door = Door { node, owner: Arc::new("the-owners-token".into()) };
-    let as_agent = || {
-        let mut h = HeaderMap::new();
-        h.insert("authorization", "Bearer an-agents-token".parse().unwrap());
-        h
-    };
+    // The owner's routes as `serve` mounts them, behind their layer, on a port of their own.
+    let router = owner_router(Door { node, owner: Arc::new("the-owners-token".into()) });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let status = |r: reqwest::RequestBuilder| async move { r.send().await.unwrap().status().as_u16() };
     for cmd in ["hands", "hands_watch", "hands_input", "hands_give_back", "hands_stop"] {
         let body = json!({ "site": "a.example", "kind": "text", "text": "x" });
-        let (status, _) = owner_command(State(door.clone()), Path(cmd.into()), as_agent(), Some(Json(body.clone()))).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{cmd} with an agent's token");
-        let (status, _) = owner_command(State(door.clone()), Path(cmd.into()), HeaderMap::new(), Some(Json(body))).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{cmd} with no token");
+        let post = || client.post(format!("{at}/owner/{cmd}")).json(&body);
+        assert_eq!(status(post().bearer_auth("an-agents-token")).await, 401, "{cmd} with an agent's token");
+        assert_eq!(status(post()).await, 401, "{cmd} with no token");
     }
-    let picture = owner_frame(State(door.clone()), as_agent(), Query(FrameQuery { walk: "hands:a.example".into() })).await;
-    assert_eq!(picture.status(), StatusCode::UNAUTHORIZED);
+    let picture = client.get(format!("{at}/owner/frame?walk=hands:a.example")).bearer_auth("an-agents-token");
+    assert_eq!(status(picture).await, 401);
+    assert_eq!(status(client.get(format!("{at}/owner/events"))).await, 401, "nor the node's events");
+    served.abort();
     let tools = tools().to_string();
     assert!(!tools.contains("hands_"), "no agent tool drives the owner's screen");
     assert!(tools.contains("ask_owner"), "an agent can only ask");
@@ -804,7 +812,7 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     let call = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
     let path = HashMap::from([("id".to_string(), entry)]);
     let (status, Json(r)) = rt.block_on(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(30), answer_http(call, node, headers, path, HashMap::new(), said.as_bytes())).await.expect("the call never waits for the owner")
+        tokio::time::timeout(std::time::Duration::from_secs(30), answer_http(call, node, HttpCall { headers, path, query: HashMap::new(), body: said.as_bytes() })).await.expect("the call never waits for the owner")
     });
     assert_eq!(status, StatusCode::OK, "{r}");
     crate::apischema::check(&(call.returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("the call answered {r}: {e}"));
@@ -879,7 +887,7 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
         let (n, h) = (node.clone(), headers.clone());
         let path: HashMap<String, String> = path.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let body = body.to_string();
-        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), answer_http(prim(tool), n, h, path, HashMap::new(), body.as_bytes())).await.expect("answered") })
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), answer_http(prim(tool), n, HttpCall { headers: h, path, query: HashMap::new(), body: body.as_bytes() })).await.expect("answered") })
     };
     let phones = format!("http://127.0.0.1:{port}/search?q=phone");
     let lamps = format!("http://127.0.0.1:{port}/search?q=desk%20lamp");
@@ -1044,7 +1052,7 @@ fn someone_elses_route_never_reaches_this_network() {
         store::save_route(&kept).unwrap();
         let (at, agent) = (node.clone(), agent.clone());
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-        let (status, why) = rt.block_on(async move { do_call(&at, &agent, entry, inputs).await }).expect_err("refused");
+        let (status, why) = rt.block_on(async move { do_call(&at, &agent, entry, inputs).await }).expect_err("refused").into_parts();
         assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
         assert!(why.contains(rule) && why.contains("wasn't made"), "{url}: {why}");
         assert!(store::load_route(&format!("fetched-{n}")).is_none(), "the copy is let go");
@@ -1130,7 +1138,7 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
         let (node, headers) = (node.clone(), headers.clone());
         let own = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         let (path, query, body) = (own(path), own(query), body.to_string());
-        rt.block_on(async move { answer_http(p, node, headers, path, query, body.as_bytes()).await })
+        rt.block_on(async move { answer_http(p, node, HttpCall { headers, path, query, body: body.as_bytes() }).await })
     };
     let names: Vec<Value> = tools().as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
     assert_eq!(names, PRIMITIVES.iter().map(|p| json!(p.tool)).collect::<Vec<_>>(), "MCP lists exactly the primitives");
@@ -1171,12 +1179,12 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     let found = over_mcp("unbrowse_search", json!({ "query": "lamps" }));
     assert!(found["result"]["content"][0]["text"].as_str().unwrap().contains("\"id\": \"lamps\""), "the search found the route: {found}");
     // No key, no answer, on either.
-    let (status, _) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), HeaderMap::new(), HashMap::new(), HashMap::new(), b""));
+    let (status, _) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), HttpCall { headers: HeaderMap::new(), path: HashMap::new(), query: HashMap::new(), body: b"" }));
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // A key the node doesn't know (made before its root key changed) hears how to get one that works.
     let mut stale = HeaderMap::new();
     stale.insert("authorization", "Bearer 0xstale".parse().unwrap());
-    let (status, Json(said)) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), stale, HashMap::new(), HashMap::new(), b""));
+    let (status, Json(said)) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), HttpCall { headers: stale, path: HashMap::new(), query: HashMap::new(), body: b"" }));
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let said = said["error"].as_str().unwrap();
     assert!(said.starts_with("unknown, revoked or expired agent key") && said.contains("unbrowse connect") && said.contains("Agent access"), "{said}");
@@ -1315,9 +1323,40 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let pay = asked.pay.expect("the ask is a payment");
     assert_eq!((pay.card.as_str(), pay.route.as_deref()), ("visa (card ending 4242)", Some("buy the ticket")));
     crate::hands::answer(&asked.site, crate::hands::Answer::Declined);
-    let (status, why) = rt.block_on(calling).unwrap().expect_err("a declined payment never runs");
+    let (status, why) = rt.block_on(calling).unwrap().expect_err("a declined payment never runs").into_parts();
     assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
     assert!(why.contains("declined") && !why.contains("4242424242424242"), "{why}");
     drop(rt);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A primitive's scalar arguments are taken only as the type its schema says: a stake amount sent as text, or none,
+/// is refused, never read as 0 (which takes the stake off); a query string's values are read as that type first.
+#[test]
+fn a_mistyped_argument_is_refused_never_read_as_empty_or_zero() {
+    let p = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+    let verify = p("unbrowse_verify");
+    assert_eq!(mistyped_arg(verify, &json!({ "route": "r", "entry": "e", "amount": "5" })), Some(("amount".into(), "number")));
+    assert_eq!(mistyped_arg(verify, &json!({ "route": 7, "entry": "e", "amount": 5 })), Some(("route".into(), "string")));
+    assert_eq!(mistyped_arg(verify, &json!({ "route": "r", "entry": "e", "amount": 5 })), None);
+    assert_eq!(mistyped_arg(p("unbrowse_judge"), &json!({ "route_id": "r", "verdict": "right", "writes": "yes" })), Some(("writes".into(), "boolean")));
+    assert!(number_arg(&json!({}), "amount").is_err(), "an absent amount is no amount");
+    assert_eq!(number_arg(&json!({ "amount": 0.5 }), "amount").unwrap(), 0.5);
+    let schema = (verify.schema)();
+    assert_eq!(typed_http_arg(&schema, "amount", "2.5".into()), json!(2.5));
+    assert_eq!(typed_http_arg(&schema, "amount", "lots".into()), json!("lots"), "left as text, then refused");
+    assert_eq!(typed_http_arg(&schema, "route", "12".into()), json!("12"), "a string stays a string");
+    assert_eq!(typed_http_arg(&(p("unbrowse_judge").schema)(), "writes", "true".into()), json!(true));
+}
+
+/// A goal that needed the browser fails as the browser's 422, with its code, wherever it is answered; a task that
+/// failed inside the node is the node's 500.
+#[test]
+fn a_missing_browser_is_answered_as_the_browsers_422() {
+    let f = Fail::BrowserMissing("no browser here".into());
+    let (status, body) = f.answer();
+    assert_eq!((status, f.status()), (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::UNPROCESSABLE_ENTITY));
+    assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("no browser here"), Some("browser_missing")));
+    let (status, body) = Fail::Status(StatusCode::CONFLICT, "busy".into()).answer();
+    assert_eq!((status, body), (StatusCode::CONFLICT, json!({ "error": "busy" })));
 }

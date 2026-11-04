@@ -38,7 +38,7 @@ fn key(site: &str) -> Option<String> {
 }
 
 /// The policy last read for `site`, if any was.
-pub fn of(site: &str) -> Option<Policy> {
+pub fn last_read(site: &str) -> Option<Policy> {
     let k = key(site)?;
     READ.locked().as_ref()?.get(&k).cloned()
 }
@@ -50,7 +50,7 @@ fn keep(site: &str, p: Policy) {
 
 /// Whether `site`'s policy is due a read in `epoch`: never read, or read in an earlier epoch.
 pub fn due(site: &str, epoch: u64) -> bool {
-    of(site).is_none_or(|p| p.read_at < epoch)
+    last_read(site).is_none_or(|p| p.read_at < epoch)
 }
 
 /// Reads `site`'s policy from the chain if it is due this epoch, and keeps it. A chain that can't say leaves what was
@@ -89,7 +89,7 @@ pub async fn refresh_all(chain_: &chain::Chain, sites: impl IntoIterator<Item = 
 /// Why an entry on `site` at `fee` isn't used under the site's policy: the site delisted its routes, or the fee is
 /// under the site's floor. None when the policy allows it, or none was read.
 pub fn refuses(site: &str, fee: f64) -> Option<String> {
-    let p = of(site)?;
+    let p = last_read(site)?;
     if p.delisted {
         return Some(format!("{site} delisted its routes (its site policy, R4.17): the node doesn't call them"));
     }
@@ -101,13 +101,13 @@ pub fn refuses(site: &str, fee: f64) -> Option<String> {
 
 /// Whether `site`'s policy delists its routes.
 pub fn delisted(site: &str) -> bool {
-    of(site).is_some_and(|p| p.delisted)
+    last_read(site).is_some_and(|p| p.delisted)
 }
 
 /// Whether `site`'s policy declares the host and path of `url` its own (R2.27 (b)): a listed host, exactly, and, when
 /// it lists a path prefix, a path under it.
 pub fn declares(site: &str, url: &url::Url) -> bool {
-    let Some(p) = of(site) else { return false };
+    let Some(p) = last_read(site) else { return false };
     let Some(host) = url.host_str() else { return false };
     p.hosts.iter().any(|h| {
         let (hh, prefix) = match h.find('/') {

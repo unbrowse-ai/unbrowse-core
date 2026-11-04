@@ -20,9 +20,9 @@ pub(super) struct UseRecord {
     delisted: std::collections::HashMap<FixedBytes<32>, Vec<u64>>,
     left: std::collections::HashMap<Address, Vec<u64>>,
     fees: std::collections::HashMap<Address, U256>,
-    uses: Vec<crate::rank::reputation::Use>,
+    uses: Vec<crate::rank::reputation::PassedUse>,
     /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
-    failures: Vec<crate::rank::reputation::Failure>,
+    failures: Vec<crate::rank::reputation::FailedUse>,
     keys: std::collections::BTreeSet<(Address, Address)>,
     sent: std::collections::BTreeSet<(Address, Address)>,
     /// Each wallet whose USDC sends have been read, and up to which block.
@@ -52,9 +52,9 @@ fn record_domain_event(r: &mut UseRecord, log: &alloy::primitives::Log) {
 /// cap (paid like a passed one, R4.22, and marked failed by its event), a failure of the entry, never a pass (R5.2).
 fn record_claim(r: &mut UseRecord, ev: &LeanSettlement::Claimed, amount: f64, epoch: u64) {
     if ev.passed {
-        r.uses.push(crate::rank::reputation::Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount, epoch });
+        r.uses.push(crate::rank::reputation::PassedUse { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount, epoch });
     } else {
-        r.failures.push(crate::rank::reputation::Failure { entry: ev.entryId, payer: ev.payer, epoch });
+        r.failures.push(crate::rank::reputation::FailedUse { entry: ev.entryId, payer: ev.payer, epoch });
     }
 }
 
@@ -242,7 +242,7 @@ mod tests {
         record_claim(&mut r, &line(true), 0.01, 5);
         record_claim(&mut r, &line(false), 0.01, 5);
         assert_eq!(r.uses.len(), 1, "one pass");
-        assert_eq!(r.failures, vec![crate::rank::reputation::Failure { entry: FixedBytes::repeat_byte(3), payer: Address::repeat_byte(1), epoch: 5 }]);
+        assert_eq!(r.failures, vec![crate::rank::reputation::FailedUse { entry: FixedBytes::repeat_byte(3), payer: Address::repeat_byte(1), epoch: 5 }]);
     }
 
     /// A domain's escrow is claimed by the wallet its latest proof or binding names, and by nobody once that binding is

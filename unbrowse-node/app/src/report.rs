@@ -796,14 +796,14 @@ pub struct Last {
     pub tool: &'static str,
     pub route_id: Option<String>,
     /// The agent's last call that failed, this one or an earlier one.
-    pub failure: Option<Failure>,
+    pub failure: Option<FailedCall>,
 }
 
 /// A call that failed: when, which tool, the coarse class telemetry uses, and the error as the node describes it:
 /// the status it answered, or the failed call's variant and status ([`crate::run::failure_variant`]). Never the
 /// error the agent was told, which can carry the site's own words.
 #[derive(Clone, Debug)]
-pub struct Failure {
+pub struct FailedCall {
     pub at: u64,
     pub tool: &'static str,
     pub class: &'static str,
@@ -1450,7 +1450,7 @@ fn failure_of(route_id: Option<&str>) -> String {
 /// Notes an agent's call as it ends: which tool, which route, and how it failed if it did: the status the node
 /// answered, or the failed call's variant and status. Never the words the agent was told, which can be the site's.
 /// A report the agent files soon after is read as about it.
-pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, (StatusCode, String)>) {
+pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, crate::api::Fail>) {
     let route_id = args
         .get("route_id")
         .and_then(Value::as_str)
@@ -1458,13 +1458,13 @@ pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, 
         .or_else(|| r.as_ref().ok().and_then(|v| v.pointer("/route/id").or_else(|| v.pointer("/route_failed/route_id"))).and_then(Value::as_str).map(String::from));
     let now = store::now();
     let failed = match r {
-        Err((status, _)) => Some((telemetry::error_class(*status), format!("the node answered {}", status.as_u16()))),
+        Err(f) => Some((telemetry::error_class(f.status()), format!("the node answered {}", f.status().as_u16()))),
         Ok(v) if v.get("ok").or_else(|| v.pointer("/result/ok")).and_then(Value::as_bool) == Some(false) => Some(("site", failure_of(route_id.as_deref()))),
         Ok(_) => None,
     };
     let mut last = LAST.locked();
     let map = last.get_or_insert_with(HashMap::new);
-    let failure = failed.map(|(class, error)| Failure { at: now, tool, class, error }).or_else(|| map.get(agent).and_then(|l| l.failure.clone()));
+    let failure = failed.map(|(class, error)| FailedCall { at: now, tool, class, error }).or_else(|| map.get(agent).and_then(|l| l.failure.clone()));
     map.insert(agent.to_string(), Last { at: now, tool, route_id, failure });
 }
 
@@ -1475,7 +1475,7 @@ fn last_of(agent: &str) -> Option<Last> {
 // ---- the primitive ----
 
 /// `unbrowse_report`: an agent's report, scrubbed, enriched and filed.
-pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, (StatusCode, String)> {
+pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, crate::api::Fail> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let asked = Asked {
         kind: s("kind"),
@@ -1489,7 +1489,7 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
         error: s("error"),
     };
     if !KINDS.contains(&asked.kind.as_str()) {
-        return Err((StatusCode::BAD_REQUEST, format!("kind is one of {}", KINDS.join(", "))));
+        return Err(crate::api::Fail::Status(StatusCode::BAD_REQUEST, format!("kind is one of {}", KINDS.join(", "))));
     }
     let off = Config::off();
     let cfg = GLOBAL.get().map_or(&off, |g| &g.cfg);
@@ -1709,7 +1709,7 @@ mod tests {
         let home = store::scratch_home("report-last");
         store::save_route(&route()).unwrap();
         let known = Known::none();
-        let failure = Failure { at: 1_000_000 - 30, tool: "unbrowse_call", class: "site", error: "the site answered 403: blocked for 203.0.113.9".into() };
+        let failure = FailedCall { at: 1_000_000 - 30, tool: "unbrowse_call", class: "site", error: "the site answered 403: blocked for 203.0.113.9".into() };
         let last = Last { at: 1_000_000 - 30, tool: "unbrowse_call", route_id: Some("r1".into()), failure: Some(failure.clone()) };
         let asked = Asked { kind: "failed".into(), summary: "blocked".into(), ..Asked::default() };
         let (r, _) = build(&asked, &cx(&known, Some(last.clone())));
@@ -1719,7 +1719,7 @@ mod tests {
         shown.as_object_mut().unwrap().remove("install_id");
         crate::apischema::check(&crate::apischema::r("ReportContents"), &shown, &crate::apischema::types()).unwrap_or_else(|e| panic!("{shown}: {e}"));
         // An hour later, the last call is someone else's story.
-        let stale = Last { at: 1_000_000 - 3600, failure: Some(Failure { at: 1_000_000 - 3600, ..failure }), ..last };
+        let stale = Last { at: 1_000_000 - 3600, failure: Some(FailedCall { at: 1_000_000 - 3600, ..failure }), ..last };
         let (r, _) = build(&asked, &cx(&known, Some(stale)));
         assert!(r.get("route").is_none() && r.get("last_error").is_none() && r.get("tool").is_none(), "{r}");
         let _ = std::fs::remove_dir_all(home);
@@ -1734,7 +1734,7 @@ mod tests {
         observe("agent-a", "unbrowse_call", &json!({ "route_id": "r-last" }), &Ok(json!({ "ok": false, "error": site })));
         let f = last_of("agent-a").unwrap().failure.unwrap();
         assert_eq!((f.class, f.error.as_str()), ("site", "Failed: step 1 of 1 answered 403"));
-        observe("agent-b", "unbrowse_do", &json!({}), &Err((StatusCode::BAD_GATEWAY, format!("upstream: {site}"))));
+        observe("agent-b", "unbrowse_do", &json!({}), &Err(crate::api::Fail::Status(StatusCode::BAD_GATEWAY, format!("upstream: {site}"))));
         let f = last_of("agent-b").unwrap().failure.unwrap();
         assert_eq!((f.class, f.error.as_str()), ("internal", "the node answered 502"));
         // A failure the node noted nothing of says its class alone.

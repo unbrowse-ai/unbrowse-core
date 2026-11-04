@@ -99,7 +99,7 @@ pub(super) const AT_ONCE_PER_SITE: usize = 8;
 pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: Vec<Page>) -> Result<Value, Fail> {
     use futures_util::stream::{self, StreamExt};
     if pages.len() > MOST_PAGES {
-        return Err((StatusCode::BAD_REQUEST, format!("{} pages: one call takes at most {MOST_PAGES}", pages.len())));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("{} pages: one call takes at most {MOST_PAGES}", pages.len())));
     }
     let started = std::time::Instant::now();
     let mut sites: Vec<(String, Vec<usize>)> = Vec::new();
@@ -218,7 +218,7 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
     let ms = took.as_millis() as u64;
     let r = match r {
         Ok(r) => r,
-        Err((_, e)) => return json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": e }),
+        Err(f) => return json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.into_message() }),
     };
     let how = r["how"].as_str().unwrap_or_default().to_string();
     let mut out = json!({ "url": url, "how": how, "ms": ms });

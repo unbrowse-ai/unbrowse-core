@@ -1613,7 +1613,7 @@ mod tests {
 
     async fn call_kept(n: &Arc<Node>, agent: &crate::agents::Agent, route_id: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-        crate::api::do_call(n, agent, format!("{:#x}", chain::test_entry(route_id)), inputs).await
+        crate::api::do_call(n, agent, format!("{:#x}", chain::test_entry(route_id)), inputs).await.map_err(crate::api::Fail::into_parts)
     }
 
     /// A contributor's delist reaches a node that kept the body and runs it from there: the chain's word that the
@@ -1850,7 +1850,7 @@ mod tests {
             let (agent, entry) = (agent.clone(), entry.to_string());
             self.on(move |n| async move {
                 let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-                crate::api::do_call(&n, &agent, entry, inputs).await
+                crate::api::do_call(&n, &agent, entry, inputs).await.map_err(crate::api::Fail::into_parts)
             })
         }
 
@@ -1860,7 +1860,7 @@ mod tests {
             let agent = agent.clone();
             let body: crate::api::DoBody =
                 serde_json::from_value(serde_json::json!({ "goal": "search items", "url": format!("http://shop.localtest.me:{port}/?q=desk+lamps") })).unwrap();
-            self.on(move |n| async move { crate::api::do_goal(&n, &agent, body).await })
+            self.on(move |n| async move { crate::api::do_goal(&n, &agent, body).await.map_err(crate::api::Fail::into_parts) })
         }
 
         /// The owner's settings for this node, changed by `f`.
@@ -2035,9 +2035,9 @@ mod tests {
         let (before, txs, earned) = x.on(move |n| async move {
             let keys = n.keys.as_ref();
             let me = chain::owner_address(keys).unwrap();
-            let before = crate::earnings::of(&n.chain, me).await.unwrap();
+            let before = crate::earnings::read(&n.chain, me).await.unwrap();
             let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
-            (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
+            (before, txs, crate::earnings::read(&n.chain, me).await.unwrap())
         });
         assert!(before.verifying.uncollected > 0.0 && before.delegating.uncollected > 0.0, "to collect: {before:?}");
         assert_eq!(before.verifying.earned + before.delegating.earned, 0.0, "nothing collected yet");

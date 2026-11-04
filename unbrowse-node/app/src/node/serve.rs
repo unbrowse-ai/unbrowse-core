@@ -70,7 +70,7 @@ pub(crate) fn run() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             if n.unlocked() {
-                link::tell(&n, "node_started");
+                link::send_event(&n, "node_started");
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
                 if let Ok(keys) = n.key() {

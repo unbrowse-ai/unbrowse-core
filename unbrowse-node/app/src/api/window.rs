@@ -49,11 +49,18 @@ pub(super) fn is_owner(door: &Door, headers: &HeaderMap) -> bool {
     crate::agents::same_token(&door.owner, sent)
 }
 
-/// `POST /owner/{command}` with the command's arguments as a JSON object: everything the window does.
-pub(super) async fn owner_command(State(door): State<Door>, Path(cmd): Path<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Reply {
-    if !is_owner(&door, &headers) {
-        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only");
+/// Refuses, before any owner route sees it, a request without the owner's token: the layer on the owner's router, so
+/// every route on it is the owner's alone by construction.
+pub(super) async fn owner_only(State(door): State<Door>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !is_owner(&door, req.headers()) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
     }
+    next.run(req).await
+}
+
+/// `POST /owner/{command}` with the command's arguments as a JSON object: everything the window does.
+pub(super) async fn owner_command(State(door): State<Door>, Path(cmd): Path<String>, body: Option<Json<Value>>) -> Reply {
     let args = body.map(|Json(v)| v).unwrap_or(json!({}));
     match crate::owner::owner(&door.node, &cmd, args).await {
         Ok(v) => (StatusCode::OK, Json(v)),
@@ -79,11 +86,8 @@ pub(super) fn picture_type(pic: &[u8]) -> &'static str {
 }
 
 /// `GET /owner/frame?walk=…`: the latest picture of a walk (the newest walk's without one), as a JPEG.
-pub(super) async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Query<FrameQuery>) -> axum::response::Response {
+pub(super) async fn owner_frame(State(door): State<Door>, Query(q): Query<FrameQuery>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if !is_owner(&door, &headers) {
-        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
-    }
     // The pictures of a page the owner is watching to take over (`hands:<site>`), else a walk's.
     match crate::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
         Some(pic) => ([(axum::http::header::CONTENT_TYPE, picture_type(&pic)), (axum::http::header::CACHE_CONTROL, "no-store")], pic).into_response(),
@@ -92,13 +96,10 @@ pub(super) async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Qu
 }
 
 /// `GET /owner/events`: what happens on the node as it happens, as server-sent events.
-pub(super) async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::response::Response {
+pub(super) async fn owner_events(State(door): State<Door>) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use axum::response::IntoResponse;
-    if !is_owner(&door, &headers) {
-        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
-    }
-    let rx = door.node.events.0.subscribe();
+    let rx = door.node.events.subscribe();
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {

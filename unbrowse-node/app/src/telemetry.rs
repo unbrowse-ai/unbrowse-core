@@ -178,9 +178,9 @@ pub fn error_class(status: StatusCode) -> &'static str {
 
 /// How a tool call ended: answered (`ok`), answered with the site's call failing (`failed`, class `site`), or
 /// refused (`error`, with the status's class). Nothing from the answer itself is kept.
-pub fn outcome(r: &Result<Value, (StatusCode, String)>) -> (&'static str, Option<&'static str>) {
+pub fn outcome(r: &Result<Value, crate::api::Fail>) -> (&'static str, Option<&'static str>) {
     match r {
-        Err((status, _)) => ("error", Some(error_class(*status))),
+        Err(f) => ("error", Some(error_class(f.status()))),
         Ok(v) if v.get("ok").or_else(|| v.pointer("/result/ok")).and_then(Value::as_bool) == Some(false) => ("failed", Some("site")),
         Ok(_) => ("ok", None),
     }
@@ -379,7 +379,7 @@ impl Telemetry {
     }
 
     /// A tool call that just ended.
-    pub fn tool_call(&self, tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
+    pub fn tool_call(&self, tool: &'static str, took: Duration, r: &Result<Value, crate::api::Fail>) {
         let (outcome, class) = outcome(r);
         self.record("tool_call", Some(tool), outcome, Some(took), class);
     }
@@ -449,7 +449,7 @@ pub fn on() -> bool {
 }
 
 /// Records a tool call on the node's telemetry, if it was started and is on.
-pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
+pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, crate::api::Fail>) {
     if let Some(t) = GLOBAL.get() {
         t.tool_call(tool, took, r);
     }
@@ -659,7 +659,7 @@ mod tests {
             // can pause any thread for a few hundred ms, so the line is drawn far from both.
             let started = Instant::now();
             for _ in 0..10_000 {
-                t.tool_call("unbrowse_do", Duration::from_millis(5), &Err((StatusCode::NOT_FOUND, "no route".into())));
+                t.tool_call("unbrowse_do", Duration::from_millis(5), &Err(crate::api::Fail::Status(StatusCode::NOT_FOUND, "no route".into())));
             }
             assert!(started.elapsed() < Duration::from_secs(5), "{url}: recording took {:?}", started.elapsed());
             if url == hung {
@@ -687,8 +687,8 @@ mod tests {
 
     #[test]
     fn a_refused_call_says_only_its_class() {
-        assert_eq!(outcome(&Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()))), ("error", Some("unavailable")));
-        assert_eq!(outcome(&Err((StatusCode::IM_A_TEAPOT, "x".into()))), ("error", Some("other")));
+        assert_eq!(outcome(&Err(crate::api::Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()))), ("error", Some("unavailable")));
+        assert_eq!(outcome(&Err(crate::api::Fail::Status(StatusCode::IM_A_TEAPOT, "x".into()))), ("error", Some("other")));
         assert_eq!(outcome(&Ok(json!({ "how": "called", "result": { "ok": false } }))), ("failed", Some("site")));
         assert_eq!(outcome(&Ok(json!({ "how": "browse" }))), ("ok", None));
         assert_eq!(tool("unbrowse_do"), Some("unbrowse_do"));

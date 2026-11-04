@@ -81,7 +81,7 @@ pub(crate) async fn run_check(node: &Arc<Node>, id: &str, through: Option<alloy:
         .ok_or("no agent key to pay with: make one first")?;
     // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
     let listed = share::listing_of(node, through).await?;
-    let ran = api::call_entry(node, &a, &entry, inputs, "", true, Vec::new()).await.map_err(|(_, m)| m)?;
+    let ran = api::call_entry(node, &a, &entry, inputs, "", true, Vec::new()).await.map_err(api::Fail::into_message)?;
     // A use that failed is a failed line, never a check: say so rather than answer a check with nothing claimed.
     if ran["ok"] == serde_json::Value::Bool(false) {
         return Err(format!("the check's call failed, so it checked nothing: {}", ran["error"].as_str().unwrap_or("the route failed")));

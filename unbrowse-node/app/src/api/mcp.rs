@@ -69,7 +69,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         "tools/call" => {
             let a = match agent(&node, headers) {
                 Ok(a) => a,
-                Err((_, m)) => return err(-32001, m),
+                Err(f) => return err(-32001, f.into_message()),
             };
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
             let args = in_mcp_session(headers, msg.pointer("/params/arguments").cloned().unwrap_or(json!({})));
@@ -80,7 +80,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             let r = run_primitive(p, &node, &a, args, p.tool).await;
             match r {
                 Ok(v) => ok(text(v, false)),
-                Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
+                Err(f) => ok(text(f.answer().1, true)),
             }
         }
         other => err(-32601, format!("method not found: {other}")),

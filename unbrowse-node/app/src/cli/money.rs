@@ -4,7 +4,7 @@ use crate::cli::owner_call;
 use crate::node::{open_identity, root_store};
 use crate::{chain, money, store};
 
-/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
+/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::read`), each with what is vesting,
 /// withdrawable, withdrawn, withheld into the bond, still to collect and held.
 /// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
 /// limit, earnings, and where to add funds (`money`).

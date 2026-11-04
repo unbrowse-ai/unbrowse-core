@@ -15,7 +15,7 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     let wrong = match text_arg(args, "verdict").as_str() {
         "wrong" => true,
         "right" => false,
-        _ => return Err((StatusCode::BAD_REQUEST, "verdict is right or wrong".into())),
+        _ => return Err(Fail::Status(StatusCode::BAD_REQUEST, "verdict is right or wrong".into())),
     };
     let url = text_arg(args, "url").trim().to_string();
     let why = text_arg(args, "why").trim().to_string();
@@ -25,22 +25,22 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     // an earlier mark. A call the node's own rule counts as a write stays one either way.
     let writes = args.get("writes").and_then(Value::as_bool);
     let route = store::load_route(&id)
-        .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
+        .ok_or(Fail::Status(StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
     let page = match url.is_empty() {
         true => None,
-        false => Some(store::page_key(&url).ok_or((StatusCode::BAD_REQUEST, "url isn't a page's address".to_string()))?),
+        false => Some(store::page_key(&url).ok_or(Fail::Status(StatusCode::BAD_REQUEST, "url isn't a page's address".to_string()))?),
     };
     if wrong && page.is_none() && what.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "say which page its answer was wrong for (url), or what its answer really is (what)".into()));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, "say which page its answer was wrong for (url), or what its answer really is (what)".into()));
     }
     if wrong && page.is_some() && why.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "say why its answer was wrong for the page (why): the owner reads it".into()));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, "say why its answer was wrong for the page (why): the owner reads it".into()));
     }
     if what.chars().count() > LONGEST_NAME {
-        return Err((StatusCode::BAD_REQUEST, format!("what is at most {LONGEST_NAME} characters")));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("what is at most {LONGEST_NAME} characters")));
     }
     if fields.len() > MOST_FIELDS {
-        return Err((StatusCode::BAD_REQUEST, format!("fields keeps at most {MOST_FIELDS} paths")));
+        return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("fields keeps at most {MOST_FIELDS} paths")));
     }
     // A path the route's answer doesn't have would empty every later answer, and the page would be learned again: it is
     // refused, by the shape the route's call answered with when it was learned. A route with no recorded shape (a page
@@ -51,13 +51,13 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         let missing: Vec<&str> = fields.iter().map(String::as_str).filter(|f| !holds(f)).collect();
         if !missing.is_empty() {
             let some: Vec<&str> = known.iter().take(4).map(|k| k.path.as_str()).collect();
-            return Err((StatusCode::BAD_REQUEST, format!("the route's answer has no {}: give paths as the call's result names them (result.fields.returned and fields.more), such as {}", missing.join(", "), some.join(", "))));
+            return Err(Fail::Status(StatusCode::BAD_REQUEST, format!("the route's answer has no {}: give paths as the call's result names them (result.fields.returned and fields.more), such as {}", missing.join(", "), some.join(", "))));
         }
     }
     // A route on the network is named by its listing, which peers read: renaming it here would say one thing on this
     // node and another there.
     if !what.is_empty() && (route.listing.is_some() || route.fetched.is_some()) {
-        return Err((StatusCode::CONFLICT, "this route is named by its listing on the network, so it isn't renamed here: judge the page wrong (url) instead, or report it with unbrowse_report".into()));
+        return Err(Fail::Status(StatusCode::CONFLICT, "this route is named by its listing on the network, so it isn't renamed here: judge the page wrong (url) instead, or report it with unbrowse_report".into()));
     }
     let by = a.name.clone();
     let judged = store::update_route(&id, |r| {
@@ -82,8 +82,8 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
             r.write = r.graph.steps.last().is_some_and(store::changes_state) || w;
         }
     })
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-    .ok_or((StatusCode::NOT_FOUND, "the route was deleted meanwhile".to_string()))?;
+    .map_err(|e| Fail::Status(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .ok_or(Fail::Status(StatusCode::NOT_FOUND, "the route was deleted meanwhile".to_string()))?;
     let mut said = Vec::new();
     if let Some(page) = &page {
         said.push(if wrong { format!("wrong for {page}: {why}") } else { format!("right for {page}") });

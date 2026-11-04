@@ -366,7 +366,7 @@ pub async fn renew(node: St<'_>) -> Result<Value, String> {
 /// It tells the site (with telemetry on), says once what signing in does, and wakes what waited on it: joining the peer
 /// network, which registers the identity; the agents' spending keys, granted on the chain; and listing.
 pub fn linked(node: St, link: &Link) {
-    tell(node, "owner_linked");
+    send_event(node, "owner_linked");
     let s = store::load_settings();
     store::log_activity(&store::Activity::new("You", "", "Linked a wallet", "key", "done")
         .note(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))));
@@ -428,7 +428,7 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
 
 /// `unlink`: forgets the owner's signature. The owner's wallet is untouched; signing in again links it again.
 pub fn unlink(node: St) -> Result<Value, String> {
-    tell(node, "owner_unlinked");
+    send_event(node, "owner_unlinked");
     forget()?;
     node.events.emit("identity", ());
     Ok(json!({}))
@@ -439,7 +439,7 @@ pub fn unlink(node: St) -> Result<Value, String> {
 /// Only for a node whose owner linked it, since the owner told the site who they are by signing in, and only while
 /// the node's telemetry is on (`telemetry.rs`; its own events stay anonymous). Never a site, route or input. Sent in
 /// the background: nothing waits on it and nothing fails because of it.
-pub fn tell(node: St, ev: &str) {
+pub fn send_event(node: St, ev: &str) {
     if !crate::telemetry::on() {
         return;
     }
