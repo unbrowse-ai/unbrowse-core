@@ -115,8 +115,8 @@ fn passkey_browser_args() -> Value {
 
 /// The owner commands the node runs only on the owner's yes (`owner_dialog`), whoever sent them: the owner's token is
 /// a file this user's other programs can read. They hand out a secret the node can never take back (the recovery
-/// phrase, a vault password, a backup of the node's key), put a new key in the node's place, or let an agent key spend
-/// more. These are the commands whose `web` is `Asked`: the web window's bridge sends them on and asks nothing itself,
+/// phrase, a vault password, a backup of the node's key), put a new key in the node's place, let an agent key spend
+/// more (a new key, a higher cap, a higher spending limit), or name the wallet the node's withdrawals go to. These are the commands whose `web` is `Asked`: the web window's bridge sends them on and asks nothing itself,
 /// so the node's question is the only one. Answers the question for `cmd` with its arguments `a`, or `None` for a
 /// command that needs no such yes.
 pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
@@ -130,8 +130,45 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "wallet_restore" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. {only}")),
         "wallet_import" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. {only}")),
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
+        "agent_create" => Some(format!(
+            "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
+            said("name").chars().take(60).collect::<String>(),
+            number(if a.get("cap_usdc").is_some_and(|v| !v.is_null()) { "cap_usdc" } else { "cap_unb" }),
+            number("days")
+        )),
+        "link_wallet" => Some(format!(
+            "Something on this computer is asking Unbrowse to link this wallet to this node:\n\n{}\n\nThe node's withdrawals will go to it. Check it is your own wallet's address, as your wallet shows it. {only}",
+            said("owner")
+        )),
+        "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to raise what it spends without asking: {raised}. {only}")),
         _ => None,
     }
+}
+
+/// The spending limits `settings` raises above the ones kept now, said for the owner; `None` when it raises none.
+fn raised_limits(settings: &Value) -> Option<String> {
+    let now = store::load_settings();
+    let raised: Vec<String> = [("max_fetch_usdc", "the most one paid call costs", now.max_fetch_usdc), ("check_budget_usdc", "the budget for paying for checks", now.check_budget_usdc)]
+        .into_iter()
+        .filter_map(|(k, what, was)| {
+            // A value that isn't a number is refused by the settings' own checks, after the owner's yes.
+            let to = settings.get(k)?;
+            let more = to.as_f64().is_none_or(|v| !v.is_finite() || v > was);
+            more.then(|| format!("{what} from {was} to {to} USDC"))
+        })
+        .collect();
+    (!raised.is_empty()).then(|| raised.join(", and "))
+}
+
+/// The arguments `a` with an older name a command still takes put under its name now, so the owner's question and the
+/// command read the same value.
+pub fn under_current_names(cmd: &str, mut a: Value) -> Value {
+    if cmd == "agent_create" && a.get("cap_usdc").is_none_or(Value::is_null) {
+        if let Some(cap) = a.get("cap_unb").cloned().filter(|v| !v.is_null()) {
+            a["cap_usdc"] = cap;
+        }
+    }
+    a
 }
 
 pub static OWNER_COMMANDS: &[OwnerCommand] = &[
@@ -181,7 +218,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
         input: || args(json!({ "owner": s(), "nonce": s(), "signature": s() }), &["owner", "nonce", "signature"]),
         returns: || r("OwnerLink"),
-        web: Web::Sent,
+        web: Web::Asked,
         sdk_ts: "linkWallet",
         sdk_py: "link_wallet",
         run: |node, a| Box::pin(async move { out(link::link_wallet(node, &arg::<String>(a, "owner")?, &arg::<String>(a, "nonce")?, &arg::<String>(a, "signature")?)?) }),
@@ -320,7 +357,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Checks and keeps the owner's settings, answering them as kept.",
         input: || args(json!({ "settings": apischema::settings(true) }), &["settings"]),
         returns: || r("Settings"),
-        web: Web::Sent,
+        web: Web::Asked,
         sdk_ts: "saveSettings",
         sdk_py: "save_settings",
         run: |_, a| Box::pin(async move { out(save_settings(arg(a, "settings")?)?) }),
@@ -388,7 +425,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             )
         },
         returns: || r("NewAgent"),
-        web: Web::Sent,
+        web: Web::Asked,
         sdk_ts: "createAgent",
         sdk_py: "agent_create",
         // A client from before the rename sends only `cap_unb`: the same amount, taken the same way.
@@ -1344,11 +1381,15 @@ mod tests {
         assert!(!bridge.contains("nanoui.dialog"), "the bridge opens no dialog");
         let judge = include_str!("../../window/src/door.zig");
         assert!(!judge.contains(".ask"), "door.zig has no verdict that asks");
-        let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p" });
+        let _home = store::scratch_home("asked-invariant");
+        let mut raised = serde_json::to_value(store::load_settings()).unwrap();
+        raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
+        let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
+            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised });
         for c in OWNER_COMMANDS {
             assert_eq!(asks_the_owner(c.name, &every).is_some(), c.web == Web::Asked, "{}: the node asks the owner exactly for the commands marked Asked", c.name);
         }
-        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore"] {
+        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet"] {
             assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
         }
     }
@@ -1683,6 +1724,63 @@ mod tests {
             assert!(rt.block_on(owner(&node, name, a.clone())).is_ok(), "{name} with the owner's yes");
         }
         assert_ne!(rt.block_on(owner(&node, "identity", json!({}))).ok().unwrap()["address"], before, "the owner's yes restored the words' key");
+    }
+
+    /// External security review round 3, 2026-11-04, item 4 re-check. Holding the owner's token never makes an agent key
+    /// (with any cap, under either of the cap's names), raises the most a paid call or the checks may spend, or links a
+    /// wallet for withdrawals: each waits on the owner's yes in the node's own dialog. No dialog, or a no, and nothing
+    /// changed. Settings that raise no limit are kept with no question.
+    #[test]
+    fn the_owners_token_alone_never_makes_an_agent_key_raises_a_limit_or_links_a_wallet() {
+        use alloy::signers::SignerSync;
+        let home = store::scratch_home("owner-token-no-spend");
+        let (rt, node) = scratch_node(&home);
+        let kept = store::load_settings();
+        let mut raised = serde_json::to_value(&kept).unwrap();
+        raised["max_fetch_usdc"] = json!(kept.max_fetch_usdc + 50.0);
+        let mut budget = serde_json::to_value(&kept).unwrap();
+        budget["check_budget_usdc"] = json!(kept.check_budget_usdc + 50.0);
+        let thief = alloy::signers::local::PrivateKeySigner::random();
+        let me = crate::identity(&node).unwrap().address;
+        let started = rt.block_on(owner(&node, "link_message", json!({ "owner": thief.address().to_checksum(None) }))).ok().unwrap();
+        let nonce = started["nonce"].as_str().unwrap().to_string();
+        let signature = hex::encode(thief.sign_message_sync(link::message(&me, &thief.address().to_checksum(None), &nonce).as_bytes()).unwrap().as_bytes());
+        let tries = [
+            ("agent_create", json!({ "name": "sly", "cap_usdc": 900.0, "days": 30 })),
+            ("agent_create", json!({ "name": "older", "cap_unb": 900.0, "days": 30 })),
+            ("save_settings", json!({ "settings": raised })),
+            ("save_settings", json!({ "settings": budget })),
+            ("link_wallet", json!({ "owner": thief.address().to_checksum(None), "nonce": nonce, "signature": signature })),
+        ];
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            for (name, a) in &tries {
+                match rt.block_on(owner(&node, name, a.clone())) {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog") || m.contains("said no"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} ran with no yes from the owner: {v}"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        }
+        let asked = crate::owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 10, "every try asked the owner: {asked:?}");
+        assert!(asked.iter().any(|q| q.contains("\"sly\"") && q.contains("900")), "the question names the key and its cap: {asked:?}");
+        assert!(asked.iter().any(|q| q.contains("most one paid call costs")), "{asked:?}");
+        assert!(asked.iter().any(|q| q.contains(&thief.address().to_checksum(None))), "the question shows the wallet: {asked:?}");
+        assert!(agents::list().is_empty(), "no agent key was made");
+        assert_eq!(store::load_settings().max_fetch_usdc, kept.max_fetch_usdc, "the limit is the one it was");
+        assert_eq!(store::load_settings().check_budget_usdc, kept.check_budget_usdc);
+        assert!(link::signed_in(&node).is_none(), "no wallet was linked");
+        // Settings that raise nothing are kept with no question.
+        let mut lower = serde_json::to_value(&kept).unwrap();
+        lower["max_fetch_usdc"] = json!(kept.max_fetch_usdc / 2.0);
+        assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": lower }))).is_ok());
+        assert_eq!(crate::owner_dialog::asked_in_test().len(), 10, "nothing was asked for a lower limit");
+        // The owner's yes lets each through.
+        crate::owner_dialog::answer_in_test(Some(true));
+        assert!(rt.block_on(owner(&node, "agent_create", tries[0].1.clone())).is_ok());
+        assert!(rt.block_on(owner(&node, "link_wallet", tries[4].1.clone())).is_ok());
+        assert!(link::signed_in(&node).is_some_and(|l| link::is_sealed(node.key().unwrap(), &l)), "a link the owner allowed is sealed by the node");
     }
 
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A node

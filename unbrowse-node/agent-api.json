@@ -5479,7 +5479,7 @@
       "returns": {
         "$ref": "#/types/NewAgent"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "createAgent",
         "py": "agent_create"
@@ -6740,7 +6740,7 @@
       "returns": {
         "$ref": "#/types/OwnerLink"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "linkWallet",
         "py": "link_wallet"
@@ -7278,7 +7278,7 @@
       "returns": {
         "$ref": "#/types/Settings"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "saveSettings",
         "py": "save_settings"
