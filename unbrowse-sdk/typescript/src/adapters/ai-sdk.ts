@@ -6,7 +6,7 @@
  */
 import { jsonSchema, tool, type Tool } from "ai";
 import type { UnbrowseNode, UnbrowseNodeOptions } from "../client.js";
-import { chosen, nodeOf, runTool, type UnbrowseToolsOptions } from "./core.js";
+import { buildToolSet, type UnbrowseToolsOptions } from "./core.js";
 
 export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "./core.js";
 
@@ -15,15 +15,11 @@ export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "
  * `new Unbrowse()`, which reads `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
  */
 export function unbrowseTools(node?: UnbrowseNode | UnbrowseNodeOptions, opts: UnbrowseToolsOptions = {}): Record<string, Tool> {
-  const client = nodeOf(node);
-  return Object.fromEntries(
-    chosen(opts).map((spec) => [
-      spec.name,
-      tool({
-        description: spec.description,
-        inputSchema: jsonSchema<Record<string, unknown>>(spec.inputSchema as Parameters<typeof jsonSchema>[0]),
-        execute: (input: Record<string, unknown>) => runTool(client, spec, input),
-      }),
-    ]),
+  return buildToolSet(node, opts, (spec, run) =>
+    tool({
+      description: spec.description,
+      inputSchema: jsonSchema<Record<string, unknown>>(spec.inputSchema as Parameters<typeof jsonSchema>[0]),
+      execute: run,
+    }),
   );
 }

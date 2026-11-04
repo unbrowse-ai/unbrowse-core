@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Unbrowse, NodeConnectionError } from "../src/index.js";
+import { resolveEndpoint } from "../src/start.js";
 
 let dir: string;
 let program: string;
@@ -131,4 +132,28 @@ test("a node that exits before it answers is said, with what it wrote", async ()
   writeFileSync(broken, `#!/usr/bin/env node\nconsole.error("settings written by a newer node");\nprocess.exit(1);\n`);
   chmodSync(broken, 0o755);
   await assert.rejects(Unbrowse.start({ program: broken, home: home("broken"), port, readyTimeoutMs: 10_000 }), (e) => e instanceof NodeConnectionError && /newer node/.test(e.message));
+});
+
+test("the address is the one given, else this machine's on the home or port named, else UNBROWSE_NODE", () => {
+  const was = process.env.UNBROWSE_NODE;
+  process.env.UNBROWSE_NODE = "http://127.0.0.1:7901/";
+  try {
+    const h = home("endpoint");
+    assert.equal(resolveEndpoint({ baseUrl: "http://127.0.0.1:7999/", home: h }).baseUrl, "http://127.0.0.1:7999", "given, without its trailing slash");
+    assert.equal(resolveEndpoint({ port: 7902 }).baseUrl, "http://127.0.0.1:7902", "a port named here is this machine's");
+    assert.equal(resolveEndpoint({ home: h }).baseUrl, "http://127.0.0.1:7788", "a home named here: its port");
+    assert.equal(resolveEndpoint({}).baseUrl, "http://127.0.0.1:7901", "else the environment's node");
+  } finally {
+    if (was === undefined) delete process.env.UNBROWSE_NODE;
+    else process.env.UNBROWSE_NODE = was;
+  }
+});
+
+test("a node started gets the home, the port and the environment it was given", () => {
+  const h = home("env");
+  const at = resolveEndpoint({ home: h, port: 7903, env: { UNBROWSE_BROWSER: "/opt/chrome" }, program, readyTimeoutMs: 5 });
+  assert.deepEqual([at.nodeEnv.UNBROWSE_HOME, at.nodeEnv.UNBROWSE_PORT, at.nodeEnv.UNBROWSE_BROWSER], [h, "7903", "/opt/chrome"]);
+  assert.equal(at.program, program);
+  assert.ok(at.deadline <= Date.now() + 5);
+  assert.equal(resolveEndpoint({ home: h }).nodeEnv.UNBROWSE_PORT, process.env.UNBROWSE_PORT, "no port named: none set beyond the environment's");
 });

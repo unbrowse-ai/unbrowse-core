@@ -7,7 +7,7 @@
  */
 import { tool, type FunctionTool } from "@openai/agents";
 import type { UnbrowseNode, UnbrowseNodeOptions } from "../client.js";
-import { asText, chosen, nodeOf, runTool, type UnbrowseToolsOptions } from "./core.js";
+import { asText, buildTools, type UnbrowseToolsOptions } from "./core.js";
 
 export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "./core.js";
 
@@ -16,15 +16,16 @@ export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "
  * `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
  */
 export function unbrowseTools(node?: UnbrowseNode | UnbrowseNodeOptions, opts: UnbrowseToolsOptions = {}): FunctionTool[] {
-  const client = nodeOf(node);
-  return chosen(opts).map(
-    (spec) =>
+  return buildTools(
+    node,
+    opts,
+    (spec, run) =>
       tool({
         name: spec.name,
         description: spec.description,
         parameters: { ...spec.inputSchema, additionalProperties: true as const },
         strict: false,
-        execute: async (input: unknown) => asText(await runTool(client, spec, input)),
+        execute: async (input: unknown) => asText(await run(input)),
       }) as unknown as FunctionTool,
   );
 }

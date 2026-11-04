@@ -1,9 +1,8 @@
-import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
+import { errorFor, type UnbrowseError } from "./errors.js";
+import { EventStream } from "./events.js";
 import { OwnerCommands, type BountyDone } from "./generated.js";
-import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
-
-/** A call the owner runs may heal by walking the site again: it can take minutes. */
-const DEFAULT_TIMEOUT_MS = 330_000;
+import { send, sendRaw, transportFor, type Transport } from "./http.js";
+import type { NewAgent, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 export type UnbrowseOwnerOptions = {
   /**
@@ -14,7 +13,7 @@ export type UnbrowseOwnerOptions = {
   token?: string;
   /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. `""` sends to the page's own origin. */
   baseUrl?: string;
-  /** Per-request timeout. Defaults to 330 s. */
+  /** Per-request timeout. Defaults to 330 s: a call the owner runs may heal by walking the site again. */
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 };
@@ -32,121 +31,6 @@ export function checkBountyAmount(amount: number): void {
   }
 }
 
-type Listener = (payload: any) => void;
-
-/**
- * The node's live events over `GET /owner/events` (server-sent events), on one connection that comes back by itself
- * when the node restarts. Each (re)connect fires `open`: refetch what you show then, since events sent while the line
- * was down are gone.
- */
-export class EventStream {
-  private listeners = new Map<string, Set<Listener>>();
-  private stop = new AbortController();
-
-  constructor(
-    private line: Line,
-    private onError?: (e: UnbrowseError) => void,
-  ) {
-    void this.loop();
-  }
-
-  /** Listen for one event. Returns the function that stops listening. */
-  on<K extends keyof OwnerEvents>(name: K, fn: (payload: OwnerEvents[K]) => void): () => void;
-  on(name: string, fn: (payload: unknown) => void): () => void;
-  on(name: string, fn: Listener): () => void {
-    let set = this.listeners.get(name);
-    if (!set) this.listeners.set(name, (set = new Set()));
-    set.add(fn);
-    return () => void set.delete(fn);
-  }
-
-  /** Close the connection for good. */
-  close(): void {
-    this.stop.abort();
-    this.listeners.clear();
-  }
-
-  get closed(): boolean {
-    return this.stop.signal.aborted;
-  }
-
-  private emit(name: string, payload: unknown) {
-    for (const fn of [...(this.listeners.get(name) ?? [])]) {
-      try {
-        fn(payload);
-      } catch (e) {
-        // One listener's failure is its own: the stream and the other listeners carry on. A browser reports it as
-        // it would any page error; elsewhere it is logged, never rethrown, since an uncaught error ends a Node process.
-        const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
-        if (report) report(e);
-        else console.error(e);
-      }
-    }
-  }
-
-  private async loop() {
-    let wait = 500;
-    while (!this.closed) {
-      try {
-        const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
-        if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
-        wait = 500;
-        this.emit("open", null);
-        await this.read(res.body);
-      } catch (e) {
-        if (this.closed) return;
-        this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
-      }
-      if (this.closed) return;
-      await new Promise((r) => setTimeout(r, wait));
-      wait = Math.min(wait * 2, 10_000);
-    }
-  }
-
-  private async read(body: ReadableStream<Uint8Array>) {
-    const reader = body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
-        let end: number;
-        while ((end = buf.indexOf("\n\n")) >= 0) {
-          this.dispatch(buf.slice(0, end));
-          buf = buf.slice(end + 2);
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  private dispatch(block: string) {
-    let name = "message";
-    const data: string[] = [];
-    for (const line of block.split("\n")) {
-      if (!line || line.startsWith(":")) continue;
-      const colon = line.indexOf(":");
-      const field = colon < 0 ? line : line.slice(0, colon);
-      let value = colon < 0 ? "" : line.slice(colon + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "event") name = value;
-      else if (field === "data") data.push(value);
-    }
-    if (!data.length) return;
-    const raw = data.join("\n");
-    let payload: unknown = raw;
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      // Not JSON: passed on as text.
-    }
-    this.emit(name, payload);
-  }
-}
-
 /**
  * The node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`. Routes, agent
  * keys, the vault, settings (the per-fetch maximum agents spend up to among them), the wallet and the chain. Records come back in the node's own snake
@@ -159,32 +43,27 @@ export class EventStream {
  */
 export class UnbrowseOwner extends OwnerCommands {
   readonly baseUrl: string;
-  private line: Line;
+  private transport: Transport;
 
   constructor(opts: UnbrowseOwnerOptions = {}) {
     super();
-    this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
-    this.line = {
-      baseUrl: this.baseUrl,
-      token: opts.token ?? env("UNBROWSE_OWNER_TOKEN"),
-      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
-    };
+    this.transport = transportFor(opts, "UNBROWSE_OWNER_TOKEN");
+    this.baseUrl = this.transport.baseUrl;
   }
 
   /** Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. */
   command<T = unknown>(cmd: string, args: Record<string, unknown> = {}, opts: { signal?: AbortSignal } = {}): Promise<T> {
-    return send(this.line, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
+    return send<T>(this.transport, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
   }
 
   /** The node's live events. One connection per stream: share it. */
   events(opts: { onError?: (e: UnbrowseError) => void } = {}): EventStream {
-    return new EventStream(this.line, opts.onError);
+    return new EventStream(this.transport, opts.onError);
   }
 
   /** The latest picture of a walk as a JPEG; the newest walk's when `walk` is left out. */
   async frame(walk = "", opts: { signal?: AbortSignal } = {}): Promise<Blob> {
-    const res: Response = await send(this.line, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { raw: true, signal: opts.signal });
+    const res = await sendRaw(this.transport, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { signal: opts.signal });
     return res.blob();
   }
 
@@ -209,7 +88,7 @@ export class UnbrowseOwner extends OwnerCommands {
    * entry the agents checked through can take it and mark the wallet (`backing()` lists what it backs, and says so).
    */
   async setAutoStake(unb: number): Promise<Settings> {
-    await this.earnFromUse(unb !== 0, unb === 0 ? null : (unb ?? null));
+    await this.earnFromUse(unb !== 0, unb === 0 ? null : unb);
     return this.settings();
   }
 
@@ -228,9 +107,9 @@ export class UnbrowseOwner extends OwnerCommands {
   }): Promise<NewAgent>;
   createAgent(name: string, capUsdc: number, days: number): Promise<NewAgent>;
   createAgent(key: string | { name: string; capUsdc?: number; capUnb?: number; days: number }, capUsdc?: number, days?: number): Promise<NewAgent> {
-    const [name, cap, d] = typeof key === "string" ? [key, capUsdc as number, days as number] : [key.name, key.capUsdc ?? key.capUnb, key.days];
-    // The cap goes under its old name too, the one a node from before the rename reads; the amount is USDC either way.
-    return this.command("agent_create", { name, cap_usdc: cap, cap_unb: cap, days: d });
+    const [name, cap, d] = typeof key === "string" ? [key, capUsdc as number, days as number] : [key.name, (key.capUsdc ?? key.capUnb) as number, key.days];
+    // The cap goes under its old name too (`cap_unb`), the one a node before 13.7.0 reads (legacy.ts).
+    return super.createAgent(name, cap, d, cap);
   }
 
   /** Save a login. `derived` makes its password from the root key and needs none; `stored` keeps the one given. */
@@ -243,7 +122,7 @@ export class UnbrowseOwner extends OwnerCommands {
     password?: string | null,
   ): Promise<VaultLogin> {
     if (typeof login === "string") return super.vaultAdd(login, account as string, kind as "derived" | "stored", password);
-    return this.command("vault_add", { site: login.site, account: login.account, kind: login.kind, password: login.password ?? null });
+    return super.vaultAdd(login.site, login.account, login.kind, login.password ?? null);
   }
 
   /** The node's one fee for all its routes, in USDC, and whether demand may move it between `floor` and `ceiling`. */
@@ -252,11 +131,6 @@ export class UnbrowseOwner extends OwnerCommands {
   setPricing(pricing: number | { fee: number; auto: boolean; floor: number; ceiling: number }, auto?: boolean, floor?: number, ceiling?: number): Promise<Pricing> {
     const p = typeof pricing === "number" ? { fee: pricing, auto: auto as boolean, floor: floor as number, ceiling: ceiling as number } : pricing;
     return super.setPricing(p.fee, p.auto, p.floor, p.ceiling);
-  }
-
-  /** Keep passkeys off one site (`never`, the default), or allow them there again. The site, as the node keeps it. */
-  passkeyNever(site: string, never: boolean | null = true): Promise<string> {
-    return super.passkeyNever(site, never);
   }
 
   /**
@@ -281,10 +155,5 @@ export class UnbrowseOwner extends OwnerCommands {
   async bountyPost(intent: string, amount: number): Promise<BountyDone> {
     checkBountyAmount(amount);
     return super.bountyPost(intent, amount);
-  }
-
-  /** Give the page back: `done` says the owner did what an agent asked, which hears it. */
-  handsGiveBack(site: string, done: boolean | null = true): Promise<{ site: string; answered: number }> {
-    return super.handsGiveBack(site, done);
   }
 }

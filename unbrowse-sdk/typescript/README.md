@@ -187,7 +187,7 @@ headless; a window appears in the Unbrowse app only when a check needs a person.
 | `scroll(dir, px?, { selector? })`, `scrollIntoView(t)` | `scroll`, `scrollintoview` |
 | `upload(t, ...files)` | file paths on the node's machine |
 | `get(what, t?)`, `attr(t, name)`, `is(state, t)` | `get text\|html\|value\|title\|url\|count\|box\|styles`, `get attr`, `is visible\|enabled\|checked` |
-| `find(by, value, action, actionValue?, { name?, exact? })` | `find role button click --name Submit` |
+| `find({ by, value, action, actionValue?, name?, exact? })` | `find role button click --name Submit`; the older `find(by, value, action, actionValue?, { name?, exact? })` still works, and is deprecated |
 | `wait(ms \| target \| { text \| url \| load \| fn, timeoutMs? })` | `wait` |
 | `back()`, `forward()`, `reload()`, `eval(js)` | same names |
 | `screenshot({ path?, full?, annotate? })` | saved on the node's machine; `output` says where |
@@ -345,7 +345,9 @@ them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaul
 
 Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
 amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
-every line but a `bond` one, which is UNB).
+every line but a `bond` one, which is UNB). The old names stay while a node that needs them can still answer: a node before 13.7.0
+reads an agent's cap only as `cap_unb`, and one before 13.4.2 says what a call paid only as `paid_unb`
+([`src/legacy.ts`](src/legacy.ts) keeps the list).
 
 | Area | Methods |
 |---|---|
@@ -369,7 +371,8 @@ while learning), `call` (a call leaving and answering), `frame` (a new picture o
 `hands_frame` (a site's page changing hands, and its new picture), and the stream's own `open`. A listener that throws is reported and the stream carries on.
 
 `unbrowse/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
-`~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`.
+`~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`. A token file that isn't there is no token (`undefined`);
+one that is there but can't be read throws, naming it. Settings that don't read give port 7788, as they give the node.
 
 ## Errors
 
@@ -404,10 +407,18 @@ try {
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
 
+A few codes have no class of their own and come as a plain `UnbrowseError`: `bad_gateway` (502: a proxy in front of the
+node couldn't reach it), `bad_response` (the node answered with something that isn't JSON), `unsupported` (status 0:
+the node is from before what was asked, so nothing was sent) and `http_<status>` for any other status. Status 0 always
+means no answer came from the node: it wasn't reached, or the client refused before sending (`checkBountyAmount`'s
+`BadRequestError` among them).
+
 ## HTTP
 
 Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
-bodies use the API's snake case; results come back camel-cased.
+bodies use the API's snake case; results come back camel-cased. A token bound over plain `http` for another machine
+(not `localhost`, `127.x` or `[::1]`) is still sent, and Node.js prints a warning once per host
+(`UNBROWSE_CLEARTEXT_TOKEN`): anyone on the way can read it, so reach a node elsewhere over `https`.
 
 | Method | Route |
 |---|---|
@@ -421,6 +432,14 @@ bodies use the API's snake case; results come back camel-cased.
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
+
+## Fixed in this version
+
+- A `2xx` answer that isn't JSON (a proxy's page, say) now throws `UnbrowseError` with code `bad_response`, where it
+  resolved `undefined` and failed later as a `TypeError`.
+- `ownerToken()` throws when `owner.token` is there but can't be read, where it answered `undefined` as if the node had
+  never run.
+- A token sent over plain `http` to another machine is warned of (see [HTTP](#http)).
 
 ## Develop
 

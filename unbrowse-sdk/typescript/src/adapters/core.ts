@@ -1,7 +1,7 @@
 // What every framework adapter shares: which tools to give, and running one against the node. Each adapter
 // (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type.
 import { UnbrowseNode, type UnbrowseNodeOptions } from "../client.js";
-import { UnbrowseError } from "../http.js";
+import { BrowserMissingError, UnbrowseError } from "../errors.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs } from "../generated.js";
 import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 
@@ -30,7 +30,7 @@ export function nodeOf(node?: UnbrowseNode | UnbrowseNodeOptions): UnbrowseNode 
 }
 
 /** The tools `include` asks for, in the order it names them; an unknown name throws, naming the ones there are. */
-export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
+export function selectTools(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   const names = opts.include ?? DEFAULT_TOOLS;
   return names.map((n) => {
     const short = (n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n) as ToolName;
@@ -40,10 +40,30 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   });
 }
 
+/** @deprecated The same as `selectTools`, under its earlier name. */
+export const chosen = selectTools;
+
+/** What runs one tool against the node: its input in, the answer the model reads out. */
+export type RunTool = (input: unknown) => Promise<unknown>;
+
+/**
+ * One framework tool per tool `include` asks for, in its order: `make` wraps each spec, with the call that runs it
+ * against `node` (the client given, one made from the options given, or `new Unbrowse()`).
+ */
+export function buildTools<T>(node: UnbrowseNode | UnbrowseNodeOptions | undefined, opts: UnbrowseToolsOptions, make: (spec: ToolSpec, run: RunTool) => T): T[] {
+  const client = nodeOf(node);
+  return selectTools(opts).map((spec) => make(spec, (input) => runTool(client, spec, input)));
+}
+
+/** The same tools keyed by name (`unbrowse_do`, ...), for a framework that takes a tool set. */
+export function buildToolSet<T>(node: UnbrowseNode | UnbrowseNodeOptions | undefined, opts: UnbrowseToolsOptions, make: (spec: ToolSpec, run: RunTool) => T): Record<string, T> {
+  return Object.fromEntries(buildTools(node, opts, (spec, run) => [spec.name, make(spec, run)] as const));
+}
+
 // A node without a browser can still call the routes it has and other contributors' routes; only walking a page it
 // hasn't learned needs one. A node that has the browser add-on names the case itself (`code: "browser_missing"` in its
-// answer, which an SDK that knows the code raises as BrowserMissingError and an older one as a 422) and says how to get
-// the browser (`install`); an older node says it only in its words, which the pattern catches.
+// answer, which this client raises as BrowserMissingError) and says how to get the browser (`install`); an older node
+// says it only in its words, which the pattern catches.
 const NO_BROWSER = /has no browser|downloading its browser/i;
 const STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
 
@@ -57,8 +77,8 @@ function browserHint(e: UnbrowseError): string {
 /** A thrown error as the tool's answer, so the model reads what went wrong instead of the run crashing. */
 export function toolError(e: unknown): ToolError {
   if (e instanceof UnbrowseError) {
-    const named = (e.body as { code?: unknown } | undefined)?.code === "browser_missing";
-    const missing = named || e.name === "BrowserMissingError" || e.code === "browser_missing" || NO_BROWSER.test(e.message);
+    // The class, or the code alone for an error made by another copy of this package (which isn't this one's class).
+    const missing = e instanceof BrowserMissingError || e.code === "browser_missing" || NO_BROWSER.test(e.message);
     return { error: e.message, code: missing ? "browser_missing" : e.code, ...(missing && { hint: browserHint(e) }) };
   }
   return { error: e instanceof Error ? e.message : String(e), code: "error" };
@@ -86,6 +106,7 @@ export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown
     // Every page this client opens is in its own session, as the MCP server keeps each client's: a session the model
     // names is one of this client's.
     if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
+    // The arguments are the model's, checked against the tool's schema above: the node checks them again.
     const tool = spec.name as keyof AgentPrimitives;
     const req = primitiveRequest(tool, args as PrimitiveArgs<typeof tool>);
     return await node.request(req.method, req.path, req.body);

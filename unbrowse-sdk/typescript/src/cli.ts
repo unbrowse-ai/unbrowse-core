@@ -17,75 +17,22 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appBundle, binDir, exe, platformPackage, skillDir } from "./programs.js";
 
-const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
   "agent", "auto-stake", "browser", "chain", "bounty", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
   "vault", "wallet",
 ]);
 
-/** A program's file name here: Windows' end in .exe. */
-function exe(program: string, platform = process.platform): string {
-  return platform === "win32" ? `${program}.exe` : program;
-}
-
-/** The platform package's name for this machine. */
-export function platformPackage(platform = process.platform, arch = process.arch): string {
-  return `@unbrowse/${platform}-${arch}`;
-}
-
-/** The platform package's folder, when it is installed for this machine. */
-function platformDir(): string | undefined {
-  try {
-    return dirname(createRequire(import.meta.url).resolve(`${platformPackage()}/package.json`));
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, else one installed in
- * Applications. `undefined` when there is none.
- */
-export function appBundle(): string | undefined {
-  const env = process.env.UNBROWSE_APP;
-  if (!env && process.platform !== "darwin") return undefined;
-  const pkg = platformDir();
-  const places = env ? [env] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
-  return places.filter((a): a is string => !!a).find((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
-}
-
-/**
- * Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (the platform package's, else an installed one),
- * else the platform package's `bin`. `undefined` when none has them, and the programs are then looked up on PATH.
- */
-export function binDir(): string | undefined {
-  const env = process.env.UNBROWSE_BIN;
-  if (env) return env;
-  const app = appBundle();
-  const pkg = platformDir();
-  return [app && join(app, "Contents", "MacOS"), pkg && join(pkg, "bin")]
-    .filter((d): d is string => !!d)
-    .find((d) => existsSync(join(d, exe("unbrowse-node"))));
-}
-
 /** What to say when the programs aren't here. */
 function missing(what: string): string {
   return (
     `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
     "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN."
-  );
-}
-
-/** The skill the package carries, else the one in the repository this runs from. */
-export function skillDir(): string | undefined {
-  return [join(here, "..", "skill"), join(here, "..", "..", "..", "skills", "unbrowse")].find((d) =>
-    existsSync(join(d, "SKILL.md")),
   );
 }
 

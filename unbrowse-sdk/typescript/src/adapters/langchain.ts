@@ -7,7 +7,7 @@
  */
 import { DynamicStructuredTool } from "@langchain/core/tools";
 import type { UnbrowseNode, UnbrowseNodeOptions } from "../client.js";
-import { asText, chosen, nodeOf, runTool, type UnbrowseToolsOptions } from "./core.js";
+import { asText, buildTools, type UnbrowseToolsOptions } from "./core.js";
 
 export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "./core.js";
 
@@ -16,14 +16,9 @@ export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "
  * `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
  */
 export function unbrowseTools(node?: UnbrowseNode | UnbrowseNodeOptions, opts: UnbrowseToolsOptions = {}): DynamicStructuredTool[] {
-  const client = nodeOf(node);
-  return chosen(opts).map(
-    (spec) =>
-      new DynamicStructuredTool({
-        name: spec.name,
-        description: spec.description,
-        schema: spec.inputSchema,
-        func: async (input: unknown) => asText(await runTool(client, spec, input)),
-      }),
+  return buildTools(
+    node,
+    opts,
+    (spec, run) => new DynamicStructuredTool({ name: spec.name, description: spec.description, schema: spec.inputSchema, func: async (input: unknown) => asText(await run(input)) }),
   );
 }

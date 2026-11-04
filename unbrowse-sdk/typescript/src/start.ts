@@ -3,39 +3,25 @@
 // a goal needs it (or never, when its owner says so).
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { binDir, platformPackage } from "./cli.js";
-import { UnbrowseNode, type Started, type UnbrowseNodeOptions } from "./client.js";
-import { env, errorFor, trimBase } from "./http.js";
+import { errorFor, noAgentToken } from "./errors.js";
+import { env, trimBase } from "./http.js";
 import { nodeHome, nodePort } from "./local.js";
+import type { FoundNode, Started, StartOptions } from "./options.js";
+import { nodeProgram, platformPackage } from "./programs.js";
 
-export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
-  /** The node's home (`UNBROWSE_HOME`) for a node this starts. Defaults to the environment's, else `~/.unbrowse`. */
-  home?: string;
-  /** The port a node this starts listens on (`UNBROWSE_PORT`). Defaults to the home's `api_port`, else 7788. */
-  port?: number;
-  /** The `unbrowse-node` program. Defaults to `UNBROWSE_BIN`'s, else the one the platform package brought. */
-  program?: string;
-  /** How long to wait for a node this starts to answer and give a token, in ms. Defaults to 60 s. */
-  readyTimeoutMs?: number;
-  /** More environment for a node this starts (`UNBROWSE_BROWSER`, `UNBROWSE_SYSTEM_BROWSERS`, ...). */
-  env?: Record<string, string | undefined>;
-  /** Where a node this starts writes its log: `"ignore"` (the default: its last lines are kept for errors) or `"inherit"`. */
-  output?: "ignore" | "inherit";
-};
+export type { StartOptions } from "./options.js";
 
-/** The `unbrowse-node` program on this machine: `program`, else `UNBROWSE_BIN`'s, else the platform package's. */
-export function nodeProgram(program?: string): string | undefined {
-  const name = process.platform === "win32" ? "unbrowse-node.exe" : "unbrowse-node";
-  const dir = binDir();
-  return [program, dir && join(dir, name)].find((p): p is string => !!p && existsSync(p));
-}
+/** How long a node this starts has to answer and give a token, unless `readyTimeoutMs` says. */
+const READY_TIMEOUT_MS = 60_000;
+/** How long one probe of the node's address waits for an answer. */
+const PROBE_TIMEOUT_MS = 2_000;
+/** How long a node asked to stop has before it is killed. */
+const STOP_GRACE_MS = 10_000;
 
 /** Whether anything answers HTTP at `base`. */
-async function answers(base: string, f: typeof fetch): Promise<boolean> {
+async function isUp(base: string, f: typeof fetch): Promise<boolean> {
   try {
-    const r = await f(`${base}/v1/node/proof?challenge=${"00".repeat(32)}`, { signal: AbortSignal.timeout(2_000) });
+    const r = await f(`${base}/v1/node/proof?challenge=${"00".repeat(32)}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     await r.arrayBuffer();
     return true;
   } catch {
@@ -99,66 +85,79 @@ function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | 
     if (exited) return;
     const gone = new Promise<void>((r) => child.once("exit", () => r()));
     child.kill("SIGTERM");
-    const late = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    const late = setTimeout(() => child.kill("SIGKILL"), STOP_GRACE_MS);
     await gone;
     clearTimeout(late);
   };
   return { said, exited: () => exited, started: { stop } };
 }
 
+/** Where the node a client talks to is, and how a node started there runs. */
+type Endpoint = { baseUrl: string; home: string; nodeEnv: NodeJS.ProcessEnv; program: string | undefined; deadline: number };
+
+/**
+ * The address: `baseUrl`, else 127.0.0.1 on the port named or the home's when either is named here, else
+ * `UNBROWSE_NODE`, else the environment home's port. A node started there gets the home and port as its environment.
+ */
+export function resolveEndpoint(opts: StartOptions): Endpoint {
+  const home = opts.home ?? nodeHome();
+  const port = opts.port ?? nodePort(home);
+  const local = `http://127.0.0.1:${port}`;
+  const named = Boolean(opts.home || opts.port);
+  return {
+    baseUrl: trimBase(opts.baseUrl ?? (named ? local : env("UNBROWSE_NODE") ?? local)),
+    home,
+    nodeEnv: { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env },
+    program: nodeProgram(opts.program),
+    deadline: Date.now() + (opts.readyTimeoutMs ?? READY_TIMEOUT_MS),
+  };
+}
+
+/** Starts the node at the endpoint unless one answers there already, and waits until it does: the process it started, if any. */
+async function ensureRunning(at: Endpoint, f: typeof fetch, output: "ignore" | "inherit"): Promise<Started | null> {
+  if (await isUp(at.baseUrl, f)) return null;
+  if (!at.program) {
+    throw errorFor(
+      `no node answers at ${at.baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
+      0,
+      "unreachable",
+    );
+  }
+  const l = launch(at.program, at.nodeEnv, output);
+  while (!(await isUp(at.baseUrl, f))) {
+    if (l.exited() || Date.now() > at.deadline) {
+      await l.started.stop();
+      const why = l.said();
+      throw errorFor(`the node at ${at.program} didn't come up at ${at.baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
+    }
+    await sleep(250);
+  }
+  return l.started;
+}
+
+/**
+ * The token for the node: the one given, else `UNBROWSE_AGENT_TOKEN` for a node this neither started nor was given the
+ * home of (a token in the environment may be another node's), else the node's own, asked of its program.
+ */
+async function resolveToken(opts: StartOptions, at: Endpoint, started: Started | null): Promise<string> {
+  const own = started !== null || opts.home !== undefined;
+  const token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
+  if (token) return token;
+  if (!at.program) throw noAgentToken();
+  return agentToken(at.program, at.nodeEnv, at.deadline);
+}
+
 /**
  * Finds the node a client talks to, starting one when none answers: its address, a token for it, and the process to
  * stop when this started it. @internal
  */
-export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string; token?: string; started: Started | null }> {
-  const home = opts.home ?? nodeHome();
-  const port = opts.port ?? nodePort(home);
-  const baseUrl = trimBase(opts.baseUrl ?? (opts.home || opts.port ? `http://127.0.0.1:${port}` : env("UNBROWSE_NODE") ?? `http://127.0.0.1:${port}`));
-  const f = opts.fetch ?? globalThis.fetch.bind(globalThis);
-  const deadline = Date.now() + (opts.readyTimeoutMs ?? 60_000);
-  const program = nodeProgram(opts.program);
-  const nodeEnv: NodeJS.ProcessEnv = { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env };
-  let started: Started | null = null;
-  if (!(await answers(baseUrl, f))) {
-    if (!program) {
-      throw errorFor(
-        `no node answers at ${baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
-        0,
-        "unreachable",
-      );
-    }
-    const l = launch(program, nodeEnv, opts.output ?? "ignore");
-    started = l.started;
-    while (!(await answers(baseUrl, f))) {
-      if (l.exited() || Date.now() > deadline) {
-        await l.started.stop();
-        const why = l.said();
-        throw errorFor(`the node at ${program} didn't come up at ${baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
-      }
-      await sleep(250);
-    }
+export async function findOrStartNode(opts: StartOptions = {}): Promise<FoundNode> {
+  const at = resolveEndpoint(opts);
+  const started = await ensureRunning(at, opts.fetch ?? globalThis.fetch.bind(globalThis), opts.output ?? "ignore");
+  try {
+    return { baseUrl: at.baseUrl, token: await resolveToken(opts, at, started), started };
+  } catch (e) {
+    await started?.stop();
+    throw e;
   }
-  // A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-  const own = started !== null || opts.home !== undefined;
-  let token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
-  if (!token && program) {
-    try {
-      token = await agentToken(program, nodeEnv, deadline);
-    } catch (e) {
-      await started?.stop();
-      throw e;
-    }
-  }
-  if (!token) {
-    throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized");
-  }
-  return { baseUrl, token, started };
-}
-
-/** The node on this machine, started when none is running (`Unbrowse.start`). */
-export async function start(opts: StartOptions = {}): Promise<UnbrowseNode> {
-  const found = await bring(opts);
-  const node = new UnbrowseNode({ ...opts, baseUrl: found.baseUrl, token: found.token });
-  node.adopt(found.baseUrl, found.token, found.started);
-  return node;
 }

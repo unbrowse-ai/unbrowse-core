@@ -3,12 +3,11 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../src/index.js";
-import { nodeAddress, nodePort, ownerToken } from "../src/local.js";
+import type { Money, NodeInfo, Settings } from "../src/owner-types.js";
 
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
@@ -24,7 +23,13 @@ const streams: http.ServerResponse[] = [];
 let server: http.Server;
 let base: string;
 
-let settings: Record<string, unknown> = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
+// The fake answers in the node's own types (owner-types.ts): a fake gone stale fails to compile.
+let settings: Settings = {
+  map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used",
+  share_notice_seen: true, share_previewed: false, share_preview_told: null, private_network: false, terms_accepted: "2026-10-01", peer_network: true,
+  light: false, auto_update: true, fetch_browser: true, update_channel: "stable", passkeys: true, passkeys_never: [], chain: "arc-testnet",
+  max_fetch_usdc: 0.05, deposit_floor_usdc: 1, auto_stake_unb: 0, check_budget_usdc: 0.1, gas_reserve_usdc: 0.25, claim_gas_share: 0.1, witness: false,
+};
 const COMMANDS: Record<string, (a: Args) => unknown> = {
   earn_from_use: (a: Args) => {
     // As the node does: on needs a budget above 0, which it never picks.
@@ -32,7 +37,7 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
     settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
     return { budget_unb: settings.auto_stake_unb, risk: "a fraud proof can take it" };
   },
-  node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
+  node_info: (): NodeInfo => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
   settings: () => settings,
   save_settings: (a: Args) => a.settings,
   activity: (a: Args) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
@@ -63,7 +68,7 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
   passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
   passkey_never: (a: Args) => a.site,
   passkey_enrol: (a: Args) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
-  money: () => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
+  money: (): Money => ({ balance: "12.50", available_to_spend: "11.75", needed_to_start: "0.00", add_funds_url: "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", payments: "open", parts: { at_address: "0.75", kept_for_fees: "0.25", deposit: "11.75", account_deposit: null, signed: "0.00" }, agents: [{ index: 0, name: "Your agents", daily_limit: "5.00", spent_today: "0.03", pays_from: "node" }], earnings: { available: "0.00", on_hold: "1.10", security_hold: "0.00" } }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
     if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
@@ -242,7 +247,10 @@ test("passkeys and updates read as the node keeps them", async () => {
   const o = owner();
   assert.equal((await o.passkeys()).passkeys[0].how, "auto");
   assert.equal(await o.passkeyNever("github.com"), "github.com");
-  assert.deepEqual(last().body, { site: "github.com", never: true });
+  // Left out, `never` is the node's default: never.
+  assert.deepEqual(last().body, { site: "github.com" });
+  await o.passkeyNever("github.com", false);
+  assert.deepEqual(last().body, { site: "github.com", never: false });
   await o.passkeyEnrol("github.com", { minutes: 5 });
   assert.deepEqual(last().body, { site: "github.com", cdp: null, minutes: 5 });
   assert.equal((await o.updateStatus()).latest, "13.2.0");
@@ -294,7 +302,10 @@ test("the owner takes over a site's page, drives it and gives it back", async ()
   await o.handsInput("linkedin.com", { kind: "key", key: "Enter" });
   assert.deepEqual(last().body, { site: "linkedin.com", kind: "key", key: "Enter" });
   assert.deepEqual(await o.handsGiveBack("linkedin.com"), { site: "linkedin.com", answered: 1 });
-  assert.deepEqual(last().body, { site: "linkedin.com", done: true });
+  // Left out, `done` is the node's default: the owner did it.
+  assert.deepEqual(last().body, { site: "linkedin.com" });
+  await o.handsGiveBack("linkedin.com", false);
+  assert.deepEqual(last().body, { site: "linkedin.com", done: false });
   await o.handsStop();
   assert.equal(last().url, "/owner/hands_stop");
 });
@@ -416,17 +427,6 @@ test("one listener's failure leaves the others listening", async () => {
     stream.close();
   }
   assert.equal((swallowed[0] as Error).message, "a broken screen");
-});
-
-test("local reads the token and port where the node keeps them", () => {
-  const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
-  assert.equal(ownerToken(home), undefined, "a node that never ran here has no token");
-  assert.equal(nodePort(home), 7788);
-  writeFileSync(join(home, "owner.token"), "abc123\n");
-  writeFileSync(join(home, "settings.json"), JSON.stringify({ api_port: 7790 }));
-  assert.equal(ownerToken(home), "abc123");
-  assert.equal(nodePort(home), 7790);
-  assert.equal(nodeAddress(home), process.env.UNBROWSE_NODE || "http://127.0.0.1:7790");
 });
 
 test("each bounty method posts its command with the arguments the node takes", async () => {

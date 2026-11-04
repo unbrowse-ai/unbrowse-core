@@ -1,139 +1,17 @@
 import { Browser, type BrowserOptions } from "./browser.js";
+import { given, inputStrings, toBrowseReply, toCall, toDoResult, toJudgeResult, toPagesResult, toReportResult, toRoute, toWhoami } from "./convert.js";
+import { errorFor, noAgentToken } from "./errors.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
-import type * as W from "./generated.js";
-import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import { env, send, transportFor, type Transport } from "./http.js";
+import type { FoundNode, Started, StartOptions, UnbrowseNodeOptions } from "./options.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, Login, Report, ReportResult, Route, Whoami } from "./types.js";
 
-/** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
-const DEFAULT_TIMEOUT_MS = 330_000;
-
-export type UnbrowseNodeOptions = {
-  /** The agent token from the setup the Unbrowse app shows when it makes the key. Defaults to `UNBROWSE_AGENT_TOKEN`. */
-  token?: string;
-  /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. */
-  baseUrl?: string;
-  /** Per-request timeout. Defaults to 330 s. */
-  timeoutMs?: number;
-  fetch?: typeof globalThis.fetch;
-  /**
-   * The browsing session this client's pages belong to: each session has its own tab in a site's browser on the node,
-   * so agents browsing the same site at once each read and drive their own page, even on one key. Defaults to one
-   * drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
-   */
-  session?: string;
-  /**
-   * Node.js only: start the node on this machine on the first request, when none answers (or no token is given), as
-   * `Unbrowse.start()` does with these options; `close()` stops it again. Off by default.
-   */
-  autoStart?: boolean | StartOptions;
-};
-
-/** The node process a client started (`Unbrowse.start`), which `close()` stops. @internal */
-export type Started = { stop(): Promise<void> };
+export type { UnbrowseNodeOptions } from "./options.js";
 
 // Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
 const START = "./start.js";
 async function starter(): Promise<typeof import("./start.js")> {
   return import(/* @vite-ignore */ START);
-}
-
-// The converters below read the node's wire records (generated.ts, from agent-api.json) into this package's camel
-// case. They take the wire types, so a field the node renames or drops fails to compile here rather than reading as
-// undefined; the fallbacks are for a node older than the manifest.
-
-const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
-
-function toReputation(r: W.Reputation | undefined): Reputation | undefined {
-  if (!r) return undefined;
-  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0) };
-}
-
-function toRoute(r: W.Route): Route {
-  if ("remote" in r) {
-    // Another node's site and goal are its lister's words, unchecked: the node keeps them under `listed_as`, never
-    // under the keys its own routes are described by, and so does this.
-    return {
-      id: String(r.id),
-      site: "",
-      what: "",
-      remote: true,
-      ...(r.listed_as && { listedAs: { site: r.listed_as.site ?? "", what: r.listed_as.what ?? "" } }),
-      contributor: r.contributor,
-      fee: r.fee,
-      ...(typeof r.over_max === "string" && { overMax: r.over_max }),
-      ...(r.reputation && { reputation: toReputation(r.reputation) }),
-    };
-  }
-  return {
-    id: String(r.id),
-    site: r.site ?? "",
-    what: r.what ?? "",
-    remote: false,
-    ...(r.method !== undefined && { method: r.method }),
-    ...(r.path !== undefined && { path: r.path }),
-    ...(r.write !== undefined && { write: r.write }),
-    ...(r.listed !== undefined && { listed: r.listed }),
-    ...(r.yours !== undefined && { yours: r.yours }),
-    ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
-  };
-}
-
-function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
-  if (!s || !Array.isArray(s.entries)) return null;
-  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
-}
-
-function toOffers(o: W.NetworkOffers | undefined): NetworkOffers | null {
-  if (!o || !Array.isArray(o.entries)) return null;
-  return { entries: o.entries.map((e) => ({ entryId: String(e.entry_id), what: str(e.what) ?? "", feeUsdc: Number(e.fee_usdc) })), next: str(o.next) ?? "" };
-}
-
-function toRefused(p: W.PaymentRefused | undefined): PaymentRefused | null {
-  if (!p || typeof p !== "object") return null;
-  return { entryId: String(p.entry_id ?? ""), error: str(p.error) ?? "", why: str(p.why) ?? "" };
-}
-
-function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
-  if (!t || typeof t !== "object") return null;
-  const cuts: Cut[] = Array.isArray(t.cuts)
-    ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
-    : [];
-  return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
-}
-
-function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
-  if (!f) return null;
-  // A network entry that failed is named by its entry; the public shape has one id for either.
-  return { routeId: String("route_id" in f ? f.route_id : f.entry_id), error: str(f.error) };
-}
-
-function toCall<T>(r: W.CallResult): CallResult<T> {
-  // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
-  const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
-  return {
-    ok: r.ok === true,
-    ms: r.ms ?? 0,
-    data: (r.data ?? null) as T | null,
-    truncated: toTruncated(r.truncated),
-    error: str(r.error),
-    paidUsdc: paid,
-    paidUnb: paid,
-    possibleCommit: r.possible_commit === true,
-    retry: r.retry ?? null,
-    // Every call runs on this node: a network route's body is fetched and run here (`network.ran_on` says so), so
-    // the node sends no `remote` on a call.
-    remote: false,
-    fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
-      : null,
-  };
-}
-
-const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
-
-function toLearned(r: W.LearnedRoute): LearnedRoute {
-  return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
 }
 
 /**
@@ -145,21 +23,16 @@ export class UnbrowseNode {
   baseUrl: string;
   /** The browsing session this client's pages belong to (`session` in the options). */
   readonly session: string;
-  private line: Line;
+  private transport: Transport;
   private started: Started | null = null;
   private autoStart: StartOptions | null;
   private starting: Promise<void> | null = null;
   private caps: Promise<Capabilities> | null = null;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
-    this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
+    this.transport = transportFor(opts, "UNBROWSE_AGENT_TOKEN");
+    this.baseUrl = this.transport.baseUrl;
     this.session = opts.session ?? globalThis.crypto.randomUUID();
-    this.line = {
-      baseUrl: this.baseUrl,
-      token: opts.token ?? env("UNBROWSE_AGENT_TOKEN"),
-      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
-    };
     // The address goes to the start only when it was named: else the start finds it from the home and port it's given.
     const { autoStart, baseUrl, ...rest } = opts;
     const named = baseUrl ?? env("UNBROWSE_NODE");
@@ -173,14 +46,17 @@ export class UnbrowseNode {
    * stops a node this started and leaves one that was running already. Without a node program, it says how to get one.
    */
   static async start(opts: StartOptions = {}): Promise<UnbrowseNode> {
-    return (await starter()).start(opts);
+    const found = await (await starter()).findOrStartNode(opts);
+    const node = new UnbrowseNode({ ...opts, baseUrl: found.baseUrl, token: found.token });
+    node.started = found.started;
+    return node;
   }
 
-  /** @internal Takes over the node `start` found or started. */
-  adopt(baseUrl: string, token: string | undefined, started: Started | null) {
-    this.baseUrl = trimBase(baseUrl);
-    this.line = { ...this.line, baseUrl: this.baseUrl, token: token ?? this.line.token };
-    this.started = started;
+  /** Takes over the node `autoStart` found or started, the first time a request needs it. */
+  private takeOver(found: FoundNode) {
+    this.baseUrl = found.baseUrl;
+    this.transport = { ...this.transport, baseUrl: found.baseUrl, token: found.token ?? this.transport.token };
+    this.started = found.started;
     this.caps = null;
   }
 
@@ -199,10 +75,10 @@ export class UnbrowseNode {
   private async ensureStarted(): Promise<void> {
     if (!this.autoStart || this.started) return;
     this.starting ??= (async () => {
-      // A token given in the options goes with it; one in the environment is for bring to weigh (it may be another node's).
-      const opts: StartOptions = { ...this.autoStart, fetch: this.line.fetch };
-      const found = await (await starter()).bring(opts);
-      this.adopt(found.baseUrl, found.token, found.started);
+      // A token given in the options goes with it; one in the environment is for the start to weigh (it may be another
+      // node's).
+      const opts: StartOptions = { ...this.autoStart, fetch: this.transport.fetch };
+      this.takeOver(await (await starter()).findOrStartNode(opts));
     })();
     try {
       await this.starting;
@@ -212,35 +88,22 @@ export class UnbrowseNode {
     }
   }
 
-  /** @internal */
-  async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<any> {
+  /** @internal One request to the node's agent API, with this client's token, answering the node's JSON. */
+  async request<T = unknown>(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     await this.ensureStarted();
-    if (!this.line.token) {
-      throw errorFor(
-        "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
-        401,
-        "unauthorized",
-      );
-    }
-    return send(this.line, method, path, { body, signal, timeoutMs });
+    if (!this.transport.token) throw noAgentToken();
+    return send<T>(this.transport, method, path, { body, signal, timeoutMs });
   }
 
   /** One agent primitive, as its `/v1` route takes it, answering the node's wire record. */
-  private async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+  private primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
     const req = primitiveRequest(tool, args);
-    return this.request(req.method, req.path, req.body, signal, timeoutMs);
+    return this.request<PrimitiveResult<P>>(req.method, req.path, req.body, signal, timeoutMs);
   }
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
   async whoami(): Promise<Whoami> {
-    const r = await this.primitive("unbrowse_whoami", {});
-    return {
-      agent: r.agent,
-      address: r.address,
-      node: r.node,
-      ...(r.browser !== undefined && { browser: r.browser }),
-      ...(typeof r.browser_fetch === "boolean" && { browserFetch: r.browser_fetch }),
-    };
+    return toWhoami(await this.primitive("unbrowse_whoami", {}));
   }
 
   /**
@@ -258,12 +121,12 @@ export class UnbrowseNode {
    * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
    * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
    */
-  async candidates() {
+  candidates(): Promise<PrimitiveResult<"unbrowse_verify_candidates">> {
     return this.primitive("unbrowse_verify_candidates", {});
   }
 
   /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
-  async verify(route: string, entry: string, amount: number) {
+  verify(route: string, entry: string, amount: number): Promise<PrimitiveResult<"unbrowse_verify">> {
     return this.primitive("unbrowse_verify", { route, entry, amount });
   }
 
@@ -288,31 +151,31 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    if (opts.browser === "never") {
+    if (opts.browser === "never" && !(await this.capabilitiesOnce()).browserOption) {
       // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
-      this.caps ??= this.capabilities().catch((e) => {
-        this.caps = null;
-        throw e;
-      });
-      if (!(await this.caps).browserOption) {
-        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
-      }
+      throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
     }
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
-    // One url asked is never answered as several pages.
-    if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
-    const routeFailed = toFailure(r.route_failed);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
-    if (r.how === "network") {
-      const e = r.entry;
-      const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
-      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
-    }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped), networkOffers: toOffers(r.network_offers), paymentRefused: toRefused(r.payment_refused) };
+    const r = await this.primitive("unbrowse_do", { goal, url: opts.url ?? "", ...this.doArgs(opts) }, opts.signal);
+    return toDoResult<T>(r);
+  }
+
+  /** What `do` sends beside the goal and its pages: the inputs, this client's session, and the options set. */
+  private doArgs(opts: DoOptions | DoPagesOptions) {
+    return {
+      inputs: inputStrings(opts.inputs ?? {}),
+      session: this.session,
+      ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }),
+      ...(opts.fields?.length && { fields: opts.fields }),
+    };
+  }
+
+  /** The node's capabilities, asked once per client (and again after a failed ask, or a node taken over). */
+  private capabilitiesOnce(): Promise<Capabilities> {
+    this.caps ??= this.capabilities().catch((e) => {
+      this.caps = null;
+      throw e;
+    });
+    return this.caps;
   }
 
   /**
@@ -323,29 +186,8 @@ export class UnbrowseNode {
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
-    if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
-    return {
-      ms: r.ms,
-      count: r.count,
-      pages: r.pages.map((p) => ({
-        url: p.url,
-        how: p.how,
-        ms: p.ms,
-        ok: p.ok,
-        routeId: p.route_id ?? null,
-        data: (p.data ?? null) as T | null,
-        error: p.error ?? null,
-        why: p.why ?? null,
-        routeFailed: toFailure(p.route_failed),
-      })),
-      fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
-      pending: r.pending ?? [],
-    };
+    const r = await this.primitive("unbrowse_do", { goal, pages: asked, ...this.doArgs(opts) }, opts.signal);
+    return toPagesResult<T>(r);
   }
 
   /**
@@ -382,8 +224,7 @@ export class UnbrowseNode {
    * down, and never with personal data. `report` in the result says whether it was sent, queued or off.
    */
   async report(r: Report, opts: { signal?: AbortSignal } = {}): Promise<ReportResult> {
-    // An optional field left empty isn't sent, as the node would read it as not given.
-    const given = (v: string | undefined) => (v ? v : undefined);
+    // An optional field left empty isn't sent, as the node would read it as given.
     const x = await this.primitive(
       "unbrowse_report",
       {
@@ -400,15 +241,7 @@ export class UnbrowseNode {
       },
       opts.signal,
     );
-    return {
-      report: x.report,
-      issue: str(x.issue),
-      newIssue: x.new_issue === true,
-      why: str(x.why),
-      fingerprint: x.fingerprint ?? "",
-      scrubbed: x.scrubbed ?? {},
-      contents: (x.contents ?? null) as Json,
-    };
+    return toReportResult(x);
   }
 
   /**
@@ -419,20 +252,12 @@ export class UnbrowseNode {
    * `right` with `fields`: those paths are the answer, kept as the route's defaults.
    */
   async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
-    const given = (v: string | undefined) => (v ? v : undefined);
     const x = await this.primitive(
       "unbrowse_judge",
       { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
       opts.signal,
     );
-    return {
-      route: toRoute(x.route),
-      wrongPages: (x.judged?.wrong_pages ?? []).map((w) => ({ page: w.page, why: w.why })),
-      named: x.judged?.named === true,
-      fields: x.judged?.fields ?? [],
-      writes: x.judged?.writes === true,
-      next: x.next ?? "",
-    };
+    return toJudgeResult(x);
   }
 
   /**
@@ -446,17 +271,7 @@ export class UnbrowseNode {
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
   async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
     const r = await this.primitive("unbrowse_browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session }, opts.signal, opts.timeoutMs);
-    return {
-      site: r.site ?? "",
-      output: r.output ?? "",
-      learned: (r.learned ?? []).map(toLearned),
-      routeForGoal: r.route_for_goal ? toLearned(r.route_for_goal) : null,
-      note: str(r.note),
-      owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
-      url: str(r.url),
-      needsOwner: r.needs_owner === true,
-      next: Array.isArray(r.next) ? r.next.filter((x: unknown): x is string => typeof x === "string") : null,
-    };
+    return toBrowseReply(r);
   }
 
   /**
@@ -464,7 +279,7 @@ export class UnbrowseNode {
    * `unbrowse_browse`, `unbrowse_search`, `unbrowse_call` and `unbrowse_report`. Carries the token: keep it out of logs.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
+    if (!this.transport.token) throw noAgentToken();
+    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.transport.token}` } };
   }
 }

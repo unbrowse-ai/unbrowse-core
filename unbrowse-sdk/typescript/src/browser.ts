@@ -1,5 +1,16 @@
-import type { UnbrowseNode } from "./client.js";
 import type { BrowseReply, LearnedRoute } from "./types.js";
+
+/** What a browser needs of the client it drives the node through (`UnbrowseNode` is one). */
+export type BrowseClient = {
+  readonly session: string;
+  browse(args: string[], opts: { site?: string; goal?: string; session?: string; timeoutMs?: number }): Promise<BrowseReply>;
+};
+
+/** How `eval` and `askOwner` are given time: the node's own limits, and how much longer the request waits for its answer. */
+const EVAL_TIMEOUT_GRACE_MS = 60_000;
+const ASK_OWNER_DEFAULT_S = 300;
+const ASK_OWNER_LONGEST_S = 1800;
+const ASK_OWNER_GRACE_S = 30;
 
 export type BrowserOptions = {
   /** What you're doing, e.g. "post a listing": the node names the routes it learns from this browsing after it. */
@@ -31,6 +42,24 @@ export type WaitFor =
 
 export type GetWhat = "text" | "html" | "value" | "title" | "url" | "count" | "box" | "styles";
 
+/** How `find` finds an element: by what a person sees of it. */
+export type FindBy = "role" | "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "first" | "last";
+/** What `find` does with the element it found. */
+export type FindAction = "click" | "fill" | "check" | "hover" | "text";
+
+/** An element to find by what a person sees, and what to do with it (`find`). */
+export type FindOptions = {
+  by: FindBy;
+  value: string;
+  action: FindAction;
+  /** What to fill, for `fill`. */
+  actionValue?: string;
+  /** Narrows a role by its accessible name. */
+  name?: string;
+  /** Match case and the whole text. */
+  exact?: boolean;
+};
+
 /**
  * One site's browser on the node, driven by hand. A target is a ref from `snapshot()` (`@e3`) or a CSS selector.
  * Every method returns the node's reply: what the browser printed, and the routes this browsing has learned. Once a
@@ -51,7 +80,7 @@ export class Browser {
   routeForGoal: LearnedRoute | null = null;
 
   constructor(
-    private node: UnbrowseNode,
+    private node: BrowseClient,
     opts: BrowserOptions = {},
   ) {
     this.site = opts.site ?? "";
@@ -166,21 +195,19 @@ export class Browser {
   }
 
   /**
-   * Find an element by what a person sees and act on it: `find("label", "Email", "fill", "me@example.com")`,
-   * `find("role", "button", "click", undefined, { name: "Submit" })`. `name` narrows a role by its accessible name;
-   * `exact` matches case and the whole text.
+   * Find an element by what a person sees and act on it: `find({ by: "label", value: "Email", action: "fill",
+   * actionValue: "me@example.com" })`, `find({ by: "role", value: "button", action: "click", name: "Submit" })`.
+   * `name` narrows a role by its accessible name; `exact` matches case and the whole text.
    */
-  find(
-    by: "role" | "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "first" | "last",
-    value: string,
-    action: "click" | "fill" | "check" | "hover" | "text",
-    actionValue?: string,
-    opts: { name?: string; exact?: boolean } = {},
-  ): Promise<BrowseReply> {
-    const args = ["find", by, value, action];
-    if (actionValue !== undefined) args.push(actionValue);
-    if (opts.name !== undefined) args.push("--name", opts.name);
-    if (opts.exact) args.push("--exact");
+  find(what: FindOptions): Promise<BrowseReply>;
+  /** The same, in order: `find("label", "Email", "fill", "me@example.com")`. @deprecated Pass one `FindOptions`. */
+  find(by: FindBy, value: string, action: FindAction, actionValue?: string, opts?: { name?: string; exact?: boolean }): Promise<BrowseReply>;
+  find(what: FindOptions | FindBy, value?: string, action?: FindAction, actionValue?: string, opts: { name?: string; exact?: boolean } = {}): Promise<BrowseReply> {
+    const f: FindOptions = typeof what === "object" ? what : { by: what, value: value as string, action: action as FindAction, actionValue, ...opts };
+    const args = ["find", f.by, f.value, f.action];
+    if (f.actionValue !== undefined) args.push(f.actionValue);
+    if (f.name !== undefined) args.push("--name", f.name);
+    if (f.exact) args.push("--exact");
     return this.run(...args);
   }
 
@@ -215,7 +242,7 @@ export class Browser {
    */
   eval(js: string, opts: { timeoutMs?: number } = {}): Promise<BrowseReply> {
     if (opts.timeoutMs === undefined) return this.run("eval", js);
-    return this.runWaiting(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + 60_000);
+    return this.runWaiting(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + EVAL_TIMEOUT_GRACE_MS);
   }
 
   /** A screenshot, saved on the node's machine; the reply's `output` says where. */
@@ -237,7 +264,7 @@ export class Browser {
     const args = ["ask_owner", why];
     if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
+    return this.runWaiting(args, (Math.min(opts.timeoutS ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

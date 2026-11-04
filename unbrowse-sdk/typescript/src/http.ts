@@ -1,124 +1,21 @@
-export const DEFAULT_NODE = "http://127.0.0.1:7788";
+// The one way this package talks to the node: a request over `fetch`, its answer read as JSON, and a failure turned
+// into the `UnbrowseError` that names it (errors.ts).
 
-/**
- * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`:
- *
- * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed
- * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum
- * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
- * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
- * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
- * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
- * - `browser_missing` (422, named by the node): the goal needs the node's browser and the node has none (or the call
- *   said `browser: "never"`); `BrowserMissingError` says what's missing and how to get it
- * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
- * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
- */
-export class UnbrowseError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code: string,
-    readonly body?: unknown,
-  ) {
-    super(message);
-    // Each subclass is named for itself: `AuthenticationError`, `NotFoundError`, ...
-    this.name = new.target.name;
-  }
-}
+import { codeForStatus, errorFor, isClassCode } from "./errors.js";
 
-/*
- * One class per way a request fails, all `UnbrowseError`s, so a caller catches what it can handle and lets the rest
- * through: `catch (e) { if (e instanceof AuthenticationError) ... }`. `code` and `status` are the same as before.
- */
+/** The port the node listens on when nothing says otherwise. */
+export const DEFAULT_PORT = 7788;
+export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
-/** 400: a call the node couldn't run with these inputs; an owner command that failed. */
-export class BadRequestError extends UnbrowseError {}
-/** 401: no token, or a key that is unknown, revoked or expired; on `/owner`, not the token the running node holds. */
-export class AuthenticationError extends UnbrowseError {}
-/** 402: a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum. */
-export class PaymentRequiredError extends UnbrowseError {}
-/** 403: the owner declined (or didn't answer in five minutes), or turned learning off. */
-export class PermissionDeniedError extends UnbrowseError {}
-/** 404: no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given. */
-export class NotFoundError extends UnbrowseError {}
-/** 409: routes on more than one site do the goal: give `url` to say which. */
-export class ConflictError extends UnbrowseError {}
-/** 422: the browser or the learner couldn't do it; `message` says why. */
-export class UnprocessableEntityError extends UnbrowseError {}
-/**
- * 422 with the node's code `browser_missing`: what was asked needs the node's browser (to learn a page, or to drive one by
- * hand), and the node lacks it or the call said `browser: "never"`. Everything else works without it: search, calls of
- * routes the node holds or fetches, whoami. `install` says how to get it (`unbrowse browser install`); `fetches` is
- * whether the node fetches it by itself when a goal needs it. Also an `UnprocessableEntityError`, which is what code
- * written before the browser was optional catches.
- */
-export class BrowserMissingError extends UnprocessableEntityError {
-  /** The browser as the node saw it: `missing`, `installing` (fetching it now: try again in a minute) or `present`. */
-  get browser(): "present" | "missing" | "installing" {
-    const b = (this.body as { browser?: unknown } | undefined)?.browser;
-    return b === "present" || b === "installing" ? b : "missing";
-  }
-  /** The parts missing: `program` (the browser program, for driving a page) and `chromium` (for any page). */
-  get missing(): string[] {
-    const m = (this.body as { missing?: unknown } | undefined)?.missing;
-    return Array.isArray(m) ? m.map(String) : [];
-  }
-  /** How to get it, on the node's machine. */
-  get install(): string {
-    const i = (this.body as { install?: unknown } | undefined)?.install;
-    return typeof i === "string" ? i : "unbrowse browser install";
-  }
-  /** Whether the node fetches the browser itself the first time a goal needs it. */
-  get fetches(): boolean {
-    return (this.body as { fetch?: unknown } | undefined)?.fetch === true;
-  }
-}
-/** 503: the node is paused by its owner, or waiting for Keychain access. */
-export class NodeUnavailableError extends UnbrowseError {}
-/** Status 0: the node isn't running, or nothing answers at its address. */
-export class NodeConnectionError extends UnbrowseError {}
-/** Status 0: the node didn't answer in time. Also a `NodeConnectionError`. */
-export class NodeTimeoutError extends NodeConnectionError {}
-
-const CLASSES: Record<string, typeof UnbrowseError> = {
-  bad_request: BadRequestError,
-  unauthorized: AuthenticationError,
-  payment_required: PaymentRequiredError,
-  forbidden: PermissionDeniedError,
-  not_found: NotFoundError,
-  conflict: ConflictError,
-  unprocessable: UnprocessableEntityError,
-  browser_missing: BrowserMissingError,
-  unavailable: NodeUnavailableError,
-  unreachable: NodeConnectionError,
-  timeout: NodeTimeoutError,
-};
-
-/** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
-export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
-  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
-}
-
-const CODES: Record<number, string> = {
-  400: "bad_request",
-  401: "unauthorized",
-  402: "payment_required",
-  403: "forbidden",
-  404: "not_found",
-  409: "conflict",
-  422: "unprocessable",
-  502: "bad_gateway",
-  503: "unavailable",
-};
+/** How long one request waits by default: `do` may walk a page, and a call may heal by walking it again. */
+export const DEFAULT_TIMEOUT_MS = 330_000;
 
 export function env(name: string): string | undefined {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
 }
 
 /** Where a client sends, and with what. */
-export type Line = {
+export type Transport = {
   baseUrl: string;
   /** Sent as a Bearer token. Absent: sent without one (a proxy in front of the node adds it). */
   token?: string;
@@ -126,24 +23,78 @@ export type Line = {
   fetch: typeof globalThis.fetch;
 };
 
+/** What a client is given to reach the node: each part defaults from the environment, then from this package. */
+export type TransportOptions = { baseUrl?: string; token?: string; timeoutMs?: number; fetch?: typeof globalThis.fetch };
+
 export function trimBase(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
+/** A client's transport: its options, else `UNBROWSE_NODE` and the token in `tokenEnv`, else the defaults. */
+export function transportFor(opts: TransportOptions, tokenEnv: string): Transport {
+  const t: Transport = {
+    baseUrl: trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE),
+    token: opts.token ?? env(tokenEnv),
+    timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
+  };
+  warnIfCleartext(t);
+  return t;
+}
+
+const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/i;
+const warned = new Set<string>();
+
 /**
- * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
- * as long as the caller's signal lets it (a stream of events).
+ * A token is the key to the node: sent over plain http to another machine, anyone on the way reads it. That still
+ * works (a node on the local network), so it is said once per host as a process warning, never refused.
  */
-export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<any> {
-  const limit = opts.timeoutMs ?? line.timeoutMs;
+function warnIfCleartext(t: Transport): void {
+  if (!t.token || !t.baseUrl) return;
+  let url: URL;
+  try {
+    url = new URL(t.baseUrl);
+  } catch {
+    return;
+  }
+  if (url.protocol !== "http:" || LOOPBACK.test(url.hostname) || warned.has(url.host)) return;
+  warned.add(url.host);
+  const emit = (globalThis as { process?: { emitWarning?: (warning: string, opts: { code: string }) => void } }).process?.emitWarning;
+  emit?.(`unbrowse: the token goes in the clear to ${url.host} over http; use https, or reach the node on this machine`, { code: "UNBROWSE_CLEARTEXT_TOKEN" });
+}
+
+export type SendOptions = { body?: unknown; signal?: AbortSignal; accept?: string; timeoutMs?: number };
+
+/**
+ * One request to the node, answering its JSON. `timeoutMs` 0 waits as long as the caller's signal lets it (a stream of
+ * events). An answer with no body is `undefined`; one that isn't JSON fails, as `bad_response`.
+ */
+export async function send<T = unknown>(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<T> {
+  const res = await exchange(t, method, path, opts);
+  const text = await res.text();
+  const parsed = parse(text);
+  if (!res.ok) throw refusal(res, text, parsed);
+  if (parsed === NOT_JSON) throw errorFor(`the node answered something that isn't JSON: ${text.slice(0, 200)}`, res.status, "bad_response", text);
+  return parsed as T;
+}
+
+/** One request to the node, answering the response itself when the node took it (a picture, a stream of events). */
+export async function sendRaw(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<Response> {
+  const res = await exchange(t, method, path, opts);
+  if (res.ok) return res;
+  const text = await res.text();
+  throw refusal(res, text, parse(text));
+}
+
+async function exchange(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions): Promise<Response> {
+  const limit = opts.timeoutMs ?? t.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
-  let res: Response;
   try {
-    res = await line.fetch(`${line.baseUrl}${path}`, {
+    return await t.fetch(`${t.baseUrl}${path}`, {
       method,
       headers: {
-        ...(line.token && { authorization: `Bearer ${line.token}` }),
+        ...(t.token && { authorization: `Bearer ${t.token}` }),
         ...(opts.body !== undefined && { "content-type": "application/json" }),
         ...(opts.accept && { accept: opts.accept }),
       },
@@ -153,21 +104,26 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   } catch (e) {
     if (opts.signal?.aborted) throw e;
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    throw errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
-  if (res.ok && opts.raw) return res;
-  const text = await res.text();
-  let parsed: any = undefined;
+}
+
+const NOT_JSON = Symbol("not JSON");
+
+function parse(text: string): unknown {
+  if (!text) return undefined;
   try {
-    parsed = text ? JSON.parse(text) : undefined;
+    return JSON.parse(text);
   } catch {
-    // Not JSON: kept as text in the error below.
+    return NOT_JSON;
   }
-  if (!res.ok) {
-    const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
-    // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
-    const code = typeof parsed?.code === "string" && parsed.code in CLASSES ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
-    throw errorFor(why, res.status, code, parsed ?? text);
-  }
-  return parsed;
+}
+
+/** The error a refused request throws: the node's reason, and the code it names or its status stands for. */
+function refusal(res: Response, text: string, parsed: unknown): Error {
+  const said = typeof parsed === "object" && parsed !== null ? (parsed as { error?: unknown; code?: unknown }) : {};
+  const why = typeof said.error === "string" ? said.error : text || res.statusText;
+  // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
+  const code = isClassCode(said.code) ? said.code : codeForStatus(res.status);
+  return errorFor(why, res.status, code, parsed === NOT_JSON || parsed === undefined ? text : parsed);
 }

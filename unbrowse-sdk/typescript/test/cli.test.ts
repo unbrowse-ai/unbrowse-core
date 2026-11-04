@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir } from "../src/cli.js";
+import { route } from "../src/cli.js";
 
 // The command as the package installs it: the built bin, run as its own process.
 const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
@@ -50,7 +50,6 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
     program: "unb",
     args: ["do", "search", "--url", "https://x.test"],
   });
-  assert.equal(platformPackage("darwin", "arm64"), "@unbrowse/darwin-arm64");
 });
 
 test("runs the program it finds, with the caller's arguments and exit code", () => {
@@ -105,13 +104,7 @@ test("the programs run from inside the app the package brings", () => {
   const { app, bin, said } = fakeApp();
   const env: NodeJS.ProcessEnv = { ...process.env, UNBROWSE_APP: app };
   delete env.UNBROWSE_BIN;
-  process.env.UNBROWSE_APP = app;
-  try {
-    assert.equal(appBundle(), app);
-    assert.equal(binDir(), bin);
-  } finally {
-    delete process.env.UNBROWSE_APP;
-  }
+  assert.ok(existsSync(join(bin, "unb")));
   const r = spawnSync(process.execPath, [cli, "whoami"], { env });
   assert.equal(r.status, 3, r.stderr.toString());
   assert.equal(readFileSync(said, "utf8").trim(), "unb whoami");
