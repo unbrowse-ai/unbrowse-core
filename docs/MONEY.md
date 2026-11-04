@@ -254,7 +254,10 @@ before the payer can leave.
 the sender. Each fee splits:
 
 - **55% to the contributor share** (spec §71, R6.25): 70% of it to the wallet that listed the entry, and 30% to the pool
-  of the entry's route, paid pro rata to the stake on that route (`RouteStakes`). Any bonded wallet may stake on any
+  of the entry's route, paid pro rata to the weight of the stake on that route (`RouteStakes`). A stake weighs its UNB,
+  except earned stake (the withheld half of a claim and a builder's part of a bounty) staked while the route is new: it
+  weighs up to 12 times as much, fading by half every 693 USDC of the route's paid use, fixed when staked (spec §93,
+  R6.38, `RoutePool.earlyMult`). Any bonded wallet may stake on any
   route; its stake counts while it verifies the route, from the epoch close after its first check: within 4 epochs its
   entry served a claimed line another identity paid, or it paid another identity's entry there at that contributor's
   price and the line was claimed (spec §73). With no counted stake on the route, the entry is paid all 55%. A staker

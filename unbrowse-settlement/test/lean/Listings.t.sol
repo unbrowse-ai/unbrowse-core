@@ -518,8 +518,9 @@ contract ListingsTest is ListingsBase {
         assertEq(route, keccak256("unbrowse/entry/a1b2c3"), "chain::entry_id(route_id)");
     }
 
-    /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their stake,
-    /// from any entry's lines (R6.26, R6.27, `UnbPool.pool_payouts_within_pool`).
+    /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their weight
+    /// (their stake, the withheld halves weighing early, R6.38), from any entry's lines (R6.26, R6.27,
+    /// `UnbPool.pool_payouts_within_pool`).
     function test_twoStakersShareTheRoutesPoolProRata() public {
         bytes32 route = ls.routeKeyOf("a1b2c3");
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
@@ -539,8 +540,8 @@ contract ListingsTest is ListingsBase {
         vm.warp(block.timestamp + EPOCH);
 
         // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
-        (uint256 aliceStake,,) = s.stakes().stakeOf(route, alice);
-        (uint256 copierStake,,) = s.stakes().stakeOf(route, copier);
+        (uint256 aliceStake,,) = s.stakes().weightOf(route, alice);
+        (uint256 copierStake,,) = s.stakes().weightOf(route, copier);
         uint256 aliceBefore = earned(alice);
         uint256 copierBefore = earned(copier);
         _claimN(_id(CONTENT), 1, 100 ether); // c = 55: 38.5 to alice's entry, 16.5 to the pool
@@ -548,7 +549,7 @@ contract ListingsTest is ListingsBase {
         assertEq(earned(copier), copierBefore, "the copier's entry served nothing");
         (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
         (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's stake");
+        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's weight");
         assertApproxEqAbs(copierOwed, 16.5 ether * copierStake / (aliceStake + copierStake), 2, "and the copier's");
         (,,, uint256 held) = s.stakes().routePool(route);
         assertLe(aliceOwed + copierOwed, held);
@@ -570,8 +571,8 @@ contract ListingsTest is ListingsBase {
         stc2.stakeOn(route, 2 ether);
         _claimN(id, 1, 1 ether); // the copier's check
         vm.warp(block.timestamp + EPOCH);
-        // Its stake there: the 2 it staked and the withheld half of its first claim (R6.9).
-        (uint256 copierStake,,) = stc2.stakeOf(route, copier);
+        // Its weight there: the 2 it staked and the withheld half of its first claim (R6.9), weighing early (R6.38).
+        (uint256 copierStake,,) = stc2.weightOf(route, copier);
         (uint256 counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake);
 

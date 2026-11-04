@@ -1207,6 +1207,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 paid; // the site's share and the servers'
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
+        uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still
@@ -1230,9 +1231,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             pool = Bond.poolPart(toContributor);
             // A line that pays nothing, or less than the contributor's fee, is no use of the route: it checks nothing,
             // renews no stake and counts no payer (`stakes.line`).
-            if (line.passed && amount != 0 && amount >= feeOf[contributor]) checker = v.payer;
+            if (line.passed && amount != 0 && amount >= feeOf[contributor]) {
+                checker = v.payer;
+                used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
+            }
         }
-        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId);
+        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
         if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
