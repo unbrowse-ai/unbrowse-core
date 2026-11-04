@@ -202,3 +202,158 @@ Both findings are fixed in the node; see each property file's "fixed" section. I
   `parallel_driver_call.py` gains `call_lookup`, a paid call of that entry.
 
 Not re-run on the deck yet.
+
+## Rebased on the papers spec (2026-11-03)
+
+Run against core `origin/main` d35db2f with the design spec at unbrowse-papers `staging` 96562f9 (§76 to §86). As it
+stood, the harness reached no paid path on main:
+
+1. Setup stopped at the first listing: `400 "this route was learned while the node was off the network"`. Since §86 a
+   route learned before the node joined stays on it (R2.8); the fixtures carry `learned_at: 1`. They now say
+   `"local": false` (learned on the network).
+2. Every call was refused. A route fetched from another node goes only over HTTPS to a public internet address
+   (`egress.rs` `Egress::Foreign`, commit 083a240), and the shop was plain HTTP on a private address. The shop now
+   serves HTTPS under a test CA made at build (`harness-certs`), the compose network is the public-range subnet
+   `11.77.0.0/24`, and the nodes trust the CA: in the OS store for the OS-verified clients, and through
+   `UNBROWSE_TEST_EXTRA_ROOTS` for the Chrome-shaped transport, which keeps its own bundled roots. The latter is read
+   only by a build with the `antithesis` feature (learn feature `test-roots`, `http.rs` `test_roots`); the HTTPS and
+   public-address rule itself is unchanged, so the harness tests the production rule.
+3. The chain reads named an `EntryListed` event no ABI has (listings travel signed on the peer network; Settlement
+   holds only their roots) and called `holding` on Settlement, which lives in `RouteStakes`.
+   `anytime_settlement_invariants` died with `KeyError`, and "held routes match the holds the chain shows" reported a
+   false violation. Entries are now read back with `entry(id)` (contributor, domain hash, live), holds from
+   `RouteStakes`, and a claim's epoch from the contract's own `epoch()`.
+4. The setup modelled the retired priced bond: a 250,000 UNB opening bond and a 300,000 UNB faucet per owner. Both are
+   gone (§85 R6.4, R6.8; §76 R9.17).
+
+New checks taken from the spec:
+
+- `a wallet that never listed has none of its earnings withheld (R6.8)` and `a listing wallet's claim has exactly half
+  withheld and the rest paid (R6.9)`, per claim transaction from `Vesting` and `BondWithheld`.
+- `a clock jump with a single block never moves the epoch: epochs are counted in blocks (R1.28)`, in the epoch driver.
+  Main counts epochs from the timestamp (`LeanSettlement.sol` `epoch()`), so this fires there: a spec deviation, not a
+  harness defect.
+
+With these, `snouty validate antithesis/config` passes (setup-complete seen; 3 driver, 1 anytime, 2 eventually, 1
+finally commands), and a short local run reaches paid fetches, a write route run for a write goal, a read goal refused
+the write route, and 58 assertions with one violation, R1.28 above.
+
+A 12-minute local soak afterwards (60 rounds of two call drivers and the owner driver, the epoch driver every sixth
+round, the settlement invariants every third, then the eventually and finally commands): 21 lines claimed on chain,
+R6.9 held on all 20 claims of the listing wallet, and two violations. R1.28, as above, and "after faults stop every
+caller finds the contributor's listing" for node-2. That second one was the harness: the owner driver had delisted all
+of node-1's routes and nothing listed them again, so there was nothing to find. `eventually_network_recovers` now lists
+the contributor's routes again before it judges (all three relists answered 200, so all three had been delisted).
+A second soak (50 rounds): 17 claims, R6.9 held on 16, and R1.28 the only violation.
+
+Write goals falling back to a browser walk (`422 "no Chromium browser"`) turned out to be a node defect against the
+spec, not the harness: `Share::saw` keeps one listing per entry, so of route-cart and route-lookup (one body, so one
+entry, R2.4) a client knows only the listing it saw last, "Look up items". "add an item to the cart" then matches no
+listing. With no owner driver running: 0 of 6 write goals served, 6 of 6 searches served. See
+`properties/listings-of-one-body-all-count.md`; the new Sometimes for it was hit 11 times and never true.
+
+Still open: an Antithesis tenant and API key are needed for `snouty launch`.
+
+## Running it locally, with faults (`antithesis/local/`)
+
+With no tenant, `antithesis/local/soak.sh` (from the repo root) is the run: it builds the images, brings the topology
+up with `local/override.yaml` (SDK assertions to files), waits for setup, runs the drivers for `SOAK_MINUTES` while
+`local/nemesis.sh` injects faults, stops the faults, waits a minute, runs the `eventually_` and `finally_` commands,
+and reads every assertion back (`local/summarise.py`). It prints `ANTITHESIS_LOCAL_SOAK_PASSED` only when no Always,
+AlwaysOrUnreachable or Unreachable was violated.
+
+The nemesis partitions a node, the chain or the shop (netem loss 100%), slows one (netem delay), pauses one (SIGSTOP),
+crashes a node (SIGKILL, then start) or crashes Anvil, one fault at a time, every `NEMESIS_GAP` seconds or so. It
+enters a container's network namespace with `podman unshare nsenter` and the host's `tc`, so it works rootless. It is
+a stand-in: seeded (`NEMESIS_SEED`) but not deterministic, with no exploration and no replay. What Antithesis adds
+over it is exactly those.
+
+### First fault soak (2026-11-03, `NEMESIS_SEED=1103`, 20 min)
+
+`ANTITHESIS_LOCAL_SOAK_FAILED violations=1`: 72 driver rounds, 29 faults (18 crashes: Anvil 5, node-1 6, node-2 4,
+node-3 3; 5 partitions; 3 pauses; 3 slowdowns), 68 assertions.
+
+- The one violation is the known R1.28 deviation (11/11): `epoch()` reads `block.timestamp`, so a clock jump in one
+  block moves the epoch. Not caused by faults.
+- Every recovery check held once faults stopped: every passed line claimed once, every caller finds the contributor's
+  listing, the holds match the chain, every acknowledged paid call left a line, and no more lines than calls.
+- Under faults the money checks held 24/24 (USDC and UNB conservation, no line claimed twice, key caps), and R6.9 held
+  6/6.
+- Not reached (Sometimes, never true): a body served by a seeder rather than its contributor (4); a background pass
+  outliving a chain stall of over two minutes (pauses here last at most 60 s); a peer admitted after its registry read
+  failed (16); and the write goal (62, the `Share::saw` defect in `properties/listings-of-one-body-all-count.md`).
+- The driver loop must wait on the drivers' own pids: a bare `wait` also waits on the nemesis, so the first attempt ran
+  one round in 2 h.
+
+## Without Antithesis at all: replay and exploration locally
+
+What a tenant adds over the soak is a replayable run and a search for rare states. `antithesis/local/` now does a
+version of both on one machine.
+
+- **Replay from one seed.** `SOAK_SEED` seeds the nemesis (bash `RANDOM`) and every test command. Each command runs
+  under `random.seed(SEED * 1000003 + its place in the run)`, and outside Antithesis the SDK's `antithesis.random` falls
+  back on Python's `random`. So one seed and one profile (`NEMESIS_GAP`, `NEMESIS_KINDS`) give the same faults, in the
+  same order and of the same lengths, and the same driver decisions. A failed run prints its `replay:` command;
+  `OUT/run.env` and `OUT/schedule.tsv` record it. What a seed does not fix is the interleaving: thread and network
+  timing are the machine's. A replay is close, and a timing-only bug may need several. Antithesis's hypervisor makes
+  that exact; nothing here does.
+- **Exploration.** `explore.sh` makes many short seeded runs.
+  - Half take a fresh profile: each fault kind is in with even odds (swarm testing).
+  - Half mutate a profile that once made a new Sometimes or Reachable come true: a new seed, the gap moved, one kind
+    added or dropped.
+  - `explore/seen.txt` collects everything that has come true; `explore/frontier.txt` lists what never has, which is
+    where the search is still blind. Violations go to `explore/failures.tsv` with the replay command.
+  - Antithesis branches from the middle of a run; this restarts from setup each time. It is coarser and slower, and
+    it is the same idea.
+- **Faults added for the frontier.**
+  - `split`: two nodes stop reaching each other while both still reach the chain and the shop (prio + u32 + netem in
+    each node's namespace).
+  - `stall`: the chain is frozen for 120–200 s, past the two-minute wait a node's background pass has.
+  - `lossy`: some loss, duplication and reordering.
+- **Known violations** (`known-violations.txt`) print as KNOWN and do not fail a run, so a search does not stop on
+  R1.28. Remove a line once its fix lands.
+- The nemesis runs under docker too (nsenter under sudo), so the same scripts can run on a Linux CI runner. That is not
+  wired into CI yet.
+
+### First explore (2026-11-04, `EXPLORE_SEED=1104`, 8 runs × 6 min)
+
+`ANTITHESIS_LOCAL_EXPLORE_DONE runs=8 failures=0 seen=27 frontier=9`. No violations beyond R1.28. 27 assertions came
+true across the runs. The 20-minute all-faults soak reached 20, and 7 states were reached only here:
+
+- a background pass outlived a chain stall of over two minutes (`stall`)
+- a body was served by a seeder rather than its contributor
+- an entry whose body another entry also lists was paid for and fetched
+- a network route that writes was fetched and run for a change goal
+- a kept route that writes did not run while the chain could not say it is listed
+- a deposit was refused to keep the gas a full claim batch needs
+- a peer that counts and was missing from the table was put back
+
+Five profiles found something new; the corpus is in `explore/corpus.tsv`. The frontier, which no run has reached:
+
+- Registry reads failing for a peer (asked again, admitted after, left unjudged). A node partition drops everything,
+  so no new peer connects while a registry read fails. This needs a fault that cuts a node from the chain only, the
+  way `split` cuts two nodes.
+- Hold bookkeeping (a hold already on chain recorded, a failed release kept, holds reconciled). This needs owner hold
+  toggles to land while the chain is down.
+- The body store's LRU: `storage_gb` is 1.0 in `node/entrypoint.sh` and the fixture bodies are bytes. A harness gap;
+  a tiny limit on one node would reach it.
+- A paid fetch whose server could not be named.
+- The write goal: the `Share::saw` defect, not a harness gap.
+
+### Frontier follow-up (2026-11-04)
+
+- **Write goal:** fixed in the node (`properties/listings-of-one-body-all-count.md`), and reached: 45 of 45 true.
+- **`cut` fault** (nemesis): a node loses the chain while it still reaches its peers and the shop. It is for the
+  registry-read and hold-bookkeeping assertions, which need a chain failure under live peer traffic. It fired once in
+  the 12-minute soak; the explore below measures it.
+- **Body-store LRU:** not reachable in a harness run of any length short of a week. A body whose route was used
+  within `PINNED_FOR` (7 days, `share.rs`) is pinned, and every body in a run is used within minutes. A tiny
+  `storage_gb` on one node was tried and taken out again: it only cost that node coverage. Reaching it needs the node
+  clock moved forward (Antithesis can't either without that). `store::over_bound` has no unit test by name: a gap.
+- **R1.28:** filed as issue #199, to land after #197 and #198, which both rewrite `LeanSettlement.sol`.
+- **Measured (2026-11-04):**
+  - Confirming explore: 4 runs, 0 failures, 28 reached, 8 on the frontier.
+  - Cut-heavy soak (seed 3030, 6 cuts, 1 crash, 10 min): passed. The registry-read and hold-bookkeeping assertions
+    were still not reached. Six chain cuts did not get there, so a cut alone is not their trigger. Not diagnosed yet:
+    when a node reads the registry for a peer (probably only when a new peer connects), and when the background pass
+    sends a hold.

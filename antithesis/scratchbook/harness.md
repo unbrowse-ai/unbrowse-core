@@ -14,14 +14,15 @@ unbrowse-core main e96f00c1 (#68). Not launched: there is no Antithesis account 
 | Path | What |
 |---|---|
 | `antithesis/config/docker-compose.yaml` | Six services: `unbrowse-chain`, `unbrowse-site`, `unbrowse-node-{1,2,3}`, `unbrowse-workload`. |
-| `antithesis/Dockerfile` | Stages `node-build` (instrumented release build), `node`, `chain`, `site`, `workload`, from the repo root. |
+| `antithesis/Dockerfile` | Stages `node-build` (instrumented release build), `harness-certs` (a test CA and a `shop.example.com` certificate), `node` (trusts the CA: OS store and `UNBROWSE_TEST_EXTRA_ROOTS`), `chain`, `site`, `workload`, from the repo root. |
 | `.dockerignore` (repo root) | The build context: `antithesis/`, `unbrowse-node` (no target, vendor, UI), `unbrowse-browser/core`, `unbrowse-sdk/python`. |
-| `antithesis/chain/entrypoint.sh` | Anvil as Arc testnet (chain id 5042002); the stand-in ERC-8004 registry; a 6-decimal USDC at `0x3600…`; Settlement, UNB and the pool deployed by `unbrowse-node chain deploy --pool 1000 1000`; owners funded. |
+| `antithesis/chain/entrypoint.sh` | Anvil as Arc testnet (chain id 5042002); the stand-in ERC-8004 registry; a 6-decimal USDC at `0x3600…`; Settlement, UNB and the pool deployed by `unbrowse-node chain deploy --pool 1000 1000`; owners get gas and test USDC, and no UNB (no faucet, spec §76). |
 | `antithesis/node/entrypoint.sh` | Seeds `/data` on first boot (root key, settings, network file, routes or jar), a TCP relay `:7700 → 127.0.0.1:7788`, then `unbrowse-node`. |
 | `antithesis/node/route-{items,cart,lookup}.json` | The shop's routes node-1 lists: a search; a POST that writes ("Add an item to the cart"); and the same POST listed in read words ("Look up items"), which a read goal must be refused (the #25 case). |
-| `antithesis/site/site.py` | The fixture shop at the alias `shop.example.com:8080`; `/_seen` says who called and with which cookie. |
-| `antithesis/workload/entrypoint.py` | Roles (node-1 bonds, prices, lists; callers deposit and make agent keys), then `setup-complete.sh`, then idles. |
+| `antithesis/site/site.py` | The fixture shop at the alias `shop.example.com`: its API over HTTPS on :443 under the harness CA; plain HTTP on :8080 only for `/_seen` (who called, with which cookie) and the healthcheck. |
+| `antithesis/workload/entrypoint.py` | Roles (node-1 prices and lists, with no opening bond: spec §85; callers deposit and make agent keys), then `setup-complete.sh`, then idles. |
 | `antithesis/test/unbrowse/` | The test template (below). |
+| `antithesis/local/` | Local runs with no tenant: `soak.sh` (one seeded run, replayable from its seed), `explore.sh` (coverage-guided search over fault profiles), `nemesis.sh` (faults: partition, split, slow, lossy, pause, stall, crash, chain), `known-violations.txt`, `override.yaml` (SDK output to files), `summarise.py`. Never read by snouty. |
 | `antithesis/setup-complete.sh` | From the skill: writes `setup_complete` to `$ANTITHESIS_OUTPUT_DIR/sdk.jsonl`. |
 
 node-1 and node-2 name their own container address (`NODE_ANNOUNCE=self` → `UNBROWSE_ANNOUNCE`); node-3 is left

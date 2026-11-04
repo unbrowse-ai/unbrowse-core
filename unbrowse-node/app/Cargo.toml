@@ -54,7 +54,7 @@ antithesis-instrumentation = { version = "0.1", optional = true }
 [features]
 # The SDK's assertions at the places the harness can't see from outside (`antithesis.rs`). Off by default: a build
 # without it has no SDK and no assertion in it.
-antithesis = ["dep:antithesis_sdk", "unbrowse-net/antithesis"]
+antithesis = ["dep:antithesis_sdk", "unbrowse-net/antithesis", "unbrowse-learn/test-roots"]
 # Coverage for Antithesis as well: the instrumentation runtime, which only works beside the sanitizer-coverage
 # rustflags antithesis/Dockerfile builds with.
 antithesis-coverage = ["antithesis", "dep:antithesis-instrumentation"]

@@ -57,19 +57,45 @@ impl ChromeFetch {
             }
             emulation.tls_options = Some(tls);
         }
-        let client = wreq::Client::builder()
+        let builder = wreq::Client::builder()
             .emulation(emulation)
             // A public name that resolves inside the owner's network is refused before anything is sent, and the
             // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
             .no_proxy()
             .dns_resolver(crate::egress::Resolver(egress))
             // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
-            .redirect(wreq::redirect::Policy::none())
-            .build()
-            .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
+            .redirect(wreq::redirect::Policy::none());
+        #[cfg(feature = "test-roots")]
+        let builder = match test_roots()? {
+            Some(store) => builder.tls_cert_store(store),
+            None => builder,
+        };
+        let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None, egress })
     }
 
+}
+
+/// Test harness only (`antithesis/`, feature `test-roots`): the bundled Mozilla roots plus the PEM certificates in
+/// `UNBROWSE_TEST_EXTRA_ROOTS`, so a fixture site can serve HTTPS under a test CA and a route another node listed runs
+/// against it under the same HTTPS-only, public-address rule (`egress::Egress::Foreign`) as in production. A build
+/// without the feature never reads the variable, and the rule itself is unchanged either way: only the trust anchors
+/// differ.
+#[cfg(feature = "test-roots")]
+fn test_roots() -> Result<Option<wreq::tls::trust::CertStore>, ReplayError> {
+    let Ok(path) = std::env::var("UNBROWSE_TEST_EXTRA_ROOTS") else {
+        return Ok(None);
+    };
+    let pem = std::fs::read(&path).map_err(|e| ReplayError::BadUrl(format!("UNBROWSE_TEST_EXTRA_ROOTS {path}: {e}")))?;
+    wreq::tls::trust::CertStore::builder()
+        .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
+        .add_stack_pem_certs(&pem)
+        .build()
+        .map(Some)
+        .map_err(|e| ReplayError::BadUrl(format!("UNBROWSE_TEST_EXTRA_ROOTS {path}: {e}")))
+}
+
+impl ChromeFetch {
     /// The node's own identity, kept honest next to the Chrome-shaped transport.
     pub fn with_identity(mut self, ua: &str) -> Self {
         self.user_agent = Some(ua.to_string());
