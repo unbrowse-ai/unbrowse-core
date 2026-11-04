@@ -72,6 +72,7 @@ const COMMANDS = {
   bounty_withdraw: (a) => ({ id: a.id, did: "withdraw_requested", txs: ["0xask"], note: "Withdrawable from epoch 40" }),
   bounty_show: (a) => bountyView(a.id),
   bounty_list: (a) => (a.mine ? [bountyView(7)] : [bountyView(8), bountyView(7)]),
+  bounty_auto: (a) => ({ on: a.on ?? true }),
 };
 
 function bountyView(id) {
@@ -434,6 +435,9 @@ test("each bounty method posts its command with the arguments the node takes", a
   assert.deepEqual((await o.bountyList()).map((d) => d.id), [8, 7]);
   assert.deepEqual((await o.bountyList(true)).map((d) => d.id), [7]);
   assert.deepEqual(last().body, { mine: true });
+  assert.equal((await o.bountyAuto(false)).on, false);
+  assert.deepEqual([last().url, last().body], ["/owner/bounty_auto", { on: false }]);
+  assert.equal((await o.bountyAuto()).on, true);
 });
 
 test("a bounty stake that isn't whole thousands of UNB is refused before anything is sent", async () => {

@@ -15,6 +15,7 @@ pub const sent = [_][]const u8{
     "agents_spend",
     "backing",
     "board",
+    "bounty_auto",
     "bounty_decline",
     "bounty_list",
     "bounty_post",

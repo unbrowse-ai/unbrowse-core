@@ -53,6 +53,30 @@ export type Backed = {
 };
 export type Backing = { budget: number; risk: string; routes: Backed[] };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
+export type BountyAnswer = {
+  answered: {
+    route_id: string;
+    intent_id: string | null;
+    bounty: number | null;
+    report: number | null;
+    does: boolean;
+  };
+  next: string;
+};
+export type BountyAsks = {
+  judge: { route_id: string; intent_id: string; intent: string; open_unb: number }[];
+  release: { bounty: number; report: number; intent: string }[];
+  owed: {
+    bounty: number;
+    report: number;
+    intent: string;
+    entry: string;
+    answer_by: number;
+    epochs_left: number;
+  }[];
+  next: string;
+};
+export type BountyAuto = { on: boolean };
 export type BountyDone = {
   id: number;
   did: "posted" | "reported" | "released" | "declined" | "withdraw_requested" | "withdrawn";
@@ -127,6 +151,7 @@ export type CallResult = {
   fields?: Fields | null;
   ignored_inputs?: string[];
   inputs?: string[];
+  bounties?: BountyAsks;
   network?: {
     entry_id: string;
     content_id: string;
@@ -601,6 +626,7 @@ export type Settings = {
   gas_reserve_usdc: number;
   claim_gas_share: number;
   witness: boolean;
+  bounty_auto: boolean;
 };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
@@ -768,8 +794,14 @@ export interface AgentPrimitives {
       fields?: string[];
       /** true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true. */
       writes?: boolean;
+      /** A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88). */
+      intent?: string;
+      /** Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report. */
+      bounty?: number;
+      /** The report on that bounty, with bounty. */
+      report?: number;
     };
-    result: JudgeResult;
+    result: JudgeResult | BountyAnswer;
   };
   unbrowse_verify_candidates: {
     args: Record<string, never>;
@@ -836,7 +868,7 @@ export const PRIMITIVES = {
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
-  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "route_id", "url", "verdict", "what", "why", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
+  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_verify_candidates: { tool: "unbrowse_verify_candidates", method: "GET", path: "/v1/verify", renamed: [], args: [], required: [], sdk: ["candidates"], cli: "verify-candidates" },
   unbrowse_verify: { tool: "unbrowse_verify", method: "POST", path: "/v1/verify", renamed: [], args: ["amount", "entry", "route"], required: ["route", "entry", "amount"], sdk: ["verify"], cli: "verify" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
@@ -915,6 +947,10 @@ export interface OwnerCommandTypes {
   board: {
     args: Record<string, never>;
     result: BoardRow[];
+  };
+  bounty_auto: {
+    args: { on?: boolean | null };
+    result: BountyAuto;
   };
   bounty_decline: {
     args: { id: number; report?: number | null };
@@ -1200,6 +1236,7 @@ export interface OwnerCommandTypes {
         gas_reserve_usdc?: number;
         claim_gas_share?: number;
         witness?: boolean;
+        bounty_auto?: boolean;
       };
     };
     result: Settings;
@@ -1341,7 +1378,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_decline: "sent", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "sent", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "sent", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "sent", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1400,6 +1437,11 @@ export abstract class OwnerCommands {
   /** The contributors' leaderboard, from the chain's own logs. */
   board(): Promise<BoardRow[]> {
     return this.command<OwnerResult<"board">>("board");
+  }
+
+  /** Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way. */
+  bountyAuto(on?: boolean | null): Promise<BountyAuto> {
+    return this.command<OwnerResult<"bounty_auto">>("bounty_auto", { on });
   }
 
   /** Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn. */

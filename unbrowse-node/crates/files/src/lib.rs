@@ -302,6 +302,8 @@ pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-paye
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
+/// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
+pub const BOUNTY_AUTO: Format = fields("bounty-auto", "<chain>/bounty-auto-<wallet>.json");
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
@@ -355,6 +357,7 @@ pub const ALL: &[&Format] = &[
     &REFUSED_PAYERS,
     &WATCHING,
     &WITNESS,
+    &BOUNTY_AUTO,
     &HANDED,
     &ERC8004,
     &PEER_KEY,

@@ -57,6 +57,7 @@ COMMANDS = {
     "bounty_withdraw": lambda a: {"id": a["id"], "did": "withdraw_requested", "txs": ["0xask"], "note": "Withdrawable from epoch 40"},
     "bounty_show": lambda a: _bounty_view(a["id"]),
     "bounty_list": lambda a: [_bounty_view(7)] if a.get("mine") else [_bounty_view(8), _bounty_view(7)],
+    "bounty_auto": lambda a: {"on": True if a.get("on") is None else a["on"]},
 }
 
 
@@ -173,6 +174,9 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual([d["id"] for d in o.bounty_list()], [8, 7])
         self.assertEqual([d["id"] for d in o.bounty_list(True)], [7])
         self.assertEqual(last()["body"], {"mine": True})
+        self.assertEqual(o.bounty_auto(False)["on"], False)
+        self.assertEqual((last()["url"], last()["body"]), ("/owner/bounty_auto", {"on": False}))
+        self.assertEqual(o.bounty_auto()["on"], True)
 
     def test_a_bounty_stake_that_isnt_whole_thousands_is_refused_before_anything_is_sent(self):
         self.assertEqual(BOUNTY_UNIT, 1000)

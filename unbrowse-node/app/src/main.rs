@@ -5,6 +5,7 @@ mod api;
 mod apischema;
 mod applinks;
 mod arc;
+mod autobounty;
 mod autolist;
 mod autostake;
 mod browse;
@@ -2841,6 +2842,8 @@ async fn claim_loop(n: &Arc<Node>) {
         share::watch(n).await;
         share::trim(n).await;
         autolist::tick(n).await;
+        // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
+        autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
         // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.

@@ -291,6 +291,171 @@
       ],
       "additionalProperties": false
     },
+    "BountyAnswer": {
+      "title": "BountyAnswer",
+      "type": "object",
+      "properties": {
+        "answered": {
+          "type": "object",
+          "properties": {
+            "route_id": {
+              "type": "string"
+            },
+            "intent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bounty": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "report": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "does": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "route_id",
+            "intent_id",
+            "bounty",
+            "report",
+            "does"
+          ],
+          "additionalProperties": false
+        },
+        "next": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "answered",
+        "next"
+      ],
+      "additionalProperties": false
+    },
+    "BountyAsks": {
+      "title": "BountyAsks",
+      "type": "object",
+      "properties": {
+        "judge": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "route_id": {
+                "type": "string"
+              },
+              "intent_id": {
+                "type": "string"
+              },
+              "intent": {
+                "type": "string"
+              },
+              "open_unb": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "route_id",
+              "intent_id",
+              "intent",
+              "open_unb"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "release": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bounty": {
+                "type": "integer"
+              },
+              "report": {
+                "type": "integer"
+              },
+              "intent": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "bounty",
+              "report",
+              "intent"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "owed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bounty": {
+                "type": "integer"
+              },
+              "report": {
+                "type": "integer"
+              },
+              "intent": {
+                "type": "string"
+              },
+              "entry": {
+                "type": "string"
+              },
+              "answer_by": {
+                "type": "integer"
+              },
+              "epochs_left": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "bounty",
+              "report",
+              "intent",
+              "entry",
+              "answer_by",
+              "epochs_left"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "judge",
+        "release",
+        "owed",
+        "next"
+      ],
+      "additionalProperties": false
+    },
+    "BountyAuto": {
+      "title": "BountyAuto",
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "on"
+      ],
+      "additionalProperties": false
+    },
     "BountyDone": {
       "title": "BountyDone",
       "type": "object",
@@ -690,6 +855,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "bounties": {
+          "$ref": "#/types/BountyAsks"
         },
         "network": {
           "type": "object",
@@ -3795,6 +3963,9 @@
         },
         "witness": {
           "type": "boolean"
+        },
+        "bounty_auto": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -3825,7 +3996,8 @@
         "check_budget_usdc",
         "gas_reserve_usdc",
         "claim_gas_share",
-        "witness"
+        "witness",
+        "bounty_auto"
       ],
       "additionalProperties": false
     },
@@ -5006,7 +5178,7 @@
     },
     {
       "tool": "unbrowse_judge",
-      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page.",
+      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release or bounties.owed) with verdict right when the answer you got from the reported route does your owner's bounty, and the node releases it to the builder, or wrong, and it declines the report. Each is asked once.",
       "method": "POST",
       "path": "/v1/routes/{id}/judge",
       "renamed": [
@@ -5016,7 +5188,10 @@
         }
       ],
       "args": [
+        "bounty",
         "fields",
+        "intent",
+        "report",
         "route_id",
         "url",
         "verdict",
@@ -5069,6 +5244,18 @@
           "writes": {
             "type": "boolean",
             "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."
+          },
+          "intent": {
+            "type": "string",
+            "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."
+          },
+          "bounty": {
+            "type": "integer",
+            "description": "Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report."
+          },
+          "report": {
+            "type": "integer",
+            "description": "The report on that bounty, with bounty."
           }
         },
         "required": [
@@ -5077,7 +5264,14 @@
         ]
       },
       "returns": {
-        "$ref": "#/types/JudgeResult"
+        "anyOf": [
+          {
+            "$ref": "#/types/JudgeResult"
+          },
+          {
+            "$ref": "#/types/BountyAnswer"
+          }
+        ]
       }
     },
     {
@@ -5484,6 +5678,30 @@
       "sdk": {
         "ts": "board",
         "py": "board"
+      }
+    },
+    {
+      "command": "bounty_auto",
+      "description": "Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/BountyAuto"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "bountyAuto",
+        "py": "bounty_auto"
       }
     },
     {
@@ -7111,6 +7329,9 @@
                 "type": "number"
               },
               "witness": {
+                "type": "boolean"
+              },
+              "bounty_auto": {
                 "type": "boolean"
               }
             },
