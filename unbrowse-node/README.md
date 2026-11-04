@@ -200,6 +200,16 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
   authenticator, never to an agent, a log, the network or a peer.
 - **Sessions.** The window and agents see how many cookies a site holds, never their values.
 - **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
+- **The owner's yes.** The recovery phrase, a vault password, a key backup, replacing the key, raising an agent's cap
+  and linking a wallet the sign-in page answered with each wait on the owner: a dialog the node opens itself, or, on a
+  node with no screen, the owner passphrase typed on a terminal:
+
+  ```sh
+  unbrowse-node passphrase            # once: set it (10+ characters), typed twice on this terminal
+  unbrowse-node confirm               # when the node waits: shows each question, takes the passphrase or Enter to refuse
+  ```
+
+  See [`SECURITY.md`](../SECURITY.md#the-owners-yes).
 
 ## Website passkeys (on by default)
 
