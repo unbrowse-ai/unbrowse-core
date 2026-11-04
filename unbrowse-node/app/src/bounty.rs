@@ -1,11 +1,11 @@
-//! Bounties from the owner's side (spec §80): the owner commands `bounty_*` and `unbrowse-node bounty …`, which sends
+//! Bounties from the owner's side (spec §80, §84): the owner commands `bounty_*` and `unbrowse-node bounty …`, which sends
 //! them to the running node. The writes are signed by the node's own key (`chain::bounty`); nothing here writes calldata
 //! by hand.
 //!
 //!   unbrowse-node bounty post <intent…> <amount>     stake UNB, a whole number of 1,000, on a route that doesn't exist yet
-//!   unbrowse-node bounty report <bounty id> <route>    report this node's listed route (or an entry id) for a stake
-//!   unbrowse-node bounty verify <bounty id> <report>   release it on that report, with your own passed paid call to its route
-//!   unbrowse-node bounty decline <bounty id> [report]  decline its reports, every one, or through the one named
+//!   unbrowse-node bounty report <bounty id> <route>    report this node's listed route (or an entry id) against a stake
+//!   unbrowse-node bounty verify <bounty id> <report>   release it on that report: your next paid call to its entry names it
+//!   unbrowse-node bounty decline <bounty id> [report]  decline its live reports, every one in a batch, or the one named
 //!   unbrowse-node bounty withdraw <bounty id>          ask to withdraw it, then, once the wait is over, take it back
 //!   unbrowse-node bounty list [--mine] [--json]      every stake, newest first
 //!   unbrowse-node bounty show <bounty id> [--json]     one stake: amount, reports, silence deadline, withdrawal
@@ -43,10 +43,20 @@ pub async fn report(node: &Arc<Node>, id: u64, route: String) -> Result<chain::B
     r
 }
 
+/// The owner's word to release its open stake `id` on live report `report` (R8.26): kept, so the next passed paid call
+/// its wallet makes to the report's entry names the stake and the report in its line, and the stake is released when
+/// that call is claimed. Nothing is sent now: there is no separate approval step.
 pub async fn verify(node: &Arc<Node>, id: u64, report: u64) -> Result<chain::BountyDone, String> {
-    let r = chain::bounty_verify(&node.chain, node.key()?, id, report).await;
+    let keys = node.key()?;
+    let entry = chain::bounty_nameable(&node.chain, keys, id, report).await?;
+    crate::autobounty::approve(chain::owner_address(keys)?, id, report, entry, "owner")?;
     node.events.emit("activity", ());
-    r
+    Ok(chain::BountyDone {
+        id,
+        did: "named".into(),
+        txs: vec![],
+        note: format!("Kept: your next passed paid call to entry {entry:#x} names bounty {id} and report {report}; the stake is released to its builder when that call is claimed (call it with `unbrowse_call`, route_id {entry:#x})."),
+    })
 }
 
 pub async fn decline(node: &Arc<Node>, id: u64, report: Option<u64>) -> Result<chain::BountyDone, String> {
@@ -142,7 +152,7 @@ pub fn describe(v: &Value) -> String {
     }
     match v["withdraw"].as_str().unwrap_or("") {
         "waiting" => out += &format!("  withdrawal asked: possible from epoch {}\n", n("exit_at")),
-        "blocked" => out += &format!("  withdrawal due since epoch {}, blocked until every report is declined\n", n("exit_at")),
+        "blocked" => out += &format!("  withdrawal due since epoch {}, blocked until a batch decline answers the reports filed before it\n", n("exit_at")),
         "ready" => out += "  withdrawal ready: `bounty withdraw` takes it back\n",
         _ => {}
     }
@@ -150,12 +160,11 @@ pub fn describe(v: &Value) -> String {
         out += &format!("  released to {} (entry {e})\n", v["builder"].as_str().unwrap_or(""));
     }
     for r in v["reports"].as_array().into_iter().flatten() {
-        let mark = if r["declined"] == true {
-            "declined".to_string()
-        } else if r["counted"] == true {
-            format!("answer by epoch {}", r["respond_by"].as_u64().unwrap_or(0))
-        } else {
-            "not counted".to_string()
+        let mark = match r["status"].as_str().unwrap_or("") {
+            "live" if r["late"] == true => "live, filed after the withdrawal was asked: it can't burn the stake".to_string(),
+            "live" => format!("answer by epoch {}", r["respond_by"].as_u64().unwrap_or(0)),
+            "answered" => "answered by your named call, which paid nothing: its entry wasn't live under its builder".to_string(),
+            other => other.to_string(),
         };
         out += &format!("  report {}: entry {} by {} at epoch {} — {mark}\n", r["id"], r["entry"].as_str().unwrap_or(""), r["builder"].as_str().unwrap_or(""), r["at"]);
     }
@@ -279,10 +288,10 @@ mod tests {
             "id": 4, "intent": "index facebook", "intent_id": "0x", "poster": "0xP", "mine": true, "state": "open", "amount": 2000.0,
             "open_on_intent": 2000.0, "since": 3, "epoch": 10, "withdraw": "waiting", "exit_at": 33, "unanswered": 1,
             "silence_deadline": 39, "burnable": false, "entry": null, "route": null, "builder": null,
-            "reports": [{ "id": 2, "entry": "0xE", "builder": "0xB", "at": 9, "respond_by": 39, "counted": true, "declined": false }]
+            "reports": [{ "id": 2, "entry": "0xE", "builder": "0xB", "at": 9, "respond_by": 39, "status": "live", "late": false }, { "id": 3, "entry": "0xF", "builder": "0xC", "at": 10, "respond_by": 40, "status": "declined", "late": false }]
         });
         let s = describe(&v);
-        for want in ["2000 UNB on \"index facebook\"", "(you)", "silence after epoch 39", "possible from epoch 33", "report 2: entry 0xE by 0xB at epoch 9 — answer by epoch 39"] {
+        for want in ["2000 UNB on \"index facebook\"", "(you)", "silence after epoch 39", "possible from epoch 33", "report 2: entry 0xE by 0xB at epoch 9 — answer by epoch 39", "report 3: entry 0xF by 0xC at epoch 10 — declined"] {
             assert!(s.contains(want), "{want} in {s}");
         }
     }
