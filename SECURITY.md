@@ -111,6 +111,16 @@ as that user, that it can neither list the node's folder nor read any file in it
 remove for real on macOS, Linux and Windows. Every node start makes `~/.unbrowse`, and everything directly in it, the
 owner's alone (`agent_user::keep_folder_private`), so an install from before this closes at its next start.
 
+Since the external security review round 3, 2026-11-04: the agent user has no login shell (`/usr/sbin/nologin` on
+Linux, `/usr/bin/false` on macOS; `install` takes an older user's away too), and the sudoers rule gives what it runs a
+terminal of sudo's own (`Defaults>unbrowse-agent use_pty`), so it can't push keys into the owner's terminal. On Windows
+the agent's folder is never taken from an environment value that could mean something in the Administrator shell's
+script, and every path that script carries is quoted. **Open on Windows:** `run` starts the agent on the owner's
+desktop and console. A desktop of its own needs the node to start it with Win32 calls and relay its console, which CI
+(a service session) can't run, so it isn't built; until it is, a program run as the agent user on Windows can send
+input to the owner's windows. **The separate OS user is opt-in:** a default install runs agents as the owner, with the
+limits listed under "The owner's yes".
+
 ### Linking a wallet
 
 A wallet the sign-in page answers with (`link_start`) is where withdrawals go, so the node keeps it only once the

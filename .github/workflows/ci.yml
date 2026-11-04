@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I integrations/check.py
+      # The Codex installer, run against a scratch home: it keeps a skill folder that was there and takes only a
+      # plain node address.
+      - name: Codex installer
+        run: python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
       - name: Hermes plugin
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
