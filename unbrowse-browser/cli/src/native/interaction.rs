@@ -1586,10 +1586,18 @@ impl SecretField {
                     _ => Err("the field is neither marked for a one-time code nor short enough to be one".into()),
                 }
             }
-            SecretField::Card => match f.kind.as_str() {
-                "text" | "" | "tel" | "number" | "password" | "month" => Ok(()),
-                other => Err(format!("the field is an input of type {other}, not one a card's value goes into")),
-            },
+            // A card's number, security code or expiry goes only into a field made for one: one the page marks for a
+            // card (an `autocomplete` token `cc-…`), or one too short for anything but such a value. A plain text box
+            // (a search, a comment, a gift message) is neither, whatever page it is on.
+            SecretField::Card => {
+                let marked = f.autocomplete.split_whitespace().any(|t| t.starts_with("cc-"));
+                let short = (1..=24).contains(&f.max_length);
+                match f.kind.as_str() {
+                    "text" | "" | "tel" | "number" | "password" | "month" if marked || short => Ok(()),
+                    "text" | "" | "tel" | "number" | "password" | "month" => Err("the field is neither marked for a card (autocomplete cc-…) nor short enough to be a card's field".into()),
+                    other => Err(format!("the field is an input of type {other}, not one a card's value goes into")),
+                }
+            }
         }
     }
 }
@@ -1659,6 +1667,19 @@ mod origin_tests {
         assert!(SecretField::Card.takes(&field("div", "", "", true, -1)).is_err());
         assert_eq!(SecretField::parse("password"), Some(SecretField::Password));
         assert_eq!(SecretField::parse("anything else"), None);
+    }
+
+    /// External security review round 3, 2026-11-04. A card's value goes only into a field made for a card: one the
+    /// page marks `cc-…`, or one too short to be anything else. A plain text box, on any page, takes none of it.
+    #[test]
+    fn a_card_goes_only_into_a_field_made_for_a_card() {
+        for (kind, autocomplete, max) in [("text", "", -1), ("", "", -1), ("tel", "", -1), ("number", "", -1), ("password", "", -1), ("text", "name", 200), ("text", "off", -1)] {
+            assert!(SecretField::Card.takes(&field("input", kind, autocomplete, false, max)).is_err(), "{kind} {autocomplete:?} {max}: a plain box");
+        }
+        for (kind, autocomplete, max) in [("text", "cc-number", -1), ("tel", "billing cc-csc", -1), ("text", "cc-exp", -1), ("month", "cc-exp", -1), ("text", "", 19), ("password", "", 4), ("tel", "", 7)] {
+            assert!(SecretField::Card.takes(&field("input", kind, autocomplete, false, max)).is_ok(), "{kind} {autocomplete:?} {max}: a card's field");
+        }
+        assert!(SecretField::Card.takes(&field("input", "search", "cc-number", false, 19)).is_err());
     }
 
     #[test]

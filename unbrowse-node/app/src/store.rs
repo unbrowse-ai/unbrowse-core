@@ -31,6 +31,12 @@ thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether this test thread has a scratch home: a test without one writes nothing into the owner's.
+#[cfg(test)]
+pub fn has_scratch_home() -> bool {
+    TEST_HOME.with(|h| h.borrow().is_some())
+}
+
 /// A fresh scratch folder as this test thread's home: the owner's data and other tests' are never touched.
 #[cfg(test)]
 pub fn scratch_home(name: &str) -> PathBuf {
