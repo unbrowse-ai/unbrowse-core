@@ -157,6 +157,12 @@ PowerShell on Windows.
 | `agent-user status` | As `unbrowse-agent`, tries to list the node's folder and read each file in it; prints what it could and exits 1, else says it can read none |
 | `agent-user remove [--yes]` | Removes the user, its home and its sudoers rule (and on Windows its kept password). Its agent key works until revoked |
 
+### owner-token
+
+| Command | What it does and prints |
+|---|---|
+| `owner-token` | **Running node:** the owner's token, alone on its line, once the owner says yes (the node's dialog, or the owner passphrase on a node with no screen). For an owner's own script: `export UNBROWSE_OWNER_TOKEN=$(unbrowse-node owner-token)`. A macOS release keeps the token in the Keychain, not `owner.token` |
+
 ### passphrase and confirm
 
 The owner's yes on a node with no screen ([SECURITY.md](../SECURITY.md#the-owners-yes)). Both read from the terminal
@@ -355,7 +361,8 @@ Every request must name this node's own host and port (`own_host_only`).
 ## 6. Owner commands
 
 The window, the web window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
-owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
+owner's token from `~/.unbrowse/owner.token` (on a macOS release, the Keychain item `network.unbrowse.owner-token`;
+scripts use `unbrowse-node owner-token`), minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 

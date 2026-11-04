@@ -292,7 +292,7 @@ for name, payload in owner.events():  # ("open", None) first; ends when the node
 ```
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
-`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it.
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it. A macOS release keeps the token in the Keychain instead, where only the node and the window read it, so `owner_token()` finds none there: set `UNBROWSE_OWNER_TOKEN=$(unbrowse-node owner-token)`, which asks the owner first.
 
 There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
 password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
