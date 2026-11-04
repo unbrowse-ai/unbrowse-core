@@ -574,7 +574,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_root(keys.as_ref(), &words)) {
+    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -595,10 +595,30 @@ fn wallet_cli(args: &[String]) -> i32 {
 /// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`root_in_file`)
 /// is open to this user's programs already, and the dialog would guard nothing.
 fn shell_export_allowed(keys: &dyn KeyStore, key_in_file: bool) -> Result<(), String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+}
+
+/// The owner's yes for something a shell's command does with the node's key from its store, with no node and no token
+/// (a backup written, the key replaced, a new agent key made): asked when the OS keystore keeps the key from other
+/// programs, as the node asks for the same commands sent with its token. A key kept in a file (`key_in_file`) is open
+/// to this user's programs already, and asking would guard nothing.
+fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Result<(), String> {
     if key_in_file {
         return Ok(());
     }
-    owner_dialog::ask_blocking(keys, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+    owner_dialog::ask_blocking(keys, question)
+}
+
+/// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
+fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
+    restore_root(keys, words)
+}
+
+/// `wallet import <file>`, from a shell: the key in a backup, in the node's key's place, on the owner's yes.
+fn import_from_shell(keys: &dyn KeyStore, key_in_file: bool, backup: &str, passphrase: &str) -> Result<RestoreView, String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet import` yourself just now.")?;
+    import_root(keys, backup, passphrase)
 }
 
 /// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
@@ -631,7 +651,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-            Ok(match import_root(keys.as_ref(), &backup, pass)? {
+            Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
                 RestoreView { address, previous: None } => format!("restored {address}"),
             })
@@ -832,17 +852,15 @@ async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
     done(node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
 }
 
-/// The owner's linked wallet, where withdrawals go: earnings never wait at the node's own address.
-fn payout_wallet(node: St) -> Option<alloy::primitives::Address> {
-    link::signed_in(node).and_then(|l| l.owner.parse().ok())
-}
-
 async fn withdraw(node: St<'_>) -> Result<String, String> {
-    done(node, chain::withdraw_to(&node.chain, node.key()?, payout_wallet(node)).await).await
+    // The owner's linked wallet, once confirmed, is where withdrawals go: earnings never wait at the node's own address.
+    let to = link::payout(node).await?;
+    done(node, chain::withdraw_to(&node.chain, node.key()?, to).await).await
 }
 
 async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
-    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, payout_wallet(node)).await?;
+    let to = link::payout(node).await?;
+    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, to).await?;
     node.events.emit("activity", ());
     Ok(tx.unwrap_or_default())
 }
@@ -1420,6 +1438,14 @@ fn agent_new(args: &[String]) -> i32 {
 
 /// A new agent key from a shell, authorised on the chain when the node is on the network, with its one-time setup.
 fn new_agent_key(keys: &(dyn KeyStore + Send + Sync), name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
+    new_agent_key_in(keys, root_in_file(), name, cap, days)
+}
+
+/// `new_agent_key`, with `key_in_file` saying whether the root key is in a file this user's programs read already: when
+/// it isn't, a new key that can spend waits on the owner's yes, as `agent_create` does.
+fn new_agent_key_in(keys: &(dyn KeyStore + Send + Sync), key_in_file: bool, name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
+    let shown = name.chars().take(60).collect::<String>();
+    shell_owner_yes(keys, key_in_file, &format!("Something on this computer is asking Unbrowse to make a new agent key, \"{shown}\", that may spend up to {cap} USDC an epoch for {days} days, and to hand back its token. Allow it only if you ran `unbrowse-node` to make it yourself just now."))?;
     let _ = open_identity(keys);
     let (mut agent, setup) = agents::create(keys, name, cap, days, store::api_port())?;
     // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: joining grants the key
@@ -1876,11 +1902,21 @@ fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
     }
     let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
     let had = owner_dialog::passphrase(keys);
-    if let Ok(Some(record)) = &had {
-        let now = tty::read_secret("The owner passphrase set now: ")?;
-        if !owner_dialog::check(record, &now)? {
-            return Err("that isn't the owner passphrase set now: nothing was changed".into());
+    match &had {
+        // Changing it takes the one set now, typed on this terminal.
+        Ok(Some(record)) => {
+            let now = tty::read_secret("The owner passphrase set now: ")?;
+            if !owner_dialog::check(record, &now)? {
+                return Err("that isn't the owner passphrase set now: nothing was changed".into());
+            }
         }
+        // Setting the first one (or one in place of a record the node refuses) is the owner's to do as well: a program
+        // running as this user that set one would answer every question the node asks on a terminal. It takes the
+        // owner's yes in the dialog, or with no screen a code shown on this terminal and typed back.
+        _ => owner_dialog::ask_present(
+            "Something on this computer is asking to set the owner passphrase of this Unbrowse node, which answers for you whenever the node can't show a dialog. Allow it only if you ran `unbrowse-node passphrase` yourself just now.",
+        )
+        .map_err(|e| format!("{e}: no passphrase was set"))?,
     }
     let min = unbrowse_core::owner_pass::MIN_CHARS;
     let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
@@ -3069,8 +3105,13 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
     match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
         Some(c) => {
             // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
-            // that reached here proves only that the caller runs as this user.
-            if let Some(question) = commands::asks_the_owner(cmd, &a).filter(|_| c.has_its_arguments(&a)) {
+            // that reached here proves only that the caller runs as this user. A call missing an argument such a
+            // command needs is refused by name, with no dialog and without running.
+            let a = commands::under_current_names(cmd, a);
+            if let Some(question) = commands::asks_the_owner(cmd, &a) {
+                if !c.has_its_arguments(&a) {
+                    return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
             c.run(node, &a).await
@@ -3597,6 +3638,64 @@ mod tests {
         assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
     }
 
+    /// External security review round 3, 2026-11-04. A program running as the owner could set the owner passphrase
+    /// itself while none was set (the default), then answer every question the node asks on a terminal. Setting the
+    /// first one takes the owner's yes too: the dialog, or with no screen a code shown on the terminal and typed back.
+    /// A no, a wrong code, or nothing typed, and no passphrase is set.
+    #[test]
+    fn setting_the_first_owner_passphrase_takes_the_owners_yes() {
+        let home = store::scratch_home("passphrase-first");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        let words = "an agent's own words";
+        owner_dialog::answer_in_test(Some(false));
+        tty::test::type_in(&[words, words]);
+        assert!(set_passphrase(&keys).is_err(), "the owner said no in the dialog");
+        assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "and none is set");
+        owner_dialog::answer_in_test(None);
+        tty::test::type_in(&["a guess", words, words]);
+        assert!(set_passphrase(&keys).is_err(), "no screen, and not the code the terminal showed");
+        tty::test::type_in(&[]);
+        assert!(set_passphrase(&keys).is_err(), "no screen and no terminal");
+        assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "still none set");
+        assert!(owner_dialog::asked_in_test().iter().all(|q| q.contains("set the owner passphrase")), "{:?}", owner_dialog::asked_in_test());
+        owner_dialog::answer_in_test(Some(true));
+        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        assert!(set_passphrase(&keys).unwrap().starts_with("set"), "the owner's yes in the dialog");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// External security review round 3, 2026-11-04. `wallet restore`, `wallet import` and `agent new` change what the
+    /// node's key does with no node and no token; with the key in a keystore that keeps it from other programs, each
+    /// waits on the owner's yes, as the same commands sent with the owner's token do. No dialog, or a no, and the key is
+    /// the one it was and no agent key is made.
+    #[test]
+    fn the_shell_replaces_the_key_or_makes_an_agent_key_only_on_the_owners_yes() {
+        let _home = store::scratch_home("shell-replace");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        let before = root_address(&keys).unwrap();
+        let words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let other = unbrowse_core::MemoryStore::default();
+        load_or_create(&other).unwrap();
+        let pass = "a long passphrase here";
+        let backup = export_root(&unbrowse_core::RootKey::load(&other).unwrap(), pass).unwrap().backup;
+        for answer in [None, Some(false)] {
+            owner_dialog::answer_in_test(answer);
+            assert!(restore_from_shell(&keys, false, words).is_err(), "restore with {answer:?}");
+            assert!(import_from_shell(&keys, false, &backup, pass).is_err(), "import with {answer:?}");
+            assert!(new_agent_key_in(&keys, false, "sly", 900.0, 30).is_err(), "agent new with {answer:?}");
+        }
+        assert_eq!(root_address(&keys).unwrap(), before, "the key is the one it was");
+        assert!(agents::list().is_empty(), "no agent key was made");
+        let asked = owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert!(asked.iter().any(|q| q.contains("\"sly\"") && q.contains("900")), "the question names the key and its cap: {asked:?}");
+        owner_dialog::answer_in_test(Some(true));
+        assert!(import_from_shell(&keys, false, &backup, pass).is_ok(), "the owner's yes");
+        assert_ne!(root_address(&keys).unwrap(), before);
+    }
+
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell
     /// with no screen takes the owner passphrase, typed on its own terminal, as the owner's yes for a backup of a
     /// keystore key; a wrong one or none writes nothing, and with no terminal it is refused.
@@ -3628,11 +3727,12 @@ mod tests {
         let home = store::scratch_home("shell-passphrase");
         let keys = unbrowse_core::MemoryStore::default();
         load_or_create(&keys).unwrap();
-        tty::test::type_in(&["the owner's own words", "the owner's own wordz"]);
+        // Setting the first one takes the owner's yes: with no screen, the code the terminal shows, typed back.
+        tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own wordz"]);
         assert!(set_passphrase(&keys).unwrap_err().contains("didn't match"));
-        tty::test::type_in(&["short", "short"]);
+        tty::test::type_in(&["TESTCODE", "short", "short"]);
         assert!(set_passphrase(&keys).is_err(), "too short");
-        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own words"]);
         assert!(set_passphrase(&keys).unwrap().starts_with("set"));
         let record = owner_dialog::passphrase(&keys).unwrap().expect("kept");
         assert_eq!(record.log_n, unbrowse_core::owner_pass::LOG_N, "at the real cost");

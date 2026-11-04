@@ -103,6 +103,30 @@ fn seal_key(root: &RootKey) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// A seal over `text` under `label`, with a key derived from the root key: what the node writes beside a record the
+/// owner confirmed (the wallet withdrawals go to), so a copy another program wrote in its place, without the root key,
+/// is told apart from it. The label keeps a seal for one kind of record from passing for another's.
+pub fn seal_text(root: &RootKey, label: &str, text: &str) -> String {
+    hex::encode(text_mac(root, label, text).finalize().into_bytes())
+}
+
+/// Whether `mac` is the seal `seal_text` makes for `text` under `label` with `root`.
+pub fn sealed_text(root: &RootKey, label: &str, text: &str, mac: &str) -> bool {
+    hex::decode(mac).is_ok_and(|m| text_mac(root, label, text).verify_slice(&m).is_ok())
+}
+
+fn text_mac(root: &RootKey, label: &str, text: &str) -> Hmac<Sha256> {
+    let mut h = Keccak256::new();
+    h.update(*root.secret());
+    h.update(b"unbrowse/sealed/");
+    h.update(label.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&h.finalize());
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*key).expect("HMAC takes a key of any length");
+    mac.update(text.as_bytes());
+    mac
+}
+
 fn stretch(passphrase: &str, salt: &[u8], log_n: u8) -> Result<Zeroizing<[u8; 32]>, PassError> {
     if !LOG_N_RANGE.contains(&log_n) {
         return Err(PassError::NotOurs(format!("cost 2^{log_n}")));
@@ -150,5 +174,17 @@ mod tests {
         let mut cheap = Record::new_with(&ours, "the owner's own words", 10).unwrap();
         cheap.log_n = 1;
         assert!(cheap.sealed_by(&ours).is_err());
+    }
+
+    /// A text sealed under one label opens under that label and that root key only, and only unchanged.
+    #[test]
+    fn a_sealed_text_opens_with_its_own_key_label_and_words_only() {
+        let (ours, theirs) = (root(), root());
+        let mac = seal_text(&ours, "owner-link", "node owner nonce signature");
+        assert!(sealed_text(&ours, "owner-link", "node owner nonce signature", &mac));
+        assert!(!sealed_text(&ours, "owner-link", "node thief nonce signature", &mac));
+        assert!(!sealed_text(&ours, "something-else", "node owner nonce signature", &mac));
+        assert!(!sealed_text(&theirs, "owner-link", "node owner nonce signature", &mac));
+        assert!(!sealed_text(&ours, "owner-link", "node owner nonce signature", "not hex"));
     }
 }
