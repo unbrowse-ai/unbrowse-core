@@ -307,7 +307,8 @@ whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` bef
 stake on the report you name, with your own claimed, passed paid call to its route; `bounty_decline(id, report=None)`
 declines every report, or through the one named; `bounty_withdraw(id)` asks,
 then takes it back 30 epochs on; `bounty_list(mine=None)` and `bounty_show(id)` read amount, reports, `silence_deadline` and
-`withdraw`. The node signs each write with its own key.
+`withdraw`. The node signs each write with its own key. `bounty_auto(on=None)` reads or sets whether the node reports,
+releases and declines for you as its agent judges (spec §88), on by default.
 
 ```python
 done = owner.bounty_post("index facebook", 2000)  # done["id"]; 1500 raises before anything is sent

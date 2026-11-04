@@ -179,7 +179,8 @@ There is no bond price to close (spec §85), so no write pays for quiet epochs: 
 `Bounties.sol` (spec §80, papers PR lekt9/unbrowse-papers#46, merged to staging 6ab23ea). No deployment ships it by default (R8.11 OPEN):
 the node's `chain::deploy` names none. Where a Settlement names bounties, the owner works them without calldata:
 `unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
-`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). The node signs each with its
+`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). By default the node also
+reports, releases and declines for the owner as its agent judges (spec §88, `bounty auto`), with the same calls below. The node signs each with its
 own key; an amount that isn't whole thousands is refused before anything is signed. Gas from the forge gas report on
 `test/lean/Bounties.t.sol`, not from a chain.
 
