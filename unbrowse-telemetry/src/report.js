@@ -5,7 +5,8 @@
 
 import { ERROR_CLASSES, OSES, extraField, isCount, isInstallId, isObject, isOneOf, isVersion } from "./check.js";
 import { sha256hex } from "./hash.js";
-import { cap, clean, maskHost, scrub, splitUrl, templatePath } from "./scrub.js";
+import { maskHost, splitUrl, templatePath } from "./mask.js";
+import { cap, clean, scrub } from "./scrub.js";
 
 /** @template T @template [E=string] @typedef {import("./types.js").Read<T, E>} Read */
 

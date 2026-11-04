@@ -64,7 +64,7 @@ POST https://telemetry.unbrowse.ai/v1/reports
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
 examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be
 left of it). A report with any other field, a URL with a query, or a route with anything but its shape is refused
-whole. The text is scrubbed again here ([src/scrub.js](src/scrub.js)), whatever the node did, after decoding and
+whole. The text is scrubbed again here ([src/scrub.js](src/scrub.js), [src/mask.js](src/mask.js)), whatever the node did, after decoding and
 dropping hidden characters: query strings and fragments, logins in URLs, emails, IP addresses, numbers of nine digits
 or more however spaced, hex, tokens, values of fields named as secrets, and vault references; hosts keep only the
 site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page's path only its plain words.
@@ -101,6 +101,7 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
 | [src/relay.js](src/relay.js) | `POST /v1/reports`: open, count or hold, within the day's limits |
 | [src/report.js](src/report.js) | what a report may hold, its public form and its fingerprint |
 | [src/scrub.js](src/scrub.js) | the scrub, step for step the node's `report::scrub` |
+| [src/mask.js](src/mask.js) | how a host, a path and a URL are kept, and the tally of what was masked |
 | [src/issue.js](src/issue.js) | the issue's title and body, and the "seen again" comment |
 | [src/github.js](src/github.js) | GitHub's issues API |
 | [src/store.js](src/store.js) | what D1 keeps for reports: the day's counters, each problem's claim and issue |
@@ -120,7 +121,7 @@ npm run lint                          # ESLint (npx, nothing installed here) and
 No dependencies: the tests run the worker's handler with Node's `Request`, D1's SQL on Node's own SQLite loaded with
 `schema.sql` (`test/d1.mjs`, for both endpoints), and a stand-in for GitHub's issues API. `events.test.mjs` and
 `report.test.mjs` run each endpoint end to end through `handle()` (with event.js, ingest.js and index.js; with
-report.js and the relay); github, http, issue, relay, scrub and store each have a unit test of the same name. No test
+report.js and the relay); github, http, issue, mask, relay, scrub and store each have a unit test of the same name. No test
 reaches GitHub.
 
 ## Deploy
