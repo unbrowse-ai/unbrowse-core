@@ -54,7 +54,11 @@ POST https://telemetry.unbrowse.ai/v1/reports
  "version": "1.4.2", "os": "macos", "source": "agent", "install_id": "<32 hex>"}
 → 201 {"issue": "https://github.com/unbrowse-ai/unbrowse/issues/12", "number": 12, "new": true, "reports": 1, "fingerprint": "…"}
 → 200 the same, "new": false, for a problem that already has its issue
-→ 400 with the reason, 413, 429 (a limit), 502 (GitHub didn't take it) or 503 (not set up, or D1 down): nothing filed
+→ 202 the same with "issue": null, "number": null, for a problem whose issue is still being opened
+→ 400 with the reason, 405, 413 or 415: refused, nothing kept
+→ 429 (a limit), 502 (GitHub didn't take it) or 503 (not set up, or D1 failed): nothing filed, and the node tries
+  later; a 502 can follow an issue GitHub opened without answering, which the next day's report finds instead of
+  opening another, and a report retried after a 503 may be counted twice
 ```
 
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
@@ -92,7 +96,8 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
 | [src/index.js](src/index.js) | the Worker's entry: which path goes where |
 | [src/http.js](src/http.js) | answers, and reading a JSON body within its size (the only headers read) |
 | [src/ingest.js](src/ingest.js) | `POST /v1/events`: a batch kept whole in D1, or refused whole |
-| [src/event.js](src/event.js) | what an event may hold, and the lists and checks reports share |
+| [src/event.js](src/event.js) | what an event may hold |
+| [src/check.js](src/check.js) | what both schemas check alike: OS, error class, version, install id, the small predicates |
 | [src/relay.js](src/relay.js) | `POST /v1/reports`: open, count or hold, within the day's limits |
 | [src/report.js](src/report.js) | what a report may hold, its public form and its fingerprint |
 | [src/scrub.js](src/scrub.js) | the scrub, step for step the node's `report::scrub` |
@@ -103,7 +108,7 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
 
 One shape per kind of answer: `checkEvent` / `checkReport` return the reason a value is refused, or null; `readJson`,
 `readBatch` and `readReport` return `{ error }` or `{ value }`; GitHub calls return `{ ok: true, value }` or
-`{ ok: false, reason }`, the reason `unknown` (it may have happened), `refused` or `gone` (404).
+`{ ok: false, reason }`, the reason `unknown` (it may have happened), `refused` or `gone` (404 or 410).
 
 ## Test
 
@@ -113,9 +118,10 @@ npm run lint                          # ESLint (npx, nothing installed here) and
 ```
 
 No dependencies: the tests run the worker's handler with Node's `Request`, D1's SQL on Node's own SQLite loaded with
-`schema.sql` (`test/d1.mjs`, for both endpoints), and a stand-in for GitHub's issues API. Each `src/` module has its
-test file of the same name (`report.test.mjs` for the relay end to end, `events.test.mjs` for ingest). No test reaches
-GitHub.
+`schema.sql` (`test/d1.mjs`, for both endpoints), and a stand-in for GitHub's issues API. `events.test.mjs` and
+`report.test.mjs` run each endpoint end to end through `handle()` (with event.js, ingest.js and index.js; with
+report.js and the relay); github, http, issue, relay, scrub and store each have a unit test of the same name. No test
+reaches GitHub.
 
 ## Deploy
 

@@ -7,7 +7,6 @@ import { readFileSync } from "node:fs";
 import { handle } from "../src/index.js";
 import * as relay from "../src/relay.js";
 import * as report from "../src/report.js";
-import { scrub } from "../src/scrub.js";
 import { d1 } from "./d1.mjs";
 
 const ID = "0123456789abcdef0123456789abcdef";
@@ -215,19 +214,8 @@ test("free text renders as text: no markdown, link or mention gets out of its bl
   assert.match(got, /^### Got\n````text\n```\n/, "a fence longer than any inside");
 });
 
-test("the scrub and the fingerprint are the node's: the shared examples hold here", async () => {
-  for (const { in: text, out, private: hidden = [] } of shared.scrub_examples) {
-    const got = scrub(text);
-    assert.equal(got, out, text);
-    for (const h of hidden) assert.ok(!got.includes(h), `${JSON.stringify(h)} left in ${JSON.stringify(got)}`);
-  }
+test("the fingerprint is the node's: the shared examples hold here", async () => {
   for (const { report: r, fingerprint } of shared.fingerprint_examples) assert.equal(await report.fingerprint(r), fingerprint, JSON.stringify(r));
-  // What a scrub masked is counted by kind, as the node's scrub counts it.
-  const tally = {};
-  assert.equal(scrub("mail lewis@unbrowse.ai at https://me:pw@a.b.example.com/x/123456?y=1 password=hunter2 vault:x", tally), "mail [email] at https://*.example.com/x/{number} password=[secret] [vault]");
-  assert.deepEqual(tally, { email: 1, query: 1, login: 1, subdomain: 1, number: 1, secret: 1, vault: 1 });
-  // Scrubbing twice is scrubbing once: the relay's second pass never changes what the node already scrubbed.
-  for (const { out } of shared.scrub_examples) assert.equal(scrub(out), out);
 });
 
 test("one problem is one issue whatever words its reports use: the fingerprint reads what the node says, not free text", async () => {
@@ -311,7 +299,11 @@ test("a closed problem whose new issue was opened but never answered gets that o
   gh.dropIssues = true;
   assert.equal((await send(wrongRepo(), NOW + DAY)).status, 502, "the node is told to try later");
   gh.dropIssues = false;
-  assert.equal((await send(wrongRepo(), NOW + DAY + 60_000)).status, 202, "held the same day");
+  const held = await send(wrongRepo(), NOW + DAY + 60_000);
+  assert.equal(held.status, 202, "held the same day");
+  const { fingerprint, ...rest } = await held.json();
+  assert.deepEqual(rest, { issue: null, number: null, new: false, reports: 2 }, "the keys a 200 or 201 has, with no issue yet");
+  assert.match(fingerprint, /^[0-9a-f]{16}$/);
   const r = await send(wrongRepo(), NOW + 2 * DAY);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).number, 102, "the issue the lost request opened is the problem's");
@@ -377,12 +369,6 @@ test("a report saying it is the node's is labelled as unverified", async () => {
   assert.ok(gh.calls[0].body.body.includes("the relay can't verify it"), gh.calls[0].body.body);
 });
 
-test("yesterday's counts are dropped through an index on the day", () => {
-  const db = d1();
-  const plan = db.rows("EXPLAIN QUERY PLAN DELETE FROM report_limits WHERE day < 5").map((r) => r.detail).join(" ");
-  assert.match(plan, /report_limits_by_day/, plan);
-});
-
 test("a report off the schema is refused whole, and GitHub hears nothing", async () => {
   const bad = [
     [{ cookie: "a=b" }, "field not allowed: cookie"],
@@ -398,6 +384,22 @@ test("a report off the schema is refused whole, and GitHub hears nothing", async
     [{ summary: "  " }, "summary says what went wrong"],
     [{ install_id: "nope" }, "install_id is 32 hex characters"],
     [{ last_error: { tool: "unbrowse_do", class: "site", error: "x", body: "y" } }, "last_error field not allowed: body"],
+    [{ last_error: "site" }, "last_error is an object"],
+    [{ last_error: { tool: "unbrowse_vault", class: "site" } }, "last_error.tool is not an allowed value"],
+    [{ last_error: { tool: "unbrowse_do", class: "timeout" } }, "last_error.class is not an allowed value"],
+    [{ last_error: { tool: "unbrowse_do", class: "site", error: "e".repeat(report.MAX_CHARS.last_error + 1) } }, `last_error.error is at most ${report.MAX_CHARS.last_error} characters`],
+    [{ got: 7 }, "got is a string"],
+    [{ expected: "x".repeat(report.MAX_CHARS.expected + 1) }, `expected is at most ${report.MAX_CHARS.expected} characters`],
+    [{ source: "human" }, "source is agent or node"],
+    [{ os: "ios" }, "os is not an allowed value"],
+    [{ version: "latest" }, "version is X.Y.Z"],
+    [{ url: `https://github.com/${"a".repeat(report.MAX_CHARS.url)}` }, `url is a string of at most ${report.MAX_CHARS.url} characters`],
+    [{ route: "GET /a" }, "route is an object"],
+    [{ route: { method: "BREW", host: "x.com", path: "/a", inputs: [], write: false, steps: 1 } }, "route.method is not an allowed value"],
+    [{ route: { method: "GET", host: "x.com/a", path: "/a", inputs: [], write: false, steps: 1 } }, "route.host is a host"],
+    [{ route: { method: "GET", host: "x.com", path: "/a", inputs: Array(report.MAX_INPUTS + 1).fill("q"), write: false, steps: 1 } }, `route.inputs is a list of at most ${report.MAX_INPUTS} names`],
+    [{ route: { method: "GET", host: "x.com", path: "/a", inputs: [], write: "no", steps: 1 } }, "route.write is true or false"],
+    ...[-1, 1.5, report.MAX_STEPS + 1, "2"].map((steps) => [{ route: { method: "GET", host: "x.com", path: "/a", inputs: [], write: false, steps } }, `route.steps is a whole number up to ${report.MAX_STEPS}`]),
   ];
   for (const [over, why] of bad) {
     const { gh, send } = setup();

@@ -18,7 +18,7 @@ function isJson(request) {
 
 /** The request's body as text, or null when it is longer than `limit` bytes.
  *  @param {Request} request @param {number} limit @returns {Promise<string | null>} */
-async function readCapped(request, limit) {
+async function textWithin(request, limit) {
   const declared = Number(request.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) return null;
   if (!request.body) return "";
@@ -46,13 +46,19 @@ async function readCapped(request, limit) {
 }
 
 /** A POSTed JSON body of at most `limit` bytes, parsed; or, as the error, the answer that refuses it (405, 415, 413,
- *  400). `post` says what to POST, and `per` what one body is, in those answers.
+ *  400 for a body that isn't JSON or couldn't be read). `post` says what to POST, and `per` what one body is, in those answers.
  *  @param {Request} request @param {{ limit: number, post: string, per: string }} rules
  *  @returns {Promise<import("./types.js").Read<unknown, Response>>} */
 export async function readJson(request, { limit, post, per }) {
   if (request.method !== "POST") return { error: answer(405, { error: post }) };
   if (!isJson(request)) return { error: answer(415, { error: "send JSON" }) };
-  const text = await readCapped(request, limit);
+  let text;
+  try {
+    text = await textWithin(request, limit);
+  } catch {
+    // The body broke off as it was read: the client went away, or its stream failed.
+    return { error: answer(400, { error: "the body couldn't be read" }) };
+  }
   if (text === null) return { error: answer(413, { error: `at most ${limit} bytes ${per}` }) };
   try {
     return { value: JSON.parse(text) };

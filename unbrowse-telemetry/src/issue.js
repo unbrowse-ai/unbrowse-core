@@ -13,10 +13,13 @@ function fenced(text) {
   return `${fence}text\n${text}\n${fence}`;
 }
 
+// A zero-width space after every `@`: GitHub then sees no mention, and the title reads the same.
+const ZWSP = "\u200b";
+
 /** A title from the summary: no mention, no markdown that renders.
  *  @param {Report} r */
-export function title(r) {
-  return cap(`${r.kind}: ${r.summary}`.replace(/@/g, "@​").replace(/[`*[\]<>]/g, ""), 160);
+export function issueTitle(r) {
+  return cap(`${r.kind}: ${r.summary}`.replace(/@/g, `@${ZWSP}`).replace(/[`*[\]<>]/g, ""), 160);
 }
 
 // What a report says of its source, and nothing more: anyone can send a report that says it is the node's.
@@ -37,7 +40,7 @@ const SECTIONS = /** @type {const} */ ([
 export function issueBody(r, fp, previous = null) {
   const lines = [
     `Reported by ${SOURCE_SAYS[r.source]}${r.tool ? `, after \`${r.tool}\`` : ""}. Node ${r.version} on ${r.os}. Kind: \`${r.kind}\`.`,
-    ...(Number.isSafeInteger(previous) ? ["", `Seen again after #${previous} was closed.`] : []),
+    ...(previous !== null ? ["", `Seen again after #${previous} was closed.`] : []),
     "",
     "### Summary",
     fenced(r.summary),

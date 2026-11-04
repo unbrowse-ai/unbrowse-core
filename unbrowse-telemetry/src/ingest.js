@@ -16,10 +16,10 @@ export function hourOf(now) {
 
 /** Takes a batch of events: 204 when kept, 400 (and nothing kept) when any event is off the schema, 503 when D1 is
  *  down (the node drops the batch).
- *  @param {Request} request @param {import("./types.js").Env} env @param {number} now */
-export async function receiveEvents(request, env, now) {
+ *  @param {Request} request @param {import("./types.js").Env} env @param {{ now: number }} world */
+export async function receiveEvents(request, env, { now }) {
   const read = await readJson(request, { limit: MAX_BATCH_BYTES, post: "POST a batch of events", per: "a batch" });
-  if (read.error) return read.error;
+  if (read.error !== undefined) return read.error;
   const batch = readBatch(read.value);
   if (batch.error !== undefined) return answer(400, { error: batch.error });
   const hour = hourOf(now);

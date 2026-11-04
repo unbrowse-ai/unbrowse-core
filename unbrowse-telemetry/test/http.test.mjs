@@ -34,3 +34,16 @@ test("a body streamed past the limit with no length declared is cut off, not rea
   assert.equal(read.error?.status, 413);
   assert.ok(pulled < 10, `read ${pulled} chunks of a 16-byte limit`);
 });
+
+test("a body that breaks off as it is read is refused with an answer, never thrown", async () => {
+  let sent = 0;
+  const stream = new ReadableStream({
+    pull(c) {
+      if (sent++ === 0) return c.enqueue(new TextEncoder().encode("{"));
+      c.error(new Error("the client went away"));
+    },
+  });
+  const read = await readJson(req(stream), { ...RULES, limit: 1000 });
+  assert.equal(read.error?.status, 400);
+  assert.deepEqual(await /** @type {Response} */ (read.error).json(), { error: "the body couldn't be read" });
+});

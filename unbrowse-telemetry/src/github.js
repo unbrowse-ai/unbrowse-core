@@ -6,6 +6,8 @@
 //   { ok: false, reason: "refused" }   GitHub answered, but not 2xx: it didn't happen
 //   { ok: false, reason: "gone" }      GitHub answered 404 or 410: what was asked about isn't there (or can't be seen)
 
+import { isObject } from "./check.js";
+
 const API = "https://api.github.com";
 
 /** @typedef {{ number: number, html_url: string }} Issue */
@@ -17,10 +19,11 @@ const API = "https://api.github.com";
 /** @param {Failure} reason @returns {{ ok: false, reason: Failure }} */
 const fail = (reason) => ({ ok: false, reason });
 
-/** An issue GitHub described, or null when what it said isn't one.
- *  @param {any} v @returns {Issue | null} */
+/** An issue GitHub described, or undefined when what it said isn't one (a whole number and a URL).
+ *  @param {unknown} v @returns {Issue | undefined} */
 function asIssue(v) {
-  return v && Number.isSafeInteger(v.number) ? { number: v.number, html_url: String(v.html_url) } : null;
+  if (!isObject(v) || !Number.isSafeInteger(v.number) || typeof v.html_url !== "string") return undefined;
+  return { number: /** @type {number} */ (v.number), html_url: v.html_url };
 }
 
 /** The client for `repo` (`owner/name`), calling through `fetcher` with `token`.
@@ -50,9 +53,10 @@ export function github({ token, repo, fetcher }) {
     }
   }
 
-  /** One call's JSON, read by `as` into what was asked for; `unknown` when the 2xx answer isn't that.
+  /** One call's JSON, read by `as` into what was asked for; `unknown` when the 2xx answer isn't that (`as` answers
+   *  undefined).
    *  @template T
-   *  @param {"GET" | "POST"} method @param {string} url @param {unknown} body @param {(v: any) => T | undefined} as
+   *  @param {"GET" | "POST"} method @param {string} url @param {unknown} body @param {(v: unknown) => T | undefined} as
    *  @returns {Promise<Result<T>>} */
   async function callFor(method, url, body, as) {
     const got = await call(method, url, body);
@@ -68,10 +72,12 @@ export function github({ token, repo, fetcher }) {
   }
 
   return {
-    /** An issue's state.
-     *  @param {number} number @returns {Promise<Result<IssueState>>} */
+    /** @param {number} number @returns {Promise<Result<IssueState>>} */
     state(number) {
-      return callFor("GET", `${issues}/${number}`, undefined, (v) => (v?.state === "open" || v?.state === "closed" ? v.state : undefined));
+      return callFor("GET", `${issues}/${number}`, undefined, (v) => {
+        const state = isObject(v) ? v.state : undefined;
+        return state === "open" || state === "closed" ? state : undefined;
+      });
     },
 
     /** The open issue whose body holds `fingerprint`, or null when there is none: for a problem whose issue may have
@@ -80,20 +86,21 @@ export function github({ token, repo, fetcher }) {
     find(fingerprint) {
       const q = encodeURIComponent(`repo:${repo} is:issue is:open in:body ${fingerprint}`);
       return callFor("GET", `${API}/search/issues?q=${q}`, undefined, (v) => {
-        if (!Array.isArray(v?.items)) return undefined;
-        const hit = v.items.find((/** @type {any} */ i) => asIssue(i) && String(i.body || "").includes(fingerprint));
-        return hit ? asIssue(hit) : null;
+        if (!isObject(v) || !Array.isArray(v.items)) return undefined;
+        for (const item of v.items) {
+          const issue = asIssue(item);
+          if (issue && typeof item.body === "string" && item.body.includes(fingerprint)) return issue;
+        }
+        return null;
       });
     },
 
-    /** Opens an issue.
-     *  @param {{ title: string, body: string, labels: string[] }} issue @returns {Promise<Result<Issue>>} */
+    /** @param {{ title: string, body: string, labels: string[] }} issue @returns {Promise<Result<Issue>>} */
     open(issue) {
-      return callFor("POST", issues, issue, (v) => asIssue(v) ?? undefined);
+      return callFor("POST", issues, issue, asIssue);
     },
 
-    /** Comments on an issue.
-     *  @param {number} number @param {string} body @returns {Promise<Result<true>>} */
+    /** @param {number} number @param {string} body @returns {Promise<Result<true>>} */
     async comment(number, body) {
       const got = await call("POST", `${issues}/${number}/comments`, { body });
       return got.ok ? { ok: true, value: true } : got;

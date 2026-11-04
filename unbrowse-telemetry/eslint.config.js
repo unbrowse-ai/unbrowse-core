@@ -9,7 +9,7 @@ const worker = {
   crypto: "readonly",
   fetch: "readonly",
 };
-const node = { ...worker, ReadableStream: "readonly", console: "readonly", process: "readonly" };
+const node = { ...worker, ReadableStream: "readonly", setTimeout: "readonly", console: "readonly", process: "readonly" };
 
 const rules = {
   "no-undef": "error",

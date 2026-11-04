@@ -1,7 +1,7 @@
 -- The telemetry worker's D1 database. One row per event: its own fields, and the hour it arrived. No IP address,
 -- header, country or exact time is kept.
 --
---   npx wrangler d1 execute unbrowse-telemetry --remote --file schema.sql
+--   npm run wrangler -- d1 execute unbrowse-telemetry --remote --file schema.sql
 
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,
@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS report_issues (
   reports INTEGER NOT NULL,
   first_day INTEGER NOT NULL,        -- days since the epoch, UTC
   last_day INTEGER NOT NULL,
-  last_comment_day INTEGER NOT NULL  -- the last day the issue got a "seen again" comment
+  last_comment_day INTEGER NOT NULL  -- the last day the issue got a "seen again" comment; for a claim (issue 0), the
+                                     -- last day GitHub was asked for its issue; -1: never
 );
 
 CREATE TABLE IF NOT EXISTS report_limits (

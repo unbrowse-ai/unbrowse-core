@@ -25,6 +25,7 @@ const isSpace = (/** @type {string} */ c) => /\s/u.test(c) || c === "\u0085";
 const isDigit = (/** @type {string} */ c) => c >= "0" && c <= "9";
 const isAlnum = (/** @type {string} */ c) => /^[A-Za-z0-9]$/.test(c);
 const isHex = (/** @type {string} */ c) => /^[0-9A-Fa-f]$/.test(c);
+const isWordChar = (/** @type {string} */ c) => isAlnum(c) || c === "_";
 
 /** Zero-width characters, bidi controls and the byte-order mark: they hide or reorder text.
  *  @param {number} cp */
@@ -32,8 +33,7 @@ function isInvisible(cp) {
   return (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp === 0xfeff;
 }
 
-/** Text without its invisible characters.
- *  @param {string} text */
+/** @param {string} text */
 function stripInvisible(text) {
   return Array.from(text)
     .filter((c) => !isInvisible(/** @type {number} */ (c.codePointAt(0))))
@@ -41,7 +41,7 @@ function stripInvisible(text) {
 }
 
 /** @param {number} cp */
-function validChar(cp) {
+function isValidCodePoint(cp) {
   return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
 }
 
@@ -51,11 +51,11 @@ function decodeOnce(t) {
   t = t.replace(/\\\//g, "/");
   t = t.replace(/\\u([0-9A-Fa-f]{4})/g, (m, h) => {
     const cp = parseInt(h, 16);
-    return validChar(cp) ? String.fromCodePoint(cp) : m;
+    return isValidCodePoint(cp) ? String.fromCodePoint(cp) : m;
   });
   t = t.replace(/&#(?:([0-9]{1,7})|[xX]([0-9A-Fa-f]{1,6}));/g, (m, d, h) => {
     const cp = d !== undefined ? parseInt(d, 10) : parseInt(h, 16);
-    return validChar(cp) ? String.fromCodePoint(cp) : m;
+    return isValidCodePoint(cp) ? String.fromCodePoint(cp) : m;
   });
   t = t.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => {
     const bytes = new Uint8Array(m.length / 3);
@@ -73,7 +73,7 @@ function decodeOnce(t) {
  *  changing (at most three times), and anything the decoding revealed out again.
  *  @param {string} text */
 function reveal(text) {
-  let t = stripInvisible(String(text));
+  let t = stripInvisible(text);
   for (let i = 0; i < 3; i++) {
     const next = decodeOnce(t);
     if (next === t) break;
@@ -82,9 +82,8 @@ function reveal(text) {
   return stripInvisible(t);
 }
 
-/** Counts one more `kind` masked.
- *  @param {Tally} tally @param {string} kind */
-function note(tally, kind) {
+/** @param {Tally} tally @param {string} kind */
+function countMask(tally, kind) {
   tally[kind] = (tally[kind] || 0) + 1;
 }
 
@@ -119,7 +118,10 @@ function maskDigitRuns(text, tally) {
   while (i < c.length) {
     const prev = i > 0 ? c[i - 1] : "";
     const prev2 = i > 1 ? c[i - 2] : "";
-    const starts = isDigit(c[i]) && !(isAlnum(prev) || prev === "_" || prev === "/") && !(SEP_IN_NUMBER.has(prev) && prev !== " " && (isAlnum(prev2) || prev2 === "_"));
+    // A run is the word's when it follows a word character or a `/`, or a separator (not a space) glued to a word.
+    const inWord = isWordChar(prev) || prev === "/";
+    const gluedToWord = SEP_IN_NUMBER.has(prev) && prev !== " " && isWordChar(prev2);
+    const starts = isDigit(c[i]) && !inWord && !gluedToWord;
     if (!starts) {
       out += c[i];
       i += 1;
@@ -144,9 +146,9 @@ function maskDigitRuns(text, tally) {
     }
     const run = c.slice(i, end).join("");
     const next = end < c.length ? c[end] : "";
-    if (digits >= 9 && !isAlnum(next) && next !== "_" && !isIpv4(run)) {
+    if (digits >= 9 && !isWordChar(next) && !isIpv4(run)) {
       out += "[number]";
-      note(tally, "number");
+      countMask(tally, "number");
     } else {
       out += run;
     }
@@ -206,14 +208,15 @@ function isPlainValue(v) {
 /** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
  *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
  *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
- *  what goes there. Masks are kept.
+ *  what goes there. Masks are kept. `withPort`: whether a trailing `:digits` is read as a port (false when the caller
+ *  has split the host from what follows it already).
  *  @param {string} host @param {Tally} [tally] @param {boolean} [withPort] */
 export function maskHost(host, tally = {}, withPort = true) {
   let h = host.toLowerCase().replace(/\.$/, "");
   if (!h) return h;
   if (/^\[[a-z]+\]$/.test(h)) return h;
   if (h.startsWith("[")) {
-    note(tally, "ip");
+    countMask(tally, "ip");
     return "[ip]";
   }
   let port = "";
@@ -223,17 +226,17 @@ export function maskHost(host, tally = {}, withPort = true) {
     port = m[2];
   }
   if (isIpv4(h) || isIpv6(h)) {
-    note(tally, "ip");
+    countMask(tally, "ip");
     return "[ip]";
   }
   const labels = h.split(".");
   if (labels.length === 1 || labels.some((l) => !l) || (port && port !== "80" && port !== "443")) {
-    note(tally, "internal");
+    countMask(tally, "internal");
     return "[internal]";
   }
   const keep = labels.length >= 3 && labels[labels.length - 2].length <= 3 ? 3 : 2;
   if (labels.length > keep) {
-    if (labels[0] !== "*" || labels.length > keep + 1) note(tally, "subdomain");
+    if (labels[0] !== "*" || labels.length > keep + 1) countMask(tally, "subdomain");
     return `*.${labels.slice(-keep).join(".")}`;
   }
   return h;
@@ -249,7 +252,7 @@ function dropQuery(core, tally) {
     const before = c.slice(0, i).join("");
     const after = c.slice(i + 1).join("");
     if (before && after && (before.includes("/") || before.includes(".") || after.includes("="))) {
-      note(tally, "query");
+      countMask(tally, "query");
       return before;
     }
   }
@@ -278,7 +281,7 @@ function scrubPieces(core, tally, inPath) {
   while (k < pieces.length) {
     const p = pieces[k];
     const kind = classify(p, inPath);
-    if (kind) note(tally, kind);
+    if (kind) countMask(tally, kind);
     out += kind ? mask(kind) : p;
     if (k === pieces.length - 1) {
       if (!kind && isSecretKey(p)) ends = "key";
@@ -298,7 +301,7 @@ function scrubPieces(core, tally, inPath) {
         break;
       }
       if (value && !isPlainValue(value)) {
-        note(tally, "secret");
+        countMask(tally, "secret");
         out += mask("secret");
         if (m >= delims.length) break;
         out += delims[m];
@@ -324,18 +327,18 @@ export function splitUrl(u) {
 function reduceUrl(u, tally) {
   const parts = splitUrl(u);
   if (!parts) {
-    note(tally, "url");
+    countMask(tally, "url");
     return "[url]";
   }
   let auth = parts.host;
   const at = auth.lastIndexOf("@");
   if (at >= 0) {
     auth = auth.slice(at + 1);
-    note(tally, "login");
+    countMask(tally, "login");
   }
   const host = maskHost(auth, tally);
   const [path] = scrubPieces(parts.path, tally, true);
-  if (parts.rest) note(tally, "query");
+  if (parts.rest) countMask(tally, "query");
   return `${parts.scheme.toLowerCase()}://${host}${path}`;
 }
 
@@ -358,11 +361,11 @@ function scrubWord(w, tally) {
   const core = dropQuery(rawCore, tally);
   if (!core) return [tail, null];
   if (core.toLowerCase().includes("vault:")) {
-    note(tally, "vault");
+    countMask(tally, "vault");
     return ["[vault]" + tail, null];
   }
   if (isIpv4(core) || isIpv6(core)) {
-    note(tally, "ip");
+    countMask(tally, "ip");
     return ["[ip]" + tail, null];
   }
   const at = core.search(URL_START);
@@ -372,7 +375,7 @@ function scrubWord(w, tally) {
   }
   const whole = classify(core);
   if (whole) {
-    note(tally, whole);
+    countMask(tally, whole);
     return [`[${whole}]` + tail, null];
   }
   const slash = core.indexOf("/");
@@ -384,13 +387,16 @@ function scrubWord(w, tally) {
     rest = core.slice(head.length);
   }
   const [out, ends] = scrubPieces(rest, tally, false);
-  const state = ends === "key" ? (tail.startsWith(":") ? "value" : tail ? null : "key") : ends;
-  return [lead + out + tail, state];
+  const text = lead + out + tail;
+  if (ends !== "key") return [text, ends];
+  // A secret key's name: its value comes next if a `:` ends the word, or a word later if nothing does.
+  if (tail.startsWith(":")) return [text, "value"];
+  return [text, tail ? null : "key"];
 }
 
 /** Whether a separator keeps a key's value coming: spaces, tabs and quotes only.
  *  @param {string} sep */
-function carries(sep) {
+function isValueCarrying(sep) {
   return Array.from(sep).every((ch) => ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
 }
 
@@ -429,7 +435,7 @@ export function scrub(text, tally = {}) {
   let state = null;
   for (const [p, isSep] of splitWords(maskDigitRuns(reveal(text), tally))) {
     if (isSep) {
-      if (!carries(p)) state = null;
+      if (!isValueCarrying(p)) state = null;
       out += p;
       continue;
     }
@@ -437,7 +443,7 @@ export function scrub(text, tally = {}) {
       const [core, tail] = splitTail(p);
       state = null;
       if (core && !isPlainValue(core)) {
-        note(tally, "secret");
+        countMask(tally, "secret");
         out += "[secret]" + tail;
         continue;
       }
@@ -451,7 +457,7 @@ export function scrub(text, tally = {}) {
         continue;
       }
       if (!isPlainValue(rest)) {
-        note(tally, "secret");
+        countMask(tally, "secret");
         out += p[0] + "[secret]";
         continue;
       }
@@ -475,7 +481,7 @@ export function templatePath(path, tally = {}) {
     .map((seg) => {
       if (!seg || /^\{[A-Za-z0-9_.\-[\]]+\}$/.test(seg) || /^\[[a-z]+\]$/.test(seg) || /^v[0-9]{1,3}$/.test(seg)) return seg;
       if (seg.length <= 32 && DICTIONARY_SEGMENT.test(seg)) return seg;
-      note(tally, "path");
+      countMask(tally, "path");
       return /^[0-9]+$/.test(seg) ? "{number}" : "{id}";
     })
     .join("/");

@@ -34,7 +34,7 @@ function github(over = {}) {
 }
 
 /** The decision for one report on `day`. */
-const decide = (db, day, gh) => fileReport({ store: reportStore(db, day), gh, report, fp: "fp", installId: "0".repeat(32), day });
+const decide = (db, day, gh) => fileReport({ store: reportStore(db, day), gh, report, fp: "fp", installId: "0".repeat(32) });
 const row = (db) => ({ ...db.rows("SELECT issue_number, reports, first_day, last_comment_day FROM report_issues")[0] });
 
 test("the filing decision names each outcome", async () => {
@@ -96,4 +96,45 @@ test("a closed problem whose new issue may have been opened looks for it before 
   const gh = github({ find: async () => ok(issue(77)) });
   assert.deepEqual(await decide(db, 3, gh), { is: "known", issue: issue(77), reports: 3 });
   assert.ok(!gh.calls.includes("open"));
+});
+
+test("a try D1 can't count opens nothing and leaves nothing held: the claim goes, or the old issue stays", async () => {
+  // The first report of a problem: the issue counter fails, so no issue is tried and the claim is let go.
+  const counters = d1();
+  const failing = (store, counter) => ({ ...store, [counter]: async () => Promise.reject(new Error("D1 is down")) });
+  const flaky = failing(reportStore(counters, 1), "countIssueAttempt");
+  const gh = github();
+  const first = await fileReport({ store: flaky, gh, report, fp: "fp", installId: "0".repeat(32) });
+  assert.deepEqual(first, { is: "unkept", why: "D1 failed; the node tries later" });
+  assert.equal(counters.rows("SELECT * FROM report_issues").length, 0, "the claim is let go");
+  assert.deepEqual(gh.calls, [], "GitHub hears nothing");
+  assert.deepEqual(await decide(counters, 1, github()), { is: "filed", issue: issue(5), reports: 1 }, "the retry opens it, not held");
+
+  // A closed problem: its next issue can't be counted, so the problem keeps its old issue.
+  const closed = failing(reportStore(counters, 2), "countIssueAttempt");
+  const out = await fileReport({ store: closed, gh: github({ state: async () => ok("closed") }), report, fp: "fp", installId: "0".repeat(32) });
+  assert.equal(out.is, "unkept");
+  assert.equal(row(counters).issue_number, 5);
+
+  // A comment D1 can't count isn't made, and the report is still counted on the issue.
+  const quiet = failing(reportStore(counters, 3), "countCommentAttempt");
+  const ghq = github();
+  const known = await fileReport({ store: quiet, gh: ghq, report, fp: "fp", installId: "0".repeat(32) });
+  assert.equal(known.is, "known");
+  assert.deepEqual(ghq.calls, ["state"]);
+});
+
+test("of two reports of an earlier day's claim, one asks GitHub and the other is held", async () => {
+  const db = d1();
+  await decide(db, 1, github({ open: async () => unknown }));
+  let release;
+  const slow = github({ find: () => new Promise((r) => (release = () => r(ok(null)))) });
+  const first = decide(db, 2, slow);
+  await new Promise((r) => setTimeout(r, 0));
+  const fast = github();
+  assert.deepEqual(await decide(db, 2, fast), { is: "held", reports: 3 });
+  assert.deepEqual(fast.calls, [], "the held report asked GitHub nothing");
+  release();
+  assert.deepEqual(await first, { is: "filed", issue: issue(5), reports: 2 });
+  assert.deepEqual(row(db), { issue_number: 5, reports: 2, first_day: 1, last_comment_day: 2 }, "its first day is kept");
 });

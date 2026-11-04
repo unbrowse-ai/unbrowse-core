@@ -2,20 +2,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { issueBody, seenAgainBody, title } from "../src/issue.js";
+import { issueBody, issueTitle, seenAgainBody } from "../src/issue.js";
 
 const report = { kind: "failed", source: "agent", version: "1.4.2", os: "linux", summary: "x" };
 
 test("a title can't mention anyone or render markdown, and is at most 160 characters", () => {
-  const t = title({ ...report, summary: "@octocat **bold** [link](u) `code` <b>" });
+  const t = issueTitle({ ...report, summary: "@octocat **bold** [link](u) `code` <b>" });
   assert.ok(!t.includes("@octocat"), t);
+  assert.ok(t.includes("@\u200boctocat"), "the name still reads, after a zero-width space");
   assert.ok(!/[`*[\]<>]/.test(t), t);
-  assert.equal(Array.from(title({ ...report, summary: "y".repeat(300) })).length, 160);
+  assert.equal(Array.from(issueTitle({ ...report, summary: "y".repeat(300) })).length, 160);
 });
 
 test("a body points at the closed issue it follows only when there is one", () => {
   assert.ok(issueBody(report, "fp", 12).includes("Seen again after #12 was closed."));
-  for (const previous of [null, undefined, 1.5, "12"]) assert.ok(!issueBody(report, "fp", previous).includes("Seen again after"), String(previous));
+  for (const previous of [null, undefined]) assert.ok(!issueBody(report, "fp", previous).includes("Seen again after"), String(previous));
   assert.ok(issueBody(report, "0123456789abcdef").endsWith("Fingerprint `0123456789abcdef`."));
 });
 

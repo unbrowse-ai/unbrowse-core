@@ -3,7 +3,7 @@
 // ./scrub.js (the node scrubbed it first); the issue it becomes is ./issue.js; filing it, within the day's limits, is
 // ./relay.js.
 
-import { ERROR_CLASSES, OSES, extraField, isInstallId, isObject, isVersion, oneOf } from "./event.js";
+import { ERROR_CLASSES, OSES, extraField, isCount, isInstallId, isObject, isOneOf, isVersion } from "./check.js";
 import { sha256hex } from "./hash.js";
 import { cap, clean, maskHost, scrub, splitUrl, templatePath } from "./scrub.js";
 
@@ -28,14 +28,21 @@ export const MAX_REPORT_BYTES = 16_384;
 /** A route as a report describes it: its shape, never its values.
  *  @typedef {{ method: (typeof METHODS)[number], host: string, path: string, inputs: string[], write: boolean, steps: number }} Route */
 /** The agent's last failed call: the node's own words, never the site's.
- *  @typedef {{ tool: Tool, class: import("./event.js").ErrorClass, error?: string }} LastError */
+ *  @typedef {{ tool: Tool, class: import("./check.js").ErrorClass, error?: string }} LastError */
 /** A report as the node sends it, once `checkReport` has passed it.
- *  @typedef {{ kind: Kind, source: Source, version: string, os: import("./event.js").Os, install_id: string,
+ *  @typedef {{ kind: Kind, source: Source, version: string, os: import("./check.js").Os, install_id: string,
  *              summary: string, expected?: string, got?: string, goal?: string, error?: string, tool?: Tool,
  *              url?: string, route?: Route, last_error?: LastError }} SentReport */
 /** A report as it goes public: scrubbed and capped, without the install id.
  *  @typedef {Omit<SentReport, "install_id">} Report */
 
+/** The required fields that are one of a list, and what a value off it is told.
+ *  @type {ReadonlyArray<[string, readonly string[], string]>} */
+const LISTED = [
+  ["kind", KINDS, `kind is one of ${KINDS.join(", ")}`],
+  ["source", SOURCES, "source is agent or node"],
+  ["os", OSES, "os is not an allowed value"],
+];
 /** The free-text fields, each capped at its `MAX_CHARS`. */
 const TEXTS = /** @type {const} */ (["summary", "expected", "got", "goal", "error"]);
 /** The free-text fields that go public on one line. */
@@ -51,7 +58,7 @@ const length = (s) => Array.from(s).length;
 
 /** Whether a value is a string of at most `max` characters that `shape` matches.
  *  @param {unknown} v @param {number} max @param {RegExp} shape @returns {v is string} */
-const shaped = (v, max, shape) => typeof v === "string" && length(v) <= max && shape.test(v);
+const isShaped = (v, max, shape) => typeof v === "string" && length(v) <= max && shape.test(v);
 
 /** Checks a report's route: its shape only. Returns the reason it is refused, or null.
  *  @param {unknown} route @returns {string | null} */
@@ -59,15 +66,14 @@ function checkRoute(route) {
   if (!isObject(route)) return "route is an object";
   const extra = extraField(route, ROUTE_FIELDS);
   if (extra) return `route field not allowed: ${extra}`;
-  if (!oneOf(METHODS, route.method)) return "route.method is not an allowed value";
-  if (!shaped(route.host, MAX_CHARS.host, HOST)) return "route.host is a host";
-  if (!shaped(route.path, MAX_CHARS.path, PATH)) return "route.path is a path";
+  if (!isOneOf(METHODS, route.method)) return "route.method is not an allowed value";
+  if (!isShaped(route.host, MAX_CHARS.host, HOST)) return "route.host is a host";
+  if (!isShaped(route.path, MAX_CHARS.path, PATH)) return "route.path is a path";
   const inputs = route.inputs;
   if (!Array.isArray(inputs) || inputs.length > MAX_INPUTS) return `route.inputs is a list of at most ${MAX_INPUTS} names`;
-  if (!inputs.every((i) => shaped(i, MAX_CHARS.input, INPUT_NAME))) return "route.inputs holds names";
+  if (!inputs.every((i) => isShaped(i, MAX_CHARS.input, INPUT_NAME))) return "route.inputs holds names";
   if (typeof route.write !== "boolean") return "route.write is true or false";
-  const steps = route.steps;
-  if (typeof steps !== "number" || !Number.isSafeInteger(steps) || steps < 0 || steps > MAX_STEPS) return `route.steps is a whole number up to ${MAX_STEPS}`;
+  if (!isCount(route.steps, MAX_STEPS)) return `route.steps is a whole number up to ${MAX_STEPS}`;
   return null;
 }
 
@@ -77,8 +83,8 @@ function checkLastError(last) {
   if (!isObject(last)) return "last_error is an object";
   const extra = extraField(last, LAST_ERROR_FIELDS);
   if (extra) return `last_error field not allowed: ${extra}`;
-  if (!oneOf(REPORT_TOOLS, last.tool)) return "last_error.tool is not an allowed value";
-  if (!oneOf(ERROR_CLASSES, last.class)) return "last_error.class is not an allowed value";
+  if (!isOneOf(REPORT_TOOLS, last.tool)) return "last_error.tool is not an allowed value";
+  if (!isOneOf(ERROR_CLASSES, last.class)) return "last_error.class is not an allowed value";
   if ("error" in last && !(typeof last.error === "string" && length(last.error) <= MAX_CHARS.last_error)) return `last_error.error is at most ${MAX_CHARS.last_error} characters`;
   return null;
 }
@@ -91,9 +97,7 @@ export function checkReport(r) {
   const extra = extraField(r, REPORT_FIELDS);
   if (extra) return `field not allowed: ${extra}`;
   for (const k of REPORT_REQUIRED) if (!(k in r)) return `missing field: ${k}`;
-  if (!oneOf(KINDS, r.kind)) return `kind is one of ${KINDS.join(", ")}`;
-  if (!oneOf(SOURCES, r.source)) return "source is agent or node";
-  if (!oneOf(OSES, r.os)) return "os is not an allowed value";
+  for (const [k, list, why] of LISTED) if (!isOneOf(list, r[k])) return why;
   if (!isVersion(r.version)) return "version is X.Y.Z";
   if (!isInstallId(r.install_id)) return "install_id is 32 hex characters";
   for (const k of TEXTS) {
@@ -102,7 +106,7 @@ export function checkReport(r) {
     if (typeof text !== "string") return `${k} is a string`;
     if (length(text) > MAX_CHARS[k]) return `${k} is at most ${MAX_CHARS[k]} characters`;
   }
-  if ("tool" in r && !oneOf(REPORT_TOOLS, r.tool)) return "tool is not an allowed value";
+  if ("tool" in r && !isOneOf(REPORT_TOOLS, r.tool)) return "tool is not an allowed value";
   if ("url" in r) {
     if (typeof r.url !== "string" || length(r.url) > MAX_CHARS.url) return `url is a string of at most ${MAX_CHARS.url} characters`;
     if (!PAGE_URL.test(r.url)) return "url is a scheme, host and path only";

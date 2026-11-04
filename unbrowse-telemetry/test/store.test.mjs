@@ -1,5 +1,5 @@
-// What D1 keeps for reports (src/store.js), on node:sqlite with schema.sql: the day's counters, a problem's claim and
-// its issue, and that bookkeeping writes never fail a report.
+// What D1 keeps for reports (src/store.js), on node:sqlite with schema.sql: the day's counters, a problem's count, claim
+// and issue, the two takes that only one racing report wins, and that bookkeeping writes never fail a report.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -29,34 +29,54 @@ test("the counters count per key a day, an install only under a hash of its id a
   assert.equal(db.rows("SELECT * FROM report_limits").length, 0);
 });
 
-test("a problem is claimed once, counted after, and its issue kept, taken back or let go", async () => {
+test("a problem's reports are counted, its issue kept, taken back or let go", async () => {
   const db = d1();
   const today = reportStore(db, 20);
-  const first = await today.claim("fp", "failed");
-  assert.deepEqual({ ...first }, { issue_number: 0, issue_url: "", reports: 1, first_day: 20, last_comment_day: -1 });
-  const again = await reportStore(db, 22).claim("fp", "failed");
-  assert.deepEqual([again.reports, again.first_day], [2, 20], "a later report counts, and keeps the first day");
+  assert.equal(today.day, 20);
+  assert.deepEqual(await today.countProblemReport("fp", "failed"), { issue: null, reports: 1, first_day: 20, last_comment_day: -1 });
+  const again = await reportStore(db, 22).countProblemReport("fp", "failed");
+  assert.deepEqual([again.issue, again.reports, again.first_day], [null, 2, 20], "a later report counts, and keeps the first day");
 
   await today.record("fp", { number: 9, html_url: "u9" }, { reports: 2, first_day: 20, last_comment_day: 20 });
+  assert.deepEqual(await today.countProblemReport("fp", "failed"), { issue: { number: 9, html_url: "u9" }, reports: 3, first_day: 20, last_comment_day: 20 });
   await today.release("fp");
-  assert.equal(db.rows("SELECT issue_number FROM report_issues")[0].issue_number, 9, "a claim with its issue is never let go");
+  assert.equal(db.rows("SELECT issue_number FROM report_issues")[0].issue_number, 9, "a problem with its issue is never let go");
   await reportStore(db, 23).markCommentedToday("fp");
   assert.equal(db.rows("SELECT last_comment_day FROM report_issues")[0].last_comment_day, 23);
 
   // Two reports race to take the problem back from issue 9: one gets it.
   const later = reportStore(db, 24);
-  assert.deepEqual(await Promise.all([later.reclaim("fp", 9), later.reclaim("fp", 9)]), [true, false]);
+  const nine = { number: 9, html_url: "u9" };
+  assert.deepEqual(await Promise.all([later.reclaim("fp", nine), later.reclaim("fp", nine)]), [true, false]);
   assert.deepEqual({ ...db.rows("SELECT issue_number, reports, first_day, last_comment_day FROM report_issues")[0] }, { issue_number: 0, reports: 1, first_day: 24, last_comment_day: -1 });
-  assert.equal(await later.reclaim("fp", 9), false, "nor once it is a claim");
+  assert.equal(await later.reclaim("fp", nine), false, "nor once it is a claim");
   await later.release("fp");
   assert.equal(db.rows("SELECT * FROM report_issues").length, 0, "a claim with no issue is let go");
+});
+
+test("an earlier day's claim is taken by one report a day, and keeps its first day", async () => {
+  const db = d1();
+  await reportStore(db, 20).countProblemReport("fp", "failed");
+  assert.equal(await reportStore(db, 20).takeClaim("fp"), false, "not the day it was made");
+  const later = reportStore(db, 22);
+  assert.deepEqual(await Promise.all([later.takeClaim("fp"), later.takeClaim("fp")]), [true, false]);
+  assert.deepEqual({ ...db.rows("SELECT first_day, last_comment_day FROM report_issues")[0] }, { first_day: 20, last_comment_day: 22 });
+  assert.equal(await reportStore(db, 23).takeClaim("fp"), true, "the next day, again");
+  await later.record("fp", { number: 4, html_url: "u4" }, { reports: 1, first_day: 20, last_comment_day: -1 });
+  assert.equal(await reportStore(db, 24).takeClaim("fp"), false, "never a problem with its issue");
+});
+
+test("yesterday's counts are dropped through an index on the day", () => {
+  const db = d1();
+  const plan = db.rows("EXPLAIN QUERY PLAN DELETE FROM report_limits WHERE day < 5").map((r) => r.detail).join(" ");
+  assert.match(plan, /report_limits_by_day/, plan);
 });
 
 test("bookkeeping is tried twice and never fails the report; a counter or a claim that D1 refuses does", async () => {
   let fails = 0;
   const flaky = d1({ failOn: (sql) => /^(UPDATE|DELETE) report_issues/.test(sql) && fails++ < 1 });
   const store = reportStore(flaky, 20);
-  await store.claim("fp", "failed");
+  await store.countProblemReport("fp", "failed");
   await store.record("fp", { number: 3, html_url: "u3" }, { reports: 1, first_day: 20, last_comment_day: 20 });
   assert.equal(flaky.rows("SELECT issue_number FROM report_issues")[0].issue_number, 3, "the second try kept it");
 
@@ -64,5 +84,5 @@ test("bookkeeping is tried twice and never fails the report; a counter or a clai
   await down.record("fp", { number: 3, html_url: "u3" }, { reports: 1, first_day: 20, last_comment_day: 20 });
   await down.markCommentedToday("fp");
   await assert.rejects(reportStore(d1({ fails: true }), 20).countReport(ID));
-  await assert.rejects(reportStore(d1({ fails: true }), 20).claim("fp", "failed"));
+  await assert.rejects(reportStore(d1({ fails: true }), 20).countProblemReport("fp", "failed"));
 });

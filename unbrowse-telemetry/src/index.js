@@ -19,9 +19,10 @@ import { relay } from "./relay.js";
  *  @param {Request} request @param {Env} env
  *  @param {{ now?: number, fetcher?: import("./github.js").Fetch }} [world] */
 export function handle(request, env, { now = Date.now(), fetcher = fetch } = {}) {
+  const world = { now, fetcher };
   const { pathname } = new URL(request.url);
-  if (pathname === "/v1/events") return receiveEvents(request, env, now);
-  if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
+  if (pathname === "/v1/events") return receiveEvents(request, env, world);
+  if (pathname === "/v1/reports") return relay(request, env, world);
   return Promise.resolve(answer(404, { error: "not found" }));
 }
 
