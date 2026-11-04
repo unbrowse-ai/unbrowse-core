@@ -184,6 +184,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice A payer's withdrawal waits this many epochs, so it cannot leave ahead of what
     ///         its agents signed (§27.1 step 5).
     uint64 public constant WITHDRAW_DELAY = 2;
+
+    /// @notice The most servers one line's split walks (R4.3, R4.4). A line's `holders` are the payer's to write and
+    ///         the contract does not bound them, yet the split deduplicates the array and then credits each distinct
+    ///         server, so its cost grows with the square of its length. A payer that signed a line naming thousands of
+    ///         servers made its own line — and every claim of it — revert out of gas, and with it the server that had
+    ///         already released the body, the contributor whose entry served, the site and the platform went unpaid:
+    ///         a free use. Work a claim does must be bounded by what its submitter chose (one line), never by an array
+    ///         the payer wrote. Naming more is still legal, since the leaf covers the whole array; past this many only
+    ///         the first `MAX_SERVERS` entries are considered, and the serving share they don't take burns, as it does
+    ///         when a line names nobody.
+    uint256 public constant MAX_SERVERS = 16;
     /// @notice A voucher for epoch e can be claimed through epoch e + CLAIM_WINDOW. Kept below
     ///         WITHDRAW_DELAY so every voucher's window closes before a withdrawal requested in
     ///         its epoch can complete: claims never race the payer's exit.
@@ -1128,10 +1139,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ) external nonReentrant {
         uint256 n = vs.length;
         if (agentSigs.length != n || lines.length != n || proofs.length != n) revert LengthMismatch();
-        // Each line pays its contributor and at most each of its holders.
+        // Each line pays its contributor and at most each of its holders, and a line's holders are bounded by
+        // `MAX_SERVERS` however many the payer wrote (`_payHolders`), so a claim's ledger is sized by what the submitter
+        // chose and never by an array the payer controls.
         uint256 earners = n;
         for (uint256 i; i < n; ++i) {
-            earners += lines[i].holders.length;
+            uint256 h = lines[i].holders.length;
+            earners += h > MAX_SERVERS ? MAX_SERVERS : h;
         }
         Owed memory o = _owed(earners);
         bytes32 last;
@@ -1255,6 +1269,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     {
         uint256 n = holders.length;
         if (share == 0 || n == 0) return 0;
+        // The payer writes this array and the leaf covers all of it, so naming more than `MAX_SERVERS` is legal; only the
+        // first `MAX_SERVERS` are considered, which bounds the dedup and the crediting below by a constant rather than by
+        // an array the payer controls (their part of the share burns, as it does when a line names nobody).
+        if (n > MAX_SERVERS) n = MAX_SERVERS;
         address[] memory q = new address[](n);
         uint256 m;
         for (uint256 i; i < n; ++i) {

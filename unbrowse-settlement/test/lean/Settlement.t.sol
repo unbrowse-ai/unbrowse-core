@@ -1281,6 +1281,24 @@ contract LeanSettlementTest is Test {
         assertEq(earned(contributor), usd(5.5 ether));
     }
 
+    /// The servers a line names are the payer's to choose, and the claimer pays for them: the split walks the array
+    /// twice (deduplicating, then crediting), so its cost grows with the square of its length. A payer that signs a line
+    /// naming thousands of servers would make its own line unclaimable — the server that released the body, the
+    /// contributor, the site and the platform never paid — and every later claim of that line revert out of gas. The
+    /// work a claim does must be bounded by what its submitter chose (one line), never by what the payer signed.
+    function test_claim_aLineNamingThousandsOfServersStillClaimsWithinABlock() public {
+        address[] memory hs = new address[](2000);
+        for (uint256 i; i < 2000; ++i) {
+            hs[i] = address(uint160(0x100000 + i));
+        }
+        uint256 g = gasleft();
+        _claimServedBy(hs);
+        uint256 used = g - gasleft();
+        assertLt(used, 5_000_000, "one line claims well inside a block however many servers it names");
+        assertGt(earned(contributor), 0, "the contributor is paid");
+        assertGt(earned(hs[0]), 0, "and the servers it names");
+    }
+
     /// A server named twice counts once; the distinct servers split the share equally.
     function test_servingShare_aServerNamedTwiceCountsOnce() public {
         address[] memory hs = new address[](4);
