@@ -333,7 +333,7 @@ events.on("call", (c) => console.log(c.phase, c.route));
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
 `~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `ownerToken()` when you need it, not once
 at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
-`baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
+`baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`). A macOS release keeps the token in the Keychain instead, where only the node and the window read it, so `ownerToken()` finds none there: set `UNBROWSE_OWNER_TOKEN=$(unbrowse-node owner-token)`, which asks the owner first.
 
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
 `saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
