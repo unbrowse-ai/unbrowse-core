@@ -1533,7 +1533,7 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 
 # ---- the owner's commands ----
 
-# What the web window's page may do with each command: send it, ask the owner first, or never.
+# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.
 OWNER_WEB: Dict[str, str] = {
     "activity": "sent",
     "add_funds": "sent",
