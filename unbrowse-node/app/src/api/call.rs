@@ -285,6 +285,8 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         // Every call that pays with a card waits for the owner; no approval carries over to the next call.
         approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
+    // The vault's passwords for the route's site, so an answer that shows one says its name (`run::call_with`).
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys);
     let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty())
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let who = a.name.clone();
