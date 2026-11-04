@@ -81,6 +81,14 @@ Settlement names no bounties (`LeanSettlement.bounties()` zero, the default depl
 | `bounty withdraw <bounty id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a counted report isn't declined, saying so |
 | `bounty list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`bounty_list`) |
 | `bounty show <bounty id> [--json]` | One stake (`bounty_show`): `--json` prints the `BountyView` record |
+| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), on by default: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, once that call is claimed; it declines a report your agent says doesn't; it tells your agent (in its replies' `result.bounties.owed`) and the activity log when an unanswered report has 3 epochs of its window left; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. Settings in both windows has the same switch (Answer bounties for me) |
+
+What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties`
+(`BountyAsks`: `judge`, `release`, `owed`, `next`), and the agent answers with `unbrowse_judge`: `intent` with verdict
+`right` or `wrong` for a route, or `bounty` and `report` for one of the owner's stakes (`unb judge <route> right
+--bounty 4 --report 2`). Each is asked once: the node keeps what the agent said in
+`~/.unbrowse/<chain>/bounty-auto-<wallet>.json`. On a network whose Settlement names no bounties the node does none of
+this and says nothing.
 
 ### domain
 
@@ -423,6 +431,7 @@ JPEG. An unknown command is refused.
 | `bounty_withdraw` | `{id}` | Asks to withdraw an open stake, or takes it back once the 30 epochs have passed and no counted report is undeclined |
 | `bounty_list` | `{mine?}` | Every stake as a `BountyView`: amount, state, reports, `silence_deadline`, `burnable`, `withdraw` (`none`, `waiting`, `blocked`, `ready`, `closed`) and `exit_at` |
 | `bounty_show` | `{id}` | One `BountyView` |
+| `bounty_auto` | `{on?}` | Whether the node takes the bounty steps for the owner (spec §88): `on` sets it, null reads it; answers `{on}` |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
 | `hands_stop` | | Stops it |

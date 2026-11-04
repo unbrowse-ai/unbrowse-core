@@ -150,6 +150,12 @@ pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
 fn leak_mock() -> bool {
     cfg!(test) || std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
 }
+
+/// Whether a devnet's deploy makes the bounties (spec §80): only when asked, by `UNBROWSE_DEVNET_BOUNTIES=1`, and only
+/// on a local devnet (`deploy_as` refuses any other chain).
+fn with_bounties() -> bool {
+    std::env::var("UNBROWSE_DEVNET_BOUNTIES").is_ok_and(|v| v.trim() == "1")
+}
 sol!(
     #[sol(rpc)]
     UNB,

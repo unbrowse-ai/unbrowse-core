@@ -476,6 +476,25 @@ class UnbrowseNode:
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
+    def answer_bounty(
+        self,
+        route_id: str,
+        verdict: str,
+        *,
+        intent: Optional[str] = None,
+        bounty: Optional[int] = None,
+        report: Optional[int] = None,
+    ) -> wire.BountyAnswer:
+        """Answer what a call's ``bounties`` asked (spec §88), once each.
+
+        ``intent`` (an ``intent_id`` from ``bounties.judge``) with ``verdict="right"``: this route does that bounty's
+        intent, and the node reports it for the bounty, free. ``bounty`` and ``report`` (from ``bounties.release`` or
+        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and the node releases
+        it to the builder once your paid call is claimed; ``"wrong"`` declines the report.
+        """
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "intent": intent, "bounty": bounty, "report": report}
+        return self._primitive("unbrowse_judge", args)
+
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
 

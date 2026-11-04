@@ -20,7 +20,7 @@
 //!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
 //!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
 //!                                           confusing, other)
-//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads]
+//!   unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,path>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>]
 //!                                           say what a route's answer was: wrong for a page (the next `unb do` for it
 //!                                           learns it afresh), what it really is, or which fields are the answer
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default: the key the
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -135,8 +135,14 @@ fn request(args: &[String]) -> Option<Req> {
                     "--url" => "url",
                     "--why" => "why",
                     "--what" => "what",
+                    "--intent" => "intent",
                     "--writes" | "--reads" => {
                         body.insert("writes".into(), json!(a == "--writes"));
+                        continue;
+                    }
+                    // A bounty the node asked about (spec §88), with the report on it.
+                    "--bounty" | "--report" => {
+                        body.insert(a[2..].into(), json!(rest.next()?.parse::<u64>().ok()?));
                         continue;
                     }
                     "--fields" => {
@@ -403,6 +409,12 @@ mod tests {
         assert_eq!(body, json!({ "verdict": "wrong", "url": "https://shop.example/search/x", "why": "no listings", "fields": ["items[].title", "items[].price"] }));
         // A flag unb doesn't know sends nothing, so a typo never becomes a verdict.
         assert!(request(&["judge", "r1", "wrong", "--wat", "x"].map(String::from)).is_none());
+        // An answer to a bounty the node asked about (spec §88).
+        let Some(Req::Post(_, body)) = request(&["judge", "0xe", "right", "--bounty", "4", "--report", "2"].map(String::from)) else { panic!("a judgment is a POST") };
+        assert_eq!(body, json!({ "verdict": "right", "bounty": 4, "report": 2 }));
+        let Some(Req::Post(_, body)) = request(&["judge", "r1", "wrong", "--intent", "0xab"].map(String::from)) else { panic!("a judgment is a POST") };
+        assert_eq!(body, json!({ "verdict": "wrong", "intent": "0xab" }));
+        assert!(request(&["judge", "r1", "right", "--bounty", "four"].map(String::from)).is_none());
     }
 
     #[test]

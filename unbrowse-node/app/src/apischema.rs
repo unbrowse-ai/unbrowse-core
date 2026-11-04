@@ -92,7 +92,7 @@ pub fn types() -> Map<String, Value> {
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
-                    "ignored_inputs": list(s()), "inputs": list(s()),
+                    "ignored_inputs": list(s()), "inputs": list(s()), "bounties": r("BountyAsks"),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
@@ -169,6 +169,25 @@ pub fn types() -> Map<String, Value> {
         ("WrongPage", all(json!({ "page": s(), "why": s() }))),
         ("Judged", all(json!({ "wrong_pages": list(r("WrongPage")), "named": yes(), "fields": list(s()), "writes": yes() }))),
         ("JudgeResult", all(json!({ "route": r("Route"), "judged": r("Judged"), "next": s() }))),
+        // What a passed call's result asks the agent about bounties (spec §88): intents to judge for the route it
+        // called, the owner's reports on the entry it called, and reports owed an answer soon.
+        (
+            "BountyAsks",
+            all(json!({
+                "judge": list(all(json!({ "route_id": s(), "intent_id": s(), "intent": s(), "open_unb": num() }))),
+                "release": list(all(json!({ "bounty": int(), "report": int(), "intent": s() }))),
+                "owed": list(all(json!({ "bounty": int(), "report": int(), "intent": s(), "entry": s(), "answer_by": int(), "epochs_left": int() }))),
+                "next": s()
+            })),
+        ),
+        // The agent's answer to a bounty ask, as the node kept it (`unbrowse_judge` with intent, or bounty and report).
+        (
+            "BountyAnswer",
+            all(json!({
+                "answered": all(json!({ "route_id": s(), "intent_id": s_null(), "bounty": int_null(), "report": int_null(), "does": yes() })),
+                "next": s()
+            })),
+        ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",
@@ -388,6 +407,7 @@ pub fn types() -> Map<String, Value> {
                 "withdraw": one_of(&["none", "waiting", "blocked", "ready", "closed"]), "exit_at": int(), "unanswered": int(),
                 "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("BountyReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
         ),
+        ("BountyAuto", all(json!({ "on": yes() }))),
         ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
         (
@@ -452,7 +472,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes
+        "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);

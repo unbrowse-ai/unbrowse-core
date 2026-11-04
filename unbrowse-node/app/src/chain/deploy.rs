@@ -140,9 +140,15 @@ pub(super) async fn deploy_as(
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
+    // Bounties (spec §80) only on a local devnet asked for them (`UNBROWSE_DEVNET_BOUNTIES=1`), or in this crate's own
+    // tests that ask: whether they ship in the first deployment is OPEN (R8.11), so every other deploy names none.
+    let bounties = with_bounties();
+    if bounties && chain_id != arc::LOCAL_CHAIN_ID && !cfg!(test) {
+        return Err(format!("bounties are deployed only on a local devnet (chain {}); chain {chain_id} names none (R8.11)", arc::LOCAL_CHAIN_ID));
+    }
     // The route stakes and the domain proofs (R4.14, R4.15) both name the Settlement this key deploys after them,
-    // and Settlement's constructor refuses either if it names another.
-    let next = me.create(nonce + 2);
+    // and Settlement's constructor refuses either if it names another; so do the bounties, made just before it.
+    let next = me.create(nonce + 2 + u64::from(bounties));
     let stakes = made(
         "the route stakes",
         &crate::rpc::mined!(RouteStakes::deploy_builder(&p, next, EPOCH, verifier, program, juror_stake), "deploy the route stakes"),
@@ -154,6 +160,10 @@ pub(super) async fn deploy_as(
             "deploy the domain proofs"
         ),
     )?;
+    let bounties = match bounties {
+        true => made("the bounties", &crate::rpc::mined!(Bounties::deploy_builder(&p, next, token), "deploy the bounties"))?,
+        false => Address::ZERO,
+    };
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
@@ -166,8 +176,8 @@ pub(super) async fn deploy_as(
             identity,
             stakes,
             domains,
-            // No bounties (spec §80): whether they ship in the first deployment is OPEN (R8.11).
-            Address::ZERO
+            // No bounties (spec §80) but on a devnet that asks: whether they ship in the first deployment is OPEN (R8.11).
+            bounties
         ),
         "deploy Settlement"
     );
