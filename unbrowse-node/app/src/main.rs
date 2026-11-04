@@ -3,6 +3,7 @@ mod antithesis;
 mod agents;
 mod api;
 mod apischema;
+mod applinks;
 mod arc;
 mod autolist;
 mod autostake;
@@ -392,6 +393,17 @@ fn vault_list() -> Vec<vault::Login> {
 /// The vault's store for the window's commands, with the node's key once the Keychain has handed it over.
 fn node_vault(node: St) -> Result<vault::Keep, String> {
     vault_keep(node.key().map(|k| k as &dyn KeyStore))
+}
+
+/// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
+async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, String> {
+    let keep = node_vault(node)?;
+    tokio::task::spawn_blocking(move || {
+        let mut apps = applinks::AppSites::new();
+        vault::import(&keep, &text, "You", &mut |a| apps.site(a))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
@@ -2393,7 +2405,8 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
     let json = vault::is_json(text);
     let passkeys = if json { passkey::count_in(text) } else { 0 };
     let keep = cli_vault_keep()?;
-    let logins = match vault::import(&keep, text, "You") {
+    let mut apps = applinks::AppSites::new();
+    let logins = match vault::import(&keep, text, "You", &mut |a| apps.site(a)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
         Err(_) if passkeys > 0 => vault::Imported::default(),
