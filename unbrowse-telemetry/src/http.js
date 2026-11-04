@@ -10,8 +10,7 @@ export function answer(status, body) {
   });
 }
 
-/** Whether the request says its body is JSON.
- *  @param {Request} request */
+/** @param {Request} request */
 function isJson(request) {
   return (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
 }
@@ -46,11 +45,11 @@ async function textWithin(request, limit) {
 }
 
 /** A POSTed JSON body of at most `limit` bytes, parsed; or, as the error, the answer that refuses it (405, 415, 413,
- *  400 for a body that isn't JSON or couldn't be read). `post` says what to POST, and `per` what one body is, in those answers.
- *  @param {Request} request @param {{ limit: number, post: string, per: string }} rules
+ *  400 for a body that isn't JSON or couldn't be read). The 405 says `notPost`; the 413 counts its limit per `unit`.
+ *  @param {Request} request @param {{ limit: number, notPost: string, unit: string }} rules
  *  @returns {Promise<import("./types.js").Read<unknown, Response>>} */
-export async function readJson(request, { limit, post, per }) {
-  if (request.method !== "POST") return { error: answer(405, { error: post }) };
+export async function readJson(request, { limit, notPost, unit }) {
+  if (request.method !== "POST") return { error: answer(405, { error: notPost }) };
   if (!isJson(request)) return { error: answer(415, { error: "send JSON" }) };
   let text;
   try {
@@ -59,7 +58,7 @@ export async function readJson(request, { limit, post, per }) {
     // The body broke off as it was read: the client went away, or its stream failed.
     return { error: answer(400, { error: "the body couldn't be read" }) };
   }
-  if (text === null) return { error: answer(413, { error: `at most ${limit} bytes ${per}` }) };
+  if (text === null) return { error: answer(413, { error: `at most ${limit} bytes ${unit}` }) };
   try {
     return { value: JSON.parse(text) };
   } catch {

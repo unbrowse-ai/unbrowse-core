@@ -1,12 +1,12 @@
-// Agent bug reports: what a node may send to POST /v1/reports, and the report as it goes public. The lists are
-// ../schema.json's `reports`; the node's side is unbrowse-node/app/src/report.rs. Its text is scrubbed again by
-// ./scrub.js (the node scrubbed it first); the issue it becomes is ./issue.js; filing it, within the day's limits, is
-// ./relay.js.
+// Agent bug reports: what a node may send to POST /v1/reports, the report as it goes public (its text scrubbed again,
+// whatever the node did), and its fingerprint. The lists are ../schema.json's `reports`; the node's side is
+// unbrowse-node/app/src/report.rs.
 
 import { ERROR_CLASSES, OSES, extraField, isCount, isInstallId, isObject, isOneOf, isVersion } from "./check.js";
 import { sha256hex } from "./hash.js";
 import { maskHost, splitUrl, templatePath } from "./mask.js";
-import { cap, clean, scrub } from "./scrub.js";
+import { scrub } from "./scrub.js";
+import { cap, clean } from "./text.js";
 
 /** @template T @template [E=string] @typedef {import("./types.js").Read<T, E>} Read */
 
@@ -55,13 +55,17 @@ const INPUT_NAME = /^[A-Za-z0-9_.\-[\]]+$/;
 
 /** A text's length in characters (code points, as the node counts them): every `MAX_CHARS` limit is in these.
  *  @param {string} s */
-const length = (s) => Array.from(s).length;
+function length(s) {
+  return Array.from(s).length;
+}
 
 /** Whether a value is a string of at most `max` characters that `shape` matches.
  *  @param {unknown} v @param {number} max @param {RegExp} shape @returns {v is string} */
-const isShaped = (v, max, shape) => typeof v === "string" && length(v) <= max && shape.test(v);
+function isShaped(v, max, shape) {
+  return typeof v === "string" && length(v) <= max && shape.test(v);
+}
 
-/** Checks a report's route: its shape only. Returns the reason it is refused, or null.
+/** Checks a report's route: its shape only.
  *  @param {unknown} route @returns {string | null} */
 function checkRoute(route) {
   if (!isObject(route)) return "route is an object";
@@ -78,7 +82,7 @@ function checkRoute(route) {
   return null;
 }
 
-/** Checks a report's last failed call. Returns the reason it is refused, or null.
+/** Checks a report's last failed call.
  *  @param {unknown} last @returns {string | null} */
 function checkLastError(last) {
   if (!isObject(last)) return "last_error is an object";
@@ -90,8 +94,8 @@ function checkLastError(last) {
   return null;
 }
 
-/** Checks a report's shape: only the allowed fields, each of its type, from its list and within its length. Returns
- *  the reason it is refused, or null. Text is scrubbed afterwards, not refused for what it holds.
+/** Checks a report's shape: only the allowed fields, each of its type, from its list and within its length. Text is
+ *  scrubbed afterwards, not refused for what it holds.
  *  @param {unknown} r @returns {string | null} */
 export function checkReport(r) {
   if (!isObject(r)) return "a report is an object";
@@ -127,7 +131,7 @@ export function checkReport(r) {
  *  @param {SentReport} r @returns {Report} */
 function publicReport(r) {
   /** @param {string} text @param {boolean} oneLine @param {number} max */
-  const scrubbed = (text, oneLine, max) => cap(clean(scrub(text), oneLine), max);
+  const scrubbed = (text, oneLine, max) => cap(clean(scrub(text), { oneLine }), max);
   /** @type {Report} */
   const out = { kind: r.kind, source: r.source, version: r.version, os: r.os, summary: "" };
   for (const k of TEXTS) {

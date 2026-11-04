@@ -87,9 +87,9 @@ export function github({ token, repo, fetcher }) {
       const q = encodeURIComponent(`repo:${repo} is:issue is:open in:body ${fingerprint}`);
       return callFor("GET", `${API}/search/issues?q=${q}`, undefined, (v) => {
         if (!isObject(v) || !Array.isArray(v.items)) return undefined;
-        for (const item of v.items) {
+        for (const item of /** @type {unknown[]} */ (v.items)) {
           const issue = asIssue(item);
-          if (issue && typeof item.body === "string" && item.body.includes(fingerprint)) return issue;
+          if (issue && isObject(item) && typeof item.body === "string" && item.body.includes(fingerprint)) return issue;
         }
         return null;
       });

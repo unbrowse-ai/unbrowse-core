@@ -55,20 +55,23 @@ test("the filing decision names each outcome", async () => {
   }
 });
 
-test("a known problem's issue whose state GitHub won't give is commented on; a comment that fails is tried again", async () => {
+test("a known problem's issue whose state GitHub won't give is commented on; the day's comment is made once", async () => {
   const db = d1();
   await decide(db, 1, github());
   // Day 2: the state can't be had (a 5xx, or no answer): read as open, so the issue gets its comment.
-  for (const state of [refused, unknown]) {
-    const gh = github({ state: async () => state, comment: async () => refused });
-    assert.deepEqual(await decide(db, 2, gh), { is: "known", issue: issue(5), reports: db.rows("SELECT reports FROM report_issues")[0].reports });
-    assert.deepEqual(gh.calls, ["state", "comment"], "never a new issue for a state it didn't get");
-  }
-  assert.equal(row(db).last_comment_day, 1, "a failed comment isn't marked, so the next report tries again");
-  const gh = github();
-  await decide(db, 2, gh);
-  assert.deepEqual(gh.calls, ["state", "comment"]);
+  const refusedComment = github({ state: async () => refused, comment: async () => refused });
+  assert.deepEqual(await decide(db, 2, refusedComment), { is: "known", issue: issue(5), reports: 2 });
+  assert.deepEqual(refusedComment.calls, ["state", "comment"], "never a new issue for a state it didn't get");
+  // The day's comment was taken before it was made: one GitHub turned down isn't tried again today.
   assert.equal(row(db).last_comment_day, 2);
+  const later = github({ state: async () => unknown });
+  assert.deepEqual(await decide(db, 2, later), { is: "known", issue: issue(5), reports: 3 });
+  assert.deepEqual(later.calls, [], "the day's comment is taken: GitHub isn't asked again");
+  // Two reports racing on day 3: one comments.
+  const a = github();
+  const b = github();
+  await Promise.all([decide(db, 3, a), decide(db, 3, b)]);
+  assert.equal(a.calls.filter((c) => c === "comment").length + b.calls.filter((c) => c === "comment").length, 1);
 });
 
 test("an issue that is gone, like one closed, is followed by a new one; if it surely can't be, the problem keeps its issue", async () => {

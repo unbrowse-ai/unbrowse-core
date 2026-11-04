@@ -23,3 +23,9 @@ test("what a scrub masked is counted by kind, as the node's scrub counts it", ()
   assert.equal(scrub("mail lewis@unbrowse.ai at https://me:pw@a.b.example.com/x/123456?y=1 password=hunter2 vault:x", tally), "mail [email] at https://*.example.com/x/{number} password=[secret] [vault]");
   assert.deepEqual(tally, { email: 1, query: 1, login: 1, subdomain: 1, number: 1, secret: 1, vault: 1 });
 });
+
+test("a secret's value runs to the next `&`, colons and slashes included; a %XX run that isn't UTF-8 stays as written", () => {
+  assert.equal(scrub("token=abc:def/ghi&x=1"), "token=[secret]&x=1");
+  assert.equal(scrub("path /a%ff b"), "path /a%ff b");
+  assert.equal(scrub("q=caf%C3%A9 ok"), "q=café ok", "a run that is UTF-8 is decoded, then judged");
+});

@@ -1,5 +1,5 @@
-// What both schemas check alike: the fields a node says of itself (its OS, its version, its install id, an error's
-// class) and the small predicates every check is made of. ./event.js and ./report.js import them; neither owns them.
+// The small predicates every check is made of, and the fields both schemas share: what a node says of itself (its OS,
+// its version, its install id) and an error's class.
 
 export const OSES = /** @type {const} */ (["macos", "linux", "windows", "other"]);
 export const ERROR_CLASSES = /** @type {const} */ ([

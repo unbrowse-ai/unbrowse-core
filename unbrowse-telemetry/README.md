@@ -12,7 +12,7 @@ unbrowse-ai/unbrowse. The node's side is `unbrowse-node/app/src/report.rs`; what
 POST https://telemetry.unbrowse.ai/v1/events
 {"events": [{"event": "tool_call", "version": "1.4.2", "os": "macos", "install_id": "<32 hex>",
              "tool": "unbrowse_do", "outcome": "ok", "duration_ms": 120}]}
-→ 204, or 400 with the reason, and nothing kept
+→ 204; 400 with the reason, 405, 413 or 415: refused, nothing kept; 503 (D1 down): nothing kept, the node drops it
 ```
 
 ## What it accepts
@@ -101,6 +101,7 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
 | [src/relay.js](src/relay.js) | `POST /v1/reports`: open, count or hold, within the day's limits |
 | [src/report.js](src/report.js) | what a report may hold, its public form and its fingerprint |
 | [src/scrub.js](src/scrub.js) | the scrub, step for step the node's `report::scrub` |
+| [src/text.js](src/text.js) | text as it may sit in an issue: nothing hidden, no control characters, capped |
 | [src/mask.js](src/mask.js) | how a host, a path and a URL are kept, and the tally of what was masked |
 | [src/issue.js](src/issue.js) | the issue's title and body, and the "seen again" comment |
 | [src/github.js](src/github.js) | GitHub's issues API |

@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS report_issues (
   reports INTEGER NOT NULL,
   first_day INTEGER NOT NULL,        -- days since the epoch, UTC
   last_day INTEGER NOT NULL,
-  last_comment_day INTEGER NOT NULL  -- the last day the issue got a "seen again" comment; for a claim (issue 0), the
-                                     -- last day GitHub was asked for its issue; -1: never
+  last_comment_day INTEGER NOT NULL  -- the last day the relay went to GitHub for the problem: opened its issue, made
+                                     -- its "seen again" comment, or (a claim, issue 0) looked for its issue; -1: not yet
 );
 
 CREATE TABLE IF NOT EXISTS report_limits (

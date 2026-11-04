@@ -1,15 +1,21 @@
 // How a host, a path and a URL go public in a report: by the same rules as the node's report.rs (mask_host,
-// template_path), and counted, by kind, in a tally. ./scrub.js judges hosts and URLs met in text with them, and
-// ./report.js masks a report's route and page.
+// template_path), and counted, by kind, in a tally.
 
-/** What a scrub masked, by kind (`{ email: 1, query: 2 }`): the node's scrub counts it to say what it took out. The
- *  relay passes none (its pass is the second) and every function here makes its own when none is passed.
- *  @typedef {Record<string, number>} Tally */
-const isHex = (/** @type {string} */ c) => /^[0-9A-Fa-f]$/.test(c);
+/** What a scrub can mask.
+ *  @typedef {"vault" | "email" | "ip" | "number" | "hex" | "token" | "query" | "login" | "url" | "secret" | "subdomain" | "internal" | "path"} MaskKind */
+/** What a scrub masked, by kind (`{ email: 1, query: 2 }`). The node's scrub counts it to say what it took out; the
+ *  relay's loops keep the count so they stay line for line the node's, though the relay (whose pass is the second)
+ *  reads none. maskHost, templatePath and scrub make their own when none is passed.
+ *  @typedef {Partial<Record<MaskKind, number>>} Tally */
 
-/** @param {Tally} tally @param {string} kind */
+/** @param {string} c */
+function isHex(c) {
+  return /^[0-9A-Fa-f]$/.test(c);
+}
+
+/** @param {Tally} tally @param {MaskKind} kind */
 export function countMask(tally, kind) {
-  tally[kind] = (tally[kind] || 0) + 1;
+  tally[kind] = (tally[kind] ?? 0) + 1;
 }
 
 /** @param {string} s */
@@ -35,8 +41,8 @@ export function isIpv6(s) {
  *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
  *  what goes there. Masks are kept. `withPort`: whether a trailing `:digits` is read as a port (false when the caller
  *  has split the host from what follows it already).
- *  @param {string} host @param {Tally} [tally] @param {boolean} [withPort] */
-export function maskHost(host, tally = {}, withPort = true) {
+ *  @param {string} host @param {Tally} [tally] @param {{ withPort?: boolean }} [how] */
+export function maskHost(host, tally = {}, { withPort = true } = {}) {
   let h = host.toLowerCase().replace(/\.$/, "");
   if (!h) return h;
   if (/^\[[a-z]+\]$/.test(h)) return h;

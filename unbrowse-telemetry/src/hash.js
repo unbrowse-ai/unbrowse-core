@@ -1,5 +1,4 @@
-// SHA-256, in hex: the fingerprint of a report's problem (./report.js) and the key of an install's daily count
-// (./store.js) are both made with it.
+// SHA-256, in hex.
 
 /** @param {string} text */
 export async function sha256hex(text) {

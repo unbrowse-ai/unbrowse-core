@@ -22,8 +22,8 @@ import { reportStore } from "./store.js";
 /** @typedef {import("./github.js").Fetch} Fetch */
 /** @typedef {import("./store.js").Problem} Problem */
 /** @typedef {import("./store.js").Counts} Counts */
-/** The counts an issue is opened with; its comment day is the day it opens.
- *  @typedef {Omit<Counts, "last_comment_day">} OpenCounts */
+/** The counts an issue is opened with; the day it opens is its day with GitHub.
+ *  @typedef {Omit<Counts, "last_github_day">} OpenCounts */
 /** @typedef {ReturnType<typeof github>} GitHub */
 /** @typedef {ReturnType<typeof reportStore>} Store */
 /** What became of a report, before it is an answer: `filed`, it opened an issue (201); `known`, its problem's issue
@@ -37,6 +37,7 @@ import { reportStore } from "./store.js";
 /** What filing one report works with; the store says the day.
  *  @typedef {{ store: Store, gh: GitHub, report: Report, fp: string, installId: string }} Filing */
 
+// The daily limits: the rate half of ../schema.json `reports`, kept with the filing they limit (report.js has the rest).
 export const PER_INSTALL_PER_DAY = 20;
 export const NEW_ISSUES_PER_DAY = 30;
 export const COMMENTS_PER_DAY = 100;
@@ -65,7 +66,7 @@ async function openIssue({ store, gh, report, fp }, previous, counts) {
   if (tried > NEW_ISSUES_PER_DAY) return { is: "limited", why: ISSUE_CAP };
   const opened = await gh.open({ title: issueTitle(report), body: issueBody(report, fp, previous), labels: [LABEL, report.kind] });
   if (!opened.ok) return { is: "unfiled", why: NO_GITHUB_ISSUE, mayExist: opened.reason === "unknown" };
-  await store.record(fp, opened.value, { ...counts, last_comment_day: store.day });
+  await store.record(fp, opened.value, { ...counts, last_github_day: store.day });
   return { is: "filed", issue: opened.value, reports: counts.reports };
 }
 
@@ -90,22 +91,6 @@ async function openNextIssue(f, problem, previous) {
   return outcome;
 }
 
-/** The issue of a problem that is only a claim of an earlier day (its number lost, or its opening unanswered): GitHub
- *  is asked for it before another is opened, by one report a day; one never opened is opened with the problem's
- *  count. Answers the issue, or what became of the report if there is none to count it on.
- *  @param {Filing} f @param {Problem} problem @returns {Promise<{ issue: Issue } | { outcome: Outcome }>} */
-async function issueOfClaim(f, problem) {
-  const { store, gh, fp } = f;
-  const held = { outcome: /** @type {Outcome} */ ({ is: "held", reports: problem.reports }) };
-  // Claimed today, or asked about today: its issue is being opened, or looked for, by another report.
-  if (problem.first_day >= store.day || !(await store.takeClaim(fp))) return held;
-  const found = await gh.find(fp);
-  if (!found.ok) return { outcome: { is: "unfiled", why: NO_GITHUB_SEARCH, mayExist: true } };
-  if (!found.value) return { outcome: await openForClaim(f, { reports: problem.reports, first_day: problem.first_day }) };
-  await store.record(fp, found.value, problem);
-  return { issue: found.value };
-}
-
 /** Counts a report on its problem's issue: a comment, at most once a day and within the day's cap; or, if the issue
  *  was closed (fixed, or not a bug) or is gone (deleted or moved), the problem's next issue, never a comment on the
  *  old one. A state GitHub didn't give for another reason is read as open.
@@ -113,22 +98,38 @@ async function issueOfClaim(f, problem) {
 async function countOnIssue(f, problem) {
   const { store, gh, report, fp } = f;
   const { issue } = problem;
-  if (problem.last_comment_day < store.day) {
-    const state = await gh.state(issue.number);
-    if (state.ok && state.value === "closed") return openNextIssue(f, problem, issue.number);
-    if (!state.ok && state.reason === "gone") return openNextIssue(f, problem, null);
-    // A comment D1 couldn't count is not made: the report is counted on the issue either way.
-    const tried = await store.countCommentAttempt().catch(() => Infinity);
-    if (tried <= COMMENTS_PER_DAY) {
-      const comment = await gh.comment(issue.number, seenAgainBody(report, problem.reports));
-      if (comment.ok) await store.markCommentedToday(fp);
-    }
-  }
-  return { is: "known", issue, reports: problem.reports };
+  const known = /** @type {Outcome} */ ({ is: "known", issue, reports: problem.reports });
+  if (problem.last_github_day >= store.day) return known;
+  const state = await gh.state(issue.number);
+  if (state.ok && state.value === "closed") return openNextIssue(f, problem, issue.number);
+  if (!state.ok && state.reason === "gone") return openNextIssue(f, problem, null);
+  // Today's comment is taken before it is made, so of two reports racing only one comments; one GitHub then turns
+  // down isn't tried again today. A comment D1 can't take or count isn't made: the report is counted either way.
+  if (!(await store.takeCommentDay(fp, issue).catch(() => false))) return known;
+  const tried = await store.countCommentAttempt().catch(() => Infinity);
+  if (tried <= COMMENTS_PER_DAY) await gh.comment(issue.number, seenAgainBody(report, problem.reports));
+  return known;
+}
+
+/** Files a report of a problem that is only a claim of an earlier day (its issue's number lost, or its opening
+ *  unanswered): takes the claim for today, asks GitHub for the issue, and counts the report there, or opens the issue
+ *  with the problem's count when GitHub has none. Of two reports racing, the one that doesn't take the claim is held.
+ *  @param {Filing} f @param {Problem} problem @returns {Promise<Outcome>} */
+async function findOrOpenClaimIssue(f, problem) {
+  const { store, gh, fp } = f;
+  // Claimed today, or asked about today: its issue is being opened, or looked for, by another report.
+  if (problem.first_day >= store.day || !(await store.takeClaim(fp))) return { is: "held", reports: problem.reports };
+  const found = await gh.find(fp);
+  if (!found.ok) return { is: "unfiled", why: NO_GITHUB_SEARCH, mayExist: true };
+  if (!found.value) return openForClaim(f, { reports: problem.reports, first_day: problem.first_day });
+  // The issue is the problem's, with its counts from before today's ask.
+  await store.record(fp, found.value, problem);
+  return countOnIssue(f, { ...problem, issue: found.value });
 }
 
 /** Files one report: within the install's daily limit, counts it on its problem, then opens the problem's issue,
- *  counts it there, or holds it.
+ *  counts it there, or holds it. Rejects when D1 fails the report's count, its problem's count or a take (relay()
+ *  answers 503); the `unkept` outcome is only for an issue D1 couldn't count, whose claim is let go first.
  *  @param {Filing} f @returns {Promise<Outcome>} */
 export async function fileReport(f) {
   const { store, report, fp, installId } = f;
@@ -138,9 +139,8 @@ export async function fileReport(f) {
   }
   const problem = await store.countProblemReport(fp, report.kind);
   if (problem.reports === 1) return openForClaim(f, { reports: 1, first_day: store.day });
-  const got = problem.issue ? { issue: problem.issue } : await issueOfClaim(f, problem);
-  if ("outcome" in got) return got.outcome;
-  return countOnIssue(f, { ...problem, issue: got.issue });
+  const { issue } = problem;
+  return issue ? countOnIssue(f, { ...problem, issue }) : findOrOpenClaimIssue(f, problem);
 }
 
 /** The answer the node is given for what became of its report.
@@ -169,7 +169,7 @@ function answerFor(outcome, fp) {
  *  @param {Request} request @param {import("./types.js").Env} env
  *  @param {{ now: number, fetcher: Fetch }} world */
 export async function relay(request, env, { now, fetcher }) {
-  const read = await readJson(request, { limit: MAX_REPORT_BYTES, post: "POST a report", per: "a report" });
+  const read = await readJson(request, { limit: MAX_REPORT_BYTES, notPost: "POST a report", unit: "a report" });
   if (read.error !== undefined) return read.error;
   const sent = readReport(read.value);
   if (sent.error !== undefined) return answer(400, { error: sent.error });
@@ -187,8 +187,8 @@ export async function relay(request, env, { now, fetcher }) {
     });
     return answerFor(outcome, fp);
   } catch {
-    // D1 failed a read, a count or a take (the worker logs nothing, by design). Anything already counted for this
-    // report is counted again when the node retries.
+    // fileReport rejected: D1 failed a count or a take (the worker logs nothing, by design). Anything already counted
+    // for this report is counted again when the node retries.
     return answer(503, { error: NO_D1 });
   }
 }

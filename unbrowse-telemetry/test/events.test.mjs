@@ -1,3 +1,5 @@
+// POST /v1/events end to end through handle() (src/index.js, ingest.js, event.js), with D1 on Node's SQLite
+// (./d1.mjs): what a batch may hold, what is kept of it, and that nothing about the caller is.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

@@ -1,7 +1,7 @@
 // What GitHub is sent for a report: an issue's title and body, and the "seen again" comment. Every value a report
 // carries goes in a block that renders as plain text, so nothing a sender wrote renders, links or mentions.
 
-import { cap } from "./scrub.js";
+import { cap } from "./text.js";
 
 /** @typedef {import("./report.js").Report} Report */
 

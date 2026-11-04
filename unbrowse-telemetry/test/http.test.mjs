@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 
 import { readJson } from "../src/http.js";
 
-const RULES = { limit: 16, post: "POST it", per: "a thing" };
+const RULES = { limit: 16, notPost: "POST it", unit: "a thing" };
 const req = (body, { method = "POST", type = "application/json", headers = {} } = {}) =>
   new Request("https://t.example/x", { method, headers: { "content-type": type, ...headers }, body, ...(body instanceof ReadableStream ? { duplex: "half" } : {}) });
 

@@ -23,7 +23,7 @@ test("a host keeps only the site's own name: subdomains are *, machines [interna
     ["[internal]", "[internal]"],
   ];
   for (const [host, kept] of cases) assert.equal(maskHost(host), kept, host);
-  assert.equal(maskHost("2001:db8::1", {}, false), "[ip]", "a bare IPv6 address, its last group not read as a port");
+  assert.equal(maskHost("2001:db8::1", {}, { withPort: false }), "[ip]", "a bare IPv6 address, its last group not read as a port");
 });
 
 test("a path keeps templates, masks, versions and plain words; anything else is {number} or {id}", () => {

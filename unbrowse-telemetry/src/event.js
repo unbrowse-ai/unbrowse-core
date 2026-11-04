@@ -5,7 +5,7 @@
 // Every module's checks speak the same way: `checkX(value)` returns the reason `value` is refused, or null; `readX(body)`
 // returns `{ error }` or `{ value }` (./types.js `Read`), the value ready to use.
 
-import { ERROR_CLASSES, OSES, extraField, isCount, isInstallId, isObject, isVersion } from "./check.js";
+import { ERROR_CLASSES, OSES, extraField, isCount, isInstallId, isObject, isOneOf, isVersion } from "./check.js";
 
 /** @template T @template [E=string] @typedef {import("./types.js").Read<T, E>} Read */
 
@@ -48,21 +48,20 @@ export function isAddressLike(s) {
   for (let i = 1; i < labels.length; i++) {
     if (/[A-Za-z0-9]$/.test(labels[i - 1]) && /^[A-Za-z]{2,}/.test(labels[i])) return true;
   }
-  // Four numbers with dots. Not ./scrub.js's isIpv4 (1 to 3 digits, a port allowed): the node's rule is any digits.
+  // Four numbers with dots. Not ./mask.js's isIpv4 (1 to 3 digits, a port allowed): the node's rule is any digits.
   return labels.length === 4 && labels.every((l) => /^[0-9]+$/.test(l));
 }
 
 /** Whether a string field's value is allowed: from its list, or of its shape.
  *  @param {string} field @param {string} v */
 function isAllowed(field, v) {
-  if (field in LISTS) return LISTS[field].includes(v);
+  if (field in LISTS) return isOneOf(LISTS[field], v);
   if (field === "version") return isVersion(v);
   if (field === "install_id") return isInstallId(v);
   return false;
 }
 
-/** Checks one event: only the allowed fields, every required one, each value from its list or of its shape. Returns
- *  the reason it is refused, or null.
+/** Checks one event: only the allowed fields, every required one, each value from its list or of its shape.
  *  @param {unknown} e @returns {string | null} */
 export function checkEvent(e) {
   if (!isObject(e)) return "an event is an object";

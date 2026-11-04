@@ -7,9 +7,10 @@ import { sha256hex } from "./hash.js";
 /** @typedef {import("./types.js").Database} Database */
 /** @typedef {import("./types.js").Statement} Statement */
 /** @typedef {import("./github.js").Issue} Issue */
-/** A problem's counts: its reports so far, the day of its first, and the last day its issue got a comment (-1: none;
- *  for a claim, the last day GitHub was asked for its issue).
- *  @typedef {{ reports: number, first_day: number, last_comment_day: number }} Counts */
+/** A problem's counts: its reports so far, the day of its first, and the last day the relay went to GitHub for it (to
+ *  open its issue, comment on it, or look for a claim's issue; -1: not yet). D1's column for that day is named
+ *  last_comment_day, from before claims were looked for; renaming it needs a migration the schema doesn't have.
+ *  @typedef {{ reports: number, first_day: number, last_github_day: number }} Counts */
 /** A problem as D1 holds it: its counts, and its issue, or null while the issue is being opened (or its number was
  *  lost). D1 writes that null as issue number 0; nothing outside this module sees the 0.
  *  @typedef {Counts & { issue: Issue | null }} Problem */
@@ -21,16 +22,17 @@ const COUNT_PROBLEM = `INSERT INTO report_issues (fingerprint, kind, issue_numbe
   ON CONFLICT (fingerprint) DO UPDATE SET reports = reports + 1, last_day = excluded.last_day
   RETURNING issue_number, issue_url, reports, first_day, last_comment_day`;
 const RECORD = "UPDATE report_issues SET issue_number = ?, issue_url = ?, reports = ?, first_day = ?, last_comment_day = ? WHERE fingerprint = ?";
-// The two takes are conditional, so of two reports racing for a problem, one gets it.
+// The takes are conditional, so of two reports racing for a problem, one gets it.
 // A problem back from its issue (closed or gone), to open its next one: only while the row still names that issue.
 const RECLAIM = `UPDATE report_issues SET issue_number = 0, issue_url = '', reports = 1, first_day = ?, last_comment_day = -1
   WHERE fingerprint = ? AND issue_number = ? RETURNING fingerprint`;
-// An earlier day's claim, taken for today to ask GitHub for its issue: a later report today is then held. A claim has
-// no issue to comment on, so its last_comment_day holds the last day GitHub was asked instead (-1: never).
+// An earlier day's claim, taken for today to ask GitHub for its issue: a later report today is then held.
 const TAKE_CLAIM = `UPDATE report_issues SET last_comment_day = ?
   WHERE fingerprint = ? AND issue_number = 0 AND first_day < ? AND last_comment_day < ? RETURNING fingerprint`;
+// An issue's comment for today, taken before it is made: a later report today is only counted.
+const TAKE_COMMENT_DAY = `UPDATE report_issues SET last_comment_day = ?
+  WHERE fingerprint = ? AND issue_number = ? AND last_comment_day < ? RETURNING fingerprint`;
 const RELEASE = "DELETE FROM report_issues WHERE fingerprint = ? AND issue_number = 0";
-const COMMENTED = "UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ?";
 // By report_limits_by_day, not by reading the table.
 const FORGET_BEFORE = "DELETE FROM report_limits WHERE day < ?";
 
@@ -59,9 +61,9 @@ async function matched(stmt) {
  *
  *  The counters are taken before the work they count: a report, an issue the relay tries to open, a comment it tries
  *  to make. Each answers the count so far, this one included, for the caller to hold against its cap. They, the count
- *  of a problem's report and the two takes throw when D1 does. The bookkeeping after them (`record`, `release`,
- *  `markCommentedToday`) never throws: the issue exists (or doesn't) whatever D1 does, and a write lost leaves a row
- *  the next report of the problem corrects.
+ *  of a problem's report and the takes throw when D1 does. The bookkeeping (`forgetEarlierDays`, `record`, `release`)
+ *  never throws: a write lost leaves a row the next report corrects (an earlier day's counters, deleted next time; an
+ *  issue's number, found again by its fingerprint; a claim, let go or looked for again).
  *  @param {Database} db @param {number} day */
 export function reportStore(db, day) {
   /** One more on today's counter `key`.
@@ -71,11 +73,10 @@ export function reportStore(db, day) {
   }
 
   return {
-    /** The day this store counts in. */
     day,
 
     async forgetEarlierDays() {
-      await db.prepare(FORGET_BEFORE).bind(day).run();
+      await runTwice(db.prepare(FORGET_BEFORE).bind(day));
     },
 
     /** One more report today from the install `installId`.
@@ -97,7 +98,7 @@ export function reportStore(db, day) {
     },
 
     /** One more report of the problem `fp`, its row made for the first: the problem as it stands now.
-     *  @param {string} fp @param {string} kind @returns {Promise<Problem>} */
+     *  @param {string} fp @param {import("./report.js").Kind} kind @returns {Promise<Problem>} */
     async countProblemReport(fp, kind) {
       const row = await upserted(db.prepare(COUNT_PROBLEM).bind(fp, kind, day, day));
       const number = Number(row.issue_number);
@@ -105,7 +106,7 @@ export function reportStore(db, day) {
         issue: number === 0 ? null : { number, html_url: String(row.issue_url) },
         reports: Number(row.reports),
         first_day: Number(row.first_day),
-        last_comment_day: Number(row.last_comment_day),
+        last_github_day: Number(row.last_comment_day),
       };
     },
 
@@ -125,8 +126,8 @@ export function reportStore(db, day) {
 
     /** Keeps the problem's issue with its counts.
      *  @param {string} fp @param {Issue} issue @param {Counts} counts */
-    async record(fp, issue, { reports, first_day, last_comment_day }) {
-      await runTwice(db.prepare(RECORD).bind(issue.number, issue.html_url, reports, first_day, last_comment_day, fp));
+    async record(fp, issue, { reports, first_day, last_github_day }) {
+      await runTwice(db.prepare(RECORD).bind(issue.number, issue.html_url, reports, first_day, last_github_day, fp));
     },
 
     /** Lets go of a claim whose issue was never opened.
@@ -135,9 +136,10 @@ export function reportStore(db, day) {
       await runTwice(db.prepare(RELEASE).bind(fp));
     },
 
-    /** @param {string} fp */
-    async markCommentedToday(fp) {
-      await runTwice(db.prepare(COMMENTED).bind(day, fp));
+    /** Takes today's comment on `issue`. False when today's is taken: another report made it, or is making it.
+     *  @param {string} fp @param {Issue} issue @returns {Promise<boolean>} */
+    takeCommentDay(fp, issue) {
+      return matched(db.prepare(TAKE_COMMENT_DAY).bind(day, fp, issue.number, day));
     },
   };
 }

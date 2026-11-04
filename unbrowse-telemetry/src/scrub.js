@@ -13,8 +13,10 @@
 // are kept, which the words' judging calls on, is ./mask.js.
 
 import { countMask, isIpv4, isIpv6, maskHost, splitUrl } from "./mask.js";
+import { stripInvisible } from "./text.js";
 
 /** @typedef {import("./mask.js").Tally} Tally */
+/** @typedef {import("./mask.js").MaskKind} MaskKind */
 
 /** What a word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), or null.
  *  @typedef {"key" | "value" | null} WordEnd */
@@ -23,22 +25,21 @@ const SEPARATORS = new Set([..."\"'<>()[]{},;`|"]);
 const PIECE_DELIMS = new Set([..."/:&=?|"]);
 const TOKEN_CHARS = /^[A-Za-z0-9_\-+.~%]+$/;
 // Rust's `char::is_whitespace`: JavaScript's \s and U+0085 (U+FEFF, which \s holds, is gone before this is asked).
-const isSpace = (/** @type {string} */ c) => /\s/u.test(c) || c === "\u0085";
-const isDigit = (/** @type {string} */ c) => c >= "0" && c <= "9";
-const isAlnum = (/** @type {string} */ c) => /^[A-Za-z0-9]$/.test(c);
-const isWordChar = (/** @type {string} */ c) => isAlnum(c) || c === "_";
-
-/** Zero-width characters, bidi controls and the byte-order mark: they hide or reorder text.
- *  @param {number} cp */
-function isInvisible(cp) {
-  return (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp === 0xfeff;
+/** @param {string} c */
+function isSpace(c) {
+  return /\s/u.test(c) || c === "\u0085";
 }
-
-/** @param {string} text */
-function stripInvisible(text) {
-  return Array.from(text)
-    .filter((c) => !isInvisible(/** @type {number} */ (c.codePointAt(0))))
-    .join("");
+/** @param {string} c */
+function isDigit(c) {
+  return c >= "0" && c <= "9";
+}
+/** @param {string} c */
+function isAlnum(c) {
+  return /^[A-Za-z0-9]$/.test(c);
+}
+/** @param {string} c */
+function isWordChar(c) {
+  return isAlnum(c) || c === "_";
 }
 
 /** @param {number} cp */
@@ -139,10 +140,10 @@ function maskDigitRuns(text, tally) {
  * What a piece of text is, when it is something a report must not carry: `vault` (a vault reference), `email`, `ip`,
  * `number` (9 digits or more in text, 4 or more in a path), `hex` (16 hex digits or more, or 0x and 8), `token` (24
  * characters or more mixing letters and digits, or 12 or more mixing upper and lower case and digits). Null otherwise.
- * @param {string} s @param {boolean} [inPath]
- * @returns {string | null}
+ * @param {string} s @param {{ inPath?: boolean }} [where]
+ * @returns {MaskKind | null}
  */
-function classify(s, inPath = false) {
+function classify(s, { inPath = false } = {}) {
   if (!s) return null;
   if (s.toLowerCase().includes("vault:")) return "vault";
   const at = s.lastIndexOf("@");
@@ -200,11 +201,18 @@ function dropQuery(core, tally) {
   return core;
 }
 
+/** The mask for a `kind`, counted: `[kind]`, or `{kind}` in a path.
+ *  @param {Tally} tally @param {MaskKind} kind @param {{ inPath?: boolean }} [where] */
+function masked(tally, kind, { inPath = false } = {}) {
+  countMask(tally, kind);
+  return inPath ? `{${kind}}` : `[${kind}]`;
+}
+
 /** Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked. Returns the text
  *  and what the word ends on.
- *  @param {string} core @param {Tally} tally @param {boolean} inPath
+ *  @param {string} core @param {Tally} tally @param {{ inPath: boolean }} where
  *  @returns {[string, WordEnd]} */
-function scrubPieces(core, tally, inPath) {
+function scrubPieces(core, tally, { inPath }) {
   const pieces = [""];
   /** @type {string[]} */
   const delims = [];
@@ -214,23 +222,22 @@ function scrubPieces(core, tally, inPath) {
       pieces.push("");
     } else pieces[pieces.length - 1] += ch;
   }
-  const mask = (/** @type {string} */ k) => (inPath ? `{${k}}` : `[${k}]`);
   let out = "";
   /** @type {WordEnd} */
   let ends = null;
   let k = 0;
   while (k < pieces.length) {
     const p = pieces[k];
-    const kind = classify(p, inPath);
-    if (kind) countMask(tally, kind);
-    out += kind ? mask(kind) : p;
+    const kind = classify(p, { inPath });
+    out += kind ? masked(tally, kind, { inPath }) : p;
+    const secretKey = !kind && isSecretKey(p);
     if (k === pieces.length - 1) {
-      if (!kind && isSecretKey(p)) ends = "key";
+      if (secretKey) ends = "key";
       break;
     }
     const d = delims[k];
     out += d;
-    if (!kind && isSecretKey(p) && (d === "=" || d === ":")) {
+    if (secretKey && (d === "=" || d === ":")) {
       let m = k + 1;
       let value = pieces[m];
       while (m < delims.length && delims[m] !== "&") {
@@ -242,8 +249,7 @@ function scrubPieces(core, tally, inPath) {
         break;
       }
       if (value && !isPlainValue(value)) {
-        countMask(tally, "secret");
-        out += mask("secret");
+        out += masked(tally, "secret", { inPath });
         if (m >= delims.length) break;
         out += delims[m];
         k = m + 1;
@@ -259,10 +265,7 @@ function scrubPieces(core, tally, inPath) {
  *  @param {string} u @param {Tally} tally */
 function reduceUrl(u, tally) {
   const parts = splitUrl(u);
-  if (!parts) {
-    countMask(tally, "url");
-    return "[url]";
-  }
+  if (!parts) return masked(tally, "url");
   let auth = parts.host;
   const at = auth.lastIndexOf("@");
   if (at >= 0) {
@@ -270,7 +273,7 @@ function reduceUrl(u, tally) {
     countMask(tally, "login");
   }
   const host = maskHost(auth, tally);
-  const [path] = scrubPieces(parts.path, tally, true);
+  const [path] = scrubPieces(parts.path, tally, { inPath: true });
   if (parts.rest) countMask(tally, "query");
   return `${parts.scheme.toLowerCase()}://${host}${path}`;
 }
@@ -293,33 +296,24 @@ function scrubWord(w, tally) {
   const [rawCore, tail] = splitTail(w);
   const core = dropQuery(rawCore, tally);
   if (!core) return [tail, null];
-  if (core.toLowerCase().includes("vault:")) {
-    countMask(tally, "vault");
-    return ["[vault]" + tail, null];
-  }
-  if (isIpv4(core) || isIpv6(core)) {
-    countMask(tally, "ip");
-    return ["[ip]" + tail, null];
-  }
+  if (core.toLowerCase().includes("vault:")) return [masked(tally, "vault") + tail, null];
+  if (isIpv4(core) || isIpv6(core)) return [masked(tally, "ip") + tail, null];
   const at = core.search(URL_START);
   if (at >= 0) {
     const [before] = at > 0 ? scrubWord(core.slice(0, at), tally) : [""];
     return [before + reduceUrl(core.slice(at), tally) + tail, null];
   }
   const whole = classify(core);
-  if (whole) {
-    countMask(tally, whole);
-    return [`[${whole}]` + tail, null];
-  }
+  if (whole) return [masked(tally, whole) + tail, null];
   const slash = core.indexOf("/");
   const head = slash >= 0 ? core.slice(0, slash) : core;
   let lead = "";
   let rest = core;
   if (HOST_LIKE.test(head) && head.split(".").length >= 3 && /^[A-Za-z]{2,}$/.test(head.slice(head.lastIndexOf(".") + 1))) {
-    lead = maskHost(head, tally, false);
+    lead = maskHost(head, tally, { withPort: false });
     rest = core.slice(head.length);
   }
-  const [out, ends] = scrubPieces(rest, tally, false);
+  const [out, ends] = scrubPieces(rest, tally, { inPath: false });
   const text = lead + out + tail;
   if (ends !== "key") return [text, ends];
   // A secret key's name: its value comes next if a `:` ends the word, or a word later if nothing does.
@@ -376,8 +370,7 @@ export function scrub(text, tally = {}) {
       const [core, tail] = splitTail(p);
       state = null;
       if (core && !isPlainValue(core)) {
-        countMask(tally, "secret");
-        out += "[secret]" + tail;
+        out += masked(tally, "secret") + tail;
         continue;
       }
     }
@@ -390,8 +383,7 @@ export function scrub(text, tally = {}) {
         continue;
       }
       if (!isPlainValue(rest)) {
-        countMask(tally, "secret");
-        out += p[0] + "[secret]";
+        out += p[0] + masked(tally, "secret");
         continue;
       }
     }
@@ -400,20 +392,4 @@ export function scrub(text, tally = {}) {
     state = ends;
   }
   return out;
-}
-
-/** At most `max` characters, cut with an ellipsis.
- *  @param {string} s @param {number} max */
-export function cap(s, max) {
-  const chars = Array.from(s);
-  return chars.length <= max ? s : chars.slice(0, max - 1).join("") + "…";
-}
-
-/** No control characters but newlines and tabs, and nothing invisible; one line when `oneLine`.
- *  @param {string} s @param {boolean} oneLine */
-export function clean(s, oneLine) {
-  // eslint-disable-next-line no-control-regex -- control characters are what this removes
-  let t = stripInvisible(s).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
-  if (oneLine) t = t.replace(/[\n\t]+/g, " ");
-  return t.trim();
 }
