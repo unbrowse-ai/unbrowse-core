@@ -6,7 +6,7 @@ import { errorFor } from "./errors.js";
 import type * as W from "./generated.js";
 import type { PrimitiveResult } from "./generated.js";
 import { paidUsdc } from "./legacy.js";
-import type { AnswerField, BrowseReply, CallResult, Cut, DoResult, JudgeResult, Json, LearnedRoute, NetworkOffers, NetworkSkipped, PagesResult, PaymentRefused, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { AnswerField, AnswerFields, BrowseReply, CallResult, Cut, DoResult, JudgeResult, Json, LearnedRoute, NetworkOffers, NetworkSkipped, PagesResult, PaymentRefused, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
@@ -16,20 +16,28 @@ function toReputation(r: W.Reputation | undefined): Reputation | undefined {
   return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0) };
 }
 
+/** `o` without its undefined values: a field an older node didn't send stays absent rather than reading undefined. */
+function present<T extends object>(o: T): Partial<T> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
 export function toRoute(r: W.Route): Route {
   if ("remote" in r) {
     // Another node's site and goal are its lister's words, unchecked: the node keeps them under `listed_as`, never
     // under the keys its own routes are described by, and so does this.
+    const listed = r.listed_as;
     return {
       id: String(r.id),
       site: "",
       what: "",
       remote: true,
-      ...(r.listed_as && { listedAs: { site: r.listed_as.site ?? "", what: r.listed_as.what ?? "" } }),
       contributor: r.contributor,
       fee: r.fee,
-      ...(typeof r.over_max === "string" && { overMax: r.over_max }),
-      ...(r.reputation && { reputation: toReputation(r.reputation) }),
+      ...present({
+        listedAs: listed ? { site: listed.site ?? "", what: listed.what ?? "" } : undefined,
+        overMax: str(r.over_max) ?? undefined,
+        reputation: toReputation(r.reputation),
+      }),
     };
   }
   return {
@@ -37,12 +45,7 @@ export function toRoute(r: W.Route): Route {
     site: r.site ?? "",
     what: r.what ?? "",
     remote: false,
-    ...(r.method !== undefined && { method: r.method }),
-    ...(r.path !== undefined && { path: r.path }),
-    ...(r.write !== undefined && { write: r.write }),
-    ...(r.listed !== undefined && { listed: r.listed }),
-    ...(r.yours !== undefined && { yours: r.yours }),
-    ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
+    ...present({ method: r.method, path: r.path, write: r.write, listed: r.listed, yours: r.yours, inputs: Array.isArray(r.inputs) ? r.inputs : undefined }),
   };
 }
 
@@ -61,11 +64,13 @@ function toRefused(p: W.PaymentRefused | undefined): PaymentRefused | null {
   return { entryId: String(p.entry_id ?? ""), error: str(p.error) ?? "", why: str(p.why) ?? "" };
 }
 
+function toCut(c: W.Cut): Cut {
+  return { at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" };
+}
+
 function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
   if (!t || typeof t !== "object") return null;
-  const cuts: Cut[] = Array.isArray(t.cuts)
-    ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
-    : [];
+  const cuts = Array.isArray(t.cuts) ? t.cuts.map(toCut) : [];
   return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
 }
 
@@ -90,10 +95,13 @@ export function toCall<T>(r: W.CallResult): CallResult<T> {
     // Every call runs on this node: a network route's body is fetched and run here (`network.ran_on` says so), so
     // the node sends no `remote` on a call.
     remote: false,
-    fields: r.fields
-      ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map(toField), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
-      : null,
+    fields: toFields(r.fields),
   };
+}
+
+function toFields(f: W.Fields | null | undefined): AnswerFields | null {
+  if (!f) return null;
+  return { returned: f.returned ?? [], more: (f.more ?? []).map(toField), moreTotal: f.more_total ?? 0, whole: f.whole === true };
 }
 
 export const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
@@ -117,25 +125,26 @@ function toAside(r: { route_failed?: W.RouteFailure; network_skipped?: W.Network
 }
 
 /** The other contributor's entry a `network` answer ran. */
-function toEntry(e: W.NetworkEntry | undefined) {
+function toEntry(wire: W.NetworkEntry | undefined) {
+  const e: Partial<W.NetworkEntry> = wire ?? {};
+  const listed: Partial<W.NetworkEntry["listed_as"]> = e.listed_as ?? {};
   return {
-    id: String(e?.id ?? ""),
-    contributor: e?.contributor ?? "",
-    fee: Number(e?.fee ?? 0),
-    listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" },
-    ...(e?.reputation && { reputation: toReputation(e.reputation) }),
+    id: String(e.id ?? ""),
+    contributor: e.contributor ?? "",
+    fee: Number(e.fee ?? 0),
+    listedAs: { site: listed.site ?? "", what: listed.what ?? "" },
+    ...present({ reputation: toReputation(e.reputation) }),
   };
 }
 
+type DoWire = PrimitiveResult<"unbrowse_do">;
+type DoWireAs<H extends DoWire["how"]> = Extract<DoWire, { how: H }>;
+
 /** `do`'s answer for one url. One url asked is never answered as several pages. */
-export function toDoResult<T>(r: PrimitiveResult<"unbrowse_do">): DoResult<T> {
+export function toDoResult<T>(r: DoWire): DoResult<T> {
   if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
-  if (r.how === "browse") {
-    return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", ...toAside(r) };
-  }
-  if (r.how === "network") {
-    return { how: "network", entry: toEntry(r.entry), result: toCall<T>(r.result), routeFailed: toFailure(r.route_failed), ...(r.explored === true && { explored: true }) };
-  }
+  if (r.how === "browse") return toBrowseDone(r);
+  if (r.how === "network") return toNetworkDone<T>(r);
   return {
     how: r.how === "learned" ? "learned" : "called",
     route: toRoute(r.route),
@@ -145,8 +154,18 @@ export function toDoResult<T>(r: PrimitiveResult<"unbrowse_do">): DoResult<T> {
   };
 }
 
+/** The page needs hands: it is open in the node's browser. */
+function toBrowseDone(r: DoWireAs<"browse">): DoResult<never> {
+  return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", ...toAside(r) };
+}
+
+/** Another contributor's route did it. */
+function toNetworkDone<T>(r: DoWireAs<"network">): DoResult<T> {
+  return { how: "network", entry: toEntry(r.entry), result: toCall<T>(r.result), routeFailed: toFailure(r.route_failed), ...(r.explored === true && { explored: true }) };
+}
+
 /** `do`'s answer for several pages. A node from before pages answers one, which can't stand for them. */
-export function toPagesResult<T>(r: PrimitiveResult<"unbrowse_do">): PagesResult<T> {
+export function toPagesResult<T>(r: DoWire): PagesResult<T> {
   if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
   return {
     ms: r.ms,

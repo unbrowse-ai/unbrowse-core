@@ -93,11 +93,7 @@ async function exchange(t: Transport, method: "GET" | "POST", path: string, opts
   try {
     return await t.fetch(`${t.baseUrl}${path}`, {
       method,
-      headers: {
-        ...(t.token && { authorization: `Bearer ${t.token}` }),
-        ...(opts.body !== undefined && { "content-type": "application/json" }),
-        ...(opts.accept && { accept: opts.accept }),
-      },
+      headers: headersFor(t, opts),
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
     });
@@ -106,6 +102,15 @@ async function exchange(t: Transport, method: "GET" | "POST", path: string, opts
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
     throw errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
+}
+
+/** The token, and what the body is and what the answer may be, when there are such. */
+function headersFor(t: Transport, opts: SendOptions): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (t.token) h.authorization = `Bearer ${t.token}`;
+  if (opts.body !== undefined) h["content-type"] = "application/json";
+  if (opts.accept) h.accept = opts.accept;
+  return h;
 }
 
 const NOT_JSON = Symbol("not JSON");

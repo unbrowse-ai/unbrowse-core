@@ -48,8 +48,11 @@ export function nodePort(home = nodeHome()): number {
   return isPort(port) ? port : DEFAULT_PORT;
 }
 
+/** The highest TCP port there is. */
+const LAST_PORT = 65_535;
+
 function isPort(n: unknown): n is number {
-  return Number.isInteger(n) && (n as number) > 0 && (n as number) < 65536;
+  return Number.isInteger(n) && (n as number) > 0 && (n as number) <= LAST_PORT;
 }
 
 /** The node's address on this machine: `UNBROWSE_NODE`, else 127.0.0.1 on its port. */

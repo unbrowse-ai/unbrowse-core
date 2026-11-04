@@ -11,6 +11,7 @@ const EVAL_TIMEOUT_GRACE_MS = 60_000;
 const ASK_OWNER_DEFAULT_S = 300;
 const ASK_OWNER_LONGEST_S = 1800;
 const ASK_OWNER_GRACE_S = 30;
+const MS_PER_S = 1000;
 
 export type BrowserOptions = {
   /** What you're doing, e.g. "post a listing": the node names the routes it learns from this browsing after it. */
@@ -264,7 +265,7 @@ export class Browser {
     const args = ["ask_owner", why];
     if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWaiting(args, (Math.min(opts.timeoutS ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * 1000);
+    return this.runWaiting(args, (Math.min(opts.timeoutS ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * MS_PER_S);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

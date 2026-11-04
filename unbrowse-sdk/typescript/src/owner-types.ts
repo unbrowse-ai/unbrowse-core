@@ -68,7 +68,7 @@ export type OwnerCallResult = W.OwnerCallResult;
  */
 export type Activity = W.Activity;
 
-/** An agent key. `cap_usdc` is the most it spends a day, in USDC; `cap_unb` is the same amount under its deprecated name. */
+/** An agent key. `cap_usdc` is the most it spends a day, in USDC; `cap_unb` is the same amount under its old name (legacy.ts). */
 export type Agent = W.Agent;
 /** A new agent key, and its setup: shown once, carries the agent's token. */
 export type NewAgent = W.NewAgent;

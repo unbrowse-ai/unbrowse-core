@@ -144,7 +144,7 @@ async function resolveToken(opts: StartOptions, at: Endpoint, started: Started |
   const token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
   if (token) return token;
   if (!at.program) throw noAgentToken();
-  return agentToken(at.program, at.nodeEnv, at.deadline);
+  return await agentToken(at.program, at.nodeEnv, at.deadline);
 }
 
 /**

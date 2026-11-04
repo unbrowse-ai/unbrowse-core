@@ -10,7 +10,7 @@ export type { UnbrowseNodeOptions } from "./options.js";
 
 // Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
 const START = "./start.js";
-async function starter(): Promise<typeof import("./start.js")> {
+function starter(): Promise<typeof import("./start.js")> {
   return import(/* @vite-ignore */ START);
 }
 
