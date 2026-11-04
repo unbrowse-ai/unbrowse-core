@@ -45,18 +45,18 @@ async function readCapped(request, limit) {
   return new TextDecoder().decode(all);
 }
 
-/** A POSTed JSON body of at most `limit` bytes, parsed; or the answer that refuses it (405, 415, 413, 400).
- *  `post` says what to POST, and `per` what one body is, in those answers.
+/** A POSTed JSON body of at most `limit` bytes, parsed; or, as the error, the answer that refuses it (405, 415, 413,
+ *  400). `post` says what to POST, and `per` what one body is, in those answers.
  *  @param {Request} request @param {{ limit: number, post: string, per: string }} rules
- *  @returns {Promise<{ refused: Response, body?: undefined } | { refused?: undefined, body: unknown }>} */
+ *  @returns {Promise<import("./types.js").Read<unknown, Response>>} */
 export async function readJson(request, { limit, post, per }) {
-  if (request.method !== "POST") return { refused: answer(405, { error: post }) };
-  if (!isJson(request)) return { refused: answer(415, { error: "send JSON" }) };
+  if (request.method !== "POST") return { error: answer(405, { error: post }) };
+  if (!isJson(request)) return { error: answer(415, { error: "send JSON" }) };
   const text = await readCapped(request, limit);
-  if (text === null) return { refused: answer(413, { error: `at most ${limit} bytes ${per}` }) };
+  if (text === null) return { error: answer(413, { error: `at most ${limit} bytes ${per}` }) };
   try {
-    return { body: JSON.parse(text) };
+    return { value: JSON.parse(text) };
   } catch {
-    return { refused: answer(400, { error: "not JSON" }) };
+    return { error: answer(400, { error: "not JSON" }) };
   }
 }

@@ -11,7 +11,9 @@
 //
 // The loops below keep the node's shape on purpose: a change to one is made to both.
 
-/** @typedef {Record<string, number>} Tally What a scrub masked, by kind: `{ email: 1, query: 2 }`. */
+/** What a scrub masked, by kind (`{ email: 1, query: 2 }`): the node's scrub counts it to say what it took out. The
+ *  relay passes none (its pass is the second) and every function here makes its own when none is passed.
+ *  @typedef {Record<string, number>} Tally */
 /** What a word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), or null.
  *  @typedef {"key" | "value" | null} WordEnd */
 
@@ -309,24 +311,32 @@ function scrubPieces(core, tally, inPath) {
   return [out, ends];
 }
 
+/** A URL's parts: its scheme, its authority (login and host), its path, and the rest (query and fragment); null when
+ *  it isn't `scheme://…`.
+ *  @param {string} u @returns {{ scheme: string, host: string, path: string, rest: string } | null} */
+export function splitUrl(u) {
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(.*)$/s.exec(u);
+  return m ? { scheme: m[1], host: m[2], path: m[3], rest: m[4] } : null;
+}
+
 /** A URL as a report keeps it: scheme, host and path, with ids in the path masked; never a query, fragment or login.
  *  @param {string} u @param {Tally} tally */
 function reduceUrl(u, tally) {
-  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(.*)$/s.exec(u);
-  if (!m) {
+  const parts = splitUrl(u);
+  if (!parts) {
     note(tally, "url");
     return "[url]";
   }
-  let auth = m[2];
+  let auth = parts.host;
   const at = auth.lastIndexOf("@");
   if (at >= 0) {
     auth = auth.slice(at + 1);
     note(tally, "login");
   }
   const host = maskHost(auth, tally);
-  const [path] = scrubPieces(m[3], tally, true);
-  if (m[4]) note(tally, "query");
-  return `${m[1].toLowerCase()}://${host}${path}`;
+  const [path] = scrubPieces(parts.path, tally, true);
+  if (parts.rest) note(tally, "query");
+  return `${parts.scheme.toLowerCase()}://${host}${path}`;
 }
 
 const URL_START = /(?:https?|wss?):\/\//i;

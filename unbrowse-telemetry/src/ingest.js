@@ -1,14 +1,12 @@
 // POST /v1/events: a batch of usage events, kept whole in D1 or refused whole (400). Every event must hold the allowed
-// fields only, each value from its list or of its shape (./schema.js). An event's row holds its own fields and the
+// fields only, each value from its list or of its shape (./event.js). An event's row holds its own fields and the
 // hour it arrived: no exact time, and nothing else about the request.
 
+import { EVENT_FIELDS, MAX_BATCH_BYTES, readBatch } from "./event.js";
 import { answer, readJson } from "./http.js";
-import { FIELDS, MAX_BODY_BYTES, readBatch } from "./schema.js";
-
-/** @typedef {import("./store.js").Database} Database */
 
 // The row's columns are the event's fields, in schema order (../schema.sql `events`).
-const INSERT = `INSERT INTO events (received_hour, ${FIELDS.join(", ")}) VALUES (?, ${FIELDS.map(() => "?").join(", ")})`;
+const INSERT = `INSERT INTO events (received_hour, ${EVENT_FIELDS.join(", ")}) VALUES (?, ${EVENT_FIELDS.map(() => "?").join(", ")})`;
 
 /** The start of the hour `now` is in, in Unix seconds.
  *  @param {number} now milliseconds since the epoch */
@@ -18,16 +16,16 @@ export function hourOf(now) {
 
 /** Takes a batch of events: 204 when kept, 400 (and nothing kept) when any event is off the schema, 503 when D1 is
  *  down (the node drops the batch).
- *  @param {Request} request @param {{ TELEMETRY_DB: Database }} env @param {number} now */
+ *  @param {Request} request @param {import("./types.js").Env} env @param {number} now */
 export async function receiveEvents(request, env, now) {
-  const read = await readJson(request, { limit: MAX_BODY_BYTES, post: "POST a batch of events", per: "a batch" });
-  if (read.refused) return read.refused;
-  const batch = readBatch(read.body);
+  const read = await readJson(request, { limit: MAX_BATCH_BYTES, post: "POST a batch of events", per: "a batch" });
+  if (read.error) return read.error;
+  const batch = readBatch(read.value);
   if (batch.error !== undefined) return answer(400, { error: batch.error });
   const hour = hourOf(now);
-  const insert = env.TELEMETRY_DB.prepare(INSERT);
   try {
-    await env.TELEMETRY_DB.batch(batch.value.map((e) => insert.bind(hour, ...FIELDS.map((c) => e[/** @type {keyof typeof e} */ (c)] ?? null))));
+    const insert = env.TELEMETRY_DB.prepare(INSERT);
+    await env.TELEMETRY_DB.batch(batch.value.map((e) => insert.bind(hour, ...EVENT_FIELDS.map((c) => e[c] ?? null))));
   } catch {
     return answer(503, { error: "not kept; the node drops it" });
   }

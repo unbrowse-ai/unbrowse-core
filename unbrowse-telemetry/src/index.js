@@ -1,5 +1,5 @@
 // The telemetry worker: takes batches of usage events from nodes and keeps them in D1 for aggregate queries
-// (./events.js), and relays agents' bug reports to GitHub issues (./relay.js).
+// (./ingest.js), and relays agents' bug reports to GitHub issues (./relay.js).
 //
 //   POST /v1/events   {"events": [{"event": "tool_call", "version": "1.4.2", "os": "macos", "install_id": "…",
 //                                  "tool": "unbrowse_do", "outcome": "ok", "duration_ms": 120}]}
@@ -8,12 +8,11 @@
 // Nothing about a request is kept but what its body says: not the caller's IP address, its headers, its country or
 // the exact time.
 
-import { receiveEvents } from "./events.js";
 import { answer } from "./http.js";
+import { receiveEvents } from "./ingest.js";
 import { relay } from "./relay.js";
 
-/** The Worker's bindings (wrangler.jsonc) and secrets.
- *  @typedef {import("./relay.js").Env & { TELEMETRY_DB: import("./store.js").Database }} Env */
+/** @typedef {import("./types.js").Env} Env */
 
 /** Answers one request. `now` and `fetcher` are the clock and the network, the global ones unless a caller (a test)
  *  supplies its own.

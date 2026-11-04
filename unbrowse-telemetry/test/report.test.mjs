@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { handle } from "../src/index.js";
+import * as relay from "../src/relay.js";
 import * as report from "../src/report.js";
 import { scrub } from "../src/scrub.js";
 import { d1 } from "./d1.mjs";
@@ -33,14 +34,16 @@ const wrongRepo = (over = {}) => ({
 
 /** GitHub's issues API, standing in: numbers issues from 101, answers an issue's state and a search of bodies, and
  *  keeps every request it was sent. `closed` holds the numbers of issues closed; GETs are kept apart in `reads`.
- *  Setting `refuseIssues` makes it refuse to open issues (422), as a label or a token GitHub won't take. */
+ *  `deleted` holds the numbers of issues gone (404). Setting `refuseIssues` makes it refuse to open issues (422), as a
+ *  label or a token GitHub won't take, and `dropIssues` makes the request to open one never come back, after GitHub
+ *  opened it. */
 function fakeGithub({ fails = false, throws = false } = {}) {
   const calls = [];
   const reads = [];
   const issues = new Map();
   const closed = new Set();
   let n = 100;
-  const gh = { calls, reads, closed, refuseIssues: false };
+  const gh = { calls, reads, closed, deleted: new Set(), refuseIssues: false };
   gh.fetcher = async (url, init) => {
     if (throws) throw new Error("the connection dropped");
     if (init.method === "GET") {
@@ -49,11 +52,12 @@ function fakeGithub({ fails = false, throws = false } = {}) {
       const search = /\/search\/issues\?q=(.*)$/.exec(url);
       if (search) {
         const words = decodeURIComponent(search[1]).split(" ");
-        const items = [...issues.values()].filter((i) => words.every((w) => w.includes(":") || i.body.includes(w)));
+        const open = words.includes("is:open");
+        const items = [...issues.values()].filter((i) => (!open || !closed.has(i.number)) && words.every((w) => w.includes(":") || i.body.includes(w)));
         return new Response(JSON.stringify({ items }), { status: 200 });
       }
       const one = /\/issues\/([0-9]+)$/.exec(url);
-      const issue = one && issues.get(Number(one[1]));
+      const issue = one && !gh.deleted.has(Number(one[1])) && issues.get(Number(one[1]));
       if (!issue) return new Response("{}", { status: 404 });
       return new Response(JSON.stringify({ ...issue, state: closed.has(issue.number) ? "closed" : "open" }), { status: 200 });
     }
@@ -62,6 +66,10 @@ function fakeGithub({ fails = false, throws = false } = {}) {
     if (url.endsWith("/issues")) {
       if (gh.refuseIssues) return new Response(JSON.stringify({ message: "Validation Failed" }), { status: 422 });
       n += 1;
+      if (gh.dropIssues) {
+        issues.set(n, { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body: JSON.parse(init.body).body });
+        throw new Error("the connection dropped after GitHub took it");
+      }
       const issue = { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body: JSON.parse(init.body).body };
       issues.set(n, issue);
       return new Response(JSON.stringify(issue), { status: 201 });
@@ -82,7 +90,7 @@ function post(body, path = "/v1/reports") {
 function setup(over = {}) {
   const db = d1(over.db);
   const gh = fakeGithub(over.github);
-  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN, ...over.env };
+  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN, REPORTS_REPO: "unbrowse-ai/unbrowse", ...over.env };
   const send = (body, now = NOW) => handle(post(body), env, { now, fetcher: gh.fetcher });
   return { db, gh, env, send };
 }
@@ -151,6 +159,37 @@ test("text is scrubbed again before it goes public, whatever the node sent", asy
   assert.ok(body.includes("GET *.example.com/v1/users/{number}/orders") && body.includes("inputs: q"), body);
 });
 
+test("every text goes public scrubbed, on one line where it must, without control characters and within its cap", async () => {
+  const { gh, send } = setup();
+  const r = await send(
+    wrongRepo({
+      summary: ("pin=ab ".repeat(20)).trim(),
+      goal: "read\nthe\u0007 stars",
+      last_error: { tool: "unbrowse_do", class: "site", error: "Failed with token ghp_abcdefghijklmnopqrstuvwxyz0123456789 for lewis@unbrowse.ai" },
+    }),
+  );
+  assert.equal(r.status, 201);
+  const { title, body } = gh.calls[0].body;
+  for (const secret of ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "lewis@unbrowse.ai", "pin=ab"]) assert.ok(!body.includes(secret), secret);
+  assert.ok(body.includes("unbrowse_do: site\nFailed with token [token] for [email]"), body);
+  const block = (head) => body.slice(body.indexOf(`### ${head}\n`)).split("\n")[2];
+  assert.equal(block("Goal"), "read the stars", "one line, no control character");
+  // Masks lengthen text (pin=ab -> pin=[secret]): the cap is applied after the scrub.
+  assert.equal(Array.from(block("Summary")).length, report.MAX_CHARS.summary);
+  assert.ok(block("Summary").endsWith("…"));
+  assert.ok(!Array.from(title + body).some((c) => c !== "\n" && c.charCodeAt(0) < 0x20), "no control character but newlines");
+});
+
+test("a summary that is nothing once hidden characters go is refused like an empty one", async () => {
+  const { gh, send } = setup();
+  for (const summary of ["\u200b", " \u200b\u2066 ", "\u202e"]) {
+    const r = await send(wrongRepo({ summary }));
+    assert.equal(r.status, 400, JSON.stringify(summary));
+    assert.equal((await r.json()).error, "summary says what went wrong");
+  }
+  assert.equal(gh.calls.length, 0);
+});
+
 test("a route's or page's host and path go public without names: subdomains, machines, addresses and handles masked", async () => {
   const { gh, send } = setup();
   await send(
@@ -183,6 +222,10 @@ test("the scrub and the fingerprint are the node's: the shared examples hold her
     for (const h of hidden) assert.ok(!got.includes(h), `${JSON.stringify(h)} left in ${JSON.stringify(got)}`);
   }
   for (const { report: r, fingerprint } of shared.fingerprint_examples) assert.equal(await report.fingerprint(r), fingerprint, JSON.stringify(r));
+  // What a scrub masked is counted by kind, as the node's scrub counts it.
+  const tally = {};
+  assert.equal(scrub("mail lewis@unbrowse.ai at https://me:pw@a.b.example.com/x/123456?y=1 password=hunter2 vault:x", tally), "mail [email] at https://*.example.com/x/{number} password=[secret] [vault]");
+  assert.deepEqual(tally, { email: 1, query: 1, login: 1, subdomain: 1, number: 1, secret: 1, vault: 1 });
   // Scrubbing twice is scrubbing once: the relay's second pass never changes what the node already scrubbed.
   for (const { out } of shared.scrub_examples) assert.equal(scrub(out), out);
 });
@@ -236,11 +279,11 @@ test("a closed problem that can't open its new issue tells the node so, never th
   assert.equal((await capped.send(wrongRepo(), NOW - DAY)).status, 201);
   capped.gh.closed.add(101);
   const on = (i) => ({ install_id: i.toString(16).padStart(32, "0"), route: { method: "GET", host: "github.com", path: `/repos/n${"abcdefghijklmnopqrstuvwxyz"[i % 26]}${"abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26)]}`, inputs: [], write: false, steps: 1 } });
-  for (let i = 0; i < report.NEW_ISSUES_PER_DAY; i++) assert.equal((await capped.send(wrongRepo(on(i)))).status, 201);
+  for (let i = 0; i < relay.NEW_ISSUES_PER_DAY; i++) assert.equal((await capped.send(wrongRepo(on(i)))).status, 201);
   const before = capped.gh.calls.length;
   r = await capped.send(wrongRepo());
   assert.equal(r.status, 429);
-  assert.equal((await r.json()).error, "the relay has opened as many issues as it opens in a day; the node tries tomorrow");
+  assert.equal((await r.json()).error, "the relay has tried to open as many issues as it does in a day; the node tries tomorrow");
   assert.equal(capped.gh.calls.length, before, "GitHub hears nothing");
 });
 
@@ -261,21 +304,45 @@ test("a claim whose issue GitHub never opened keeps its count when it is opened 
   assert.deepEqual({ ...row }, { issue_number: 101, reports: 3, first_day: Math.floor(NOW / DAY) });
 });
 
+test("a closed problem whose new issue was opened but never answered gets that one issue, never two", async () => {
+  const { send, gh } = setup();
+  assert.equal((await send(wrongRepo())).status, 201);
+  gh.closed.add(101);
+  gh.dropIssues = true;
+  assert.equal((await send(wrongRepo(), NOW + DAY)).status, 502, "the node is told to try later");
+  gh.dropIssues = false;
+  assert.equal((await send(wrongRepo(), NOW + DAY + 60_000)).status, 202, "held the same day");
+  const r = await send(wrongRepo(), NOW + 2 * DAY);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).number, 102, "the issue the lost request opened is the problem's");
+  assert.equal(gh.calls.filter((c) => c.url.endsWith("/issues")).length, 2, "the first issue and its one follower");
+});
+
+test("a problem whose issue is gone (deleted or moved) opens a new one, which doesn't claim to follow it", async () => {
+  const { send, gh } = setup();
+  assert.equal((await send(wrongRepo())).status, 201);
+  gh.deleted.add(101);
+  const r = await send(wrongRepo(), NOW + DAY);
+  assert.equal(r.status, 201);
+  assert.equal((await r.json()).number, 102);
+  assert.ok(!gh.calls[1].body.body.includes("Seen again after"), gh.calls[1].body.body);
+});
+
 test("a comment says only the count, and the relay makes at most its day's comments, whatever install ids are sent", async () => {
   const { send, gh } = setup();
-  for (let i = 0; i < report.COMMENTS_PER_DAY + 5; i++) {
+  for (let i = 0; i < relay.COMMENTS_PER_DAY + 5; i++) {
     const name = "abcdefghijklmnopqrstuvwxyz"[i % 26] + "abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26) % 26];
     // Each problem has its issue from an earlier day (no cap on those here: one a day for many days).
     await send(wrongRepo({ install_id: i.toString(16).padStart(32, "0"), route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } }), NOW - (i + 1) * DAY);
   }
   const before = gh.calls.length;
-  for (let i = 0; i < report.COMMENTS_PER_DAY + 5; i++) {
+  for (let i = 0; i < relay.COMMENTS_PER_DAY + 5; i++) {
     const name = "abcdefghijklmnopqrstuvwxyz"[i % 26] + "abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26) % 26];
     const r = await send(wrongRepo({ install_id: (i + 1000).toString(16).padStart(32, "0"), got: "@octocat buy my thing", error: "see https://evil.example/", route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } }));
     assert.equal(r.status, 200);
   }
   const comments = gh.calls.slice(before);
-  assert.equal(comments.length, report.COMMENTS_PER_DAY);
+  assert.equal(comments.length, relay.COMMENTS_PER_DAY);
   for (const c of comments) {
     assert.match(c.body.body, /^Seen again: 2 reports so far\. The latest from an agent, node 1\.4\.2 on macos\.$/);
   }
@@ -285,7 +352,7 @@ test("an issue opened whose number D1 then failed to keep is found again by its 
   let lose = true;
   const db = d1({ failOn: (sql) => lose && sql.startsWith("UPDATE report_issues SET issue_number") });
   const gh = fakeGithub();
-  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN };
+  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN, REPORTS_REPO: "unbrowse-ai/unbrowse" };
   let r = await handle(post(wrongRepo()), env, { now: NOW, fetcher: gh.fetcher });
   assert.equal(r.status, 201, "the issue exists, so the node is told it was sent");
   lose = false;
@@ -343,7 +410,7 @@ test("a report off the schema is refused whole, and GitHub hears nothing", async
   const missing = wrongRepo();
   delete missing.install_id;
   assert.equal((await send(missing)).status, 400);
-  assert.equal((await send(" ".repeat(report.MAX_BODY_BYTES + 1))).status, 413);
+  assert.equal((await send(" ".repeat(report.MAX_REPORT_BYTES + 1))).status, 413);
   assert.equal((await send("{")).status, 400);
 });
 
@@ -352,26 +419,27 @@ test("an install files at most its day's reports, and the relay opens at most it
   const on = (name) => ({ route: { method: "GET", host: "github.com", path: `/repos/${name}`, inputs: [], write: false, steps: 1 } });
   const letters = (i) => "abcdefghijklmnopqrstuvwxyz"[i % 26] + "abcdefghijklmnopqrstuvwxyz"[Math.floor(i / 26)];
   const { send, gh } = setup();
-  for (let i = 0; i < report.PER_INSTALL_PER_DAY; i++) {
+  for (let i = 0; i < relay.PER_INSTALL_PER_DAY; i++) {
     const r = await send(wrongRepo(on(letters(i))));
     assert.ok([200, 201].includes(r.status), String(r.status));
   }
   let r = await send(wrongRepo(on("toomany")));
   assert.equal(r.status, 429);
+  assert.equal(gh.calls.length, relay.PER_INSTALL_PER_DAY, "the report past the install's limit reached nothing");
   r = await send(wrongRepo(on("toomany")), NOW + DAY);
   assert.equal(r.status, 201, "a new day, a new count");
 
-  const relay = setup();
-  for (let i = 0; i < report.NEW_ISSUES_PER_DAY; i++) {
+  const everyone = setup();
+  for (let i = 0; i < relay.NEW_ISSUES_PER_DAY; i++) {
     const id = i.toString(16).padStart(32, "0");
-    assert.equal((await relay.send(wrongRepo({ install_id: id, ...on(letters(i)) }))).status, 201);
+    assert.equal((await everyone.send(wrongRepo({ install_id: id, ...on(letters(i)) }))).status, 201);
   }
-  r = await relay.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }));
+  r = await everyone.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }));
   assert.equal(r.status, 429);
-  assert.equal(relay.gh.calls.length, report.NEW_ISSUES_PER_DAY);
-  r = await relay.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }), NOW + DAY);
+  assert.equal(everyone.gh.calls.length, relay.NEW_ISSUES_PER_DAY);
+  r = await everyone.send(wrongRepo({ install_id: "e".repeat(32), ...on("pastthecap") }), NOW + DAY);
   assert.equal(r.status, 201, "the problem is filed the next day");
-  assert.ok(gh.calls.length > 0);
+  assert.equal(everyone.gh.calls.length, relay.NEW_ISSUES_PER_DAY + 1, "nothing opened past the cap, one the next day");
 });
 
 test("without its token, or with GitHub refusing, nothing is kept and the node tries later", async () => {
@@ -388,6 +456,10 @@ test("without its token, or with GitHub refusing, nothing is kept and the node t
   const again = await handle(post(wrongRepo()), s.env, { now: NOW, fetcher: fakeGithub().fetcher });
   assert.equal(again.status, 201);
 
+  s = setup({ env: { REPORTS_REPO: undefined } });
+  assert.equal((await s.send(wrongRepo())).status, 503, "nor without the repository to file in");
+  assert.equal(s.gh.calls.length, 0);
+
   s = setup({ db: { fails: true } });
   assert.equal((await s.send(wrongRepo())).status, 503);
 });
@@ -400,8 +472,8 @@ test("only POST with JSON is answered", async () => {
 });
 
 test("the relay's lists are the shared schema's", () => {
-  assert.deepEqual(report.FIELDS, shared.fields);
-  assert.deepEqual(report.REQUIRED, shared.required);
+  assert.deepEqual(report.REPORT_FIELDS, shared.fields);
+  assert.deepEqual(report.REPORT_REQUIRED, shared.required);
   assert.deepEqual(report.KINDS, shared.kinds);
   assert.deepEqual(report.SOURCES, shared.sources);
   assert.deepEqual(report.REPORT_TOOLS, shared.tools);
@@ -411,8 +483,8 @@ test("the relay's lists are the shared schema's", () => {
   assert.deepEqual(report.MAX_CHARS, shared.max_chars);
   assert.equal(report.MAX_INPUTS, shared.max_inputs);
   assert.equal(report.MAX_STEPS, shared.max_steps);
-  assert.equal(report.MAX_BODY_BYTES, shared.max_body_bytes);
-  assert.equal(report.PER_INSTALL_PER_DAY, shared.per_install_per_day);
-  assert.equal(report.NEW_ISSUES_PER_DAY, shared.new_issues_per_day);
-  assert.equal(report.COMMENTS_PER_DAY, shared.comments_per_day);
+  assert.equal(report.MAX_REPORT_BYTES, shared.max_body_bytes);
+  assert.equal(relay.PER_INSTALL_PER_DAY, shared.per_install_per_day);
+  assert.equal(relay.NEW_ISSUES_PER_DAY, shared.new_issues_per_day);
+  assert.equal(relay.COMMENTS_PER_DAY, shared.comments_per_day);
 });

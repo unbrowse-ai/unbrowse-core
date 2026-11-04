@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
-import { hourOf } from "../src/events.js";
+import { hourOf } from "../src/ingest.js";
 import worker, { handle } from "../src/index.js";
-import * as schema from "../src/schema.js";
+import * as schema from "../src/event.js";
 import { d1 } from "./d1.mjs";
 
 const ID = "0123456789abcdef0123456789abcdef";
@@ -19,11 +19,11 @@ const event = (over = {}) => ({
   ...over,
 });
 
-/** D1 on Node's SQLite, loaded with ../schema.sql. `rows` are the events kept, each as its columns in order (the
+/** D1 on Node's SQLite, loaded with ../event.sql. `rows` are the events kept, each as its columns in order (the
  *  hour, then the eight fields), so a test reads exactly what a query would. */
 function store(over) {
   const db = d1(over);
-  return { db, rows: () => db.rows(`SELECT received_hour, ${schema.FIELDS.join(", ")} FROM events ORDER BY id`).map((r) => Object.values(r)) };
+  return { db, rows: () => db.rows(`SELECT received_hour, ${schema.EVENT_FIELDS.join(", ")} FROM events ORDER BY id`).map((r) => Object.values(r)) };
 }
 
 function post(body, headers = {}) {
@@ -71,7 +71,7 @@ test("a value that looks like an address is refused", async () => {
     "/v1/routes/abc?x=1",
     "a b",
   ]) {
-    assert.ok(schema.urlLike(v), v);
+    assert.ok(schema.isAddressLike(v), v);
     for (const field of ["tool", "event", "outcome", "error_class", "os", "version", "install_id"]) {
       const { db, rows } = store();
       const r = await handle(post({ events: [event({ [field]: v })] }), { TELEMETRY_DB: db });
@@ -80,7 +80,12 @@ test("a value that looks like an address is refused", async () => {
       assert.equal(rows().length, 0);
     }
   }
-  for (const v of ["1.4.2", "1.0.0-rc.1", "/v1/routes/{id}/call", "unbrowse_do", ID]) assert.ok(!schema.urlLike(v), v);
+  for (const v of ["1.4.2", "1.0.0-rc.1", "/v1/routes/{id}/call", "unbrowse_do", ID]) assert.ok(!schema.isAddressLike(v), v);
+  // A version's pre-release is a shape, not a list: it could spell a host, and the address rule keeps that out.
+  const { db, rows } = store();
+  const r = await handle(post({ events: [event({ version: "1.0.0-evil.com" })] }), { TELEMETRY_DB: db });
+  assert.equal((await r.json()).error, "event 0: version looks like an address");
+  assert.equal(rows().length, 0);
 });
 
 test("values off their lists, or of the wrong shape, are refused", () => {
@@ -112,7 +117,7 @@ test("a batch is bounded in events and in bytes", async () => {
   assert.equal(r.status, 400);
   r = await handle(post({ events: [] }), { TELEMETRY_DB: db });
   assert.equal(r.status, 400);
-  r = await handle(post(" ".repeat(schema.MAX_BODY_BYTES + 1)), { TELEMETRY_DB: db });
+  r = await handle(post(" ".repeat(schema.MAX_BATCH_BYTES + 1)), { TELEMETRY_DB: db });
   assert.equal(r.status, 413);
   assert.equal(rows().length, 0);
 });
@@ -127,13 +132,49 @@ test("the caller's address and headers are never kept", async () => {
   const kept = db.rows("SELECT * FROM events");
   assert.ok(!JSON.stringify(kept).includes("203.0.113.9"));
   assert.ok(!JSON.stringify(kept).includes("lewis-mbp"));
-  assert.deepEqual(Object.keys(kept[0]), ["id", "received_hour", ...schema.FIELDS], "the hour and the eight fields, nothing more");
-  // The worker reads no header but the body's type and length, in any of its modules.
-  const dir = new URL("../src/", import.meta.url);
-  const src = readdirSync(dir).map((f) => readFileSync(new URL(f, dir), "utf8")).join("\n");
-  const read = [...src.matchAll(/headers\.get\("([^"]+)"\)/g)].map((m) => m[1]).sort();
-  assert.deepEqual(read, ["content-length", "content-type"]);
-  assert.ok(!/request\.headers\.(entries|forEach|keys|values)|cf-connecting-ip|request\.cf\b/.test(src), "no other way in to the headers");
+  assert.deepEqual(Object.keys(kept[0]), ["id", "received_hour", ...schema.EVENT_FIELDS], "the hour and the eight fields, nothing more");
+});
+
+/** A request whose headers note every name read from them, however they are read. */
+function watched(request) {
+  const read = new Set();
+  const headers = new Proxy(request.headers, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      return (...args) => {
+        if (key === "get" || key === "has") read.add(String(args[0]).toLowerCase());
+        else read.add(`<${String(key)}>`);
+        return value.apply(target, args);
+      };
+    },
+  });
+  const proxied = new Proxy(request, {
+    get(target, key) {
+      if (key === "headers") return headers;
+      if (key === "cf") read.add("<cf>");
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { request: proxied, read };
+}
+
+test("the worker reads no header but the body's type and length, on either endpoint", async () => {
+  const spy = { "cf-connecting-ip": "203.0.113.9", "user-agent": "unbrowse-node/1.4.2 (lewis-mbp)" };
+  const events = watched(post({ events: [event()] }, spy));
+  assert.equal((await handle(events.request, { TELEMETRY_DB: d1() })).status, 204);
+  const report = watched(
+    new Request("https://telemetry.unbrowse.ai/v1/reports", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...spy },
+      body: JSON.stringify({ kind: "other", summary: "s", version: "1.4.2", os: "linux", source: "agent", install_id: ID }),
+    }),
+  );
+  const env = { TELEMETRY_DB: d1(), GITHUB_TOKEN: "t", REPORTS_REPO: "o/r" };
+  const fetcher = async () => new Response(JSON.stringify({ number: 1, html_url: "u" }), { status: 201 });
+  assert.equal((await handle(report.request, env, { fetcher })).status, 201);
+  for (const { read } of [events, report]) assert.deepEqual([...read].sort(), ["content-length", "content-type"]);
 });
 
 test("only POST /v1/events with JSON is answered", async () => {
@@ -151,8 +192,8 @@ test("a store that's down refuses the batch; the node drops it", async () => {
 
 test("the worker's lists are the shared schema's", () => {
   const shared = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
-  assert.deepEqual(schema.FIELDS, shared.fields);
-  assert.deepEqual(schema.REQUIRED, shared.required);
+  assert.deepEqual(schema.EVENT_FIELDS, shared.fields);
+  assert.deepEqual(schema.EVENT_REQUIRED, shared.required);
   assert.deepEqual(schema.EVENTS, shared.events);
   assert.deepEqual(schema.EVENT_TOOLS, shared.tools);
   assert.deepEqual(schema.OUTCOMES, shared.outcomes);
@@ -160,5 +201,5 @@ test("the worker's lists are the shared schema's", () => {
   assert.deepEqual(schema.OSES, shared.oses);
   assert.equal(schema.MAX_DURATION_MS, shared.max_duration_ms);
   assert.equal(schema.MAX_EVENTS, shared.max_events);
-  assert.equal(schema.MAX_BODY_BYTES, shared.max_body_bytes);
+  assert.equal(schema.MAX_BATCH_BYTES, shared.max_body_bytes);
 });

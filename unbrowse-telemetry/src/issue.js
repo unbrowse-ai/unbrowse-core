@@ -20,7 +20,7 @@ export function title(r) {
 }
 
 // What a report says of its source, and nothing more: anyone can send a report that says it is the node's.
-/** @type {Record<string, string>} */
+/** @type {Record<import("./report.js").Source, string>} */
 const SOURCE_SAYS = { agent: "an agent using the node", node: "the node itself (as the report says: the relay can't verify it)" };
 
 /** The free-text sections, in the order the issue shows them. */
@@ -47,12 +47,12 @@ export function issueBody(r, fp, previous = null) {
     if (text) lines.push("", `### ${head}`, fenced(text));
   }
   if (r.url) lines.push("", "### Page", fenced(r.url));
-  if (r.route) {
-    const t = r.route;
+  const { route } = r;
+  if (route) {
     lines.push(
       "",
       "### Route",
-      fenced(`${t.method} ${t.host}${t.path}\ninputs: ${t.inputs.length ? t.inputs.join(", ") : "none"}\nwrite: ${t.write}\nsteps: ${t.steps}`),
+      fenced(`${route.method} ${route.host}${route.path}\ninputs: ${route.inputs.length ? route.inputs.join(", ") : "none"}\nwrite: ${route.write}\nsteps: ${route.steps}`),
     );
   }
   if (r.last_error) {

@@ -71,10 +71,12 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   error. The first report of a fingerprint opens an issue, labelled `agent-report` and the kind, with the summary as
   its title and the rest in a fixed template where every value sits in a code block (no markdown, link or mention
   renders). Later reports bump its count and add a "seen again" comment, at most once a day, that holds only the
-  count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one. If D1 loses
-  a new issue's number, the next day's report finds it by its fingerprint (GitHub's search) before opening another.
-- **Limits.** 20 reports an install a day, 30 new issues and 100 comments a day from everyone, so a flood can't bury
-  the repository. The install id is the sender's own word, so its limit only slows an honest node; the daily caps hold
+  count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one; one whose
+  issue is gone (deleted or moved) opens a new one too. If D1 loses a new issue's number, or GitHub's answer to opening
+  it never comes, the next day's report finds it by its fingerprint (GitHub's search, open issues only) before opening
+  another.
+- **Limits.** 20 reports an install a day, and 30 issues and 100 comments a day the relay tries to make, from
+  everyone, so a flood can't bury the repository (a try GitHub turns down counts too). The install id is the sender's own word, so its limit only slows an honest node; the daily caps hold
   whatever ids are sent, and the edge rate limit below slows one address. D1 keeps today's count under
   `sha256(install_id:day)`, and drops earlier days' counts by an index on the day.
 - **Source.** A report that says `source: "node"` is labelled as unverified in its issue: the relay can't tell a node
@@ -89,15 +91,19 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
 |---|---|
 | [src/index.js](src/index.js) | the Worker's entry: which path goes where |
 | [src/http.js](src/http.js) | answers, and reading a JSON body within its size (the only headers read) |
-| [src/events.js](src/events.js), [src/schema.js](src/schema.js) | `POST /v1/events`, and what an event may hold (with the lists reports share) |
+| [src/ingest.js](src/ingest.js) | `POST /v1/events`: a batch kept whole in D1, or refused whole |
+| [src/event.js](src/event.js) | what an event may hold, and the lists and checks reports share |
 | [src/relay.js](src/relay.js) | `POST /v1/reports`: open, count or hold, within the day's limits |
 | [src/report.js](src/report.js) | what a report may hold, its public form and its fingerprint |
 | [src/scrub.js](src/scrub.js) | the scrub, step for step the node's `report::scrub` |
 | [src/issue.js](src/issue.js) | the issue's title and body, and the "seen again" comment |
-| [src/github.js](src/github.js), [src/store.js](src/store.js) | GitHub's issues API, and what D1 keeps for reports |
+| [src/github.js](src/github.js) | GitHub's issues API |
+| [src/store.js](src/store.js) | what D1 keeps for reports: the day's counters, each problem's claim and issue |
+| [src/hash.js](src/hash.js), [src/types.js](src/types.js) | SHA-256 in hex; the bindings', D1's and the readers' shared types |
 
-Checks speak one way: `checkEvent` / `checkReport` return the reason a value is refused, or null; `readBatch` /
-`readReport` return `{ error }` or `{ value }`. GitHub calls return `{ ok: true, value }` or `{ ok: false, reason }`.
+One shape per kind of answer: `checkEvent` / `checkReport` return the reason a value is refused, or null; `readJson`,
+`readBatch` and `readReport` return `{ error }` or `{ value }`; GitHub calls return `{ ok: true, value }` or
+`{ ok: false, reason }`, the reason `unknown` (it may have happened), `refused` or `gone` (404).
 
 ## Test
 
@@ -106,18 +112,19 @@ cd unbrowse-telemetry && npm test     # node --test test/*.test.mjs; Node 22.13 
 npm run lint                          # ESLint (npx, nothing installed here) and the JSDoc types (tsc --checkJs)
 ```
 
-No dependencies: the tests run the worker's handler with Node's `Request`, a stand-in for D1 (the events tests), D1's
-SQL on Node's own SQLite loaded with `schema.sql` (the report tests, `test/d1.mjs`), and a stand-in for GitHub's issues
-API. No test reaches GitHub.
+No dependencies: the tests run the worker's handler with Node's `Request`, D1's SQL on Node's own SQLite loaded with
+`schema.sql` (`test/d1.mjs`, for both endpoints), and a stand-in for GitHub's issues API. Each `src/` module has its
+test file of the same name (`report.test.mjs` for the relay end to end, `events.test.mjs` for ingest). No test reaches
+GitHub.
 
 ## Deploy
 
 CI never deploys it. The first time, from this folder, with a Cloudflare account that holds `unbrowse.ai`:
 
 ```bash
-npx wrangler d1 create unbrowse-telemetry            # put the id it prints in wrangler.jsonc
-npx wrangler d1 execute unbrowse-telemetry --remote --file schema.sql
-npx wrangler deploy                                   # serves telemetry.unbrowse.ai
+npm run wrangler -- d1 create unbrowse-telemetry      # put the id it prints in wrangler.jsonc
+npm run wrangler -- d1 execute unbrowse-telemetry --remote --file schema.sql
+npm run wrangler -- deploy                             # serves telemetry.unbrowse.ai
 ```
 
 Until it is deployed, nodes' sends fail and are dropped: the node works the same.
@@ -129,7 +136,8 @@ in the Cloudflare dashboard for `unbrowse.ai`, Security → WAF → Rate limitin
 
 ### Turning on bug reports
 
-The relay answers 503 (and nodes keep their reports queued, for up to a week) until it has a token. Once:
+The relay answers 503 (and nodes keep their reports queued, for up to a week) until it has a token and a repository
+(`REPORTS_REPO`). `npm run wrangler` is wrangler at the version package.json pins. Once:
 
 1. **The label.** In unbrowse-ai/unbrowse, create the label `agent-report` (and, if you want them coloured, one per
    kind: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`; GitHub makes any that are missing).
@@ -139,18 +147,18 @@ The relay answers 503 (and nodes keep their reports queued, for up to a week) un
    person's.
 3. **The tables**, on the existing database:
    ```bash
-   npx wrangler d1 execute unbrowse-telemetry --remote --file schema.sql   # CREATE TABLE IF NOT EXISTS: safe to rerun
+   npm run wrangler -- d1 execute unbrowse-telemetry --remote --file schema.sql   # CREATE TABLE IF NOT EXISTS: safe to rerun
    ```
 4. **The secret**, never in the repository:
    ```bash
-   npx wrangler secret put GITHUB_TOKEN
+   npm run wrangler -- secret put GITHUB_TOKEN
    ```
 5. **A rate limit at the edge**, by IP, so one sender can't spend the day's issues and comments: in the Cloudflare
    dashboard for `unbrowse.ai`, Security → WAF → Rate limiting rules, create a rule matching
    `http.host eq "telemetry.unbrowse.ai" and http.request.uri.path eq "/v1/reports"`, counting by IP, 10 requests per
    10 minutes, action Block for 1 hour. Cloudflare counts at its edge; the worker still never receives or keeps the IP.
-6. **Deploy**: `npx wrangler deploy`. Then a report from a node with reports on opens an issue; `REPORTS_REPO` in
+6. **Deploy**: `npm run wrangler -- deploy`. Then a report from a node with reports on opens an issue; `REPORTS_REPO` in
    [wrangler.jsonc](wrangler.jsonc) says which repository.
 
-To stop filing at once, delete the secret (`npx wrangler secret delete GITHUB_TOKEN`): the relay answers 503 and
+To stop filing at once, delete the secret (`npm run wrangler -- secret delete GITHUB_TOKEN`): the relay answers 503 and
 nodes hold their reports.

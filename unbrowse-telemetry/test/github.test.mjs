@@ -1,5 +1,5 @@
 // The GitHub client on its own: every call answers `{ ok: true, value }` or `{ ok: false, reason }`, and the reason
-// tells a call that may have happened (`unreachable`) from one that didn't (`refused`).
+// tells a call that may have happened (`unknown`) from one that didn't (`refused`), and a missing issue (`gone`).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -31,7 +31,7 @@ test("each call says its verb and goes to the repository's API with the token", 
     sent.map((c) => [c.method, c.url]),
     [
       ["GET", "https://api.github.com/repos/o/r/issues/7"],
-      ["GET", `https://api.github.com/search/issues?q=${encodeURIComponent("repo:o/r is:issue in:body abcd")}`],
+      ["GET", `https://api.github.com/search/issues?q=${encodeURIComponent("repo:o/r is:issue is:open in:body abcd")}`],
       ["POST", "https://api.github.com/repos/o/r/issues"],
       ["POST", "https://api.github.com/repos/o/r/issues/7/comments"],
     ],
@@ -41,18 +41,22 @@ test("each call says its verb and goes to the repository's API with the token", 
   assert.deepEqual(JSON.parse(sent[3].body), { body: "seen" });
 });
 
-test("a call that never came back is unreachable; one GitHub answered badly is refused", async () => {
-  const down = client(() => Promise.reject(new Error("the connection dropped"))).gh;
-  for (const r of [await down.state(1), await down.find("f"), await down.open({ title: "", body: "", labels: [] }), await down.comment(1, "")]) {
-    assert.deepEqual(r, { ok: false, reason: "unreachable" });
+test("a call that never came back, or whose answer can't be read, is unknown; one GitHub turned down is refused", async () => {
+  const each = (gh) => Promise.all([gh.state(1), gh.find("f"), gh.open({ title: "", body: "", labels: [] }), gh.comment(1, "")]);
+  for (const r of await each(client(() => Promise.reject(new Error("the connection dropped"))).gh)) {
+    assert.deepEqual(r, { ok: false, reason: "unknown" });
   }
-  const no = client(() => json({ message: "Bad credentials" }, 401)).gh;
-  for (const r of [await no.state(1), await no.find("f"), await no.open({ title: "", body: "", labels: [] }), await no.comment(1, "")]) {
-    assert.deepEqual(r, { ok: false, reason: "refused" });
-  }
-  // 2xx that isn't what was asked for: no issue number, or no JSON at all.
-  assert.deepEqual(await client(() => json({ id: 1 }, 201)).gh.open({ title: "", body: "", labels: [] }), { ok: false, reason: "refused" });
-  assert.deepEqual(await client(() => new Response("<html>", { status: 200 })).gh.state(1), { ok: false, reason: "refused" });
+  for (const r of await each(client(() => json({ message: "Bad credentials" }, 401)).gh)) assert.deepEqual(r, { ok: false, reason: "refused" });
+  for (const r of await each(client(() => json({ message: "Server Error" }, 502)).gh)) assert.deepEqual(r, { ok: false, reason: "refused" });
+  for (const r of await each(client(() => json({ message: "Not Found" }, 404)).gh)) assert.deepEqual(r, { ok: false, reason: "gone" });
+  assert.deepEqual(await client(() => json({}, 410)).gh.state(1), { ok: false, reason: "gone" });
+  // A 2xx that isn't what was asked for: it happened, but what happened can't be told, so it may have.
+  assert.deepEqual(await client(() => json({ id: 1 }, 201)).gh.open({ title: "", body: "", labels: [] }), { ok: false, reason: "unknown" });
+  assert.deepEqual(await client(() => new Response("<html>", { status: 201 })).gh.open({ title: "", body: "", labels: [] }), { ok: false, reason: "unknown" });
+  assert.deepEqual(await client(() => json({ number: 1 })).gh.state(1), { ok: false, reason: "unknown" }, "no state is no answer");
+  assert.deepEqual(await client(() => json({ total_count: 0 })).gh.find("f"), { ok: false, reason: "unknown" }, "no items is no answer");
+  // A comment's answer needs no reading: 2xx is enough.
+  assert.deepEqual(await client(() => new Response("", { status: 201 })).gh.comment(1, "x"), { ok: true, value: true });
 });
 
 test("find answers the issue whose body holds the fingerprint, or null when none does", async () => {
