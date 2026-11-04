@@ -216,15 +216,16 @@ pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Re
     Ok(d.usdc_f(total))
 }
 
-/// UNB this wallet holds unstaked and may stake with no top-up: its own UNB out of the bond and UNB delegated to it
-/// and not yet staked, less what is staked, cooling or frozen.
+/// UNB this wallet holds unstaked and may stake on routes (R6.23, R6.24, spec §§85, 89): its own liquid UNB in the
+/// wallet (`stakeOn` pulls a top-up directly from it) plus any unassigned bond on legacy deployments.
 pub async fn free_bond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let b = LeanSettlement::new(d.settlement, &p).bondOf(me).call().await.map_err(|e| e.to_string())?;
     let delegated = RouteStakes::new(stakes_of(&p, &d).await?, &p).delegated(me).call().await.map_err(|e| e.to_string())?;
-    Ok(unb_f((b.filled + delegated).saturating_sub(b.bond)))
+    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    Ok(unb_f((b.filled + delegated).saturating_sub(b.bond) + unb_held))
 }
 
 // ── delegation (R6.30)
