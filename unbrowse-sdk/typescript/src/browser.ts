@@ -12,6 +12,10 @@ const ASK_OWNER_DEFAULT_S = 300;
 const ASK_OWNER_LONGEST_S = 1800;
 const ASK_OWNER_GRACE_S = 30;
 
+/** The node takes the ask's wait in whole seconds; this package's timeouts are milliseconds. */
+const MS_PER_S = 1000;
+const toSeconds = (ms: number) => Math.ceil(ms / MS_PER_S);
+
 export type BrowserOptions = {
   /** What you're doing, e.g. "post a listing": the node names the routes it learns from this browsing after it. */
   goal?: string;
@@ -261,11 +265,11 @@ export class Browser {
    * reaches you; the session they earn stays in the site's profile, so your next step is signed in.
    */
   askOwner(why: string, opts: { timeoutMs?: number; /** @deprecated The same wait in seconds: use `timeoutMs` (legacy.ts). */ timeoutS?: number } = {}): Promise<BrowseReply> {
-    const seconds = opts.timeoutMs !== undefined ? Math.ceil(opts.timeoutMs / 1000) : opts.timeoutS;
+    const seconds = opts.timeoutMs !== undefined ? toSeconds(opts.timeoutMs) : opts.timeoutS;
     const args = ["ask_owner", why];
     if (seconds !== undefined) args.push("--timeout", String(seconds));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWithTimeout(args, (Math.min(seconds ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * 1000);
+    return this.runWithTimeout(args, (Math.min(seconds ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * MS_PER_S);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */
