@@ -189,7 +189,7 @@ mod tests {
     /// Against the live web: an app whose site names it for its logins resolves to that site, from the store listing
     /// alone; an app whose site names it only for links doesn't. `cargo test -- --ignored live_`
     #[test]
-    #[ignore]
+    #[ignore = "reaches the live web"]
     fn live_apps_resolve_to_the_site_that_claims_them() {
         let mut sites = AppSites::new();
         assert_eq!(sites.site(&app("com.grabtaxi.passenger", Some(CERT))).as_deref(), Some("grab.com"));

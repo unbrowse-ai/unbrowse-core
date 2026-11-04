@@ -254,23 +254,13 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     if !jar.cookies.is_empty() {
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
-        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &held);
+        store::keep_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_of(&host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: host,
-        what: format!("Walked {url}"),
-        kind: "learn".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("{} of the site's calls seen", view.candidates.len())),
-    });
+    store::log_activity(&Activity::new(who.to_string(), host, format!("Walked {url}"), "learn", "done")
+        .note(format!("{} of the site's calls seen", view.candidates.len())));
     walks.0.locked().insert(id.clone(), Walk { url: url.to_string(), trace });
     Ok(view)
 }
@@ -643,32 +633,12 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     let (route, kept) = store::keep_learned(route)?;
     // The same call already held as a listed route or the owner's own stands as it is: say so, not that it was learned.
     if !kept {
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: who.to_string(),
-            site: route.site.clone(),
-            what: format!("Already knows {}", route.what),
-            kind: "learn".into(),
-            result: "skipped".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: Some(if route.listing.is_some() { "it is listed, so it stays as listed" } else { "it is the owner's own, so it stays theirs" }.into()),
-        });
+        store::log_activity(&Activity::new(who.to_string(), route.site.clone(), format!("Already knows {}", route.what), "learn", "skipped")
+            .note(if route.listing.is_some() { "it is listed, so it stays as listed" } else { "it is the owner's own, so it stays theirs" }.to_string()));
         return Ok(route);
     }
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: route.site.clone(),
-        what: format!("Learned {}", route.what),
-        kind: "learn".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("{} steps, {} inputs{}", route.steps, route.inputs.len(), if route.provisional { ", one sighting so far" } else { "" })),
-    });
+    store::log_activity(&Activity::new(who.to_string(), route.site.clone(), format!("Learned {}", route.what), "learn", "done")
+        .note(format!("{} steps, {} inputs{}", route.steps, route.inputs.len(), if route.provisional { ", one sighting so far" } else { "" })));
     Ok(route)
 }
 
@@ -1420,18 +1390,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
             let kept = match known(&route) {
                 Some(old) => {
                     refresh_jar(&old.site, &site);
-                    store::log_activity(&Activity {
-                        at: store::now(),
-                        who: who.to_string(),
-                        site: old.site.clone(),
-                        what: format!("Already knows {}", old.what),
-                        kind: "learn".into(),
-                        result: "skipped".into(),
-                        ms: None,
-                        unb: None,
-                        tx: None,
-                        note: None,
-                    });
+                    store::log_activity(&Activity::new(who.to_string(), old.site.clone(), format!("Already knows {}", old.what), "learn", "skipped"));
                     Some(old)
                 }
                 None => {
@@ -1440,18 +1399,8 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
                     // What the browser saw leave by no call it could record is the owner's to know: the route
                     // may not carry all of it.
                     if let (Some(r), false) = (&kept, notes.is_empty()) {
-                        store::log_activity(&Activity {
-                            at: store::now(),
-                            who: who.to_string(),
-                            site: r.site.clone(),
-                            what: format!("Learned {}, with something it can't send", r.what),
-                            kind: "learn".into(),
-                            result: "done".into(),
-                            ms: None,
-                            unb: None,
-                            tx: None,
-                            note: Some(notes.join(" ")),
-                        });
+                        store::log_activity(&Activity::new(who.to_string(), r.site.clone(), format!("Learned {}, with something it can't send", r.what), "learn", "done")
+                            .note(notes.join(" ")));
                     }
                     kept
                 }
@@ -1467,18 +1416,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
             kept
         }
         Ok(Outcome::Unsent(why)) if until.is_some() => {
-            store::log_activity(&Activity {
-                at: store::now(),
-                who: who.to_string(),
-                site: site.clone(),
-                what: "Nothing to learn from that page".into(),
-                kind: "learn".into(),
-                result: "skipped".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(why),
-            });
+            store::log_activity(&Activity::new(who.to_string(), site.clone(), "Nothing to learn from that page", "learn", "skipped").note(why));
             ended(&marks);
             None
         }
@@ -1608,7 +1546,7 @@ fn refresh_jar(host: &str, site: &str) {
         .collect();
     let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &crate::browse::cookies(site), host, &tokens);
     if !jar.is_empty() {
-        let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
+        store::keep_json(&jar_path, &unbrowse_files::JAR, &jar);
     }
 }
 
@@ -1932,16 +1870,17 @@ fn learn_from_session(
     let mut notes: Vec<String> =
         unsent.iter().map(|f| format!("what was typed into {f} left by nothing the browser recorded (never sent, or sent in a form it can't read), so it isn't part of the route")).collect();
     notes.dedup();
-    if let Some(Sent::Frame(j)) = latest {
-        let route = socket_route(session, j, since, until, &page, goal)?;
-        eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
-        let secrets = unnamed(frame_values(session, since, until, &page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
-        return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
-    }
-    let latest = latest.map(|s| match s {
-        Sent::Call(i) => i,
-        Sent::Frame(_) => unreachable!("a frame returned above"),
-    });
+    // The latest thing typed went over the page's socket, or in a call (whose index is the pick), or nowhere.
+    let latest = match latest {
+        Some(Sent::Frame(j)) => {
+            let route = socket_route(session, j, since, until, &page, goal)?;
+            eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
+            let secrets = unnamed(frame_values(session, since, until, &page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
+            return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
+        }
+        Some(Sent::Call(i)) => Some(i),
+        None => None,
+    };
     let page_inputs = walk_inputs(&page, &path_inputs(&page, goal.unwrap_or_default(), trace).0);
     let (index, by, reasons) = match latest {
         Some(i) => (i, "what was typed", vec!["it sent the latest thing typed".to_string()]),
@@ -2131,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "a probe: reads the walk UNBROWSE_WALK names"]
     fn pick_from_a_recorded_walk() {
         let (Ok(log), Ok(url), Ok(goal)) = (std::env::var("UNBROWSE_WALK"), std::env::var("UNBROWSE_URL"), std::env::var("UNBROWSE_GOAL")) else { return };
         let log = std::path::PathBuf::from(log);
@@ -2213,7 +2152,7 @@ mod tests {
     /// browse log (`~/.unbrowse/browse/browse_<site>.jsonl`, read only), `REPRO_SITE` its site, `REPRO_GOAL` the goal
     /// (none when unset). Each stretch between two of the agent's steps is read as a flow, and its pick printed.
     #[test]
-    #[ignore]
+    #[ignore = "a probe: reads the browse log REPRO_LOG names"]
     fn pick_from_a_recorded_browsing() {
         let (Ok(log), Ok(site)) = (std::env::var("REPRO_LOG"), std::env::var("REPRO_SITE")) else { return };
         let goal = std::env::var("REPRO_GOAL").ok();

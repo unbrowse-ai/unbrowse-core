@@ -553,7 +553,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
         let before = held.len();
         held = release_all(node, me, held).await;
         if held.len() != before || changed {
-            let _ = store::save_held(&held);
+            store::log_failed("save the routes it holds", store::save_held(&held));
         }
         return;
     }
@@ -594,20 +594,10 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 held_at: store::now(),
             });
             // Kept at once: a hold on the chain is never left without its record by a later step of the tick.
-            let _ = store::save_held(&held);
+            store::log_failed("save the routes it holds", store::save_held(&held));
             changed = true;
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "Node".into(),
-                site: site.clone(),
-                what: "Held a route to serve for others".into(),
-                kind: "bond".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
-            });
+            store::log_activity(&store::Activity::new("Node", site.clone(), "Held a route to serve for others", "bond", "done")
+                .note("Earns the 5% serving share when a seeker routes through this node".to_string()));
         }
     }
     // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
@@ -619,7 +609,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
         changed = true;
     }
     if changed {
-        let _ = store::save_held(&held);
+        store::log_failed("save the routes it holds", store::save_held(&held));
     }
     // Make this node findable as a provider for the sites it now serves.
     if let Some(net) = node.net.get() {
@@ -931,7 +921,7 @@ mod tests {
     /// finds the route through the peer network, checked against the chain.
     /// `cargo test -p unbrowse-node-app peers -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
+    #[ignore = "needs Anvil"]
     async fn a_node_finds_another_nodes_route_by_naming_its_site() {
         let scratch = std::env::temp_dir().join(format!("unbrowse-peers-test-{}", std::process::id()));
         std::env::set_var("UNBROWSE_HOME", &scratch);

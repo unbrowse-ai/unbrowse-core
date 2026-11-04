@@ -449,21 +449,12 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
     // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
     let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: format!("peer:{from}"),
-        site,
-        what: format!("Served a route's body to {:#x}", v.payer),
-        kind: "body".into(),
-        result: "done".into(),
-        ms: None,
-        unb: Some(e.fee),
-        tx: None,
-        note: Some(format!(
+    store::log_activity(&store::Activity::new(format!("peer:{from}"), site, format!("Served a route's body to {:#x}", v.payer), "body", "done")
+        .unb(e.fee)
+        .note(format!(
             "Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. {}",
             if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
-        )),
-    });
+        )));
     node.events.emit("activity", ());
     Ok(bytes)
 }
@@ -575,18 +566,8 @@ pub async fn trim(node: &Node) -> Vec<String> {
     for content_id in &out {
         evict(node, content_id).await;
     }
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: String::new(),
-        what: format!("Let go of {} route bod{} nobody here used lately, to stay within storage", out.len(), if out.len() == 1 { "y" } else { "ies" }),
-        kind: "body".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some("A route made from one is fetched again, and paid for, the next time an agent asks for it".into()),
-    });
+    store::log_activity(&store::Activity::new("Node", "", format!("Let go of {} route bod{} nobody here used lately, to stay within storage", out.len(), if out.len() == 1 { "y" } else { "ies" }), "body", "done")
+        .note("A route made from one is fetched again, and paid for, the next time an agent asks for it".to_string()));
     node.events.emit("activity", ());
     out
 }
@@ -596,7 +577,7 @@ pub async fn trim(node: &Node) -> Vec<String> {
 /// for, the next time an agent asks for it.
 async fn evict(node: &Node, content_id: &str) {
     for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.content_id == content_id)) {
-        let _ = store::delete_route(&r.id);
+        store::log_failed(&format!("delete route {}", r.id), store::delete_route(&r.id));
         if let Some(entry) = r.fetched.as_ref().and_then(|f| f.entry_id.parse::<FixedBytes<32>>().ok()) {
             node.share.forget_live(entry);
         }
@@ -620,7 +601,7 @@ pub fn cached(entry: &str) -> Option<store::Route> {
 /// the entry's body afresh. The node stops seeding the body, unless it still serves it under another entry.
 pub async fn drop_cached(node: &Node, route: &store::Route) {
     let Some(f) = &route.fetched else { return };
-    let _ = store::delete_route(&route.id);
+    store::log_failed(&format!("delete route {}", route.id), store::delete_route(&route.id));
     if !held(&node.chain, &f.content_id).is_empty() {
         return;
     }
@@ -985,7 +966,7 @@ async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
             held.extend(peers::release_all(node, me, vec![h]).await);
         }
     }
-    let _ = store::save_held(&held);
+    store::log_failed("save the routes it holds", store::save_held(&held));
 }
 
 /// Hands every change notice the network reads to `on_change`, one at a time, for as long as the network runs.
@@ -2156,7 +2137,7 @@ mod tests {
     /// mode) fetches it from b. A provider serving a changed body is refused and set aside, and the try is a failed use.
     /// `cargo test -p unbrowse-node-app share -- --ignored --nocapture` (needs Anvil and the public DNS for localtest.me)
     #[test]
-    #[ignore]
+    #[ignore = "needs Anvil and the public DNS for localtest.me"]
     fn a_route_body_travels_between_nodes_and_runs_on_the_caller() {
         // It sets the process's chain, as the other tests on Anvil do: one at a time.
         let _one = crate::testchain::one_at_a_time_blocking();

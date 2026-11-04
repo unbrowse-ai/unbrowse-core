@@ -1200,7 +1200,7 @@ fn enqueue(report: &Value, now: u64) {
         let drop = q.len() - QUEUE_MAX;
         q.drain(..drop);
     }
-    let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
+    store::keep_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
 }
 
 // ---- sending ----
@@ -1277,7 +1277,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
                 let _g = FILES.locked();
                 let mut s = load_state(now);
                 s.sent.insert(fp.clone(), Sent { day: day_of(now), issue });
-                let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
+                store::keep_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
                 done.push(fp);
             }
             Outcome::Refused(_) => done.push(fp),
@@ -1288,7 +1288,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
     let _g = FILES.locked();
     let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| !done.contains(&fingerprint(&e.report)));
-    let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
+    store::keep_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
     sent
 }
 
@@ -1335,14 +1335,14 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
         }
         *used += 1;
         s.sent.insert(fp.clone(), Sent { day: day_of(now), issue: None });
-        let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
+        store::keep_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
     }
     match send(cfg, &report).await {
         Outcome::Sent { issue, new, reports } => {
             let _g = FILES.locked();
             let mut s = load_state(now);
             s.sent.insert(fp, Sent { day: day_of(now), issue: issue.clone() });
-            let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
+            store::keep_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
             out["report"] = json!("sent");
             out["new_issue"] = json!(new);
             if let Some(i) = issue {
@@ -1362,7 +1362,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
             let _g = FILES.locked();
             let mut s = load_state(now);
             s.sent.remove(&fp);
-            let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
+            store::keep_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
             out["report"] = json!("refused");
             out["why"] = json!(why);
         }
@@ -1405,7 +1405,7 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
     s.node += 1;
     s.sent.insert(fp, Sent { day: day_of(now), issue: None });
-    let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
+    store::keep_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
     enqueue(&report, now);
     if let Some(w) = WAKE.get() {
         w.notify_one();

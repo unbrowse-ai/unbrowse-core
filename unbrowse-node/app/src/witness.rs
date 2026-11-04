@@ -598,7 +598,7 @@ pub(crate) mod tests {
     /// the owner its deposit less them; after the window a claimed line held in escrow pays the
     /// site's share to its wallet. `cargo test -p unbrowse-node-app witnesses_bind_a_site -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
+    #[ignore = "needs Anvil and a site served on loopback"]
     async fn witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid() {
         use crate::chain::*;
         let _one = crate::testchain::one_at_a_time().await;
@@ -772,7 +772,7 @@ pub(crate) mod tests {
     /// set; and once the binding has seasoned, a host the owner declares is the site's own.
     /// `cargo test -p unbrowse-node-app the_node_honours_a_sites_policy -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
+    #[ignore = "needs Anvil"]
     async fn the_node_honours_a_sites_policy_from_the_chain() {
         use crate::chain::*;
         let _one = crate::testchain::one_at_a_time().await;

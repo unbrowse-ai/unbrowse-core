@@ -84,18 +84,7 @@ pub fn taken_down(content_id: &str) -> bool {
 }
 
 fn note(what: String, result: &str, note: Option<String>, site: &str) {
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: site.into(),
-        what,
-        kind: "fraud".into(),
-        result: result.into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note,
-    });
+    store::log_activity(&Activity::new("Node", site, what, "fraud", result).note(note));
 }
 
 /// The digest a content identifier names.
@@ -328,14 +317,15 @@ pub async fn take_down(node: &Node, content_id: &str, ev: &chain::LeakEvent) {
     for r in store::load_routes() {
         if r.fetched.as_ref().is_some_and(|f| f.content_id == content_id) {
             site = r.site.clone();
-            let _ = store::delete_route(&r.id);
+            store::log_failed(&format!("delete route {}", r.id), store::delete_route(&r.id));
         } else if r.listing.as_ref().is_some_and(|x| x.entry_id.parse::<FixedBytes<32>>().ok() == Some(ev.entry)) {
             site = r.site.clone();
-            let _ = store::update_route(&r.id, |r| {
+            let delisted = store::update_route(&r.id, |r| {
                 if let Some(x) = r.listing.as_mut() {
                     x.live = false;
                 }
             });
+            store::log_failed(&format!("mark route {} delisted", r.id), delisted);
         }
     }
     if fresh && ev.skill {

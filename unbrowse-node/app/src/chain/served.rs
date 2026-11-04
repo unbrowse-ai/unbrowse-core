@@ -220,18 +220,10 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     }
     if let Some(tx) = &paid.tx {
         let total: f64 = paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum();
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: "Node".into(),
-            site: "Settlement".into(),
-            what: format!("Claimed {} served call{}", paid.claimed.len(), if paid.claimed.len() == 1 { "" } else { "s" }),
-            kind: "claim".into(),
-            result: "done".into(),
-            ms: None,
-            unb: Some(total),
-            tx: Some(tx.clone()),
-            note: Some(format!("Paid from the callers' deposits in USDC: {}", SPLIT.said())),
-        });
+        store::log_activity(&Activity::new("Node", "Settlement", format!("Claimed {} served call{}", paid.claimed.len(), if paid.claimed.len() == 1 { "" } else { "s" }), "claim", "done")
+            .unb(total)
+            .tx(tx.clone())
+            .note(format!("Paid from the callers' deposits in USDC: {}", SPLIT.said())));
     }
     Ok(paid.tx)
 }
@@ -376,21 +368,13 @@ pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to:
         return Ok(None);
     }
     let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: "Settlement".into(),
-        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
-        kind: "claim".into(),
-        result: "done".into(),
-        ms: None,
-        unb: Some(d.usdc_f(vested)),
-        tx: Some(tx.clone()),
-        note: Some(match to {
+    store::log_activity(&Activity::new("Node", "Settlement", if to.is_some() { "Withdrew vested earnings to your wallet" } else { "Withdrew vested earnings" }, "claim", "done")
+        .unb(d.usdc_f(vested))
+        .tx(tx.clone())
+        .note(match to {
             Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
             None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
-        }),
-    });
+        }));
     Ok(Some(tx))
 }
 

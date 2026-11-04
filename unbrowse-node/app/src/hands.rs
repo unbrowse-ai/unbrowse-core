@@ -664,18 +664,7 @@ fn take(site: &str, events: &Events) {
     held.push(site.to_string());
     drop(held);
     crate::learn::end_flow(site);
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: site.to_string(),
-        what: "Took over the page in the node's browser".into(),
-        kind: "hands".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&Activity::new("You", site.to_string(), "Took over the page in the node's browser", "hands", "done"));
     events.emit("hands", json!({ "kind": "held", "site": site }));
     events.emit("activity", ());
 }
@@ -715,18 +704,8 @@ async fn end_typing(w: &Watch) {
 /// ends here so nothing learned carries it, and the activity log says so.
 fn forget_failed(site: &str, why: &str) {
     crate::learn::end_flow(site);
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: site.to_string(),
-        what: "What you typed into a secret field may still be in the node's walk record of this page".into(),
-        kind: "hands".into(),
-        result: "failed".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(why.chars().take(200).collect()),
-    });
+    store::log_activity(&Activity::new("You", site.to_string(), "What you typed into a secret field may still be in the node's walk record of this page", "hands", "failed")
+        .note(why.chars().take(200).collect::<String>()));
 }
 
 /// The owner gives `site`'s page back: what they typed is put away, the learner's next flow starts from here, and an
@@ -755,18 +734,7 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
             (false, false) => "Gave the page back",
             (false, true) => "Gave the page back without doing it",
         };
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: "You".into(),
-            site: site.to_string(),
-            what: what.into(),
-            kind: "hands".into(),
-            result: if how == Answer::Declined { "declined" } else { "done" }.into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: None,
-        });
+        store::log_activity(&Activity::new("You", site.to_string(), what, "hands", if how == Answer::Declined { "declined" } else { "done" }));
     }
     events.emit("hands", json!({ "kind": "given_back", "site": site, "answer": how }));
     events.emit("activity", ());

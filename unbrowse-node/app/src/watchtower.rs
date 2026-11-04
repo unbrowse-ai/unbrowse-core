@@ -183,18 +183,10 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     }
     if let Some(tx) = &paid.tx {
         let n = paid.claimed.len();
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: "Node".into(),
-            site: "Settlement".into(),
-            what: format!("Claimed {n} line{} for payers whose nodes were away", if n == 1 { "" } else { "s" }),
-            kind: "claim".into(),
-            result: "done".into(),
-            ms: None,
-            unb: Some(paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum()),
-            tx: Some(tx.clone()),
-            note: Some("As their watchtower: the lines pay the payees they name, and this node only paid the gas".into()),
-        });
+        store::log_activity(&Activity::new("Node", "Settlement", format!("Claimed {n} line{} for payers whose nodes were away", if n == 1 { "" } else { "s" }), "claim", "done")
+            .unb(paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum::<f64>())
+            .tx(tx.clone())
+            .note("As their watchtower: the lines pay the payees they name, and this node only paid the gas".to_string()));
     }
     Ok(paid.tx)
 }
@@ -226,7 +218,7 @@ pub async fn hand_over(node: &Node) {
         }
     }
     if changed {
-        let _ = store::write_json(&handed_path(), &unbrowse_files::HANDED, &handed);
+        store::keep_json(&handed_path(), &unbrowse_files::HANDED, &handed);
     }
 }
 

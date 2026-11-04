@@ -899,18 +899,10 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         }
     }
     if let Some(tx) = &tx {
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: "Node".into(),
-            site: "Settlement".into(),
-            what: format!("Claimed {claimed} receipt line{}", if claimed == 1 { "" } else { "s" }),
-            kind: "claim".into(),
-            result: "done".into(),
-            ms: None,
-            unb: Some(total),
-            tx: Some(tx.clone()),
-            note: Some(format!("Split on chain (USDC): {}", SPLIT.said())),
-        });
+        store::log_activity(&Activity::new("Node", "Settlement", format!("Claimed {claimed} receipt line{}", if claimed == 1 { "" } else { "s" }), "claim", "done")
+            .unb(total)
+            .tx(tx.clone())
+            .note(format!("Split on chain (USDC): {}", SPLIT.said())));
     }
     match (tx, failed) {
         (None, Some(e)) => Err(e),
@@ -926,17 +918,8 @@ pub(super) fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt]) {
         if !told.insert((agent, epoch, r.index)) {
             continue;
         }
-        store::log_activity(&Activity {
-            at: store::now(),
-            who: "Node".into(),
-            site: "Settlement".into(),
-            what: format!("A receipt line the chain won't pay (agent {agent}, epoch {epoch}, line {})", r.index),
-            kind: "claim".into(),
-            result: "failed".into(),
-            ms: None,
-            unb: Some(r.amount),
-            tx: None,
-            note: Some("Claiming it alone is refused (past the key's cap or the voucher), so it is left out and every other line is paid".into()),
-        });
+        store::log_activity(&Activity::new("Node", "Settlement", format!("A receipt line the chain won't pay (agent {agent}, epoch {epoch}, line {})", r.index), "claim", "failed")
+            .unb(r.amount)
+            .note("Claiming it alone is refused (past the key's cap or the voucher), so it is left out and every other line is paid".to_string()));
     }
 }

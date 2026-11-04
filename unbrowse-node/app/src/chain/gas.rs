@@ -201,18 +201,7 @@ pub(crate) async fn logs(
 }
 
 pub(crate) fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: "Settlement".into(),
-        what: what.into(),
-        kind: kind.into(),
-        result: "done".into(),
-        ms: None,
-        unb: unb_amount,
-        tx: Some(tx.into()),
-        note,
-    });
+    store::log_activity(&Activity::new("You", "Settlement", what, kind, "done").unb(unb_amount).tx(tx.to_string()).note(note));
 }
 
 #[cfg(test)]

@@ -111,6 +111,22 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T
     Ok(())
 }
 
+/// Writes a file the node keeps for itself (a queue, a pass's state, a cache) where a failed write must not stop what
+/// it was doing: the failure is said in the log, so a full disk or a permission error shows rather than the node
+/// quietly reading stale state back.
+pub fn keep_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T) {
+    if let Err(e) = write_json(path, format, value) {
+        eprintln!("store: couldn't write {}: {e}", path.display());
+    }
+}
+
+/// The same for any write the node carries on past: `what` names it in the log when it fails.
+pub fn log_failed<T>(what: &str, done: Result<T, String>) {
+    if let Err(e) = done {
+        eprintln!("store: couldn't {what}: {e}");
+    }
+}
+
 /// Narrows every folder from the node's home down to `path`'s to the owner alone. A path outside the home is left as
 /// it is: those folders are not the node's.
 fn narrow_to(path: &Path) {
@@ -615,21 +631,62 @@ pub struct Activity {
     pub note: Option<String>,
 }
 
+impl Activity {
+    /// A line of the activity at this moment: who did what on which site, of which kind and how it went, with no
+    /// timing, amount, transaction or note until the setters below add them.
+    pub fn new(who: impl Into<String>, site: impl Into<String>, what: impl Into<String>, kind: impl Into<String>, result: impl Into<String>) -> Activity {
+        Activity { at: now(), who: who.into(), site: site.into(), what: what.into(), kind: kind.into(), result: result.into(), ms: None, unb: None, tx: None, note: None }
+    }
+
+    /// How long it took, in milliseconds.
+    pub fn ms(mut self, ms: impl Into<Option<u64>>) -> Activity {
+        self.ms = ms.into();
+        self
+    }
+
+    /// The UNB it moved.
+    pub fn unb(mut self, unb: impl Into<Option<f64>>) -> Activity {
+        self.unb = unb.into();
+        self
+    }
+
+    /// The transaction it sent.
+    pub fn tx(mut self, tx: impl Into<Option<String>>) -> Activity {
+        self.tx = tx.into();
+        self
+    }
+
+    /// What the owner should know besides.
+    pub fn note(mut self, note: impl Into<Option<String>>) -> Activity {
+        self.note = note.into();
+        self
+    }
+}
+
 pub fn log_activity(a: &Activity) {
     log_activity_in(&home(), a)
 }
 
 /// The same, into the activity log kept in `dir`.
+/// Appends `a` to the activity log in `dir`. The activity is the owner's record of what agents and the node did, so a
+/// line that can't be written is said in the log rather than lost without a word; what it records goes on either way.
 pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let path = dir.join("activity.jsonl");
-    let _ = unbrowse_learn::client::private_dir(dir);
-    let _ = unbrowse_learn::client::narrow(dir);
-    // Who called what on which site, for the owner alone.
-    if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
-        if let Ok(line) = unbrowse_files::ACTIVITY.to_vec(a) {
-            let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
-        }
+    if let Err(e) = append_activity(dir, &path, a) {
+        eprintln!("activity: couldn't write {} to {}: {e}", a.what, path.display());
     }
+}
+
+fn append_activity(dir: &std::path::Path, path: &std::path::Path, a: &Activity) -> Result<(), String> {
+    unbrowse_learn::client::private_dir(dir).map_err(|e| e.to_string())?;
+    // Narrowing a folder kept from before is best done, never a reason to drop the line.
+    if let Err(e) = unbrowse_learn::client::narrow(dir) {
+        eprintln!("activity: couldn't narrow {} to the owner: {e}", dir.display());
+    }
+    // Who called what on which site, for the owner alone.
+    let mut f = unbrowse_learn::client::private_file(path, true).map_err(|e| e.to_string())?;
+    let line = unbrowse_files::ACTIVITY.to_vec(a)?;
+    writeln!(f, "{}", String::from_utf8_lossy(&line)).map_err(|e| e.to_string())
 }
 
 /// The newest `limit` lines, newest first.
@@ -997,7 +1054,7 @@ pub fn remember_stake(route_id: &str) {
     let mut all = load_stakes();
     if !all.iter().any(|r| r == route_id) {
         all.push(route_id.to_string());
-        let _ = write_json(&home().join("stakes.json"), &unbrowse_files::STAKES, &all);
+        keep_json(&home().join("stakes.json"), &unbrowse_files::STAKES, &all);
     }
 }
 

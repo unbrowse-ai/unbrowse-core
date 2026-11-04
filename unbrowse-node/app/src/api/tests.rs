@@ -205,7 +205,7 @@ fn a_route_is_found_by_its_page_site_when_the_api_is_on_another(/* #21 */) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a probe: reads the route UNBROWSE_ROUTE names"]
 fn probe_page_routes() {
     let Ok(f) = std::env::var("UNBROWSE_ROUTE") else { return };
     let r: store::Route = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();

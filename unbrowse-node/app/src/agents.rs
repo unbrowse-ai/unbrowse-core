@@ -201,18 +201,8 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u
     all.push(agent.clone());
     save(&all)?;
     drop(held);
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: "This node".into(),
-        what: format!("Created a key for {}", agent.name),
-        kind: "key".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("cap {cap_usdc} USDC a day")),
-    });
+    store::log_activity(&Activity::new("You", "This node", format!("Created a key for {}", agent.name), "key", "done")
+        .note(format!("cap {cap_usdc} USDC a day")));
     let token = token_of(&root, &agent);
     let setup = format!(
         "# Claude Code (MCP):\nclaude mcp add --transport http unbrowse http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\"\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
@@ -326,18 +316,8 @@ pub fn set_cap(index: u32, cap_usdc: f64) -> Result<Agent, String> {
     let out = a.clone();
     save(&all)?;
     drop(held);
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: "This node".into(),
-        what: format!("Set {}'s cap", out.name),
-        kind: "key".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("{before} to {cap_usdc} USDC an epoch; granted on the chain at the node's next pass")),
-    });
+    store::log_activity(&Activity::new("You", "This node", format!("Set {}'s cap", out.name), "key", "done")
+        .note(format!("{before} to {cap_usdc} USDC an epoch; granted on the chain at the node's next pass")));
     Ok(out)
 }
 
@@ -362,18 +342,7 @@ pub fn revoke(index: u32) -> Result<Agent, String> {
     let out = out.ok_or("no such agent")?;
     save(&all)?;
     drop(held);
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: "This node".into(),
-        what: format!("Revoked {}'s key", out.name),
-        kind: "key".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&Activity::new("You", "This node", format!("Revoked {}'s key", out.name), "key", "done"));
     Ok(out)
 }
 
@@ -383,12 +352,27 @@ pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
     list()
         .into_iter()
         .filter(|a| !a.revoked && a.expires > store::now())
-        .find(|a| token_of(&root, a) == token)
+        .find(|a| same_token(&token_of(&root, a), token))
+}
+
+/// Whether a bearer token sent is the one kept, compared whole without stopping at the first difference, so how long
+/// a refusal takes says nothing of how much of a token was right. Every bearer token the node checks goes through it.
+pub fn same_token(kept: &str, sent: &str) -> bool {
+    kept.len() == sent.len() && kept.bytes().zip(sent.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the whole token opens: a prefix, a longer one, one differing in a byte, or none never does.
+    #[test]
+    fn only_the_whole_token_matches() {
+        assert!(same_token("ub_abc123", "ub_abc123"));
+        for sent in ["", "ub_abc12", "ub_abc1234", "ub_abc124", "UB_abc123"] {
+            assert!(!same_token("ub_abc123", sent), "{sent:?}");
+        }
+    }
 
     /// A key's cap reads under its name and under its old one (`cap_unb`, from before fees were USDC), and is written
     /// under both, so a file or a client from before the rename still finds it.

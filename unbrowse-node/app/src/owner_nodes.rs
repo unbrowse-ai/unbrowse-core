@@ -144,19 +144,9 @@ pub async fn follow(node: St<'_>) {
     if let Some(e) = renew_due(node, w).await {
         let told = store::home().join("renew-told.json");
         if store::read_json::<u64>(&told, &unbrowse_files::RENEW_TOLD) != e {
-            let _ = store::write_json(&told, &unbrowse_files::RENEW_TOLD, &e);
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "This node".into(),
-                site: String::new(),
-                what: "Renew your wallet's grant to this node's agents".into(),
-                kind: "key".into(),
-                result: "asked".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(format!("It runs out at {e} (unix time); until it is renewed the agents pay from this node's own deposit after that. Renew in one step: the window's Renew, or `unbrowse-node nodes renew`.")),
-            });
+            store::keep_json(&told, &unbrowse_files::RENEW_TOLD, &e);
+            store::log_activity(&store::Activity::new("This node", "", "Renew your wallet's grant to this node's agents", "key", "asked")
+                .note(format!("It runs out at {e} (unix time); until it is renewed the agents pay from this node's own deposit after that. Renew in one step: the window's Renew, or `unbrowse-node nodes renew`.")));
             node.events.emit("activity", ());
         }
     }
@@ -171,25 +161,14 @@ pub async fn follow(node: St<'_>) {
         let begun = chain::receipts(a.index, now).is_ok_and(|r| !r.is_empty());
         let from = if begun { now + 1 } else { now };
         match agents::set_payer(a.index, from, want) {
-            Ok(()) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "This node".into(),
-                site: String::new(),
-                what: match want {
+            Ok(()) => store::log_activity(&store::Activity::new("This node", "", match want {
                     Some(_) => format!("{} pays from your account's balance", a.name),
                     None => format!("{} pays from this node's own balance", a.name),
-                },
-                kind: "key".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(match want {
+                }, "key", "done").note(match want {
                     Some(w) => format!("Your account {w:#x} allowed this agent to spend from its deposit; from epoch {from}"),
                     None if live => format!("Your account {w:#x} allows this agent, but its deposit of {free} USDC can't cover a call of up to {need} USDC, so the agent pays from this node's own deposit; from epoch {from}"),
                     None => format!("Your account's grant of this agent ended; from epoch {from}"),
-                }),
-            }),
+                })),
             Err(e) => eprintln!("owner's nodes: {}: {e}", a.name),
         }
     }

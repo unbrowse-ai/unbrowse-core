@@ -559,7 +559,7 @@ pub fn remember(chain: &chain::Chain, p: &Proven) {
     let key = format!("{:#x}/{}/{}", p.listing.entry(), p.listing.agent_id, p.listing.route_id);
     if all.get(&key).is_none_or(|k| k.listing.version <= p.listing.version) {
         all.insert(key, p.clone());
-        let _ = store::write_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
+        store::keep_json(&path, &unbrowse_files::KNOWN_LISTINGS, &all);
     }
 }
 

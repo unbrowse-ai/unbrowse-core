@@ -268,7 +268,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     for id in this_pass(&ready, s.list_per_day(), day.listed) {
         // Counted before the write: a listing that lands but answers an error still counts against the day.
         day.listed += 1;
-        let _ = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
+        store::keep_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
         match crate::node::market::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);
@@ -351,21 +351,10 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
     let list = waiting.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
     let note = format!("These routes will be shared in a day: {list}. `unbrowse-node share route <id> off`, or My routes in the window, keeps one private; `unbrowse-node share` shows them all.");
     eprintln!("sharing: {note}");
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: String::new(),
-        what: "Routes it will share".into(),
-        kind: "share".into(),
-        result: "waiting".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(note),
-    });
+    store::log_activity(&store::Activity::new("Node", "", "Routes it will share", "share", "waiting").note(note));
     let mut s = store::load_settings();
     s.share_preview_told = Some(store::now());
-    let _ = store::save_settings(&s);
+    store::log_failed("save the settings", store::save_settings(&s));
 }
 
 /// The owner has seen which routes the node will share (`share_status`): the first listing may go (R2.8).
@@ -373,7 +362,7 @@ pub fn previewed() {
     let mut s = store::load_settings();
     if !s.share_previewed {
         s.share_previewed = true;
-        let _ = store::save_settings(&s);
+        store::log_failed("save the settings", store::save_settings(&s));
         retry_now();
     }
 }
@@ -475,7 +464,7 @@ pub fn announce() {
     if let Some(n) = notice(s.share_routes) {
         eprintln!("{n}");
         s.share_notice_seen = true;
-        let _ = store::save_settings(&s);
+        store::log_failed("save the settings", store::save_settings(&s));
     }
 }
 

@@ -5,7 +5,7 @@
 use unbrowse_core::{load_or_create, KeyStore, KeychainStore};
 
 #[test]
-#[ignore]
+#[ignore = "writes to the user's Keychain"]
 fn root_key_survives_a_restart_in_the_keychain() {
     let store = KeychainStore::new("network.unbrowse.node.test", "root-key").unwrap();
     store.delete().unwrap();

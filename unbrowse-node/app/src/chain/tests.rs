@@ -5,7 +5,7 @@ use super::*;
 /// end when it is delisted; a second read takes only the new blocks and counts no line twice. `cargo test -p
 /// unbrowse-node-app the_chain_shows_each_use_key_and_send_reputation_reads -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "needs Anvil"]
 async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     use crate::rank::reputation::Link;
     let _one = crate::testchain::one_at_a_time().await;
@@ -1225,13 +1225,10 @@ async fn a_new_devnet_forks_arc_testnet() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-/// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an
-/// agent, two paid fetches and a failed one, a claim that splits on chain, then a withdrawal across epochs.
-/// `cargo test -p unbrowse-node-app chain -- --ignored --nocapture`
 /// A chain the node didn't start, already on the devnet's port, is never taken for its devnet; its own devnet,
 /// left running, is. `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app devnet -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "needs Anvil"]
 async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
     let scratch = std::env::temp_dir().join(format!("unbrowse-devnet-mark-test-{}", std::process::id()));
     std::env::set_var("UNBROWSE_HOME", &scratch);
@@ -1276,8 +1273,11 @@ fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
 }
 
 
+/// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an
+/// agent, two paid fetches and a failed one, a claim that splits on chain, then a withdrawal across epochs.
+/// `cargo test -p unbrowse-node-app chain -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "needs Anvil"]
 async fn pays_and_claims_on_a_local_chain() {
     pays_and_claims(18).await;
 }
@@ -1286,7 +1286,7 @@ async fn pays_and_claims_on_a_local_chain() {
 /// line, voucher, cap and claim in its units. `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app
 /// pays_and_claims -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "needs Anvil"]
 async fn pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc() {
     pays_and_claims(6).await;
 }

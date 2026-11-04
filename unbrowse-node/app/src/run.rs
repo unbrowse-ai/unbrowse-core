@@ -279,18 +279,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             crate::report::by_node("failed", "a route still failed after the node walked its page again", None, Some(&route), v);
         }
     }
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: route.site.clone(),
-        what: route.what.clone(),
-        kind: "call".into(),
-        result: if ok { "passed" } else { "failed" }.into(),
-        ms: Some(ms),
-        unb: None,
-        tx: None,
-        note: whole,
-    });
+    store::log_activity(&Activity::new(who.to_string(), route.site.clone(), route.what.clone(), "call", if ok { "passed" } else { "failed" })
+        .ms(ms)
+        .note(whole));
     Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown })
 }
 
@@ -306,7 +297,7 @@ fn writes(route: &store::Route) -> bool {
 /// a listing set or ended meanwhile stays as it was set.
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
-    let _ = store::update_route(&route.id, |now| {
+    let marked = store::update_route(&route.id, |now| {
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
         }
@@ -323,6 +314,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
             }
         }
     });
+    store::log_failed(&format!("record the call on route {}", route.id), marked);
 }
 
 /// What a failed call tells its caller: which step failed and how, and of what the site said only the target's own

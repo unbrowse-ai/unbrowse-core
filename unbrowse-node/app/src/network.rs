@@ -448,19 +448,9 @@ pub fn refuse(payer: Address, why: &str, now: u64) {
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
-    let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "This node".into(),
-        site: String::new(),
-        what: format!("Stopped serving {payer:#x}"),
-        kind: "body".into(),
-        result: "refused".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("{why}; until epoch {}", now + REFUSED_FOR)),
-    });
+    store::keep_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
+    store::log_activity(&store::Activity::new("This node", "", format!("Stopped serving {payer:#x}"), "body", "refused")
+        .note(format!("{why}; until epoch {}", now + REFUSED_FOR)));
 }
 
 /// Why this server refuses `payer` in epoch `now`, while it does.

@@ -369,18 +369,7 @@ pub fn remove(id: &str, who: &str) -> Result<String, String> {
 }
 
 fn note(dir: &Path, who: &str, site: &str, what: &str, note: Option<String>) {
-    store::log_activity_in(dir, &Activity {
-        at: store::now(),
-        who: who.into(),
-        site: site.into(),
-        what: what.into(),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note,
-    });
+    store::log_activity_in(dir, &Activity::new(who, site, what, "vault", "done").note(note));
 }
 
 // ---- importing ----

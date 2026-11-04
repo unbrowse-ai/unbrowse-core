@@ -9,7 +9,8 @@ pub(super) fn tools() -> Value {
     Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": (p.schema)() })).collect())
 }
 
-/// A tool's object of values, each as a string (a number sent bare is its text).
+/// A route's inputs as an agent passed them, every value as the text the route sends: a number or a boolean is
+/// written out (`2` is "2"), since a route's inputs are strings on the wire.
 pub(super) fn strings(v: Option<&Value>) -> HashMap<String, String> {
     v.and_then(|i| i.as_object())
         .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())

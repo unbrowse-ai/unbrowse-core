@@ -128,8 +128,14 @@ impl Default for Events {
 }
 
 impl Events {
+    /// Sends `event` to everyone watching. A payload that doesn't serialise is said in the log and not sent, rather
+    /// than sent as a null a watcher can't tell from a real one; with nobody watching, the send has no one to reach.
     pub fn emit<T: serde::Serialize>(&self, event: &str, payload: T) {
-        let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
+        match serde_json::to_value(payload) {
+            // An error here means nobody is watching.
+            Ok(v) => drop(self.0.send((event.to_string(), v))),
+            Err(e) => eprintln!("events: dropped a {event} event whose payload doesn't serialise: {e}"),
+        }
     }
 
     /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.
@@ -247,7 +253,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     .and_then(|d| d.as_array())
                     .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
                     .unwrap_or_default();
-                do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await
+                do_browse(node, a, BrowseStep { args: steps, site: text_arg(&args, "site"), goal: text_arg(&args, "goal"), session: text_arg(&args, "session") }).await
             })
         },
     },
@@ -338,7 +344,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["verify"],
         cli: "verify",
         run: |node, _, args| Box::pin(async move {
-            let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+            let amount = number_arg(&args, "amount")?;
             crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
         }),
     },
@@ -387,7 +393,6 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
     },
 ];
 
-/// A string argument, empty when it isn't one.
 /// A list of strings an agent passed (`fields`); a lone string is a list of one.
 fn list_arg(args: &Value, k: &str) -> Vec<String> {
     match args.get(k) {
@@ -397,8 +402,15 @@ fn list_arg(args: &Value, k: &str) -> Vec<String> {
     }
 }
 
+/// A string argument, empty when it is absent (`mistyped_arg` has refused one of another type).
 fn text_arg(args: &Value, k: &str) -> String {
     args.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+/// A number argument (`mistyped_arg` has refused one of another type). Required where it is read, so absent it is
+/// refused too: an amount is never read as 0, which can mean "take it off".
+fn number_arg(args: &Value, k: &str) -> Result<f64, Fail> {
+    args.get(k).and_then(Value::as_f64).ok_or_else(|| (StatusCode::BAD_REQUEST, format!("{k} is a number")))
 }
 
 /// The first argument the primitive requires that `args` lacks: absent, null, or an empty string.
@@ -408,11 +420,45 @@ fn missing_arg(p: &Primitive, args: &Value) -> Option<String> {
     required.iter().filter_map(Value::as_str).find(|k| matches!(args.get(*k), None | Some(Value::Null)) || args.get(*k).and_then(Value::as_str) == Some("")).map(String::from)
 }
 
+/// The first argument given with another type than the primitive's schema says, for the scalar types (string, number,
+/// boolean), with the type it takes: refused rather than read as empty, zero or unset.
+fn mistyped_arg(p: &Primitive, args: &Value) -> Option<(String, &'static str)> {
+    let schema = (p.schema)();
+    let properties = schema["properties"].as_object()?;
+    properties.iter().find_map(|(k, s)| {
+        let given = args.get(k).filter(|v| !v.is_null())?;
+        let (fits, ty) = match s["type"].as_str()? {
+            "string" => (given.is_string(), "string"),
+            "number" => (given.is_number(), "number"),
+            "boolean" => (given.is_boolean(), "boolean"),
+            _ => return None,
+        };
+        (!fits).then(|| (k.clone(), ty))
+    })
+}
+
+/// A value from an HTTP path or query, as the type the primitive's schema gives the argument: a number or a boolean
+/// when it reads as one, else the string as it came (which `mistyped_arg` then refuses where a string isn't taken).
+fn typed_http_arg(schema: &Value, k: &str, v: String) -> Value {
+    match schema["properties"][k]["type"].as_str() {
+        Some("number") => v.trim().parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(Value::String(v), Value::Number),
+        Some("boolean") => match v.trim() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(v),
+        },
+        _ => Value::String(v),
+    }
+}
+
 /// Runs a primitive for an agent, whichever surface asked, and counts it under `counted_as` when telemetry knows that
 /// name (an MCP tool, or an HTTP route template).
 async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str) -> Result<Value, Fail> {
     if let Some(k) = missing_arg(p, &args) {
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
+    }
+    if let Some((k, ty)) = mistyped_arg(p, &args) {
+        return Err((StatusCode::BAD_REQUEST, format!("{} takes {k} as a {ty}", p.tool)));
     }
     let started = std::time::Instant::now();
     let r = (p.run)(node, a, args.clone()).await;
@@ -444,9 +490,11 @@ pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers:
             _ => return refuse(StatusCode::BAD_REQUEST, "the body is a JSON object"),
         },
     };
+    let schema = (p.schema)();
     for (k, v) in query.into_iter().chain(path) {
         let k = p.renamed.iter().find(|(http, _)| *http == k).map(|(_, tool)| tool.to_string()).unwrap_or(k);
-        args.insert(k, Value::String(v));
+        let v = typed_http_arg(&schema, &k, v);
+        args.insert(k, v);
     }
     reply(run_primitive(p, &node, &a, Value::Object(args), p.path).await)
 }

@@ -566,7 +566,7 @@ async fn devnet_fork() -> Option<&'static arc::Network> {
         Some(n) if answers(n).await => Some(n),
         _ => None,
     };
-    let _ = store::write_json(&path, &unbrowse_files::DEVNET_NETWORK, &DevnetNetwork { fork: fork.map(|n| n.name.to_string()) });
+    store::keep_json(&path, &unbrowse_files::DEVNET_NETWORK, &DevnetNetwork { fork: fork.map(|n| n.name.to_string()) });
     fork
 }
 

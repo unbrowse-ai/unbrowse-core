@@ -160,7 +160,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
         Ok((route, _)) if route.write && read_only_goal(&goal) => {
-            let _ = store::delete_route(&route.id);
+            store::log_failed(&format!("delete route {}", route.id), store::delete_route(&route.id));
             Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
         }
         // Loading the page found the very call an agent judged wrong for it: what the agent wants takes clicks or
@@ -179,7 +179,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         Ok((route, by)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in superseded(&routes, &goal, &url, &route) {
-                let _ = store::retire_route(&old.id);
+                store::log_failed(&format!("retire route {}", old.id), store::retire_route(&old.id));
             }
             let inputs = inputs_for(&route, &url, body.inputs);
             let r = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await?;
@@ -191,9 +191,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             "next": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." }),
         Err(why) => {
             ready(node, crate::browsers::Need::Hands, browser).await?;
-            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
+            let opened = do_browse(node, a, BrowseStep { args: vec!["open".into(), url.clone()], site: String::new(), goal: goal.clone(), session: body.session.clone() }).await?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
-            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
+            let page = do_browse(node, a, BrowseStep { args: vec!["snapshot".into(), "-i".into()], site: site.clone(), goal: String::new(), session: body.session.clone() }).await?;
             json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
         }
@@ -752,18 +752,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
         };
         let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
         if let Ok((route, _)) = &r {
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who,
-                site: route.site.clone(),
-                what: format!("Learned {}", route.what),
-                kind: "learn".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: None,
-            });
+            store::log_activity(&store::Activity::new(who, route.site.clone(), format!("Learned {}", route.what), "learn", "done"));
         }
         r
     })

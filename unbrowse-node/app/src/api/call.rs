@@ -138,18 +138,9 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         // The listed body was served and goes where a route this node didn't learn itself may not: the call is never
         // made, so it makes no line, and the body is set aside (R2.28). The place under the cap is given back.
         Err(share::NoBody { why, refused: true, .. }) => {
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who: a.name.clone(),
-                site: listed.proven.listing.site.clone(),
-                what: format!("Set aside the body of entry {:.10}…", entry_hex.trim_start_matches("0x")),
-                kind: "network".into(),
-                result: "refused".into(),
-                ms: None,
-                unb: Some(0.0),
-                tx: None,
-                note: Some(why.clone()),
-            });
+            store::log_activity(&store::Activity::new(a.name.clone(), listed.proven.listing.site.clone(), format!("Set aside the body of entry {:.10}…", entry_hex.trim_start_matches("0x")), "network", "refused")
+                .unb(0.0)
+                .note(why.clone()));
             node.events.emit("activity", ());
             return Err((StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
         }
@@ -160,21 +151,12 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
                 share::tried(node, entry, epoch, false);
             }
             let line = held.network_line(entry, None, false);
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who: a.name.clone(),
-                site: listed.proven.listing.site.clone(),
-                what: format!("No node served the body of entry {:.10}…", entry_hex.trim_start_matches("0x")),
-                kind: "network".into(),
-                result: "failed".into(),
-                ms: None,
-                unb: Some(0.0),
-                tx: None,
-                note: Some(match line {
+            store::log_activity(&store::Activity::new(a.name.clone(), listed.proven.listing.site.clone(), format!("No node served the body of entry {:.10}…", entry_hex.trim_start_matches("0x")), "network", "failed")
+                .unb(0.0)
+                .note(match line {
                     Ok(_) => why.clone(),
                     Err(e) => format!("{why}; the failed line wasn't written: {e}"),
-                }),
-            });
+                }));
             node.events.emit("activity", ());
             return Err((StatusCode::BAD_GATEWAY, format!("no node served this route's body, so nothing reached the site ({why})")));
         }
@@ -194,18 +176,9 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             &serde_json::json!({ "entry": entry_hex, "passed": line.passed, "index": line.index })
         );
         share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: a.name.clone(),
-            site: got.route.site.clone(),
-            what: format!("Fetched another contributor's route (entry {:.10}…), which writes; the goal only reads, so nothing ran", entry_hex.trim_start_matches("0x")),
-            kind: "network".into(),
-            result: "kept".into(),
-            ms: None,
-            unb: Some(line.amount),
-            tx: None,
-            note: Some("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".into()),
-        });
+        store::log_activity(&store::Activity::new(a.name.clone(), got.route.site.clone(), format!("Fetched another contributor's route (entry {:.10}…), which writes; the goal only reads, so nothing ran", entry_hex.trim_start_matches("0x")), "network", "kept")
+            .unb(line.amount)
+            .note("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".to_string()));
         node.events.emit("activity", ());
         let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
         return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
@@ -319,18 +292,10 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         share::drop_cached(node, &route).await;
     }
     if let (Some(u), Some(f)) = (&paying, &route.fetched) {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: a.name.clone(),
-            site: route.site.clone(),
-            what: format!("Used another contributor's route (entry {:.10}…), its body served by {}", f.entry_id.trim_start_matches("0x"), u.server.map(|s| format!("{s:#x}")).unwrap_or_else(|| "a node".into())),
-            kind: "network".into(),
-            result: if r.ok { "passed" } else { "failed" }.into(),
-            ms: Some(r.ms),
-            unb: paid,
-            tx: None,
-            note,
-        });
+        store::log_activity(&store::Activity::new(a.name.clone(), route.site.clone(), format!("Used another contributor's route (entry {:.10}…), its body served by {}", f.entry_id.trim_start_matches("0x"), u.server.map(|s| format!("{s:#x}")).unwrap_or_else(|| "a node".into())), "network", if r.ok { "passed" } else { "failed" })
+            .ms(r.ms)
+            .unb(paid)
+            .note(note));
     }
     node.events.tell("call", &started.end(&r, paid));
     node.events.emit("activity", ());

@@ -207,7 +207,7 @@ pub fn on_network_since(node: &str) -> Option<u64> {
         return None;
     }
     let now = store::now();
-    let _ = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since: now });
+    store::keep_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since: now });
     Some(now)
 }
 
@@ -368,18 +368,8 @@ pub async fn renew(node: St<'_>) -> Result<Value, String> {
 pub fn linked(node: St, link: &Link) {
     tell(node, "owner_linked");
     let s = store::load_settings();
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: String::new(),
-        what: "Linked a wallet".into(),
-        kind: "key".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))),
-    });
+    store::log_activity(&store::Activity::new("You", "", "Linked a wallet", "key", "done")
+        .note(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))));
     SIGNED_IN.notify_waiters();
     crate::autolist::retry_now();
     if let Ok(rt) = tokio::runtime::Handle::try_current() {

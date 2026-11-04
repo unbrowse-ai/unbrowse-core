@@ -246,7 +246,7 @@ pub(crate) async fn verify_pass(node: &Arc<Node>) {
             if st.lapse != 0 && st.lapse <= epoch + 1 && st.lapse > epoch && book.skipped.get(&id) != Some(&epoch) {
                 autostake_skip(&id, expected, price);
                 book.skipped.insert(id.clone(), epoch);
-                let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
+                store::keep_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
             }
             continue;
         }
@@ -257,49 +257,19 @@ pub(crate) async fn verify_pass(node: &Arc<Node>) {
                 continue;
             }
             *book.check_spent.entry(epoch).or_default() += price;
-            let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
+            store::keep_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
         }
         match run_check(node, &id, None, HashMap::new()).await {
-            Ok(c) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Checked route {id}"),
-                kind: "bond".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: c.claim,
-                note: Some(format!("stake counts until epoch {}", c.stake.lapse)),
-            }),
-            Err(e) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Couldn't check route {id}"),
-                kind: "bond".into(),
-                result: "failed".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(e),
-            }),
+            Ok(c) => store::log_activity(&store::Activity::new("verifier", "", format!("Checked route {id}"), "bond", "done")
+                .tx(c.claim)
+                .note(format!("stake counts until epoch {}", c.stake.lapse))),
+            Err(e) => store::log_activity(&store::Activity::new("verifier", "", format!("Couldn't check route {id}"), "bond", "failed").note(e)),
         }
     }
 }
 
 /// Says once, in the activity, that a staked route was left to lapse: a refresh fetch wouldn't repay itself.
 pub(crate) fn autostake_skip(id: &str, expected: f64, price: f64) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "verifier".into(),
-        site: String::new(),
-        what: format!("Let route {id} lapse"),
-        kind: "bond".into(),
-        result: "skipped".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("a refresh fetch costs {price} USDC and the next window's expected pool take is {expected:.6}")),
-    });
+    store::log_activity(&store::Activity::new("verifier", "", format!("Let route {id} lapse"), "bond", "skipped")
+        .note(format!("a refresh fetch costs {price} USDC and the next window's expected pool take is {expected:.6}")));
 }

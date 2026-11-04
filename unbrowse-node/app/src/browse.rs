@@ -706,18 +706,8 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     browsed(session, &site);
     let out = Said { out: unsaid(&site, out.out), err: unsaid(&site, out.err), ..out };
     let (text, err) = (out.out.trim_end().to_string(), out.err.trim_end().to_string());
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: site.clone(),
-        what: described(args),
-        kind: "browse".into(),
-        result: if out.ok { "done" } else { "failed" }.into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: (!out.ok).then(|| err.chars().take(200).collect()),
-    });
+    store::log_activity(&Activity::new(who.to_string(), site.clone(), described(args), "browse", if out.ok { "done" } else { "failed" })
+        .note((!out.ok).then(|| err.chars().take(200).collect::<String>())));
     if !out.ok {
         return Err(if err.is_empty() { text } else { err });
     }
@@ -891,18 +881,8 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     let field = if r.code { "code" } else { "password" };
     let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
         .and_then(|said| checked_field(&said));
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: site.clone(),
-        what: format!("Filled the vault login {} into {target}", r.name()),
-        kind: "vault".into(),
-        result: if sent.is_ok() { "done" } else { "failed" }.into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
-    });
+    store::log_activity(&Activity::new(who.to_string(), site.clone(), format!("Filled the vault login {} into {target}", r.name()), "vault", if sent.is_ok() { "done" } else { "failed" })
+        .note(sent.as_ref().err().map(|e| e.chars().take(200).collect::<String>())));
     sent?;
     crate::vault::keep_new(&keep, &r, who)?;
     {
@@ -1012,18 +992,8 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     }
     let checks = r.field.is_secret();
     let sent = send(&site, cmd).and_then(|said| if checks { checked_field(&said) } else { Ok(said) });
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.to_string(),
-        site: site.clone(),
-        what: format!("Filled {} from {} into {target}", r.field.name(), r.shown()?),
-        kind: "vault".into(),
-        result: if sent.is_ok() { "done" } else { "failed" }.into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
-    });
+    store::log_activity(&Activity::new(who.to_string(), site.clone(), format!("Filled {} from {} into {target}", r.field.name(), r.shown()?), "vault", if sent.is_ok() { "done" } else { "failed" })
+        .note(sent.as_ref().err().map(|e| e.chars().take(200).collect::<String>())));
     sent?;
     if r.field.is_secret() {
         // The number as the page may show it back too: in groups of four.
@@ -1160,11 +1130,16 @@ fn closed(sockets: &Path, site: &str) {
 /// one its first page opened in, else the site's own before any page has (a browser with no profile named would be
 /// the one every other profile-less browser on this machine shares).
 fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
-    let profile = match std::fs::read_to_string(profile_file(sockets, site)) {
-        Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
-        _ => profiles.join(site).to_string_lossy().into_owned(),
-    };
+    let profile = profile_in(sockets, profiles, site).to_string_lossy().into_owned();
     vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()]
+}
+
+/// The profile `launch` names for `site`: the one its first page opened in, else the site's own in `profiles`.
+fn profile_in(sockets: &Path, profiles: &Path, site: &str) -> PathBuf {
+    match std::fs::read_to_string(profile_file(sockets, site)) {
+        Ok(profile) if !profile.trim().is_empty() => PathBuf::from(profile.trim()),
+        _ => profiles.join(site),
+    }
 }
 
 /// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
@@ -1266,7 +1241,7 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
 
 /// The profile `site`'s browser runs in, or starts in.
 fn launch_profile(site: &str) -> PathBuf {
-    PathBuf::from(&launch(&sockets(), &store::home().join("profiles"), site)[1])
+    profile_in(&sockets(), &store::home().join("profiles"), site)
 }
 
 /// The profiles held now by a browser launched in them (`hold_profile`).

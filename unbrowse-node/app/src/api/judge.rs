@@ -99,18 +99,8 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         Some(false) => said.push("doesn't change the site".into()),
         None => {}
     }
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: a.name.clone(),
-        site: judged.site.clone(),
-        what: format!("Judged {}", judged.what),
-        kind: "judge".into(),
-        result: if wrong { "wrong" } else { "right" }.into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(said.join("; ")),
-    });
+    store::log_activity(&store::Activity::new(a.name.clone(), judged.site.clone(), format!("Judged {}", judged.what), "judge", if wrong { "wrong" } else { "right" })
+        .note(said.join("; ")));
     let next = match (wrong, &page) {
         (true, Some(_)) => "unbrowse_do with your goal and this url now passes the route over: the node learns the page afresh, or opens it for your hands when loading it isn't enough. Drive it to what you want, and the call your steps send becomes the route.",
         (true, None) => "Kept: the route goes by its new name, so a goal in its old words no longer finds it. Give unbrowse_do a url to learn the route that does your goal.",

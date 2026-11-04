@@ -7781,7 +7781,6 @@ version = "0.1.0"
 dependencies = [
  "agent-browser-core",
  "axum",
- "base64 0.22.1",
  "dirs",
  "futures-util",
  "jsonschema",

@@ -162,7 +162,7 @@ impl Keep {
         if let Some((_, dir)) = &self.sealed {
             let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
             if all.remove(&sealed_name(slot, site, account)).is_some() {
-                let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
+                store::keep_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
             }
         }
         let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
@@ -212,18 +212,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
     let login = Login { site: site.clone(), account, kind: kind.to_string(), counter: 0, created: store::now(), code: false };
     all.push(login.clone());
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.into(),
-        site,
-        what: format!("Added a {} login", if kind == "derived" { "derived-password" } else { "stored-password" }),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&Activity::new(who, site, format!("Added a {} login", if kind == "derived" { "derived-password" } else { "stored-password" }), "vault", "done"));
     Ok(login)
 }
 
@@ -249,18 +238,7 @@ pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) ->
     l.code = true;
     let out = l.clone();
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.into(),
-        site: site.to_string(),
-        what: "Kept a one-time code key".into(),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&Activity::new(who, site.to_string(), "Kept a one-time code key", "vault", "done"));
     Ok(out)
 }
 
@@ -332,18 +310,7 @@ pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, who: &str)
     let info = CardInfo { label: label.clone(), last4: card.last4(), created: store::now() };
     all.push(info.clone());
     store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.into(),
-        site: String::new(),
-        what: format!("Added the card {label}, ending {}", info.last4),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&Activity::new(who, "", format!("Added the card {label}, ending {}", info.last4), "vault", "done"));
     Ok(info)
 }
 
@@ -918,18 +885,8 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
     }
     done.skipped = skipped.into_iter().map(|(why, count)| Skipped { why, count }).collect();
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: who.into(),
-        site: String::new(),
-        what: format!("Imported {} logins", done.added),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: (done.known > 0).then(|| format!("{} already in the vault", done.known)),
-    });
+    store::log_activity(&Activity::new(who, "", format!("Imported {} logins", done.added), "vault", "done")
+        .note((done.known > 0).then(|| format!("{} already in the vault", done.known))));
     Ok(done)
 }
 

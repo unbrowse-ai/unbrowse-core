@@ -434,7 +434,7 @@ fn a_restarted_node_still_skips_a_provider_it_set_aside() {
 /// node per refresh; at the protocol's 20-minute refresh an hour is three of them.
 /// `cargo test -p unbrowse-net --test offline reannouncing_costs -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[ignore = "a measurement: prints what reannouncing costs"]
 async fn reannouncing_costs() {
     const NODES: usize = 8;
     const SITES: usize = 3;

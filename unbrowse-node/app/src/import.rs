@@ -138,18 +138,8 @@ fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
     };
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: host.to_string(),
-        what: "Imported a site's session".into(),
-        kind: "vault".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(format!("{} cookies from {from}", jar.len())),
-    });
+    store::log_activity(&Activity::new("You", host.to_string(), "Imported a site's session", "vault", "done")
+        .note(format!("{} cookies from {from}", jar.len())));
     Ok(Kept { host: host.to_string(), cookies: jar.len(), profiles, profile_error })
 }
 

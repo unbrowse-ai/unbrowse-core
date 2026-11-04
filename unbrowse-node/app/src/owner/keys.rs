@@ -144,18 +144,7 @@ pub(crate) fn import_root(keys: &dyn KeyStore, backup: &str, passphrase: &str) -
 }
 
 pub(crate) fn log_key_event(what: &str) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "You".into(),
-        site: String::new(),
-        what: what.into(),
-        kind: "wallet".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
+    store::log_activity(&store::Activity::new("You", "", what, "wallet", "done"));
 }
 
 /// The browser a passkey command acts in: the node's own for the site, or a DevTools address the owner named.

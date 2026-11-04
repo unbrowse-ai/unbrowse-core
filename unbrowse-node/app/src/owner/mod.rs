@@ -222,18 +222,8 @@ pub(crate) async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Age
         };
         if let Err(e) = on_chain {
             eprintln!("revoking {} on the chain: {e}", a.name);
-            store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "You".into(),
-                site: "This node".into(),
-                what: format!("Revoked {}'s key here; the chain didn't take the revoke", a.name),
-                kind: "key".into(),
-                result: "failed".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(e),
-            });
+            store::log_activity(&store::Activity::new("You", "This node", format!("Revoked {}'s key here; the chain didn't take the revoke", a.name), "key", "failed")
+                .note(e));
         }
     }
     node.events.emit("activity", ());
@@ -267,18 +257,8 @@ pub(crate) fn earn_from_use(on: bool, budget_unb: Option<f64>) -> Result<Earning
     s.auto_stake_unb = budget;
     store::save_settings(&s)?;
     if was != budget {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: "You".into(),
-            site: String::new(),
-            what: if budget > 0.0 { "Turned on Earn from routes I use".into() } else { "Turned off Earn from routes I use".into() },
-            kind: "wallet".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: Some(if budget > 0.0 { format!("A budget of {budget} UNB, from the next epoch close. {}", autostake::RISK) } else { "Stake by use comes off at the next epoch close, and cools".into() }),
-        });
+        store::log_activity(&store::Activity::new("You", "", if budget > 0.0 { "Turned on Earn from routes I use" } else { "Turned off Earn from routes I use" }, "wallet", "done")
+            .note(if budget > 0.0 { format!("A budget of {budget} UNB, from the next epoch close. {}", autostake::RISK) } else { "Stake by use comes off at the next epoch close, and cools".to_string() }));
     }
     Ok(Earning { budget_unb: budget, risk: autostake::RISK })
 }
@@ -331,7 +311,7 @@ mod tests {
     /// End to end on a real site: walk HN search in the node's browser, keep its API call, call it browserless
     /// with a new query. Needs network and Chrome: `cargo test -p unbrowse-node-app -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and Chrome"]
     fn learns_and_calls_a_real_route() {
         let walks = learn::Walks::default();
         let view = learn::walk(&walks, "https://hn.algolia.com/?q=rust").expect("walk");
@@ -359,7 +339,7 @@ mod tests {
 
     /// The agent's path, no human choosing: walk a page with a goal, the node picks the call, keeps it, calls it.
     #[test]
-    #[ignore]
+    #[ignore = "needs the network and Chrome"]
     fn learns_the_goal_without_a_human() {
         let walks = learn::Walks::default();
         let (route, by) = learn::learn_goal(&walks, "https://hn.algolia.com/?q=rust", "search Hacker News stories").expect("learn");

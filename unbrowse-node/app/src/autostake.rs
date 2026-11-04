@@ -60,7 +60,7 @@ pub fn load() -> Book {
 }
 
 fn save(b: &Book) {
-    let _ = store::write_json(&path(), &unbrowse_files::AUTO_STAKE, b);
+    store::keep_json(&path(), &unbrowse_files::AUTO_STAKE, b);
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -294,18 +294,7 @@ async fn self_submit(node: &Node, now: u64) {
 }
 
 fn activity(what: &str, note: &str) {
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "verifier".into(),
-        site: String::new(),
-        what: what.into(),
-        kind: "bond".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: Some(note.into()),
-    });
+    store::log_activity(&store::Activity::new("verifier", "", what, "bond", "done").note(note.to_string()));
 }
 
 /// One route this wallet backs, for the owner to see (§74.1 item 5).

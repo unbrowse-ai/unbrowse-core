@@ -46,8 +46,7 @@ pub(super) struct Door {
 
 pub(super) fn is_owner(door: &Door, headers: &HeaderMap) -> bool {
     let sent = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
-    // Compared whole, without stopping at the first difference.
-    sent.len() == door.owner.len() && sent.bytes().zip(door.owner.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+    crate::agents::same_token(&door.owner, sent)
 }
 
 /// `POST /owner/{command}` with the command's arguments as a JSON object: everything the window does.

@@ -142,18 +142,9 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     b.posted.push(posted.clone());
     b.last = store::now();
     store::write_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS, &b)?;
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: "Settlement".into(),
-        what: format!("Posted the reserve's listing root over {} leaf{}", leaves.len(), if leaves.len() == 1 { "" } else { "s" }),
-        kind: "list".into(),
-        result: "done".into(),
-        ms: None,
-        unb: None,
-        tx: Some(posted.tx.clone()),
-        note: Some("One root an interval for contributors that send their leaves instead of posting (R2.20)".into()),
-    });
+    store::log_activity(&store::Activity::new("Node", "Settlement", format!("Posted the reserve's listing root over {} leaf{}", leaves.len(), if leaves.len() == 1 { "" } else { "s" }), "list", "done")
+        .tx(posted.tx.clone())
+        .note("One root an interval for contributors that send their leaves instead of posting (R2.20)".to_string()));
     Ok(Some(posted))
 }
 

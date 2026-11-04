@@ -221,7 +221,7 @@ pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
         Some(s) if is_install_id(&s.install_id) => (s, false),
         old => {
             let s = Saved { on: old.is_none_or(|o| o.on), install_id: new_install_id() };
-            let _ = store::write_json(path, &unbrowse_files::TELEMETRY, &s);
+            store::keep_json(path, &unbrowse_files::TELEMETRY, &s);
             (s, true)
         }
     }
