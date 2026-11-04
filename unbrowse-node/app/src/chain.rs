@@ -296,7 +296,7 @@ impl OpenValues {
         if fee.saturating_mul(U256::from(5u8)) > deposit {
             return Err("--domain-deposit must cover the five witnesses' fees (5 × --witness-fee)".into());
         }
-        if !(bps >= 1.0 && bps <= 10_000.0 && bps.fract() == 0.0) {
+        if !((1.0..=10_000.0).contains(&bps) && bps.fract() == 0.0) {
             return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
         }
         Ok((unb, deposit, fee, U256::from(bps as u64)))
