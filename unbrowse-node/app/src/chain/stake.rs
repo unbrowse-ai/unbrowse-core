@@ -45,7 +45,7 @@ pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     approve(&p, d.settlement, d.unb, me, unb_units(amount)).await?;
     let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
     store::remember_stake(route_id);
-    log("Staked UNB on a route", "bond", None, &tx, Some(format!("Stake counts from the epoch after this node checks or uses the route (ongoing checks come from frequent/recent users)")));
+    log("Staked UNB on a route", "bond", None, &tx, Some("Stake counts from the epoch after this node checks or uses the route (ongoing checks come from frequent/recent users)".into()));
     Ok(tx)
 }
 
