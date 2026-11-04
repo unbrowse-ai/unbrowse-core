@@ -204,10 +204,12 @@ impl Listings for ServedListings {
             let mut held: Vec<store::HeldRoute> = store::load_held().into_iter().filter(|h| h.site == site).collect();
             held.sort_by_key(|h| std::cmp::Reverse(h.held_at));
             for h in held {
-                if out.iter().any(|l| l.entry_id == h.entry_id) {
+                // Listings of one body are one entry, each with its own words: a held route is skipped only when its
+                // own listing is already in the answer.
+                if out.iter().any(|l| l.entry_id == h.entry_id && l.description == h.description) {
                     continue;
                 }
-                let Some(p) = h.entry_id.parse::<FixedBytes<32>>().ok().and_then(|id| self.0.share.known(id)) else { continue };
+                let Some(p) = h.entry_id.parse::<FixedBytes<32>>().ok().and_then(|id| self.0.share.known_as(id, &h.description)) else { continue };
                 let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
                 out.push(Listing { entry_id: h.entry_id, site: site.to_string(), description: h.description, contributor: h.contributor, fee: h.fee, signed: Some(signed) });
             }
