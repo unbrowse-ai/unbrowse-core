@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use alloy::primitives::{Address, FixedBytes, U256};
 use serde::{Deserialize, Serialize};
 
-use crate::{agents, chain, share, store, Node};
+use crate::{agents, chain, share, store, node::Node};
 
 /// What the setting says before it is turned on (§74.1 item 5).
 pub const RISK: &str = "Stake the node assigns to routes your agents use is backing: a fraud proof on an entry your agents checked through can take that stake, up to ten times the fraudster's own bond across all its backers, and mark this wallet for 90 epochs, during which its pool earnings are burned.";
@@ -501,7 +501,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     } else {
         *book.check_spent.entry(now).or_default() += ev.fee;
         save(&book);
-        let c = crate::run_check_through(node, &rk, e).await?;
+        let c = crate::node::market::run_check(node, &rk, Some(e), std::collections::HashMap::new()).await?;
         (serde_json::to_value(&c).ok(), "staked and checked through the entry you picked".to_string())
     };
     save(&book);

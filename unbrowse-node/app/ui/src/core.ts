@@ -208,7 +208,7 @@ export type {
   Browsers,
 } from "unbrowse";
 
-/** The version of the repository's TERMS.md and PRIVACY.md; the same as `TERMS_VERSION` in the node's main.rs. */
+/** The version of the repository's TERMS.md and PRIVACY.md; the same as `TERMS_VERSION` in the node's app/src/node/mod.rs. */
 export const TERMS_VERSION = "2026-10-29";
 export const TERMS_URL = "https://github.com/unbrowse-ai/unbrowse-core/blob/main/TERMS.md";
 export const PRIVACY_URL = "https://github.com/unbrowse-ai/unbrowse-core/blob/main/PRIVACY.md";

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 
 use crate::listing::{self, Posted};
-use crate::{chain, network, store, Node};
+use crate::{chain, network, store, node::Node};
 use crate::sync::Locked;
 
 /// The most leaves one sender's key may send the poster in an interval.

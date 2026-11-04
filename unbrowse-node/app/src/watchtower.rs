@@ -26,7 +26,7 @@ use unbrowse_net::{PeerId, Standing, Towers};
 use crate::chain::{self, PaidLine, EPOCH};
 use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
-use crate::{agents, Node};
+use crate::{agents, node::Node};
 use crate::sync::Locked;
 
 /// The site's watchtower on a live network, `{site}/tower/v1`: the first site the node knows (`link::sites`).
@@ -375,8 +375,8 @@ mod tests {
             let id = unbrowse_core::load_or_create(&keys).unwrap();
             let node = Arc::new(Node {
                 keys: Box::new(keys),
-                identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-                info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port: 1, dev: true },
+                identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
+                info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 1, dev: true },
                 walks: crate::learn::Walks::default(),
                 chain: chain::Chain::default(),
                 chain_error: std::sync::Mutex::new(None),

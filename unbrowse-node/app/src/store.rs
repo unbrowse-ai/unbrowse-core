@@ -676,7 +676,7 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
-    /// The version of TERMS.md and PRIVACY.md the owner was shown and acknowledged (`crate::TERMS_VERSION`), so the
+    /// The version of TERMS.md and PRIVACY.md the owner was shown and acknowledged (`crate::node::TERMS_VERSION`), so the
     /// window shows a new version once. It no longer decides whether the node joins the network: `peer_network` does.
     #[serde(default)]
     pub terms_accepted: Option<String>,

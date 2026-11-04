@@ -26,7 +26,7 @@ use alloy::primitives::{Address, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{store, St};
+use crate::{store, node::St};
 use crate::sync::{Locked, Shared};
 
 /// How long a sign-in in the browser is waited for.
@@ -90,7 +90,7 @@ pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants:
 /// The page that adds funds to this node (the landing's `/fund`, which mounts Circle's Arc Onramp Kit): the node's
 /// address, the chain the USDC lands on, the smallest top-up that starts the node (`min`, USDC as a decimal) and a
 /// nonce, all in the fragment like the sign-in page's, so none of it reaches a server's log. Card-bought USDC lands at
-/// the node's address and the node's own top-up deposits it, keeping its gas (`crate::top_up`).
+/// the node's address and the node's own top-up deposits it, keeping its gas (`crate::node::background::top_up`).
 pub fn fund_page(site: &str, node: &str, chain_id: u64, min: &str, nonce: &str) -> String {
     format!("{site}/fund/#node={}&chain={chain_id}&min={min}&nonce={nonce}", node.to_lowercase())
 }
@@ -177,7 +177,7 @@ pub fn load(node: &str) -> Option<Link> {
 
 /// The owner's link, when they linked a wallet to this node. Joining needs none (`on_network`).
 pub fn signed_in(node: St) -> Option<Link> {
-    load(&crate::identity(node).ok()?.address)
+    load(&crate::node::identity(node).ok()?.address)
 }
 
 /// When this node went on the network on its own wallet: the first run with the peer network on under this key.
@@ -203,7 +203,7 @@ pub fn on_network_since(node: &str) -> Option<u64> {
     if let Some(t) = [linked, joined].into_iter().flatten().min() {
         return Some(t);
     }
-    if !crate::network_on() {
+    if !crate::node::network_on() {
         return None;
     }
     let now = store::now();
@@ -213,7 +213,7 @@ pub fn on_network_since(node: &str) -> Option<u64> {
 
 /// `on_network_since` for this node.
 pub fn on_network(node: St) -> Option<u64> {
-    on_network_since(&crate::identity(node).ok()?.address)
+    on_network_since(&crate::node::identity(node).ok()?.address)
 }
 
 /// `on_network`, for code with no node at hand: none before the node's key is read.
@@ -255,7 +255,7 @@ fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
 
 /// `link_status`: the linked owner, and whether a sign-in is waited on.
 pub fn status(node: St) -> Result<Value, String> {
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let w = waiting();
     let on = w.nonce.is_some() && w.since.is_some_and(|t| t.elapsed() < WAIT);
     Ok(json!({ "owner": load(&me).map(|l| l.owner), "waiting": on, "error": w.error }))
@@ -273,7 +273,7 @@ pub const IDENTITY_USDC: f64 = 0.05;
 pub async fn funding(node: St<'_>) -> Result<Value, String> {
     let short = needs_funds(node).await?;
     let live = node.chain.network().map(|n| n.name);
-    let address = crate::identity(node)?.address;
+    let address = crate::node::identity(node)?.address;
     let floor = store::load_settings().deposit_floor_usdc;
     let (mut deposited, mut fund) = (None, None);
     if let (Some(_), Ok(keys)) = (live, node.key()) {
@@ -307,7 +307,7 @@ async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, Str
 /// `link_start`: a fresh nonce, the sign-in page opened in the owner's browser, and the node waiting for what the
 /// owner signs there. Starting again drops the earlier wait.
 pub async fn start(node: St<'_>) -> Result<Value, String> {
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
     let nonce = hex::encode(raw);
@@ -346,7 +346,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 /// node asks for from the wallet in one go, and the same calls for a wallet of the owner's own (`nodes renew`). The
 /// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
 pub async fn renew(node: St<'_>) -> Result<Value, String> {
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let l = signed_in(node).ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
     let owner: Address = address(&l.owner)?;
     let grants = crate::owner_nodes::page_grants(node, Some(owner)).await;
@@ -410,7 +410,7 @@ pub fn signed_in_note(mode: store::ShareMode) -> String {
 /// `link_message`: the message the owner's own wallet signs to sign in without the website (R1.13), with a nonce the
 /// node draws now. Any wallet signs it as a plain message (EIP-191, `personal_sign`), on any chain.
 pub fn link_message(node: St, owner: &str) -> Result<Value, String> {
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let owner = address(owner)?;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
@@ -422,7 +422,7 @@ pub fn link_message(node: St, owner: &str) -> Result<Value, String> {
 /// `link_wallet`: signs the owner in with what their own wallet signed of `link_message`'s message: the wallet and
 /// nonce must be the ones the node drew, and the signature the wallet's.
 pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Result<Value, String> {
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let owner = address(owner)?;
     let drawn = waiting().wallet.clone();
     if drawn.as_ref() != Some(&(owner, nonce.to_string())) {
@@ -472,7 +472,7 @@ pub fn tell(node: St, ev: &str) {
 /// The event as the site reads it, `e` the exact text the node's key signed; `None` for a node no owner linked.
 fn signed(node: St, ev: &str) -> Result<Option<Value>, String> {
     use alloy::signers::SignerSync;
-    let me = crate::identity(node)?.address;
+    let me = crate::node::identity(node)?.address;
     let Some(l) = load(&me) else { return Ok(None) };
     let e = json!({ "ev": ev, "node": me.to_lowercase(), "ts": store::now(), "v": node.info.version, "os": std::env::consts::OS, "p": {} }).to_string();
     let sig = crate::chain::owner_signer(node.key()?)?.sign_message_sync(e.as_bytes()).map_err(|e| e.to_string())?;
@@ -632,7 +632,7 @@ mod tests {
         crate::testchain::keep_local();
         let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
         let node = crate::testchain::node("own-wallet");
-        set_node(&crate::identity(&node).unwrap().address);
+        set_node(&crate::node::identity(&node).unwrap().address);
         node.chain.start().await.expect("the devnet");
         let keys = node.key().unwrap();
         crate::agents::ensure_first(keys, 0).unwrap().expect("the first key");
@@ -655,7 +655,7 @@ mod tests {
 
         // A wallet the node didn't draw a nonce for, or a signature over another nonce, links no one.
         let owner = PrivateKeySigner::random();
-        let me = crate::identity(&node).unwrap().address;
+        let me = crate::node::identity(&node).unwrap().address;
         assert!(link_wallet(&node, &owner.address().to_string(), "00", &signed(&owner, &me, "00")).is_err(), "a nonce the node never drew");
         crate::testchain::sign_in(&node);
         assert!(signed_in(&node).expect("linked").linked >= since);

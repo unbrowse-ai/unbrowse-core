@@ -267,7 +267,7 @@ pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64
 /// Keeps the agents' spending keys current (R1.20), never shown and never asked about: a key the node made itself is
 /// renewed here before it runs out, and once the owner has signed in, every live key's cap and expiry are granted on
 /// the chain (`authorizeAgent`) where the chain has none or an older one. A local node writes nothing to the chain.
-pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
+pub async fn keep_granted(node: &std::sync::Arc<crate::node::Node>) {
     let Ok(keys) = node.key() else { return };
     let online = crate::link::on_network(node).is_some() && node.chain.deployed().is_ok();
     let all = list();

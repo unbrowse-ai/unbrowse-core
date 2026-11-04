@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use unbrowse_net::{Claim, Config, Identity, Keypair, Listing, Listings, Multiaddr, Net, PeerId, Registry};
 
 use crate::erc8004::{self, Erc8004Registry};
-use crate::{chain, listing, network, store, Node};
+use crate::{chain, listing, network, store, node::Node};
 use crate::sync::Locked;
 
 /// Which of the owner's nodes this is. A devnet identity runs one.
@@ -811,8 +811,8 @@ mod tests {
         let id = unbrowse_core::load_or_create(&keys).unwrap();
         Arc::new(Node {
             keys: Box::new(keys),
-            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-            info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
+            identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
             walks: crate::learn::Walks::default(),
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),
@@ -960,7 +960,7 @@ mod tests {
         // Learned after a went on the network: listing needs that (R1.35), and a wallet linked to a changes nothing.
         crate::testchain::sign_in(&a);
         store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
-        crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
+        crate::node::market::list_route(&a, "route-flights".into()).await.expect("a lists its route");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
         assert_eq!(crate::recipe::load_body(&content_id).as_deref(), Some(body.as_slice()), "a keeps the body it lists, to serve it");
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(!chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "and releases them on-chain");
 
         // Once a delists, its listing no longer checks.
-        crate::delist_route(&a, "route-flights".into()).await.unwrap();
+        crate::node::market::delist_route(&a, "route-flights".into()).await.unwrap();
         assert!(listing::verify(&b.chain, &v.proven).await.unwrap_err().contains("delisted"));
         let _ = std::fs::remove_dir_all(&scratch);
     }

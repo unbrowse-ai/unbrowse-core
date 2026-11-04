@@ -15,7 +15,7 @@ use alloy::primitives::{Address, Bytes};
 use alloy::providers::Provider;
 
 use crate::rpc::ProviderBuilder;
-use crate::{arc, chain, store, Node};
+use crate::{arc, chain, store, node::Node};
 use crate::sync::Locked;
 
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -213,7 +213,7 @@ pub fn sign_in(node: &Arc<Node>) -> alloy::signers::local::PrivateKeySigner {
 pub fn sign_in_as(node: &Arc<Node>, owner: &alloy::signers::local::PrivateKeySigner) {
     use alloy::signers::SignerSync;
     let owner = owner.clone();
-    crate::link::set_node(&crate::identity(node).unwrap().address);
+    crate::link::set_node(&crate::node::identity(node).unwrap().address);
     let m = crate::link::link_message(node, &owner.address().to_string()).unwrap();
     let sig = owner.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
     crate::link::link_wallet(node, &owner.address().to_string(), m["nonce"].as_str().unwrap(), &format!("0x{}", hex::encode(sig.as_bytes()))).unwrap();
@@ -224,8 +224,8 @@ pub fn node(name: &str) -> Arc<Node> {
     let id = unbrowse_core::load_or_create(&keys).unwrap();
     Arc::new(Node {
         keys: Box::new(keys),
-        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
-        info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
+        identity: std::sync::RwLock::new(Some(Ok(crate::node::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::node::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
         walks: crate::learn::Walks::default(),
         chain: chain::Chain::default(),
         chain_error: std::sync::Mutex::new(None),

@@ -29,7 +29,7 @@ use unbrowse_learn::egress::{Egress, Resolver};
 
 use crate::chain::{self, Deployment, Domains, LeanSettlement};
 use crate::rpc::ProviderBuilder;
-use crate::{store, Node};
+use crate::{store, node::Node};
 #[cfg(test)]
 use crate::sync::Locked;
 
@@ -483,7 +483,7 @@ pub fn cli(args: &[String]) -> i32 {
     let usage = "usage: unbrowse-node domain prove-http <domain> [--send] | domain status <domain> | domain witness [on|off]";
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["prove-http", domain, rest @ ..] if rest.is_empty() || rest == ["--send"] => {
-            match crate::owner_call("domain_prove_http", serde_json::json!({ "domain": domain, "send": !rest.is_empty() })) {
+            match crate::cli::owner_call("domain_prove_http", serde_json::json!({ "domain": domain, "send": !rest.is_empty() })) {
                 Ok(v) => {
                     let p: DomainProof = match serde_json::from_value(v) {
                         Ok(p) => p,
@@ -508,7 +508,7 @@ pub fn cli(args: &[String]) -> i32 {
                 }
             }
         }
-        ["status", domain] => match crate::owner_call("domain_status", serde_json::json!({ "domain": domain })) {
+        ["status", domain] => match crate::cli::owner_call("domain_status", serde_json::json!({ "domain": domain })) {
             Ok(v) => {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 0

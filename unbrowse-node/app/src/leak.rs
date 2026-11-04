@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::listing::SignedListing;
 use crate::store::{self, Activity};
-use crate::{chain, recipe, Node};
+use crate::{chain, recipe, node::Node};
 use crate::sync::Locked;
 
 /// What the node does with a leak it found, kept on disk (`leaks/findings.json`), one record per body.

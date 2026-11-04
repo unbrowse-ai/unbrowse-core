@@ -881,7 +881,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
             r.site
         ));
     }
-    let keep = crate::vault_keep(Ok(keys))?;
+    let keep = crate::node::vault_keep(Ok(keys))?;
     let password = crate::vault::secret_for(&keep, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
@@ -1000,7 +1000,7 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     if !card_granted(&on, &r.label, session) {
         return Err(format!("the owner hasn't approved paying with {} on {on}: fill it through the node's agent API, which asks them", r.shown()?));
     }
-    let keep = crate::vault_keep(Ok(keys))?;
+    let keep = crate::node::vault_keep(Ok(keys))?;
     let value = crate::vault::card_value(&keep, &r)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
     // instead. A month, a year or a name goes in as itself: naming it would rename every "12" the record holds.

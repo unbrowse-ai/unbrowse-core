@@ -9,6 +9,11 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::*;
+use super::keys::{node_vault, passkey_browser, vault_add, vault_import, vault_list, vault_remove, vault_reveal, vault_rotate, wallet_export, wallet_import, wallet_phrase, wallet_restore};
+use super::onchain::{advance_day, agents_spend, backing, board, chain_status, collect_delegation, collect_pool, delegate, delegation, deposit, faucet, fraud_close, fraud_commit, fraud_reveal, leave_network, mark_broken, post_bond, register_backers, release_route, request_unbond, request_withdraw, routes_on_chain, set_commission, stake_route, unbond, undelegate, unstake_route, vote_commit, vote_reveal, wallet, withdraw, withdraw_exit, withdraw_vested};
+use crate::node::market::{check_route, claim_now, delist_route, hold_route, list_route, set_pricing};
+use crate::node::identity;
+use crate::{apischema, autolist, bounty, browsers, earnings, hands, import, money, owner_nodes, passkey, update, witness};
 use crate::apischema::{list, r};
 
 /// A command's run, as `owner()` awaits it.
@@ -1305,6 +1310,8 @@ async fn in_passkey_browser(node: &Arc<Node>, site: String, cdp: Option<String>,
 mod tests {
     use super::*;
     use crate::apischema::{check, types};
+    use crate::learn;
+    use crate::node::IdentityView;
 
     /// Every command is one entry, named as the window and the SDKs send it.
     #[test]
@@ -1338,10 +1345,10 @@ mod tests {
     /// from agent-api.json (`unbrowse-sdk/codegen/generate.py`), and `door.zig` judges by them, never by its own.
     #[test]
     fn the_bridge_sends_and_asks_exactly_what_the_registry_says() {
-        let judge = include_str!("../../window/src/door.zig");
+        let judge = include_str!("../../../window/src/door.zig");
         assert!(judge.contains("@import(\"door_commands.zig\")"), "door.zig judges by the generated lists");
         assert!(!judge.contains("const sent = [") && !judge.contains("const asked = ["), "door.zig keeps no list of its own");
-        let door = include_str!("../../window/src/door_commands.zig");
+        let door = include_str!("../../../window/src/door_commands.zig");
         let mut sent = zig_strings(door, "sent");
         sent.sort();
         let asked: Vec<(String, String)> = zig_strings(door, "asked").chunks(2).map(|q| (q[0].clone(), q[1].clone())).collect();

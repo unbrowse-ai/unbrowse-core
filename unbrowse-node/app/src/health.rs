@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::{chain, update, Node};
+use crate::{chain, update, node::Node};
 use crate::sync::Locked;
 
 /// One part of readiness: whether it is up, and what it is or why not, in a line.
@@ -64,7 +64,7 @@ fn identity(n: &Node) -> Result<String, String> {
 }
 
 fn network(n: &Node) -> Result<String, String> {
-    if !crate::network_on() {
+    if !crate::node::network_on() {
         return Ok("off: the owner keeps this node off the peer network".into());
     }
     if !on_network(n) {
@@ -153,7 +153,7 @@ mod tests {
         let mut s = store::load_settings();
         s.peer_network = true;
         store::save_settings(&s).unwrap();
-        assert!(crate::link::load(&crate::identity(&n).unwrap().address).is_none(), "no wallet linked");
+        assert!(crate::link::load(&crate::node::identity(&n).unwrap().address).is_none(), "no wallet linked");
         let h = of(&n);
         assert!(h.alive && !h.ready, "on the network, it waits for its chain");
         assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
@@ -175,7 +175,7 @@ mod tests {
         let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
         let n = testchain::node("no-settlement");
         let started = n.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(30), crate::start_chain(&started)).await.expect("the chain answers");
+        tokio::time::timeout(std::time::Duration::from_secs(30), crate::node::background::start_chain(&started)).await.expect("the chain answers");
         // Signed in: the chain and Settlement are what it needs now.
         testchain::sign_in(&n);
 
@@ -209,7 +209,7 @@ mod tests {
 
         // It doesn't join, so nothing is announced or served, however long it waits.
         let joining = Arc::clone(&n);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), crate::join_peers(joining, port)).await.is_err(), "join_peers returned");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(5), crate::node::background::join_peers(joining, port)).await.is_err(), "join_peers returned");
         assert!(n.net.get().is_none(), "joined the peer network with no Settlement");
         crate::chain::forget_live();
     }

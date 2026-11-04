@@ -360,7 +360,7 @@ async fn the_node_keeps_its_own_deposit_filled_while_a_wallet_grants_its_keys() 
     }
     send_usdc(&operator, &d, me, 1.0).await.unwrap();
     let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
-    assert!(crate::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
+    assert!(crate::node::background::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
     let s = LeanSettlement::new(d.settlement, &p);
     assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(store::DEPOSIT_FLOOR_USDC));
     forget_live();
@@ -521,7 +521,7 @@ async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_
     mint_stand_in(&anvil.url(), &circle, net.usdc, me, need).await;
     // The node registers its identity (as it joins the network once it can pay) and deposits, by itself.
     crate::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
-    assert!(crate::top_up(&n).await, "the top-up deposits");
+    assert!(crate::node::background::top_up(&n).await, "the top-up deposits");
     let started = said(&crate::money::of(&n).await.unwrap());
     assert_eq!(started["needed_to_start"].as_str(), Some("0.00"), "{started}");
     assert_eq!(started["balance"].as_str().map(|b| b.parse::<f64>().unwrap()), Some(need), "the whole top-up is the balance: {started}");

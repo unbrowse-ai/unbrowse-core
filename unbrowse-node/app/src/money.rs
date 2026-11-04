@@ -9,7 +9,7 @@
 use alloy::primitives::Address;
 use serde::Serialize;
 
-use crate::{agents, chain, link, store, St};
+use crate::{agents, chain, link, store, node::St};
 
 #[derive(Serialize, Debug)]
 pub struct Money {

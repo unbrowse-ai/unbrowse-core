@@ -15,7 +15,7 @@ use std::sync::Arc;
 use alloy::primitives::FixedBytes;
 use serde_json::{json, Value};
 
-use crate::{chain, store, Node};
+use crate::{chain, store, node::Node};
 
 /// The entry a route names: `0x` and 64 hex digits as it is, else the entry of the route this node keeps and lists.
 pub fn entry_of(route: &str, routes: &[store::Route]) -> Result<FixedBytes<32>, String> {
@@ -145,7 +145,7 @@ pub fn cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match crate::owner_call_within(cmd, body, std::time::Duration::from_secs(300)) {
+    match crate::cli::owner_call_within(cmd, body, std::time::Duration::from_secs(300)) {
         Ok(v) if json_out => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0
@@ -197,7 +197,7 @@ mod tests {
         for (line, cmd, body) in cases {
             let (c, b, _) = request(&words(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!((c, &b), (cmd, &body), "{line}");
-            let entry = crate::commands::OWNER_COMMANDS.iter().find(|o| o.name == c).unwrap_or_else(|| panic!("no owner command {c}"));
+            let entry = crate::owner::commands::OWNER_COMMANDS.iter().find(|o| o.name == c).unwrap_or_else(|| panic!("no owner command {c}"));
             crate::apischema::check(&(entry.input)(), &b, &crate::apischema::types()).unwrap_or_else(|e| panic!("{line}: {e}"));
         }
         assert!(request(&words("show 3 --json")).unwrap().2);

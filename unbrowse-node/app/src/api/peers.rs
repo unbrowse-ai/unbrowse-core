@@ -58,11 +58,11 @@ pub(super) async fn node_proof(State(node): State<Arc<Node>>, Query(q): Query<Pr
         Err(_) => return refuse(StatusCode::BAD_REQUEST, "the challenge is 32 bytes, in hex"),
     };
     if !node.unlocked() {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::node::WAITING_FOR_KEY);
     }
     let port = node.info.api_port;
     let (Ok(owner), Ok(root)) = (chain::owner_signer(node.keys.as_ref()), unbrowse_core::RootKey::load(node.keys.as_ref())) else {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::node::WAITING_FOR_KEY);
     };
     let Ok(sig) = owner.sign_hash_sync(&network::endpoint_digest(port, &challenge)) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "couldn't sign");

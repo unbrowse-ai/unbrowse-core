@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
-use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, Node};
+use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, node::Node};
 use crate::sync::Locked;
 
 mod search;
@@ -101,7 +101,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
     if !node.unlocked() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::node::WAITING_FOR_KEY.into()));
     }
     agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into()))
 }
@@ -139,7 +139,7 @@ impl Events {
 
     /// The same, also written to the log in a dev build, so a run can be checked headless.
     pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
-        if crate::DEV {
+        if crate::node::DEV {
             eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
         }
         self.emit(event, payload);
@@ -459,7 +459,7 @@ pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers:
 // Read by the manifest test, which writes agent-api.json; nothing in the running node needs it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn manifest() -> Value {
-    let mut owner: Vec<&crate::commands::OwnerCommand> = crate::commands::OWNER_COMMANDS.iter().collect();
+    let mut owner: Vec<&crate::owner::commands::OwnerCommand> = crate::owner::commands::OWNER_COMMANDS.iter().collect();
     owner.sort_by_key(|c| c.name);
     json!({
         "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
@@ -476,9 +476,9 @@ pub(crate) fn manifest() -> Value {
         "owner": owner.iter().map(|c| {
             let mut entry = json!({ "command": c.name, "description": c.description, "input": (c.input)(), "returns": (c.returns)() });
             let (web, ask) = match c.web {
-                crate::commands::Web::Sent => ("sent", None),
-                crate::commands::Web::Asked(q) => ("asked", Some(q)),
-                crate::commands::Web::Never => ("never", None),
+                crate::owner::commands::Web::Sent => ("sent", None),
+                crate::owner::commands::Web::Asked(q) => ("asked", Some(q)),
+                crate::owner::commands::Web::Never => ("never", None),
             };
             entry["web"] = json!(web);
             if let Some(q) = ask {
