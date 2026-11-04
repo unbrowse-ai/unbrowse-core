@@ -247,7 +247,7 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
         };
         activity(&format!("Verifying by use: route {r} is used less"), &note);
     }
-    // Stake goes on only from free bond: own and delegated, less what is assigned or cooling.
+    // Stake goes on only from free bond: the wallet's own UNB out of the bond.
     let mut free = chain::free_bond(&node.chain, keys).await.unwrap_or(0.0);
     for (r, amount) in on {
         let amount = amount.min(free).floor();
