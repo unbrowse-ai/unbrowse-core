@@ -90,10 +90,11 @@ class UnbrowseOwner(OwnerCommands):
 
     def bounty_post(self, intent: str, amount: float) -> wire.BountyDone:
         """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
-        number of 1,000 UNB, no fee, no deadline. Only you release it, naming the report that answered it, with your own
-        passed paid call to that report's route (``bounty_verify(id, report)``); a declined report never releases. Answer
-        each report within 30 epochs (``bounty_verify``, or ``bounty_decline``, which declines through the report named), or
-        anyone may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
+        number of 1,000 UNB, no fee, no deadline. Only you release it, by a named call: ``bounty_verify(id, report)``
+        makes your next passed paid call to that report's route name the stake and the report, and the stake is released
+        when that call is claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a
+        named call, or ``bounty_decline``, which declines the report named, or every live report in one batch), or anyone
+        may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
         check_bounty_amount(amount)
         return super().bounty_post(intent, amount)
 

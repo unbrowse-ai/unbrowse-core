@@ -301,11 +301,12 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
-Bounties (spec §80): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
+Bounties (spec §80, §84): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
 whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` before it is sent, `check_bounty_amount`);
-`bounty_report(id, route)` reports a route this node lists for a stake's intent; `bounty_verify(id, report)` releases your
-stake on the report you name, with your own claimed, passed paid call to its route; `bounty_decline(id, report=None)`
-declines every report, or through the one named; `bounty_withdraw(id)` asks,
+`bounty_report(id, route)` reports a route this node lists against that stake; `bounty_verify(id, report)` is your word to
+release the stake on that report, so your next passed paid call to its route names it and the stake is released when
+that call is claimed; `bounty_decline(id, report=None)` declines the report named, or every live report in one batch;
+`bounty_withdraw(id)` asks,
 then takes it back 30 epochs on; `bounty_list(mine=None)` and `bounty_show(id)` read amount, reports, `silence_deadline` and
 `withdraw`. The node signs each write with its own key. `bounty_auto(on=None)` reads or sets whether the node reports,
 releases and declines for you as its agent judges (spec §88), on by default.

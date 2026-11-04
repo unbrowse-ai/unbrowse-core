@@ -489,8 +489,9 @@ class UnbrowseNode:
 
         ``intent`` (an ``intent_id`` from ``bounties.judge``) with ``verdict="right"``: this route does that bounty's
         intent, and the node reports it for the bounty, free. ``bounty`` and ``report`` (from ``bounties.release`` or
-        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and the node releases
-        it to the builder once your paid call is claimed; ``"wrong"`` declines the report.
+        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and your next paid call to
+        the entry names it, so the bounty is released to the builder once that call is claimed (spec §84): call the entry
+        once more. ``"wrong"`` declines that report.
         """
         args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "intent": intent, "bounty": bounty, "report": report}
         return self._primitive("unbrowse_judge", args)
