@@ -463,8 +463,6 @@ mod tests {
         a.on(|n| async move {
             let keys = n.keys.as_ref();
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-            // The opening bond, filled, so a's earnings vest whole.
-            chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.25, None).await.unwrap();
             chain::list_entry(&n.chain, keys, "route-news", "news.example", "Search news").await.unwrap();
         });
@@ -538,7 +536,8 @@ mod tests {
         assert!(reverted.is_err(), "the contract refuses it: the proof doesn't take the changed line to the signed root");
         b.leave();
         let ((b_deposit, d), a_mid) = (deposit(), vesting(&a));
-        assert!((a_mid - a_before - 3.0 * 0.15).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
+        // a lists, so half of each claim of its is withheld and staked on the route (R6.9): 0.075 of each 0.15 vests.
+        assert!((a_mid - a_before - 3.0 * 0.075).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
         // The payer's turn and the server's pass: the tower waits.
         c.on(move |_| async move { mine_at((epoch + 1) * EPOCH + EPOCH / 2 + 60).await });
@@ -556,7 +555,7 @@ mod tests {
         // a's two shares of the two lines: vesting, less any part withheld into its bond, which has a higher target
         // two epochs on.
         let a_after = vesting(&a);
-        assert!(a_after > a_mid && a_after - a_mid <= 2.0 * 0.15 + 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
+        assert!(a_after > a_mid && a_after - a_mid <= 2.0 * 0.075 + 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
         let claimed = c.on(move |n| async move {
             let d = n.chain.deployed().unwrap();
             let p = ProviderBuilder::new().connect_http(chain::url());

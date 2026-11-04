@@ -2013,14 +2013,13 @@ mod tests {
         let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
         let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
         let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
-        // x and v bond, stake on y's route and check it with a paid line of their own; v keeps a 20% commission.
+        // x and v stake on y's route, a top-up that is their bond, and check it with a paid line of their own; v keeps a 20% commission.
         let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
         for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
             let l = listing_y.clone();
             peer.on(move |n| async move {
                 let keys = n.keys.as_ref();
                 chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-                chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
                 chain::stake_route(&n.chain, keys, &format!("{ry:#x}"), 50_000.0).await.unwrap();
                 let epoch = chain::current_epoch(&n.chain).await.unwrap();
                 chain::add_network_receipt(agent.index, epoch, ey, None, 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
@@ -2031,6 +2030,9 @@ mod tests {
         let v_addr = format!("{:#x}", v.me());
         let va = v_addr.clone();
         x.on(move |n| async move { chain::delegate(&n.chain, n.keys.as_ref(), &va, 50_000.0).await.unwrap() });
+        // Delegated UNB earns only once v stakes it on a route (R6.30): v stakes it on y's route, with no top-up, since
+        // the delegated UNB covers it. It counts from the next epoch close, which the day below passes.
+        v.on(move |n| async move { chain::stake_route(&n.chain, n.keys.as_ref(), &format!("{ry:#x}"), 50_000.0).await.unwrap() });
         x.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
 
         // p's agent pays x's route three times and y's route four times, and claims.
@@ -2062,10 +2064,15 @@ mod tests {
         assert_eq!(before.verifying.earned + before.delegating.earned, 0.0, "nothing collected yet");
         assert_eq!(txs.len(), 2, "one tap collects the route's pool and the delegation");
         assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12 && (earned.delegating.earned - before.delegating.uncollected).abs() < 1e-12, "what was to collect is what was collected");
-        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's and v's equal stakes; v's
-        // delegators hold 50,000 of its 300,000 bonded and take that share, its new commission waiting the unbonding delay.
-        assert!((earned.verifying.earned - 4.0 * 0.0055 * 0.3 / 2.0).abs() < 1e-12, "verifying {}", earned.verifying.earned);
-        assert!((earned.delegating.earned - 4.0 * 0.0055 * 0.3 / 2.0 * 50_000.0 / 300_000.0).abs() < 1e-12, "delegating {}", earned.delegating.earned);
+        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake;
+        // v's bond is its 50,000 own and the 50,000 delegated it staked, so its delegators take half of v's part (R6.30),
+        // its new commission waiting the unbonding delay. y lists, so half of each claim of its is withheld and staked on
+        // its route (R6.9): those few thousandths of a UNB count beside the 150,000 too, which is why the split is within
+        // a millionth, not exact.
+        let pool = 4.0 * 0.0055 * 0.3;
+        let near = |got: f64, want: f64| (got - want).abs() <= want * 1e-6 && got <= want;
+        assert!(near(earned.verifying.earned, pool / 3.0), "verifying {}", earned.verifying.earned);
+        assert!(near(earned.delegating.earned, pool * 2.0 / 3.0 * 50_000.0 / 100_000.0), "delegating {}", earned.delegating.earned);
         println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
 
         // From its routes: 55% of each line, in whole units, with no pool on its route.
@@ -2201,9 +2208,8 @@ mod tests {
         run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
-            // Enough for the opening bond (in UNB) and the faucet's USDC besides.
+            // The faucet's USDC and UNB; nothing is bonded up front (spec §85: the bond starts at zero).
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-            chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             // Learned after its owner signed in, and the owner shown what it shares.
             crate::testchain::sign_in(&n);

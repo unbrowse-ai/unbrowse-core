@@ -40,14 +40,14 @@ false-fail rate is high (R3.13, R4.27).
 A wallet that lists routes has **one refundable bond** in UNB, covering every key, node and entry it has. Callers bond
 nothing (R6.1).
 
-- **Its price.** The bond opens at **250,000 UNB** and is repriced at each epoch's close: up when more wallets join
-  than the 30-epoch average (each proven fraud counts as 10 joins), down at most 12.5% an epoch, never below the
-  **50,000 UNB** floor. A wallet's base price is the lowest close since it joined, so a later wave of joins never
-  raises an earlier wallet's bond (R6.4 to R6.10).
-- **Filling it.** Listing needs nothing up front. Bounty UNB fills the bond first; after that, **50%** of each USDC claim
-  is withheld, swapped for UNB through the pool and locked in the bond, until the bond reaches its base price. Withheld
-  UNB stays the wallet's (R6.8, R6.9). The earlier target that grew with a wallet's share of fees (R6.22) retired with
-  spec §71.
+- **It is stake, with no price.** The bond is exactly the UNB the wallet has staked on routes, own and delegated, stake
+  cooling off a route included. It starts at zero; there is no bond price, floor, join price or base price (spec §85,
+  which retired R6.4 to R6.7, R6.10 and R6.20).
+- **Filling it.** Listing needs nothing up front. The builder's part of a released bounty is staked on the bounty's
+  route; **50%** of every USDC claim of a wallet that lists is withheld, swapped for UNB through the pool and staked on
+  the routes the claim's lines came from, pro rata; top-ups and delegation are staked on routes the wallet names.
+  Withholding has no target, so it applies to every claim. Withheld UNB stays the wallet's, and comes back by
+  unstaking (R6.8, R6.9, R6.24).
 - **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond, own and delegated, to any route
   (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
   pro rata (R6.25, R6.26). Stake counts while the wallet verifies the route: within 4 epochs, its entry served a claimed
@@ -125,14 +125,14 @@ Nothing here is an offer of any token or a promise of any price or return.
 (`unbrowse-settlement/src/lean/LeanSettlement.sol` `_claim`; [MONEY.md §3](../MONEY.md#3-where-money-flows),
 [§6](../MONEY.md#6-decimals)). Deposits, agent keys with a cap per epoch and an expiry, running vouchers and direct
 claims, a two-epoch withdrawal delay: `deposit`, `authorizeAgent`, `claim` / `claimBatch`, `requestWithdraw`. One UNB
-bond per wallet with the papers' price rule and base price (`Bond.sol`, `_join`, `_foldBase`); withholding into it to
-the base price through the UNB/USDC pool (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
+bond per wallet, its stake on routes from zero (`RouteStakes.sol`, spec §85); half of every claim withheld through the
+UNB/USDC pool and staked on the claim's routes (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
 lapses, cooling, the warm-up and delegation (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73); fraud
 proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the accident vote and marks (spec §73.5);
 14-epoch vesting (`_vest`,
-`withdrawVested`); unbonding above the base price and the stake on routes after 30 epochs (`requestUnbond`, `unbond`). A top-up is the wallet's own write and the contract
-records no backer (`postBond`, R6.23); a backer's UNB has to reach the wallet first, since `postBond` takes it from the
-caller. Agents pay
+`withdrawVested`); stake taken off a route cools 30 epochs and then leaves the bond, the wallet's own UNB withdrawable at
+once (`unstakeFrom`, `release`, `unbond`). A top-up is the wallet's own `stakeOn` and the contract records no backer
+(R6.23); a backer's UNB has to reach the wallet first, since the top-up takes it from the caller. Agents pay
 other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC) a fetch and the key's cap
 (`api/call.rs` `call_entry`, `chain::reserve`). The node claims by itself once a claim is worth its gas
 (`chain::claim_due`, [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way

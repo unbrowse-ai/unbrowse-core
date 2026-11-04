@@ -275,7 +275,7 @@ pub fn types() -> Map<String, Value> {
         ("LeftNetwork", all(json!({ "tx": s(), "back_at": int() }))),
         (
             "DomainProof",
-            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_unb": num(),
+            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_usdc": num(),
                 "request": int_null(), "tx": s_null(), "next": s() })),
         ),
         (
@@ -369,8 +369,7 @@ pub fn types() -> Map<String, Value> {
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
-                "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_assigned": num(), "bond_base": num(), "bond_unbonding": num(),
-                "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
+                "withdraw_epoch": int(), "bond": num(), "bond_own": num(), "bond_cooling": num(), "bond_free": num(), "bond_left": yes(),
                 "bond_delegated": num(), "commission": num(), "next_commission": num(), "commission_from": int(), "marked_until": int(), "marks": int(),
                 // Each day as [day, USDC earned].
                 "earned": all(json!({ "entries": num(), "holding": num(), "pool": num(), "lines": int(), "by_day": list(list(num())) })),

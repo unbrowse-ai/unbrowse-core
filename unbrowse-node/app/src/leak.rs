@@ -218,7 +218,8 @@ pub async fn pass(node: &Node) {
                 continue;
             }
             if f.revealed.is_some() || f.committed.is_some() {
-                if epoch >= opened + 7 {
+                // The share is paid once no earlier commitment can still be revealed: `claims.vest` after the first reveal.
+                if epoch > opened + chain::VEST_EPOCHS {
                     match chain::leak_close(&node.chain, keys, digest).await {
                         Ok(tx) => update(&|x| x.closed = Some(tx.clone())),
                         Err(e) => update(&|x| x.waiting = Some(e.clone())),

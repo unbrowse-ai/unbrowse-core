@@ -397,7 +397,7 @@ class DomainProof(TypedDict):
     file: str
     served: Optional[str]
     unreachable: Optional[str]
-    deposit_unb: float
+    deposit_usdc: float
     request: Optional[int]
     tx: Optional[str]
     next: str
@@ -1343,15 +1343,11 @@ class Wallet(TypedDict):
     deposit: float
     pending_withdrawal: float
     withdraw_epoch: int
-    bond_filled: float
-    bond_target: float
-    bond_assigned: float
-    bond_base: float
-    bond_unbonding: float
-    bond_unbond_epoch: int
-    bond_join_epoch: int
+    bond: float
+    bond_own: float
+    bond_cooling: float
+    bond_free: float
     bond_left: bool
-    join_price: float
     bond_delegated: float
     commission: float
     next_commission: float
@@ -1551,10 +1547,8 @@ OWNER_WEB: Dict[str, str] = {
     "passkey_remove": "never",
     "passkey_use": "never",
     "passkeys": "never",
-    "post_bond": "sent",
     "register_backers": "sent",
     "release_route": "sent",
-    "request_unbond": "sent",
     "request_withdraw": "sent",
     "restart": "sent",
     "routes": "sent",
@@ -1771,7 +1765,7 @@ class OwnerCommands:
         return self.command("forget_session", {"host": host})
 
     def fraud_close(self, pair: str, id: str) -> str:
-        """Closes a fraud case once its vote is over and settles the route's frozen backers, answering the transaction."""
+        """Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share."""
         return self.command("fraud_close", {"pair": pair, "id": id})
 
     def fraud_commit(self, proof: ProofListings) -> FraudCommitted:
@@ -1819,7 +1813,7 @@ class OwnerCommands:
         return self.command("import_session", {"host": host})
 
     def leave(self) -> LeftNetwork:
-        """Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first."""
+        """Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first."""
         return self.command("leave")
 
     def link_message(self, owner: str) -> LinkMessage:
@@ -1878,10 +1872,6 @@ class OwnerCommands:
         """The passkeys the node keeps, whether it makes them, and the sites it never does."""
         return self.command("passkeys")
 
-    def post_bond(self, amount: float) -> str:
-        """Posts UNB from the wallet to the wallet's one entry bond, answering the transaction."""
-        return self.command("post_bond", {"amount": amount})
-
     def register_backers(self, id: str) -> int:
         """Freezes every backer of a route that an open fraud proof reaches, answering how many it judged."""
         return self.command("register_backers", {"id": id})
@@ -1889,10 +1879,6 @@ class OwnerCommands:
     def release_route(self, id: str) -> str:
         """Frees stake taken off a route once it has cooled, answering the transaction."""
         return self.command("release_route", {"id": id})
-
-    def request_unbond(self, amount: float) -> str:
-        """Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period."""
-        return self.command("request_unbond", {"amount": amount})
 
     def request_withdraw(self, amount: float) -> str:
         """Asks to take USDC out of the deposit, which withdraw completes two epochs later."""
@@ -1943,11 +1929,11 @@ class OwnerCommands:
         return self.command("sites")
 
     def stake_route(self, id: str, amount: float) -> str:
-        """Assigns UNB of the bond, own and delegated, to any route, answering the transaction. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
+        """Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
         return self.command("stake_route", {"id": id, "amount": amount})
 
     def unbond(self) -> str:
-        """Completes an unbonding whose period has passed: the UNB comes back to the wallet."""
+        """Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it."""
         return self.command("unbond")
 
     def undelegate(self, wallet: str, amount: float) -> str:
