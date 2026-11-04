@@ -17,6 +17,19 @@ pub fn read_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
     }
 }
 
+/// Shows `prompt` on the terminal, then reads one line from it, echoed as it is typed: a yes or a no.
+pub fn read_line(prompt: &str) -> Result<String, String> {
+    #[cfg(test)]
+    {
+        say(prompt)?;
+        test::next().map(|l| l.to_string()).ok_or_else(|| no_terminal("a test has no terminal"))
+    }
+    #[cfg(not(test))]
+    {
+        imp::read_line(prompt).map_err(|e| no_terminal(&e.to_string()))
+    }
+}
+
 /// Writes `text` on the terminal.
 pub fn say(text: &str) -> Result<(), String> {
     #[cfg(test)]
@@ -75,6 +88,15 @@ mod imp {
         t.flush()
     }
 
+    pub fn read_line(prompt: &str) -> std::io::Result<String> {
+        let mut t = open()?;
+        t.write_all(prompt.as_bytes())?;
+        t.flush()?;
+        let mut line = String::new();
+        std::io::BufReader::new(&t).read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    }
+
     pub fn read_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
         let mut t = open()?;
         let fd = t.as_raw_fd();
@@ -114,6 +136,14 @@ mod imp {
         let mut out = std::fs::OpenOptions::new().write(true).open("CONOUT$")?;
         out.write_all(text.as_bytes())?;
         out.flush()
+    }
+
+    pub fn read_line(prompt: &str) -> std::io::Result<String> {
+        let input = std::fs::OpenOptions::new().read(true).write(true).open("CONIN$")?;
+        say(prompt)?;
+        let mut line = String::new();
+        std::io::BufReader::new(&input).read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\n', '\r']).to_string())
     }
 
     pub fn read_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
