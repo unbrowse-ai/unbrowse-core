@@ -377,13 +377,22 @@ pub fn revoke(index: u32) -> Result<Agent, String> {
     Ok(out)
 }
 
+/// Compares two strings without stopping at the first difference, so how long it takes says nothing about where two
+/// tokens differ. A bearer token compared with `==` leaks its bytes one position at a time to a caller that can
+/// measure the comparison; both the agent's token (`by_token`) and the owner's (`api::window::is_owner`) are compared
+/// this way, in one place, so they cannot drift apart again. The length is not a secret — every token is `unb_` and 48
+/// hex digits, the owner's 64 — so checking it first costs nothing.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 /// Which agent a bearer token belongs to, if any live one.
 pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
     let root = RootKey::load(keys).ok()?;
     list()
         .into_iter()
         .filter(|a| !a.revoked && a.expires > store::now())
-        .find(|a| token_of(&root, a) == token)
+        .find(|a| constant_time_eq(&token_of(&root, a), token))
 }
 
 #[cfg(test)]
@@ -550,5 +559,26 @@ mod tests {
         assert!(!std::fs::read_to_string(home.join("agents.json")).unwrap().contains("approval_usd"), "the threshold is no longer written");
         revoke(a.index).unwrap();
         assert!(by_token(&keys, &token(&keys, &a)).is_none());
+    }
+
+    /// The token comparison agrees with `==` on every pair — a token opens the node exactly when it is the key's —
+    /// but, unlike `==`, it compares every byte rather than stopping at the first difference, so how long it takes
+    /// never says where two tokens differ (the owner's token is compared the same way, in `api::window::is_owner`).
+    #[test]
+    fn the_token_comparison_agrees_with_equality_and_reads_every_byte() {
+        let tok = "unb_0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(constant_time_eq(tok, tok), "a token equals itself");
+        assert!(constant_time_eq("", ""), "two empty tokens agree");
+        // One differing byte, at every position: each is refused, and each agrees with `==`.
+        for i in 0..tok.len() {
+            let mut b = tok.as_bytes().to_vec();
+            b[i] = if b[i] == b'0' { b'1' } else { b'0' };
+            let diff = String::from_utf8(b).unwrap();
+            assert!(!constant_time_eq(&diff, tok), "a difference at byte {i} is caught");
+            assert_eq!(constant_time_eq(&diff, tok), diff == tok, "byte {i} agrees with ==");
+        }
+        // Lengths that differ are refused outright, never compared past the end.
+        assert!(!constant_time_eq(tok, &tok[..tok.len() - 1]), "a shorter token is refused");
+        assert!(!constant_time_eq("", tok), "empty is refused against a token");
     }
 }
