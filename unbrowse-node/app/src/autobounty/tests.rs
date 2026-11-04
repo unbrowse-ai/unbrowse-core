@@ -3,16 +3,16 @@ use super::*;
 const ME: Address = Address::repeat_byte(0xee);
 const OTHER: Address = Address::repeat_byte(0x0a);
 
-fn stake(id: u64, poster: Address, intent: u8, text: &str, first_rid: u64) -> Stake {
-    Stake { id, poster, state: 1, intent: FixedBytes::repeat_byte(intent), text: text.into(), since: 1, first_rid, seen: 0, declines: 0, amount: 1_000.0 }
+fn stake(id: u64, poster: Address, intent: u8, text: &str) -> Stake {
+    Stake { id, poster, state: 1, intent: FixedBytes::repeat_byte(intent), text: text.into(), since: 1, exit_at: 0, asked_at: 0, amount: 1_000.0 }
 }
 
-fn rep(rid: u64, intent: u8, builder: Address, at: u64, n: u64) -> Rep {
-    Rep { rid, intent: FixedBytes::repeat_byte(intent), entry: FixedBytes::repeat_byte(0x50 + rid as u8), builder, at, n }
+fn rep(rid: u64, id: u64, builder: Address, at: u64, n: u64) -> Rep {
+    Rep { rid, id, entry: FixedBytes::repeat_byte(0x50 + rid as u8), builder, at, n, status: chain::REPORT_LIVE }
 }
 
 fn board(epoch: u64, stakes: Vec<Stake>, reports: Vec<Rep>) -> Board {
-    Board { epoch, me: ME, stakes, reports, released: BTreeMap::new() }
+    Board { epoch, me: ME, stakes, reports }
 }
 
 fn listed_on(site: &str) -> Vec<Listed> {
@@ -21,6 +21,10 @@ fn listed_on(site: &str) -> Vec<Listed> {
 
 fn said(does: bool) -> Said {
     Said { does, by: "agent".into(), at: 1 }
+}
+
+fn naming(id: u64, rid: u64, line: Option<(u32, u64, u64)>) -> Naming {
+    Naming { bounty: id, report: rid, entry: FixedBytes::repeat_byte(0x50 + rid as u8), line, by: "agent".into(), at: 1 }
 }
 
 /// A poster is skipped only with at least 3 declines that are at least 0.8 of what it answered (R8.32), at each edge.
@@ -65,7 +69,7 @@ fn an_intent_names_a_site_by_its_domain_or_its_name() {
 #[test]
 fn a_listed_route_is_put_to_the_agent_and_reported_on_its_yes() {
     let routes = listed_on("www.example.com");
-    let b = board(5, vec![stake(1, OTHER, 1, "index example listings", 1)], vec![]);
+    let b = board(5, vec![stake(1, OTHER, 1, "index example listings")], vec![]);
     let p = plan(&b, &routes, &Memory::default(), true, 3);
     assert_eq!(p.judge.len(), 1);
     assert_eq!((p.judge[0].route_id.as_str(), p.judge[0].intent.as_str(), p.judge[0].open_unb), ("route-items", "index example listings", 1_000.0));
@@ -83,106 +87,151 @@ fn a_listed_route_is_put_to_the_agent_and_reported_on_its_yes() {
 
     // Another site's route, and the owner's own stake, are never asked about.
     assert_eq!(plan(&b, &listed_on("other.example"), &Memory::default(), true, 3), Plan::default());
-    let own = board(5, vec![stake(1, ME, 1, "index example listings", 1)], vec![]);
+    let own = board(5, vec![stake(1, ME, 1, "index example listings")], vec![]);
     assert!(plan(&own, &routes, &Memory::default(), true, 3).judge.is_empty());
 }
 
-/// An intent whose open stakes all belong to posters with mostly declines isn't reported, nor asked about; one stake
-/// from a poster with a fair record is enough to report (R8.32).
+/// An intent whose open stakes all belong to posters with mostly declines isn't reported, nor asked about; a stake
+/// from a poster with a fair record on it is reported, and only that one (R8.32).
 #[test]
 fn an_intent_held_only_by_decliners_goes_unreported() {
     let routes = listed_on("example.com");
-    let mut decliner = stake(1, OTHER, 1, "index example", 1);
-    decliner.declines = 3;
-    let b = board(5, vec![decliner.clone()], vec![]);
+    // Stake 9 is the decliner's record: three reports, all declined.
+    let mut record = vec![rep(1, 9, OTHER, 1, 1), rep(2, 9, OTHER, 1, 2), rep(3, 9, OTHER, 1, 3)];
+    for r in &mut record {
+        r.status = chain::REPORT_DECLINED;
+    }
+    let closed = Stake { state: 3, ..stake(9, OTHER, 9, "old") };
+    let b = board(5, vec![closed.clone(), stake(1, OTHER, 1, "index example")], record.clone());
     let mut m = Memory::default();
     m.routes.insert(route_key("route-items", &FixedBytes::repeat_byte(1)), said(true));
     assert_eq!(plan(&b, &routes, &m, true, 3), Plan::default());
     assert_eq!(plan(&b, &routes, &Memory::default(), true, 3), Plan::default());
-    // The same decliner with releases enough to bring its share under 0.8 is reported again.
-    let mut released = b.clone();
-    released.released.insert(1, 1);
-    assert_eq!(plan(&released, &routes, &m, true, 3).report.len(), 1, "3 declines of 4 answered");
-    // A fair poster on the same intent is reason enough.
-    let fair = board(5, vec![decliner, stake(2, Address::repeat_byte(0x0b), 1, "index example", 1)], vec![]);
+    // The same decliner with a release on its record, bringing its share under 0.8, is reported again.
+    let mut released = record.clone();
+    released.push(Rep { status: chain::REPORT_RELEASED, ..rep(4, 9, OTHER, 1, 4) });
+    let b2 = board(5, vec![closed.clone(), stake(1, OTHER, 1, "index example")], released);
+    assert_eq!(plan(&b2, &routes, &m, true, 3).report.len(), 1, "3 declines of 4 answered");
+    // A fair poster's stake on the same intent is reported; the decliner's isn't.
+    let fair = board(5, vec![closed, stake(1, OTHER, 1, "index example"), stake(2, Address::repeat_byte(0x0b), 1, "index example")], record);
     let p = plan(&fair, &routes, &m, true, 3);
-    assert_eq!(p.report.len(), 1);
+    assert_eq!(p.report.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
     let p = plan(&fair, &routes, &Memory::default(), true, 3);
     assert_eq!(p.judge[0].open_unb, 1_000.0, "only the fair poster's stake counts as open");
 }
 
-/// A builder's report already counted against every open stake isn't filed again; a stake opened after it is, once the
-/// contract's one-report-a-window has passed.
+/// A report is filed against each open stake on the intent, one each; a stake this builder holds a live report on isn't
+/// reported again until that one is answered (R8.4).
 #[test]
-fn a_report_already_counted_is_never_filed_again() {
+fn each_stake_is_reported_once_while_its_report_is_live() {
     let routes = listed_on("example.com");
     let mut m = Memory::default();
     m.routes.insert(route_key("route-items", &FixedBytes::repeat_byte(1)), said(true));
-    let counted = board(9, vec![stake(1, OTHER, 1, "index example", 1)], vec![rep(1, 1, ME, 5, 1)]);
-    assert!(plan(&counted, &routes, &m, true, 3).report.is_empty());
-    let later = board(20, vec![stake(1, OTHER, 1, "index example", 1), stake(2, OTHER, 1, "index example", 2)], vec![rep(1, 1, ME, 5, 1)]);
-    assert!(plan(&later, &routes, &m, true, 3).report.is_empty(), "inside the report's window the contract refuses a second");
-    let after = Board { epoch: 36, ..later };
-    assert_eq!(plan(&after, &routes, &m, true, 3).report, vec![(2, FixedBytes::repeat_byte(0x77), "route-items".to_string())]);
+    let two = vec![stake(1, OTHER, 1, "index example"), stake(2, Address::repeat_byte(0x0b), 1, "index example")];
+    let p = plan(&board(9, two.clone(), vec![]), &routes, &m, true, 3);
+    assert_eq!(p.report.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2], "one report on each stake");
+    let live = board(9, two.clone(), vec![rep(1, 1, ME, 5, 1)]);
+    assert_eq!(plan(&live, &routes, &m, true, 3).report.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
+    let mut declined = rep(1, 1, ME, 5, 1);
+    declined.status = chain::REPORT_DECLINED;
+    let answered = board(9, two, vec![declined]);
+    assert_eq!(plan(&answered, &routes, &m, true, 3).report.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2], "a declined report frees the stake");
 }
 
-/// The poster's node asks about each report not yet answered, releases on the agent's yes, declines on its no (only the
-/// run of reports from the first that it refused), tells what is owed with the lead left, and at a window's end
-/// declines what is due, after the releases it can try (R8.33, R8.34).
+/// The poster's node asks about each live report, declines one its agent refused (that one alone), tells what is owed
+/// with the lead left, and at a window's end declines what is due in one batch (R8.33, R8.34).
 #[test]
-fn a_posters_reports_are_released_declined_or_told() {
-    let s = stake(4, ME, 2, "index example", 1);
-    let reports = vec![rep(1, 2, OTHER, 10, 1), rep(2, 2, Address::repeat_byte(0x0b), 12, 2)];
+fn a_posters_reports_are_asked_refused_or_declined_at_the_end() {
+    let s = stake(4, ME, 2, "index example");
+    let reports = vec![rep(1, 4, OTHER, 10, 1), rep(2, 4, Address::repeat_byte(0x0b), 12, 2)];
     let b = |epoch| board(epoch, vec![s.clone()], reports.clone());
     let none = Memory::default();
     let p = plan(&b(20), &[], &none, true, 3);
     assert_eq!(p.release_asks.iter().map(|a| (a.bounty, a.report)).collect::<Vec<_>>(), vec![(4, 1), (4, 2)]);
-    assert!(p.owed.is_empty() && p.decline.is_empty() && p.release.is_empty());
+    assert!(p.owed.is_empty() && p.decline.is_empty() && p.refuse.is_empty() && p.claim.is_empty());
 
     // Three epochs left on report 1: owed.
     let p = plan(&b(37), &[], &none, true, 3);
     assert_eq!(p.owed.iter().map(|o| (o.report, o.epochs_left, o.answer_by)).collect::<Vec<_>>(), vec![(1, 3, 40)]);
     assert!(p.decline.is_empty());
 
-    // Its last epoch: declined through it, the later one still asked and now owed.
+    // Its last epoch: declined in a batch through it, the later one still asked and now owed.
     let p = plan(&b(40), &[], &none, true, 3);
-    assert_eq!(p.decline, vec![Decline { id: 4, through: 1, why: Why::WindowEnd, approved: vec![] }]);
+    assert_eq!(p.decline, vec![Decline { id: 4, through: 1, approved: vec![] }]);
     assert_eq!(p.release_asks.iter().map(|a| a.report).collect::<Vec<_>>(), vec![2]);
     assert_eq!(p.owed.iter().map(|o| (o.report, o.epochs_left)).collect::<Vec<_>>(), vec![(2, 2)]);
 
-    // Approved but not yet released at the window's end: tried first, declined if it can't be.
-    let mut m = Memory::default();
-    m.reports.insert(report_key(4, 1), said(true));
-    let p = plan(&b(40), &[], &m, true, 3);
-    assert_eq!(p.release, vec![(4, 1)]);
-    assert_eq!(p.decline, vec![Decline { id: 4, through: 1, why: Why::WindowEnd, approved: vec![1] }]);
-    let p = plan(&b(20), &[], &m, true, 3);
-    assert_eq!((p.release, p.decline), (vec![(4, 1)], vec![]), "before the window's end an approval only waits for its claim");
-
-    // A no on report 1 declines it; a no on report 2 alone waits, since declining it would decline report 1 too.
-    let mut m = Memory::default();
-    m.reports.insert(report_key(4, 1), said(false));
-    m.reports.insert(report_key(4, 2), said(true));
-    let p = plan(&b(20), &[], &m, true, 3);
-    assert_eq!(p.decline, vec![Decline { id: 4, through: 1, why: Why::Refused, approved: vec![] }]);
-    assert_eq!(p.release, vec![(4, 2)]);
+    // A no declines that report alone, whichever it is; a yes is a naming, and is asked no more.
     let mut m = Memory::default();
     m.reports.insert(report_key(4, 2), said(false));
+    m.reports.insert(report_key(4, 1), said(true));
+    m.named.insert(report_key(4, 1), naming(4, 1, None));
     let p = plan(&b(20), &[], &m, true, 3);
-    assert!(p.decline.is_empty());
-    assert_eq!(p.release_asks.iter().map(|a| a.report).collect::<Vec<_>>(), vec![1], "report 2 is answered, report 1 still asked");
+    assert_eq!(p.refuse, vec![(4, 2)]);
+    assert!(p.release_asks.is_empty() && p.decline.is_empty());
+    assert!(p.claim.is_empty(), "nothing to claim until a call carries the naming");
+
+    // At the window's end a naming whose call wasn't claimed is declined with the rest, and said so.
+    let p = plan(&b(40), &[], &m, true, 3);
+    assert_eq!(p.decline, vec![Decline { id: 4, through: 1, approved: vec![1] }]);
 
     // A declined report owes nothing.
-    let mut declined = s.clone();
-    declined.declines = 2;
-    assert_eq!(plan(&board(40, vec![declined], reports.clone()), &[], &none, true, 3), Plan::default());
+    let mut declined = reports.clone();
+    for r in &mut declined {
+        r.status = chain::REPORT_DECLINED;
+    }
+    assert_eq!(plan(&board(40, vec![s.clone()], declined), &[], &none, true, 3), Plan::default());
+}
+
+/// A report filed after the poster asked to withdraw can't burn the stake (R8.6): it is asked about, but never owed
+/// nor declined at its window's end.
+#[test]
+fn a_late_report_is_never_declined_for_silence() {
+    let s = Stake { exit_at: 60, asked_at: 1, ..stake(4, ME, 2, "index example") };
+    let b = board(40, vec![s], vec![rep(2, 4, OTHER, 10, 2)]);
+    let p = plan(&b, &[], &Memory::default(), true, 3);
+    assert!(p.decline.is_empty() && p.owed.is_empty());
+    assert_eq!(p.release_asks.len(), 1);
+}
+
+/// A naming whose line is written is claimed at once while its stake is open and its report live, and forgotten once
+/// either isn't.
+#[test]
+fn a_named_line_is_claimed_then_forgotten() {
+    let s = stake(4, ME, 2, "index example");
+    let mut m = Memory::default();
+    m.named.insert(report_key(4, 1), naming(4, 1, Some((0, 9, 3))));
+    let p = plan(&board(10, vec![s.clone()], vec![rep(1, 4, OTHER, 9, 1)]), &[], &m, true, 3);
+    assert_eq!((p.claim.clone(), p.forget.clone()), (vec![(4, 1)], vec![]));
+    let mut released = rep(1, 4, OTHER, 9, 1);
+    released.status = chain::REPORT_RELEASED;
+    let done = board(10, vec![Stake { state: 2, ..s }], vec![released]);
+    let p = plan(&done, &[], &m, true, 3);
+    assert_eq!((p.claim, p.forget), (vec![], vec![(4, 1)]));
+}
+
+/// The owner's word is carried by the next passed line its own wallet pays to the reported entry, once: never by a line
+/// another payer signs, and never to another entry (R8.26).
+#[test]
+fn a_naming_rides_the_owners_next_line_to_its_entry() {
+    let _home = store::scratch_home("autobounty-naming");
+    let entry = FixedBytes::repeat_byte(0x51);
+    approve(ME, 4, 1, entry, "owner").unwrap();
+    assert_eq!(naming_for(ME, OTHER, entry), None, "another payer's line is no named call of the poster's");
+    assert_eq!(naming_for(ME, ME, FixedBytes::repeat_byte(0x52)), None, "a line to another entry names nothing");
+    assert_eq!(naming_for(ME, ME, entry), Some([4, 1]));
+    assert!(wants_named_call(ME, entry));
+    edit(ME, |m| m.named.get_mut("4:1").unwrap().line = Some((0, 3, 7))).unwrap();
+    assert_eq!(naming_for(ME, ME, entry), None, "a written line carries it; the next names nothing more");
+    approve(ME, 4, 1, entry, "owner").unwrap();
+    assert_eq!(naming_for(ME, ME, entry), Some([4, 1]), "the word given again names the next line");
 }
 
 /// Switched off, the node asks nothing and does nothing, whatever the board and whatever the agent said (R8.35).
 #[test]
 fn switched_off_the_node_asks_and_does_nothing() {
     let routes = listed_on("example.com");
-    let b = board(40, vec![stake(1, OTHER, 1, "index example", 1), stake(4, ME, 2, "index example", 1)], vec![rep(1, 2, OTHER, 10, 1)]);
+    let b = board(40, vec![stake(1, OTHER, 1, "index example"), stake(4, ME, 2, "index example")], vec![rep(1, 4, OTHER, 10, 1)]);
     let mut m = Memory::default();
     m.routes.insert(route_key("route-items", &FixedBytes::repeat_byte(1)), said(true));
     m.reports.insert(report_key(4, 1), said(true));
@@ -199,8 +248,8 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     let node = crate::testchain::node("bounties");
     let me = chain::owner_address(node.key().unwrap()).unwrap();
     let routes = listed_on("example.com");
-    let s = Stake { poster: me, ..stake(4, me, 2, "index example", 1) };
-    let b = Board { me, ..board(37, vec![stake(1, OTHER, 1, "index example", 1), s], vec![rep(1, 2, OTHER, 10, 1)]) };
+    let s = Stake { poster: me, ..stake(4, me, 2, "index example") };
+    let b = Board { me, ..board(37, vec![stake(1, OTHER, 1, "index example"), s], vec![rep(1, 4, OTHER, 10, 1)]) };
     set_now(b.clone(), plan(&b, &routes, &Memory::default(), true, 3));
     let types = crate::apischema::types();
 
@@ -244,10 +293,11 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     *NOW.lock().unwrap() = None;
 }
 
-/// End to end on Anvil (spec §88): a builder's node lists a route and its agent says it does an open bounty, so the
-/// node reports it; the poster's agent makes a passed paid call to it and says yes, and the stake is released once the
-/// builder has claimed that call; a second stake's report that nobody answers is declined at its window's last epoch,
-/// and the stake can't be burned. `cargo test -p unbrowse-node-app bounty_steps -- --ignored` (needs Anvil).
+/// End to end on Anvil (spec §84, §88): a builder's node lists a route and its agent says it does an open bounty, so the
+/// node reports it against the stake; the poster's agent makes a passed paid call to it and says yes, so the poster's
+/// next paid call to the entry names the stake and the report in its line, and the stake is released the moment the
+/// builder's node claims that line; a second stake's report that nobody answers is declined at its window's last
+/// epoch, and the stake can't be burned. `cargo test -p unbrowse-node-app bounty_steps -- --ignored` (needs Anvil).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn bounty_steps_report_release_and_decline_before_the_burn() {
@@ -255,13 +305,10 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     use crate::rpc::ProviderBuilder;
     let _one = crate::testchain::one_at_a_time().await;
     let home = crate::testchain::home("bounty-steps");
-    let _env = crate::testchain::Env::set(&[
-        ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
-        ("UNBROWSE_DEVNET_FORK", "none".into()),
-        ("UNBROWSE_DEVNET_BOUNTIES", "1".into()),
-    ]);
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
     let chain = Chain::default();
     let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    assert!(d.bounties.is_some_and(|b| b != alloy::primitives::Address::ZERO), "every deployment has bounties (R8.11)");
     let builder = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&builder).unwrap();
     let poster = unbrowse_core::MemoryStore::default();
@@ -279,7 +326,7 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     authorize(&chain, &poster, 0, 100.0, 0).await.unwrap();
     let id = bounty_post(&chain, &poster, "search news.example stories", 1_000.0).await.unwrap().id;
 
-    // The builder's pass asks its agent; on the agent's yes the next pass reports the route.
+    // The builder's pass asks its agent; on the agent's yes the next pass reports the route against the stake.
     let (_, done) = tick(&chain, &builder, &listed, true).await.unwrap().expect("the devnet has bounties");
     assert_eq!(done.plan.judge.len(), 1, "the agent is asked: {:?}", done.plan);
     assert!(done.reported.is_empty(), "nothing is reported before the agent says so");
@@ -290,30 +337,56 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     let (board, again) = tick(&chain, &builder, &listed, true).await.unwrap().unwrap();
     assert!(again.reported.is_empty() && again.plan.judge.is_empty(), "filed once");
     let rid = board.reports.iter().find(|r| r.builder == b_addr).expect("the report is on the chain").rid;
+    assert_eq!(board.reports.iter().find(|r| r.rid == rid).map(|r| r.id), Some(id), "filed against the stake");
 
-    // The poster's agent calls the reported entry, paid and passed; the poster's pass asks it about the report.
+    // The poster's agent calls the reported entry, paid and passed; that line names nothing, and the pass asks the
+    // agent about the report.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.plan.release_asks.iter().map(|a| (a.bounty, a.report, a.entry)).collect::<Vec<_>>(), vec![(id, rid, entry)]);
     let epoch = current_epoch(&chain).await.unwrap();
-    let line = add_network_receipt(0, epoch, entry, Some(b_addr), 0.25, true, 0.0, 100.0, 100.0).unwrap();
-    // It says yes; the call isn't claimed yet, so the release waits, and is kept.
-    remember(p_addr, None, Some((id, rid)), true);
-    let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
-    assert_eq!(p.plan.release, vec![(id, rid)]);
-    assert!(p.released.is_empty(), "not before the call is claimed");
-    // The builder's node claims the call; the poster's next pass releases the stake with it.
+    let held = reserve(0, epoch, 0.25, 0.0, 100.0, 100.0).unwrap();
+    let plain = write_use(&poster, held, 0, epoch, entry, Some(b_addr), true).unwrap();
+    assert_eq!(plain.bounty, None, "no word yet: the line names nothing");
+    // It says yes: the next passed paid call of the poster's wallet to the entry names the stake and the report.
+    crate::autobounty::approve(p_addr, id, rid, entry, "test-agent").unwrap();
+    let held = reserve(0, epoch, 0.25, 0.0, 100.0, 100.0).unwrap();
+    let named = write_use(&poster, held, 0, epoch, entry, Some(b_addr), true).unwrap();
+    assert_eq!(named.bounty, Some([id, rid]));
+    // The builder's node takes the receipts and claims them: the release lands with the named line's claim.
     let run = running_voucher(&chain, &poster, 0, epoch).await.unwrap().unwrap();
-    let paid = PaidLine::of(&run, line.index as usize).unwrap();
+    assert_eq!(run.lines[named.index as usize].bounty, naming(id, rid), "the voucher covers the naming");
     let body = format!("sha256:{}", "ab".repeat(32));
-    let fetch = crate::network::sign_body_voucher(&poster, 0, &domain(&d), p_addr, entry, &body, d.fee_units(0.25), epoch).unwrap();
-    crate::network::served(b_addr, &fetch, epoch);
-    crate::network::accept_receipt(&chain, &builder, &paid).await.unwrap();
-    claim_owed(&chain, &builder, ClaimWhen::Now).await.unwrap().expect("the builder claims the call");
+    for line in [&plain, &named] {
+        let paid = PaidLine::of(&run, line.index as usize).unwrap();
+        let fetch = crate::network::sign_body_voucher(&poster, 0, &domain(&d), p_addr, entry, &body, d.fee_units(0.25), epoch).unwrap();
+        crate::network::served(b_addr, &fetch, epoch);
+        crate::network::accept_receipt(&chain, &builder, &paid).await.unwrap();
+    }
+    assert_eq!(bounty_show(&chain, &poster, id).await.unwrap().state, "open", "nothing moves before the claim");
+    claim_owed(&chain, &builder, ClaimWhen::Now).await.unwrap().expect("the builder claims the calls");
+    let view = bounty_show(&chain, &poster, id).await.unwrap();
+    assert_eq!((view.state.as_str(), view.reports[0].status.as_str()), ("released", "released"), "released at the claim");
+    // The poster's next pass sees it released and forgets the naming.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.released, vec![id]);
-    assert_eq!(bounty_show(&chain, &poster, id).await.unwrap().state, "released");
+    assert!(load(p_addr).named.is_empty());
 
-    // A second stake, a second report on it, and no answer from the poster's agent.
+    // A second stake, a report on it, a naming whose line the poster's own pass claims at once.
+    let id3 = bounty_post(&chain, &poster, "read news.example headlines", 1_000.0).await.unwrap().id;
+    let (_, done) = tick(&chain, &builder, &listed, true).await.unwrap().unwrap();
+    let intent3: FixedBytes<32> = done.plan.judge[0].intent_id.parse().unwrap();
+    remember(b_addr, Some(("route-n", intent3)), None, true);
+    let (_, done) = tick(&chain, &builder, &listed, true).await.unwrap().unwrap();
+    assert_eq!(done.reported, vec![(id3, "route-n".to_string())]);
+    let rid3 = bounty_show(&chain, &poster, id3).await.unwrap().reports[0].id;
+    crate::autobounty::approve(p_addr, id3, rid3, entry, "owner").unwrap();
+    let held = reserve(0, epoch, 0.25, 0.0, 100.0, 100.0).unwrap();
+    assert_eq!(write_use(&poster, held, 0, epoch, entry, None, true).unwrap().bounty, Some([id3, rid3]));
+    let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
+    assert_eq!(p.released, vec![id3], "the poster's own pass claimed its named line");
+    assert_eq!(bounty_show(&chain, &poster, id3).await.unwrap().state, "released");
+
+    // A third stake, a report on it, and no answer from the poster's agent.
     let id2 = bounty_post(&chain, &poster, "list news.example sections", 1_000.0).await.unwrap().id;
     let (_, done) = tick(&chain, &builder, &listed, true).await.unwrap().unwrap();
     let intent2: FixedBytes<32> = done.plan.judge[0].intent_id.parse().unwrap();
@@ -338,36 +411,19 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     }
     let (_, off) = tick(&chain, &poster, &[], false).await.unwrap().unwrap();
     assert!(off.declined.is_empty() && off.plan == Plan::default(), "switched off, the node leaves it to the owner");
-    // At the window's last epoch the node declines it, so nothing can burn the stake.
+    // At the window's last epoch the node declines it in a batch, so nothing can burn the stake.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.declined, vec![(id2, rid2)]);
     advance_day(&chain).await.unwrap();
     let pr = ProviderBuilder::new().connect_http(url());
     let b = bounties_of(&pr, &d).await.unwrap();
-    let burn = Bounties::new(b, &pr).burnSilent(alloy::primitives::U256::from(id2), alloy::primitives::U256::from(rid2)).from(b_addr).call().await;
+    let burn = Bounties::new(b, &pr).burnSilent(alloy::primitives::U256::from(rid2)).from(b_addr).call().await;
     assert!(burn.is_err(), "a declined report can't burn the stake");
     let view = bounty_show(&chain, &poster, id2).await.unwrap();
-    assert_eq!((view.state.as_str(), view.reports[0].declined), ("open", true));
+    assert_eq!((view.state.as_str(), view.reports[0].status.as_str()), ("open", "declined"));
     assert!(store::read_activity(50).iter().any(|a| a.what == "Declined bounty reports at the end of their window"), "and says so in the activity log");
     assert!(store::read_activity(50).iter().any(|a| a.what == "A bounty report owes your answer"));
-    drop(chain);
-    let _ = std::fs::remove_dir_all(&home);
-}
-
-/// On a network whose Settlement names no bounties (Arc testnet's today), a pass reads that and nothing else: no error,
-/// nothing asked, nothing logged. `cargo test -p unbrowse-node-app no_bounties -- --ignored` (needs Anvil).
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Anvil"]
-async fn a_network_with_no_bounties_is_quiet() {
-    let _one = crate::testchain::one_at_a_time().await;
-    let home = crate::testchain::home("no-bounties");
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
-    let chain = chain::Chain::default();
-    chain.start().await.expect("chain").expect("the devnet's contracts");
-    let keys = unbrowse_core::MemoryStore::default();
-    unbrowse_core::load_or_create(&keys).unwrap();
-    assert!(tick(&chain, &keys, &listed_on("example.com"), true).await.unwrap().is_none());
-    assert!(store::read_activity(10).iter().all(|a| a.site != "Bounties"));
+    assert!(store::read_activity(50).iter().any(|a| a.what == "Named a paid call for a bounty"));
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
