@@ -334,7 +334,7 @@ class Deployment(TypedDict):
     dnssec: str
     domains: str
     escrow_wait: int
-    delegate: str
+    bounties: Optional[str]
     chain_id: int
     block: int
     code: str

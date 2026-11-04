@@ -211,7 +211,7 @@ export type Deployment = {
   dnssec: string;
   domains: string;
   escrow_wait: number;
-  delegate: string;
+  bounties: string | null;
   chain_id: number;
   block: number;
   code: string;
