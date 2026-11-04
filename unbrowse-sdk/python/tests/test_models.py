@@ -39,7 +39,7 @@ class Reading(unittest.TestCase):
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
             old_api()
-        self.assertEqual([(w.category, str(w.message)) for w in said], [(DeprecationWarning, "old_api() is deprecated: call new_api()")])
+        self.assertEqual([(w.category, str(w.message)) for w in said], [(DeprecationWarning, "old_api() is deprecated and goes in unbrowse 0.2.0: call new_api()")])
         self.assertEqual(said[0].filename, __file__)
 
 

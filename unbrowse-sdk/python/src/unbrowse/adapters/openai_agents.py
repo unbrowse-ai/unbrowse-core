@@ -1,9 +1,8 @@
 """Unbrowse as OpenAI Agents SDK tools: ``Agent(name=..., instructions=..., tools=unbrowse_tools())``. Needs
 ``pip install unbrowse[openai-agents]``.
 
-Each tool is the node's MCP tool of the same name, with its description and input schema, and answers what the MCP
-server would, as JSON text: the node's answer, or ``{"error", "code"}`` when a call fails, so the model reads what went
-wrong. The tools aren't strict: a route's ``inputs`` is an open map, which strict mode can't describe."""
+What each tool is and answers is ``unbrowse.adapters``'; here it's a ``FunctionTool``, answering JSON text. The tools
+aren't strict: a route's ``inputs`` is an open map, which strict mode can't describe."""
 
 from __future__ import annotations
 

@@ -29,7 +29,7 @@ class Whoami:
     """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
 
     @classmethod
-    def of(cls, d: Union[wire.Whoami, Mapping[str, Any]]) -> "Whoami":
+    def of(cls, d: Mapping[str, Any]) -> "Whoami":
         return cls(
             agent=text_of(d, "agent") or "",
             address=text_of(d, "address") or "",
@@ -63,7 +63,7 @@ class Login:
     """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
 
     @classmethod
-    def of(cls, d: Union[wire.Login, Mapping[str, Any]]) -> "Login":
+    def of(cls, d: Mapping[str, Any]) -> "Login":
         return cls(ref=text_of(d, "ref") or "", site=text_of(d, "site") or "", code=text_of(d, "code"))
 
 
@@ -92,5 +92,5 @@ class Card:
     """``vault:card:<label>:name``"""
 
     @classmethod
-    def of(cls, d: Union[wire.Card, Mapping[str, Any]]) -> "Card":
+    def of(cls, d: Mapping[str, Any]) -> "Card":
         return cls(**{k: text_of(d, k) or "" for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})

@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union,
 from . import _generated as wire
 from ._generated import PRIMITIVES, primitive_request
 from ._deprecated import deprecated
-from ._http import DEFAULT_TIMEOUT, node_url, send
+from ._http import DEFAULT_TIMEOUT, node_url, send, warn_if_cleartext
 from .browser import Browser
 from .errors import error_for, no_token
 from .local import node_address
@@ -21,7 +21,7 @@ from .start import START_OPTIONS, FoundNode, Output, Started, ensure_node
 
 # Published from this module before errors.py and _http.py held them, so ``from unbrowse.client import NotFoundError``
 # keeps working; the package root is where to import them now. Each is named ``as`` itself: a re-export, not a use.
-from ._http import DEFAULT_NODE as DEFAULT_NODE
+from .local import DEFAULT_NODE as DEFAULT_NODE
 from .errors import CODES as CODES
 from .errors import AuthenticationError as AuthenticationError
 from .errors import BadRequestError as BadRequestError
@@ -50,12 +50,23 @@ Verdict = Literal["right", "wrong"]
 ReportKind = Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
 """What kind of problem ``report`` is about (see ``report``)."""
 
+ReportTool = Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]
+"""The tool a ``report`` is about.
+
+``BrowserMode``, ``Verdict``, ``ReportKind`` and ``ReportTool`` are the manifest's own enums (``wire.DoArgs.browser``,
+``wire.JudgeArgs.verdict``, ``wire.ReportArgs.kind`` and ``.tool``), which the generator writes inline rather than by
+name; tests/test_client.py checks each against them, so they can't drift."""
+
 
 class UnbrowseNode:
     """The Unbrowse node on this machine, as an agent sees it. Say what you want with ``do``: the node calls the route
     that does it, or learns one from the page and calls that.
 
     When the page needs hands, drive it with ``browser()``; the node learns from every step.
+
+    Each method answers a model from ``models``, except the earning ones (``candidates``, ``verify``), which answer the
+    node's record as it sent it, a dict typed as ``wire.Candidates`` and ``wire.Verified``: they are the owner's
+    earning flow, passed on rather than read.
 
     ``token`` defaults to ``UNBROWSE_AGENT_TOKEN``; ``base_url`` to ``UNBROWSE_NODE``, then 127.0.0.1 on the node's
     port (``UNBROWSE_PORT``, else ``api_port`` in its settings, else 7788), as ``unbrowse.local.node_address()`` reads
@@ -82,6 +93,7 @@ class UnbrowseNode:
         named = base_url or os.environ.get("UNBROWSE_NODE")
         self.base_url = node_url(named or node_address())
         self._token = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
+        warn_if_cleartext(self.base_url, self._token)
         self.timeout = timeout
         self.session = session or uuid.uuid4().hex
         self._started: Optional[Started] = None
@@ -122,6 +134,7 @@ class UnbrowseNode:
     def _adopt(self, found: FoundNode) -> None:
         # The node found or started becomes this client's: its address, its token, and the process to stop on close.
         self.base_url, self._token, self._started, self._caps = node_url(found.url), found.token, found.started, None
+        warn_if_cleartext(self.base_url, self._token)
 
     def close(self) -> None:
         """Stops the node this client started (``start``, ``auto_start``); a node that was running already is left."""
@@ -148,14 +161,15 @@ class UnbrowseNode:
         # Never the token.
         return f"UnbrowseNode(base_url={self.base_url!r})"
 
-    def primitive(self, tool: str, args: Mapping[str, Any], timeout: Optional[float] = None) -> Any:
+    def primitive(self, tool: str, args: Mapping[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
         """One agent primitive by its MCP tool's name (``unbrowse_do``), with its arguments as the tool takes them,
         answering the node's own JSON record. The methods here are the typed way in; this is the door the framework
         adapters use, for any primitive in the node's manifest (``wire.PRIMITIVES``) whether or not a method wraps it.
 
         A tool the manifest doesn't name raises ``ValueError``, and one missing an argument it needs ``TypeError``,
-        before anything is sent. An answer that isn't JSON raises ``UnbrowseError`` (``bad_gateway``). The node on this
-        machine starts first for an ``auto_start`` client."""
+        before anything is sent, and so does ``browser="never"`` for ``unbrowse_do`` on a node that can't honour it
+        (``unsupported``). Every primitive answers a record: an answer that isn't one raises ``UnbrowseError``
+        (``bad_gateway``). The node on this machine starts first for an ``auto_start`` client."""
         spec = PRIMITIVES.get(tool)
         if spec is None:
             raise ValueError(f"no agent primitive {tool!r}: the node's are {', '.join(PRIMITIVES)}")
@@ -165,15 +179,17 @@ class UnbrowseNode:
         self._ensure_started()
         if not self._token:
             raise no_token()
+        if tool == "unbrowse_do" and args.get("browser") == "never":
+            self._require_browser_option()
         method, path, body = primitive_request(tool, args)
         answer = send(self.base_url, self._token, method, path, body, timeout or self.timeout)
-        if answer is None:
-            raise error_for(f"the node answered {tool} with no JSON", 0, "bad_gateway")
+        if not isinstance(answer, dict):
+            raise error_for(f"the node answered {tool} with {type(answer).__name__}, not a record", 0, "bad_gateway", answer)
         return answer
 
     def whoami(self) -> Whoami:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
-        return Whoami.of(cast(wire.Whoami, self.primitive("unbrowse_whoami", {})))
+        return Whoami.of(self.primitive("unbrowse_whoami", {}))
 
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
@@ -202,8 +218,7 @@ class UnbrowseNode:
         This node's and other contributors' (``remote=True``, with their fetch fee; ``over_max`` on one the owner's
         per-fetch maximum rules out), ranked together. An empty query lists every local route.
         """
-        r = cast(wire.SearchResult, self.primitive("unbrowse_search", {"query": query}))
-        return [Route.of(x) for x in r.get("routes") or [] if isinstance(x, dict)]
+        return [Route.of(x) for x in self.primitive("unbrowse_search", {"query": query}).get("routes") or [] if isinstance(x, dict)]
 
     def do(
         self,
@@ -242,12 +257,9 @@ class UnbrowseNode:
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _warn_pay_args_deprecated(pays_usd, pays)
-        _check_browser(browser)
-        if browser == "never":
-            self._require_browser_option()
         args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": _strings(inputs), "session": self.session}
         _add_options(args, browser, fields)
-        return DoResult.of(cast(wire.DoResult, self.primitive("unbrowse_do", args)))
+        return DoResult.of(self.primitive("unbrowse_do", args))
 
     def _require_browser_option(self) -> None:
         # A node from before do's browser option reads past it and may open its browser: "never" isn't sent where it
@@ -278,15 +290,12 @@ class UnbrowseNode:
         the node says which it is only in its answer, so give a goal that only reads when the node may be that old.
         ``browser="never"`` is refused before sending to a node that can't honour it, as ``do`` refuses it.
         """
-        _check_browser(browser)
-        if browser == "never":
-            self._require_browser_option()
         args: wire.DoArgs = {"goal": goal, "pages": [_page(p) for p in pages], "inputs": _strings(inputs), "session": self.session}
         _add_options(args, browser, fields)
         r = self.primitive("unbrowse_do", args)
-        if not isinstance(r, dict) or r.get("how") != "pages":
+        if r.get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")
-        return PagesResult.of(cast(wire.DoResultPages, r))
+        return PagesResult.of(r)
 
     def call(
         self,
@@ -311,7 +320,7 @@ class UnbrowseNode:
         args: wire.CallArgs = {"route_id": route_id, "inputs": _strings(inputs)}
         if fields:
             args["fields"] = list(fields)
-        return CallResult.of(cast(wire.CallResult, self.primitive("unbrowse_call", args)))
+        return CallResult.of(self.primitive("unbrowse_call", args))
 
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
@@ -323,8 +332,8 @@ class UnbrowseNode:
         and asks the owner to approve the payment first. Card numbers never leave the node."""
         return [Card.of(x) for x in self._logins().get("cards") or [] if isinstance(x, dict)]
 
-    def _logins(self) -> wire.LoginsResult:
-        return cast(wire.LoginsResult, self.primitive("unbrowse_logins", {}))
+    def _logins(self) -> Dict[str, Any]:
+        return self.primitive("unbrowse_logins", {})
 
     def report(
         self,
@@ -336,7 +345,7 @@ class UnbrowseNode:
         route_id: Optional[str] = None,
         goal: Optional[str] = None,
         url: Optional[str] = None,
-        tool: Optional[str] = None,
+        tool: Optional[ReportTool] = None,
         error: Optional[str] = None,
     ) -> ReportResult:
         """Report a problem with Unbrowse itself, so it gets fixed.
@@ -348,8 +357,19 @@ class UnbrowseNode:
         unbrowse-ai/unbrowse. Never for a site that is simply down, and never with personal data. ``report`` in the
         result says whether it was sent, queued or off.
         """
-        args = {"kind": kind, "summary": summary, "expected": expected, "got": got, **_given(route_id=route_id, goal=goal, url=url, tool=tool, error=error)}
-        return ReportResult.of(cast(wire.ReportResult, self.primitive("unbrowse_report", args)))
+        args: wire.ReportArgs = {"kind": kind, "summary": summary, "expected": expected, "got": got}
+        # An optional field left empty isn't sent: the node reads it as not given.
+        if route_id:
+            args["route_id"] = route_id
+        if goal:
+            args["goal"] = goal
+        if url:
+            args["url"] = url
+        if tool:
+            args["tool"] = tool
+        if error:
+            args["error"] = error
+        return ReportResult.of(self.primitive("unbrowse_report", args))
 
     def judge(
         self,
@@ -371,9 +391,20 @@ class UnbrowseNode:
         are the answer, kept as the route's defaults. ``writes=True``: calling it changes the site whatever its
         method says (a GET that unsubscribes or adds to a cart), so it is held as a write; ``False`` takes that back.
         """
-        # ``writes`` is sent as given: False says something (it takes back an earlier True), so it isn't an empty field.
-        args = {"route_id": route_id, "verdict": verdict, "writes": writes, **_given(url=url, why=why, what=what, fields=list(fields) if fields else None)}
-        return JudgeResult.of(cast(wire.JudgeResult, self.primitive("unbrowse_judge", args)))
+        args: wire.JudgeArgs = {"route_id": route_id, "verdict": verdict}
+        # An optional field left empty isn't sent: the node reads it as not given. ``writes`` is sent whenever it's
+        # given, False included, which takes back an earlier True.
+        if url:
+            args["url"] = url
+        if why:
+            args["why"] = why
+        if what:
+            args["what"] = what
+        if fields:
+            args["fields"] = list(fields)
+        if writes is not None:
+            args["writes"] = writes
+        return JudgeResult.of(self.primitive("unbrowse_judge", args))
 
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
@@ -393,12 +424,12 @@ class UnbrowseNode:
     ) -> BrowseReply:
         """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
         browse: wire.BrowseArgs = {"do": list(args), "site": site, "goal": goal, "session": session or self.session}
-        return BrowseReply.of(cast(wire.BrowseReply, self.primitive("unbrowse_browse", browse, timeout=timeout)))
+        return BrowseReply.of(self.primitive("unbrowse_browse", browse, timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
+        Its tools are the agent primitives, one per entry of ``wire.PRIMITIVES``, the same the framework adapters give.
         Carries the token: keep it out of logs.
         """
         if not self._token:
@@ -425,11 +456,6 @@ def _auto_start_options(auto_start: Union[bool, Mapping[str, Any]], named: Optio
     return opts
 
 
-def _given(**fields: Any) -> Dict[str, Any]:
-    """Optional fields with an empty one as None, which the request leaves out: the node reads it as not given."""
-    return {k: v or None for k, v in fields.items()}
-
-
 def _check_browser(browser: Optional[str]) -> None:
     # Checked here as well as typed: a caller without a type checker gets the reason, not the node's. A wrong value is
     # a mistake in the calling code, so it's a ValueError, never an UnbrowseError (see errors.UnbrowseError).
@@ -438,7 +464,9 @@ def _check_browser(browser: Optional[str]) -> None:
 
 
 def _add_options(args: wire.DoArgs, browser: Optional[BrowserMode], fields: Optional[Sequence[str]]) -> None:
-    """``do``'s options, sent only when they say something: ``auto`` is what the node does unasked."""
+    """``do``'s and ``do_pages``' options, checked and sent only when they say something: ``auto`` is what the node does
+    unasked. ``primitive`` refuses ``never`` on a node that can't honour it."""
+    _check_browser(browser)
     if browser == "if_present" or browser == "never":
         args["browser"] = browser
     if fields:
@@ -447,9 +475,11 @@ def _add_options(args: wire.DoArgs, browser: Optional[BrowserMode], fields: Opti
 
 def _page(p: Union[str, Mapping[str, Any]]) -> wire.DoArgsPagesItem:
     """One of ``do_pages``' pages as the node takes it: a url alone, or with a goal and inputs of its own."""
-    if isinstance(p, str):
+    if isinstance(p, str) and p:
         return {"url": p}
-    page: wire.DoArgsPagesItem = {"url": str(p.get("url", ""))}
+    if not isinstance(p, Mapping) or not isinstance(p.get("url"), str) or not p["url"]:
+        raise ValueError(f"each page is a url, or a mapping with a url, not {p!r}")
+    page: wire.DoArgsPagesItem = {"url": p["url"]}
     if p.get("goal"):
         page["goal"] = str(p["goal"])
     if p.get("inputs"):
@@ -476,4 +506,4 @@ def _warn_pay_args_deprecated(pays_usd: Optional[float], pays: bool) -> None:
         deprecated("pays_usd/pays", "nothing is sent for them, since the node pays a route's fee itself, up to its owner's per-fetch maximum", stacklevel=4)
 
 
-__all__ = ["UnbrowseNode", "BrowserMode", "Value", "Verdict", "ReportKind", "input_string"]
+__all__ = ["UnbrowseNode", "BrowserMode", "Value", "Verdict", "ReportKind", "ReportTool", "input_string"]

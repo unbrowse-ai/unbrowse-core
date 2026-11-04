@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Mapping, Optional, Union
+from typing import Any, List, Mapping, Optional
 
-from .. import _generated as wire
-from ._read import count_of, flag_of, number_of, record_of, records_of, text_of
+from ._read import flag_of, int_of, number_of, optional_of, record_of, records_of, text_of
 
 
 @dataclass
@@ -21,7 +20,8 @@ class RouteInput:
     kind: str = "text"
     """``text``, or ``file`` for a file the route uploads: pass the file's path as the value. The path must be inside
     the node's file root (``~/.agent-browser/files`` unless ``AGENT_BROWSER_FILE_ROOT`` says otherwise); a relative
-    path is taken from there. A node that predates file inputs lists every input as ``text``."""
+    path is taken from there. A node that predates file inputs lists every input as ``text``. A ``str``, not a Literal: a
+newer node's kind is kept as it sent it."""
 
     @property
     def file(self) -> bool:
@@ -29,7 +29,7 @@ class RouteInput:
         return self.kind == "file"
 
     @classmethod
-    def of(cls, d: Union[wire.RouteInput, Mapping[str, Any]]) -> "RouteInput":
+    def of(cls, d: Mapping[str, Any]) -> "RouteInput":
         return cls(
             name=text_of(d, "name") or "",
             default=text_of(d, "default"),
@@ -60,10 +60,10 @@ class Reputation:
             default=d.get("default") is True,
             # An entry is unverified until the node says otherwise: a node that doesn't say counts it as unverified.
             unverified=d.get("unverified") is not False,
-            counted_uses=count_of(d, "counted_uses"),
+            counted_uses=int_of(d, "counted_uses"),
             pass_rate=number_of(d, "pass_rate") or 0.0,
             unavailable=d.get("unavailable") is True,
-            version=count_of(d, "version"),
+            version=int_of(d, "version"),
         )
 
 
@@ -108,7 +108,7 @@ class Route:
         # left out. A network route leaves ``site`` and ``what`` empty (its lister's words are ``listed_as``).
         listed = record_of(d, "listed_as")
         return cls(
-            id=str(d.get("id", "")),
+            id=text_of(d, "id") or "",
             site=text_of(d, "site") or "",
             what=text_of(d, "what") or "",
             remote=d.get("remote") is True,
@@ -123,5 +123,5 @@ class Route:
             over_max=text_of(d, "over_max"),
             listed_site=text_of(listed, "site") or "",
             listed_what=text_of(listed, "what") or "",
-            reputation=Reputation.of(d.get("reputation")),
+            reputation=optional_of(Reputation.of, d, "reputation"),
         )

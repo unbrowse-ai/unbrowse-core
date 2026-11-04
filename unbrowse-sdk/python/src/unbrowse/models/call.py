@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Union, get_args
+from typing import Any, List, Literal, Mapping, Optional, get_args
 
 from .. import _generated as wire
 from .._deprecated import deprecated
-from ._read import choice_of, count_of, number_of, records_of, text_of, texts_of
+from ._read import choice_of, int_of, number_of, optional_of, records_of, text_of, texts_of
 
 Retry = wire.Retry
 """What the caller may do with a call that did not pass.
@@ -27,12 +27,12 @@ class Cut:
     at: str
     kept: int
     total: int
-    unit: str
+    unit: Literal["items", "chars"]
     """``items`` for a list, ``chars`` for a text."""
 
     @classmethod
     def of(cls, d: Mapping[str, Any]) -> "Cut":
-        return cls(at=text_of(d, "at") or "", kept=count_of(d, "kept"), total=count_of(d, "total"), unit="chars" if d.get("unit") == "chars" else "items")
+        return cls(at=text_of(d, "at") or "", kept=int_of(d, "kept"), total=int_of(d, "total"), unit="chars" if d.get("unit") == "chars" else "items")
 
 
 @dataclass
@@ -44,7 +44,7 @@ class AnswerField:
     example: Optional[str] = None
 
     @classmethod
-    def of(cls, d: Union[wire.AnswerField, Mapping[str, Any]]) -> "AnswerField":
+    def of(cls, d: Mapping[str, Any]) -> "AnswerField":
         return cls(path=text_of(d, "path") or "", kind=text_of(d, "kind") or "", example=text_of(d, "example"))
 
     @classmethod
@@ -64,10 +64,10 @@ class AnswerFields:
     whole: bool
 
     @classmethod
-    def of(cls, d: Any) -> Optional["AnswerFields"]:
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["AnswerFields"]:
         if not isinstance(d, dict):
             return None
-        return cls(returned=texts_of(d, "returned"), more=AnswerField.all_of(d.get("more")), more_total=count_of(d, "more_total"), whole=d.get("whole") is True)
+        return cls(returned=texts_of(d, "returned"), more=AnswerField.all_of(d.get("more")), more_total=int_of(d, "more_total"), whole=d.get("whole") is True)
 
 
 @dataclass
@@ -82,12 +82,12 @@ class Truncated:
     note: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["Truncated"]:
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["Truncated"]:
         if not isinstance(d, dict):
             return None
         return cls(
-            kept_bytes=count_of(d, "kept_bytes"),
-            total_bytes=count_of(d, "total_bytes"),
+            kept_bytes=int_of(d, "kept_bytes"),
+            total_bytes=int_of(d, "total_bytes"),
             cuts=[Cut.of(c) for c in records_of(d, "cuts")],
             whole=text_of(d, "whole"),
             note=text_of(d, "note") or "",
@@ -127,17 +127,17 @@ class CallResult:
         return self.paid_usdc
 
     @classmethod
-    def of(cls, d: Union[wire.CallResult, Mapping[str, Any]]) -> "CallResult":
+    def of(cls, d: Mapping[str, Any]) -> "CallResult":
         # A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
         paid = number_of(d, "paid_usdc") if "paid_usdc" in d else number_of(d, "paid_unb")
         return cls(
             ok=d.get("ok") is True,
-            ms=count_of(d, "ms"),
+            ms=int_of(d, "ms"),
             data=d.get("data"),
             error=text_of(d, "error"),
             paid_usdc=paid,
             possible_commit=d.get("possible_commit") is True,
             retry=choice_of(d, "retry", _RETRIES),
-            truncated=Truncated.of(d.get("truncated")),
-            fields=AnswerFields.of(d.get("fields")),
+            truncated=optional_of(Truncated.of, d, "truncated"),
+            fields=optional_of(AnswerFields.of, d, "fields"),
         )

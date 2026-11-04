@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess  # nosec B404 - the command's job is running the package's own programs
 import sys
 from pathlib import Path
@@ -26,6 +25,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._deprecated import deprecated
 from .programs import WINDOWS, app_bundle, bin_dir, exe, missing_programs_hint, skill_dir
+from .programs import make_runnable as runnable
 
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
@@ -34,9 +34,9 @@ NODE_COMMANDS = {
 }
 
 # macOS's own launcher, by its full path: a program named `open` earlier on PATH isn't it.
-OPEN = "/usr/bin/open"
+_OPEN = "/usr/bin/open"
 # `open` hands the app to Launch Services and returns at once; a launcher that hangs is a broken machine.
-OPEN_TIMEOUT = 30
+_OPEN_TIMEOUT_S = 30
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
@@ -81,13 +81,13 @@ def install_skill(to: Optional[str] = None) -> Path:
 
 
 def make_runnable(d: Path, programs: Iterable[str]) -> None:
-    """A wheel may be unpacked without the programs' mode, so each is given it. One whose mode can't be given couldn't
-    run either: that's said, as the install's fault, rather than the run failing later with a bare permission error."""
+    """Gives the ``programs`` in ``d`` their run mode (``programs.make_runnable``). One whose mode can't be given
+    couldn't run either: that's said, as the install's fault, rather than the run failing later with a bare permission
+    error."""
     for p in programs:
         f = d / exe(p)
         try:
-            if f.exists() and not os.access(f, os.X_OK):
-                f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            runnable(f)
         except OSError as e:
             raise CliError(f"{f} isn't runnable and can't be made so ({e.strerror}): reinstall unbrowse, or set UNBROWSE_BIN") from None
 
@@ -96,9 +96,9 @@ def _open_bundle(app: Path) -> int:
     make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
     try:
         # The app the package found, by its own path, through macOS's own launcher.
-        return subprocess.call([OPEN, str(app)], timeout=OPEN_TIMEOUT)  # nosec B603
+        return subprocess.call([_OPEN, str(app)], timeout=_OPEN_TIMEOUT_S)  # nosec B603
     except subprocess.TimeoutExpired:
-        raise CliError(f"opening {app} didn't return within {OPEN_TIMEOUT} s") from None
+        raise CliError(f"opening {app} didn't return within {_OPEN_TIMEOUT_S} s") from None
     except OSError as e:
         raise CliError(f"can't open {app} ({e.strerror})") from None
 

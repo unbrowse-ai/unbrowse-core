@@ -3,8 +3,8 @@ and drive the node's browser by hand when a page needs it. ``UnbrowseOwner`` run
 the node's records as they cross the wire, generated from its agent-api.json."""
 
 from . import _generated as wire
-from ._generated import OwnerCommands
-from ._http import DEFAULT_NODE
+from ._generated import OwnerCommands as OwnerCommands  # the generated base UnbrowseOwner extends; import UnbrowseOwner
+from .local import DEFAULT_NODE
 from .browser import Browser
 from .client import BrowserMode, UnbrowseNode
 from .errors import (
@@ -35,7 +35,6 @@ __all__ = [
     "UnbrowseOwner",
     "BOUNTY_UNIT",
     "check_bounty_amount",
-    "OwnerCommands",
     "wire",
     "UnbrowseError",
     "BadRequestError",

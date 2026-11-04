@@ -47,7 +47,7 @@ class Browser:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        # Closing lets the node learn the flow while the browser still holds its session.
+        # Closing lets the node learn the flow while the tab still holds its session.
         if self.site:
             self.close()
 
@@ -255,10 +255,12 @@ class Browser:
         if timeout_s is not None:
             args += ["--timeout", str(timeout_s)]
         # The node answers once the owner does: the request waits a little longer than the ask.
-        return self._run(args, timeout=min(timeout_s or _ASK_OWNER_DEFAULT_S, _ASK_OWNER_MAX_S) + _ASK_OWNER_GRACE_S)
+        waits = _ASK_OWNER_DEFAULT_S if timeout_s is None else min(timeout_s, _ASK_OWNER_MAX_S)
+        return self._run(args, timeout=waits + _ASK_OWNER_GRACE_S)
 
     def close(self) -> BrowseReply:
-        """Close the site's browser. The node learns the flow first, while the browser still holds its session."""
+        """Close this session's tab in the site's browser; other sessions' tabs stay open. The node learns the flow
+        first, while the tab still holds the session."""
         return self.run("close")
 
 

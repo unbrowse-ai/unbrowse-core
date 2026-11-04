@@ -2,7 +2,6 @@
 that answers as the node does (the proof, whoami with no browser) on UNBROWSE_PORT, and ``agent token`` as the node's
 CLI does, exiting 3 until its first key is made. The same as the TypeScript package's test/start.test.mjs."""
 
-import os
 import shutil
 import socket
 import stat
@@ -134,15 +133,10 @@ class StartTest(unittest.TestCase):
         self.assertFalse(answers(port))
 
     def test_with_no_node_running_and_no_node_program_start_says_how_to_get_one(self):
-        was = os.environ.get("UNBROWSE_BIN")
-        os.environ["UNBROWSE_BIN"] = str(self.dir / "no-such-folder")
-        try:
-            with self.assertRaises(NodeConnectionError) as c:
-                Unbrowse.start(home=self.home("none"), port=free_port())
-            self.assertIn("pip install unbrowse", c.exception.message)
-            self.assertIn("UNBROWSE_BIN", c.exception.message)
-        finally:
-            os.environ.pop("UNBROWSE_BIN") if was is None else os.environ.__setitem__("UNBROWSE_BIN", was)
+        with environment(UNBROWSE_BIN=str(self.dir / "no-such-folder")), self.assertRaises(NodeConnectionError) as c:
+            Unbrowse.start(home=self.home("none"), port=free_port())
+        self.assertIn("pip install unbrowse", c.exception.message)
+        self.assertIn("UNBROWSE_BIN", c.exception.message)
 
     def test_a_node_named_by_its_port_gives_its_own_token_not_the_environments(self):
         port, h = free_port(), self.home("by-port")
@@ -198,6 +192,20 @@ class FindingTheNode(unittest.TestCase):
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(started.said(), "up")
         started.stop()
+
+    def test_a_node_program_that_cant_run_is_said_as_unreachable(self):
+        with tempfile.TemporaryDirectory() as d:
+            program = Path(d, "unbrowse-node")
+            program.write_text("")
+            with mock.patch.object(start, "_node_answers", return_value=False), mock.patch("subprocess.Popen", side_effect=PermissionError(13, "Permission denied")):
+                with self.assertRaisesRegex(NodeConnectionError, "can't run .*Permission denied"):
+                    start.ensure_node(home=d, port=7801, program=program, token="t")
+
+    def test_start_takes_exactly_the_options_ensure_node_does_and_the_clients_own(self):
+        import inspect
+
+        taken = [p for p in inspect.signature(UnbrowseNode.start).parameters if p != "cls"]
+        self.assertEqual(taken, [*start.START_OPTIONS, "timeout", "session"])
 
     def test_an_auto_start_option_start_doesnt_take_is_refused_when_the_client_is_made(self):
         with self.assertRaisesRegex(TypeError, "prt"):

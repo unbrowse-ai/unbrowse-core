@@ -359,6 +359,31 @@ class ClientTest(AgainstFakeNode):
             self.node().call("no-json")
         self.assertEqual((c.exception.code, c.exception.status), ("bad_gateway", 0))
 
+    def test_browser_never_through_the_primitive_door_is_refused_on_a_node_that_cant_keep_it(self):
+        before = len(self.fake.seen)
+        with self.assertRaises(UnbrowseError) as c:
+            UnbrowseNode(token=OLD_TOKEN, base_url=self.base).primitive("unbrowse_do", {"goal": "search HN stories", "browser": "never"})
+        self.assertEqual(c.exception.code, "unsupported")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in self.fake.since(before)))
+
+    def test_a_page_without_a_url_is_refused_before_sending(self):
+        for bad in ({"goal": "x"}, None, ("https://a.example",), ""):
+            with self.assertRaises(ValueError):
+                self.node().do_pages("x", [bad])
+
+    def test_an_answer_that_isnt_a_record_is_an_unbrowse_error(self):
+        with self.assertRaises(UnbrowseError) as c:
+            self.node().call("a-list")
+        self.assertEqual(c.exception.code, "bad_gateway")
+
+    def test_a_token_sent_over_plain_http_to_another_machine_is_warned_about(self):
+        with self.assertWarnsRegex(UserWarning, "plain http"):
+            UnbrowseNode(token=TOKEN, base_url="http://node.example:7788")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            UnbrowseNode(token=TOKEN, base_url="https://node.example")
+            UnbrowseNode(token=TOKEN, base_url="http://localhost:7788")
+
     def test_a_primitive_by_name_is_checked_before_anything_is_sent(self):
         node, before = self.node(), len(self.fake.seen)
         with self.assertRaisesRegex(ValueError, "no agent primitive 'unbrowse_scrape'"):

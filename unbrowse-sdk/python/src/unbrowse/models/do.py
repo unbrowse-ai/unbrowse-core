@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
-from .. import _generated as wire
-from ._read import count_of, number_of, record_of, records_of, text_of, texts_of
+from ._read import int_of, number_of, optional_of, record_of, records_of, text_of, texts_of
 from .call import AnswerField, CallResult
 from .route import Reputation, Route
 
@@ -23,8 +22,7 @@ class RouteFailure:
     error: Optional[str]
 
     @classmethod
-    def of(cls, d: Any) -> Optional["RouteFailure"]:
-        # Anything the node sent under the field: only a record reads, and anything else is None.
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["RouteFailure"]:
         if not isinstance(d, dict) or not d:
             return None
         # A network entry that failed is named by its entry; the public shape has one id for either.
@@ -38,6 +36,10 @@ class SkippedEntry:
     entry_id: str
     fee_usdc: float
 
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "SkippedEntry":
+        return cls(entry_id=text_of(d, "entry_id") or "", fee_usdc=number_of(d, "fee_usdc") or 0.0)
+
 
 @dataclass
 class NetworkSkipped:
@@ -49,11 +51,10 @@ class NetworkSkipped:
     why: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["NetworkSkipped"]:
-        # Anything the node sent under the field: only a record reads, and anything else is None.
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["NetworkSkipped"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
-        entries = [SkippedEntry(entry_id=text_of(e, "entry_id") or "", fee_usdc=number_of(e, "fee_usdc") or 0.0) for e in records_of(d, "entries")]
+        entries = [SkippedEntry.of(e) for e in records_of(d, "entries")]
         return cls(entries=entries, max_fetch_usdc=number_of(d, "max_fetch_usdc") or 0.0, why=text_of(d, "why") or "")
 
 
@@ -62,6 +63,10 @@ class OfferedEntry:
     entry_id: str
     what: str
     fee_usdc: float
+
+    @classmethod
+    def of(cls, d: Mapping[str, Any]) -> "OfferedEntry":
+        return cls(entry_id=text_of(d, "entry_id") or "", what=text_of(d, "what") or "", fee_usdc=number_of(d, "fee_usdc") or 0.0)
 
 
 @dataclass
@@ -74,11 +79,10 @@ class NetworkOffers:
     next: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["NetworkOffers"]:
-        # Anything the node sent under the field: only a record reads, and anything else is None.
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["NetworkOffers"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
-        entries = [OfferedEntry(entry_id=text_of(e, "entry_id") or "", what=text_of(e, "what") or "", fee_usdc=number_of(e, "fee_usdc") or 0.0) for e in records_of(d, "entries")]
+        entries = [OfferedEntry.of(e) for e in records_of(d, "entries")]
         return cls(entries=entries, next=text_of(d, "next") or "")
 
 
@@ -92,8 +96,7 @@ class PaymentRefused:
     why: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["PaymentRefused"]:
-        # Anything the node sent under the field: only a record reads, and anything else is None.
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["PaymentRefused"]:
         if not isinstance(d, dict):
             return None
         return cls(entry_id=text_of(d, "entry_id") or "", error=text_of(d, "error") or "", why=text_of(d, "why") or "")
@@ -120,7 +123,7 @@ class NetworkEntry:
             fee=number_of(d, "fee") or 0.0,
             listed_site=text_of(listed, "site") or "",
             listed_what=text_of(listed, "what") or "",
-            reputation=Reputation.of(d.get("reputation")),
+            reputation=optional_of(Reputation.of, d, "reputation"),
         )
 
 
@@ -142,17 +145,17 @@ class PageAnswer:
     route_failed: Optional[RouteFailure] = None
 
     @classmethod
-    def of(cls, d: Union[wire.PageAnswer, Mapping[str, Any]]) -> "PageAnswer":
+    def of(cls, d: Mapping[str, Any]) -> "PageAnswer":
         return cls(
             url=text_of(d, "url") or "",
             how=text_of(d, "how") or "",
-            ms=count_of(d, "ms"),
+            ms=int_of(d, "ms"),
             ok=d.get("ok") is True,
             route_id=text_of(d, "route_id"),
             data=d.get("data"),
             error=text_of(d, "error"),
             why=text_of(d, "why"),
-            route_failed=RouteFailure.of(d.get("route_failed")),
+            route_failed=optional_of(RouteFailure.of, d, "route_failed"),
         )
 
 
@@ -169,11 +172,11 @@ class PagesResult:
     """Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them."""
 
     @classmethod
-    def of(cls, d: Union[wire.DoResultPages, Mapping[str, Any]]) -> "PagesResult":
+    def of(cls, d: Mapping[str, Any]) -> "PagesResult":
         counts = record_of(d, "count")
         return cls(
-            ms=count_of(d, "ms"),
-            count={k: count_of(counts, k) for k in counts},
+            ms=int_of(d, "ms"),
+            count={k: int_of(counts, k) for k in counts},
             pages=[PageAnswer.of(p) for p in records_of(d, "pages")],
             fields={k: AnswerField.all_of(v) for k, v in record_of(d, "fields").items()},
             pending=texts_of(d, "pending"),
@@ -221,25 +224,34 @@ class DoResult:
                 how="network",
                 entry=NetworkEntry.of(record_of(d, "entry")),
                 result=CallResult.of(record_of(d, "result")),
-                route_failed=RouteFailure.of(d.get("route_failed")),
+                route_failed=optional_of(RouteFailure.of, d, "route_failed"),
                 explored=d.get("explored") is True,
             )
         # What the network passed over, offered or couldn't pay, said beside a browse or a call alike.
-        network: Dict[str, Any] = {
-            "route_failed": RouteFailure.of(d.get("route_failed")),
-            "network_skipped": NetworkSkipped.of(d.get("network_skipped")),
-            "network_offers": NetworkOffers.of(d.get("network_offers")),
-            "payment_refused": PaymentRefused.of(d.get("payment_refused")),
-        }
+        route_failed = optional_of(RouteFailure.of, d, "route_failed")
+        skipped = optional_of(NetworkSkipped.of, d, "network_skipped")
+        offers = optional_of(NetworkOffers.of, d, "network_offers")
+        refused = optional_of(PaymentRefused.of, d, "payment_refused")
         if how == "browse":
-            return cls(how="browse", site=text_of(d, "site") or "", page=text_of(d, "page") or "", why=text_of(d, "why") or "", **network)
+            return cls(
+                how="browse",
+                site=text_of(d, "site") or "",
+                page=text_of(d, "page") or "",
+                why=text_of(d, "why") or "",
+                route_failed=route_failed,
+                network_skipped=skipped,
+                network_offers=offers,
+                payment_refused=refused,
+            )
         # ``called`` and ``learned`` carry the route and its call. A way of doing it this client doesn't know reads as
         # a call, with the route and result the record holds, or none.
-        route = d.get("route")
         return cls(
             how="learned" if how == "learned" else "called",
-            route=Route.of(route) if isinstance(route, dict) else None,
+            route=optional_of(Route.of, d, "route"),
             result=CallResult.of(record_of(d, "result")),
             picked_by=text_of(d, "picked_by"),
-            **network,
+            route_failed=route_failed,
+            network_skipped=skipped,
+            network_offers=offers,
+            payment_refused=refused,
         )

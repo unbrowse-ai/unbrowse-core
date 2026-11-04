@@ -4,10 +4,9 @@ owner answered an ``ask_owner``."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Literal, Mapping, Optional, Union, get_args
+from typing import Any, List, Literal, Mapping, Optional, get_args
 
-from .. import _generated as wire
-from ._read import choice_of, records_of, text_of, texts_of
+from ._read import choice_of, optional_of, records_of, text_of, texts_of
 
 OwnerAnswer = Literal["done", "declined", "no_answer"]
 """How the owner answered an ``ask_owner``: did it and gave the page back, declined, or didn't answer in time."""
@@ -26,7 +25,7 @@ class LearnedRoute:
     write: bool
 
     @classmethod
-    def of(cls, d: Union[wire.LearnedRoute, Mapping[str, Any]]) -> "LearnedRoute":
+    def of(cls, d: Mapping[str, Any]) -> "LearnedRoute":
         return cls(route_id=text_of(d, "route_id") or "", what=text_of(d, "what") or "", inputs=texts_of(d, "inputs"), write=d.get("write") is True)
 
 
@@ -51,13 +50,12 @@ class BrowseReply:
     next: Optional[List[str]] = None
 
     @classmethod
-    def of(cls, d: Union[wire.BrowseReply, Mapping[str, Any]]) -> "BrowseReply":
-        rfg = d.get("route_for_goal")
+    def of(cls, d: Mapping[str, Any]) -> "BrowseReply":
         return cls(
             site=text_of(d, "site") or "",
             output=text_of(d, "output") or "",
             learned=[LearnedRoute.of(r) for r in records_of(d, "learned")],
-            route_for_goal=LearnedRoute.of(rfg) if isinstance(rfg, dict) and rfg else None,
+            route_for_goal=optional_of(LearnedRoute.of, d, "route_for_goal"),
             note=text_of(d, "note"),
             owner=choice_of(d, "owner", _OWNER_ANSWERS),
             url=text_of(d, "url"),

@@ -1,10 +1,11 @@
-"""Reading one field of a wire record as the type the manifest gives it. Every model's ``of`` reads through these, so a
-field missing, renamed or of another type reads as left out (None, or the field's empty value), never as a wrong type
-in a typed field, and never as a raw Python error."""
+"""Reading one field of a wire record as the type the manifest gives it. Every model's ``of`` takes the record as a
+``Mapping[str, Any]`` and reads each field through these, so a field missing, renamed or of another type reads as left
+out (None, or the field's empty value), never as a wrong type in a typed field, and never as a raw Python error. A
+nested record the parent may lack is read with ``optional_of``, the one shape for every optional nested model."""
 
 from __future__ import annotations
 
-from typing import Any, Collection, List, Mapping, Optional, TypeVar
+from typing import Any, Callable, Collection, List, Mapping, Optional, TypeVar
 
 T = TypeVar("T")
 
@@ -27,7 +28,7 @@ def number_of(d: Mapping[str, Any], key: str) -> Optional[float]:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def count_of(d: Mapping[str, Any], key: str) -> int:
+def int_of(d: Mapping[str, Any], key: str) -> int:
     """``d[key]`` as a whole number when it's a number; 0 when it's missing or anything else."""
     v = number_of(d, key)
     return int(v) if v is not None else 0
@@ -49,6 +50,13 @@ def texts_of(d: Mapping[str, Any], key: str) -> List[str]:
     """The strings in the list ``d[key]``, passing over anything in it that isn't one."""
     v = d.get(key)
     return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def optional_of(read: Callable[[Mapping[str, Any]], Optional[T]], d: Mapping[str, Any], key: str) -> Optional[T]:
+    """``d[key]`` read with ``read`` (a model's ``of``) when it's a record with something in it; None when it's
+    missing, empty or anything else."""
+    v = d.get(key)
+    return read(v) if isinstance(v, dict) and v else None
 
 
 def choice_of(d: Mapping[str, Any], key: str, choices: Collection[T]) -> Optional[T]:

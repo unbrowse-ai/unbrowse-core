@@ -62,6 +62,8 @@ def answer(method, path, query, headers, body, last_site):
         return 200, {"route": body["route"], "entry": body["entry"], "staked": body["amount"], "stake_tx": None, "check": None, "note": "staked"}
     if route == "POST /v1/routes/no-json/call":
         return 200, None
+    if route == "POST /v1/routes/a-list/call":
+        return 200, [1, 2]
     if route == "POST /v1/do":
         goal = body.get("goal")
         if not goal:

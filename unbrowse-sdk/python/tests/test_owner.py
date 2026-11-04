@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from support import FakeServer, Recording, environment, manifest
 
+from unbrowse.owner import sse_events
 from unbrowse import BOUNTY_UNIT, AuthenticationError, BadRequestError, NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner, check_bounty_amount
 from unbrowse.local import node_address, node_port, owner_token
 
@@ -173,30 +174,17 @@ class OwnerTest(unittest.TestCase):
         check_bounty_amount(3000.0)
 
     def test_reads_the_token_and_address_from_the_environment(self):
-        env = {"UNBROWSE_NODE": self.base, "UNBROWSE_OWNER_TOKEN": TOKEN}
-        old = {k: os.environ.get(k) for k in env}
-        os.environ.update(env)
-        try:
+        with environment(UNBROWSE_NODE=self.base, UNBROWSE_OWNER_TOKEN=TOKEN):
             o = UnbrowseOwner()
             self.assertEqual(o.base_url, self.base)
             o.node_info()
-            self.assertEqual(self.last()["headers"]["authorization"], f"Bearer {TOKEN}")
-            self.assertNotIn(TOKEN, repr(o))
-        finally:
-            for k, v in old.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        self.assertEqual(self.last()["headers"]["authorization"], f"Bearer {TOKEN}")
+        self.assertNotIn(TOKEN, repr(o))
 
     def test_without_a_token_nothing_is_signed_for_a_proxy_that_signs_it(self):
-        old = os.environ.pop("UNBROWSE_OWNER_TOKEN", None)
-        try:
+        with environment(UNBROWSE_OWNER_TOKEN=None):
             UnbrowseOwner(base_url=self.base).node_info()
-            self.assertNotIn("authorization", self.last()["headers"])
-        finally:
-            if old is not None:
-                os.environ["UNBROWSE_OWNER_TOKEN"] = old
+        self.assertNotIn("authorization", self.last()["headers"])
 
     def test_named_methods_send_the_nodes_own_argument_names(self):
         o = self.owner()
@@ -288,6 +276,29 @@ class OwnerTest(unittest.TestCase):
     def test_the_default_address_follows_the_nodes_port_as_the_agent_clients_does(self):
         with environment(UNBROWSE_NODE=None, UNBROWSE_PORT="7802"):
             self.assertEqual(UnbrowseOwner(token=TOKEN).base_url, "http://127.0.0.1:7802")
+
+    def test_an_answer_that_isnt_json_is_an_unbrowse_error_and_an_empty_one_is_none(self):
+        class Odd(Recording):
+            def handle_request(self, u, headers, body):
+                text = b"<html>a proxy's page</html>" if u.path == "/owner/html" else b""
+                self.send_response(200)
+                self.send_header("content-length", str(len(text)))
+                self.end_headers()
+                self.wfile.write(text)
+
+        door = FakeServer(Odd)
+        try:
+            owner = UnbrowseOwner(token=TOKEN, base_url=door.base)
+            with self.assertRaises(UnbrowseError) as c:
+                owner.command("html")
+            self.assertEqual((c.exception.code, c.exception.status), ("bad_gateway", 0))
+            self.assertIsNone(owner.command("delete_route", {"id": "r"}, timeout=5), "a command that answers nothing")
+        finally:
+            door.close()
+
+    def test_server_sent_events_are_read_into_name_and_payload(self):
+        lines = [b": keep-alive\n", b"\n", b"event: call\n", b'data: {"a":\n', b"data: 1}\n", b"\n", b"data: plain\r\n", b"\r\n"]
+        self.assertEqual(list(sse_events(lines)), [("call", {"a": 1}), ("message", "plain")])
 
     def test_a_walks_picture_comes_back_as_a_jpeg(self):
         self.assertEqual(self.owner().frame("learn-1"), bytes([0xFF, 0xD8, 0xFF, 0xD9]))

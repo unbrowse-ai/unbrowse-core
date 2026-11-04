@@ -4,10 +4,9 @@ answer (``judge``)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional
 
-from .. import _generated as wire
-from ._read import count_of, record_of, records_of, text_of, texts_of
+from ._read import int_of, record_of, records_of, text_of, texts_of
 from .route import Route
 
 
@@ -15,7 +14,8 @@ from .route import Route
 class ReportResult:
     """What the node did with a report. ``report`` is ``sent`` (to the relay, which files or counts the issue),
     ``queued`` (offline: the node sends it later), ``already_sent`` (this problem was reported from this node today),
-    ``limited``, ``off`` (the owner turned reports off) or ``refused``."""
+    ``limited``, ``off`` (the owner turned reports off) or ``refused``; a ``str``, so a newer node's word is kept as
+    it sent it."""
 
     report: str
     issue: Optional[str] = None
@@ -30,7 +30,7 @@ class ReportResult:
     """The report as it was (or would be) filed."""
 
     @classmethod
-    def of(cls, d: Union[wire.ReportResult, Mapping[str, Any]]) -> "ReportResult":
+    def of(cls, d: Mapping[str, Any]) -> "ReportResult":
         scrubbed = record_of(d, "scrubbed")
         return cls(
             report=text_of(d, "report") or "",
@@ -38,7 +38,7 @@ class ReportResult:
             new_issue=d.get("new_issue") is True,
             why=text_of(d, "why"),
             fingerprint=text_of(d, "fingerprint") or "",
-            scrubbed={k: count_of(scrubbed, k) for k in scrubbed},
+            scrubbed={k: int_of(scrubbed, k) for k in scrubbed},
             contents=d.get("contents"),
         )
 
@@ -71,7 +71,7 @@ class JudgeResult:
     next: str = ""
 
     @classmethod
-    def of(cls, d: Union[wire.JudgeResult, Mapping[str, Any]]) -> "JudgeResult":
+    def of(cls, d: Mapping[str, Any]) -> "JudgeResult":
         j = record_of(d, "judged")
         return cls(
             route=Route.of(record_of(d, "route")),

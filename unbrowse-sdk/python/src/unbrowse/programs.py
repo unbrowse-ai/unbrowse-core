@@ -6,6 +6,7 @@ the ``unbrowse`` command (``cli``) and the client's start (``start``) find them 
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Optional, Union
@@ -51,6 +52,14 @@ def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
     return found if found is not None and found.exists() else None
 
 
+def make_runnable(*files: Path) -> None:
+    """Gives each of ``files`` that is there but not runnable its run mode: a wheel may be unpacked without it. Raises
+    the ``OSError`` when a mode can't be given, since the program couldn't run either."""
+    for f in files:
+        if f.exists() and not os.access(f, os.X_OK):
+            f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
 def missing_programs_hint(what: str) -> str:
     """What to say when the programs aren't here."""
     return (
@@ -75,4 +84,4 @@ def skill_dir() -> Optional[Path]:
     return None
 
 
-__all__ = ["HERE", "WINDOWS", "exe", "app_bundle", "bin_dir", "node_program", "missing_programs_hint", "skill_dir"]
+__all__ = ["HERE", "WINDOWS", "exe", "app_bundle", "bin_dir", "node_program", "make_runnable", "missing_programs_hint", "skill_dir"]

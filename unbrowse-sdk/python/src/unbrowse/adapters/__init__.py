@@ -33,21 +33,21 @@ DEFAULT_TOOLS = ("do", "search", "call", "logins", "whoami")
 # which the client raises as BrowserMissingError) and says how to get the browser (``install``). A node from before the
 # add-on says it only in its words, which this pattern catches: its one use is that legacy case.
 _LEGACY_NO_BROWSER = re.compile(r"has no browser|downloading its browser", re.I)
-_STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site"
+_WORKS_WITHOUT_BROWSER = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site"
 
 
 def _browser_hint(e: UnbrowseError) -> str:
-    said = e.body if isinstance(e.body, dict) else {}
-    if said.get("browser") == "installing":
-        return f"The node is fetching its browser now: try again in a minute. Meanwhile {_STILL}."
-    if isinstance(said.get("install"), str):
+    if not isinstance(e, BrowserMissingError):
+        # A node from before the add-on, which says it only in words: the hint can only name the way it had then.
         return (
-            f"This node has no browser, so it can't walk a page it hasn't learned. {_STILL}; the owner gets the browser "
-            f"with `{said['install']}` on the node's machine."
+            f"This node has no browser, so it can't walk a page it hasn't learned. {_WORKS_WITHOUT_BROWSER}; ask the owner "
+            "to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest."
         )
+    if e.browser == "installing":
+        return f"The node is fetching its browser now: try again in a minute. Meanwhile {_WORKS_WITHOUT_BROWSER}."
     return (
-        f"This node has no browser, so it can't walk a page it hasn't learned. {_STILL}; ask the owner to install "
-        "Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest."
+        f"This node has no browser, so it can't walk a page it hasn't learned. {_WORKS_WITHOUT_BROWSER}; the owner gets "
+        f"the browser with `{e.install}` on the node's machine."
     )
 
 
@@ -63,7 +63,7 @@ def tool_specs(include: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     return out
 
 
-def _browser_missing(e: UnbrowseError) -> bool:
+def _is_browser_missing(e: UnbrowseError) -> bool:
     return isinstance(e, BrowserMissingError) or bool(_LEGACY_NO_BROWSER.search(str(e)))
 
 
@@ -71,7 +71,7 @@ def tool_error(e: BaseException) -> Dict[str, Any]:
     """A raised error as the tool's answer, so the model reads what went wrong instead of the run crashing."""
     if not isinstance(e, UnbrowseError):
         return {"error": str(e), "code": "error"}
-    if not _browser_missing(e):
+    if not _is_browser_missing(e):
         return {"error": str(e), "code": e.code}
     return {"error": str(e), "code": "browser_missing", "hint": _browser_hint(e)}
 
@@ -142,4 +142,4 @@ def as_text(v: Any) -> str:
     return v if isinstance(v, str) else json.dumps(v)
 
 
-__all__ = ["DEFAULT_TOOLS", "TOOLS", "tool_specs", "run_tool", "tool_error", "make_tools", "as_text", "chosen", "node_of"]
+__all__ = ["DEFAULT_TOOLS", "TOOLS", "tool_specs", "run_tool", "tool_error", "make_tools", "as_text"]

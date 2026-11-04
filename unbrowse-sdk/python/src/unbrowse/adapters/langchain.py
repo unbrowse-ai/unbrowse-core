@@ -1,9 +1,7 @@
 """Unbrowse as LangChain tools: ``create_agent(model, tools=unbrowse_tools())``, or
 ``model.bind_tools(unbrowse_tools())``. Needs ``pip install unbrowse[langchain]``.
 
-Each tool is the node's MCP tool of the same name, with its description and input schema, and answers what the MCP
-server would, as JSON text: the node's answer, or ``{"error", "code"}`` when a call fails, so the model reads what went
-wrong."""
+What each tool is and answers is ``unbrowse.adapters``'; here it's a ``StructuredTool``, answering JSON text."""
 
 from __future__ import annotations
 

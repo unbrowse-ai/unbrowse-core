@@ -358,8 +358,12 @@ except NodeConnectionError:
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |
 
 A plain `UnbrowseError` carries the rest: `unsupported` (status 0) when the node is too old for what was asked (`do`'s
-`browser="never"`, `do_pages`), and `http_<status>` for a status the table doesn't name. A failure found before any
-request uses the status the node would have answered (no token: 401) or 0.
+`browser="never"`, `do_pages`), `bad_gateway` (status 0) when the node answers something that isn't JSON, and
+`http_<status>` for a status the table doesn't name. A failure found before any request uses the status the node would
+have answered (no token: 401) or 0. A mistake in the calling code is Python's own error, never an `UnbrowseError`:
+`ValueError` for a value no call takes (a `browser` mode, a page without a url, a `base_url` that isn't http(s)),
+`TypeError` for an argument left out. A token sent over plain `http://` to another machine is warned about
+(`UserWarning`): use https for a node elsewhere.
 
 ## HTTP
 
@@ -382,6 +386,22 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `mcp_server()` | `POST /mcp` |
 | `primitive(tool, args)` | any agent primitive in the manifest by its MCP tool's name, answering the node's own JSON (the adapters' way in) |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
+
+## Older nodes and older code
+
+The client works with nodes from before some of what it asks for, and says so rather than guessing:
+
+| A node from before | What the client does |
+|---|---|
+| the browser was optional | `whoami().browser` is None and `capabilities().browser` is `unknown`; `do(browser="never")` raises `unsupported` before sending |
+| `do_pages` | answers the goal alone, then `do_pages` raises `unsupported` |
+| error codes | a 422 without `browser_missing` stays an `UnprocessableEntityError`; the adapters read "has no browser" in its words |
+| fees named in USDC | `paid_unb` is read as `paid_usdc`; `agent_create` sends the cap under both names |
+| file inputs, answer fields, `retry` | every input reads as `text`, `fields` and `truncated` are None, `retry` is None |
+
+Names kept from earlier releases warn (`DeprecationWarning`) and go in 0.2.0: `pays_usd=`/`pays=`, `cap_unb=`,
+`CallResult.paid_unb`, `unbrowse.start.bring`, `Started.said`, `unbrowse.cli.route` and `.missing`, and
+`unbrowse.adapters.chosen` and `.node_of`. `src/unbrowse/_deprecated.py` lists each with what replaces it.
 
 ## Develop
 

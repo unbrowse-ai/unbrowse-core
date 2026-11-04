@@ -19,6 +19,11 @@ def loopback(port: int = DEFAULT_PORT) -> str:
     return f"http://127.0.0.1:{port}"
 
 
+DEFAULT_NODE = loopback()
+"""The address of a node on this machine at the default port. A fixed fallback, not this machine's node: that is
+``node_address()``, which reads ``UNBROWSE_NODE``, ``UNBROWSE_PORT`` and the node's settings each time."""
+
+
 def node_home() -> Path:
     """The node's own directory: ``UNBROWSE_HOME``, else ``~/.unbrowse``."""
     return Path(os.environ.get("UNBROWSE_HOME") or Path.home() / ".unbrowse")
@@ -56,4 +61,4 @@ def node_address(home: Union[str, Path, None] = None) -> str:
     return os.environ.get("UNBROWSE_NODE") or loopback(node_port(home))
 
 
-__all__ = ["DEFAULT_PORT", "loopback", "node_home", "owner_token", "node_port", "node_address"]
+__all__ = ["DEFAULT_PORT", "DEFAULT_NODE", "loopback", "node_home", "owner_token", "node_port", "node_address"]
