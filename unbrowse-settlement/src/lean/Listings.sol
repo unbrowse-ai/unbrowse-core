@@ -149,7 +149,8 @@ contract Listings {
     ) external {
         if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false, _pays(lines, entryIdOf(shown[i].listing.contentId)));
+            Listing calldata l = shown[i].listing;
+            _offer(shown[i], false, _pays(vs, lines, entryIdOf(l.contentId), walletOf(l.agentId)));
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
         // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
@@ -163,10 +164,20 @@ contract Listings {
         }
     }
 
-    /// @dev Whether one of a claim's lines is on `id`.
-    function _pays(LeanSettlement.Line[] calldata lines, bytes32 id) private pure returns (bool) {
-        for (uint256 i; i < lines.length; ++i) {
-            if (lines[i].entryId == id) return true;
+    /// @dev Whether one of a claim's lines is a use of `id` that opens its credit window: passed, paying at least the
+    ///      fee of `wallet` (whom the listing shown credits) and more than nothing, and paid by another payer than
+    ///      `wallet`, the rule Settlement checks a route by (R6.27). A line the copier pays itself, or one that pays
+    ///      nothing, costs it nothing, so it would start the clock that makes a copy's credit final (external security
+    ///      review round 3, 2026-11-04). `vs[i]` is line `i`'s voucher, as `claimBatch` reads them.
+    function _pays(LeanSettlement.Voucher[] calldata vs, LeanSettlement.Line[] calldata lines, bytes32 id, address wallet)
+        private
+        view
+        returns (bool)
+    {
+        uint256 fee = settlement.feeOf(wallet);
+        for (uint256 i; i < lines.length && i < vs.length; ++i) {
+            LeanSettlement.Line calldata l = lines[i];
+            if (l.entryId == id && l.passed && l.amount != 0 && l.amount >= fee && vs[i].payer != wallet) return true;
         }
         return false;
     }

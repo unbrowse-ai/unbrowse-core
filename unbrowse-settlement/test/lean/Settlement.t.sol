@@ -3361,12 +3361,22 @@ contract LeanSettlementTest is Test {
         (,,,,,,,, ws,,,,,) = dm.roundOf(id);
     }
 
-    /// Mines the round's seed block with `hash` and draws.
+    /// Mines the round's seed block with `hash` and draws, calling `draw` until the round has its witnesses or ends.
     function _draw(uint256 id, bytes32 hash) internal {
         uint64 b = _seedBlock(id);
         vm.roll(b + 1);
         vm.setBlockhash(b, hash);
-        dm.draw(id);
+        _drawAll(id);
+    }
+
+    /// Calls `draw` until the round is drawn or ends: each call makes at most `MAX_PROBES` probes. Returns the calls.
+    function _drawAll(uint256 id) internal returns (uint256 calls) {
+        for (; calls <= dm.MAX_DRAW_PROBES() / dm.MAX_PROBES(); ++calls) {
+            (,,,, Domains.State st,,,,,,,,,) = dm.roundOf(id);
+            if (st != Domains.State.Waiting) return calls;
+            dm.draw(id);
+        }
+        revert("the draw never ended");
     }
 
     function _salt(uint256 id, address w) internal pure returns (bytes32) {
@@ -3703,6 +3713,31 @@ contract LeanSettlementTest is Test {
         assertFalse(delisted, "an overturned owner's delisting goes with it");
     }
 
+    /// External security review round 3, 2026-11-04 (witness draws can starve). Most of the list's weight is dead: a
+    /// large pledger has set its allowance to zero, so it can post no answer deposit. One call of `draw` finds too few
+    /// witnesses, and the round waits for the next call rather than end; within `MAX_DRAW_PROBES` it is drawn, and
+    /// never with the dead pledger.
+    function test_http_aDrawGoesOnPastDeadWeightUntilItHasItsWitnesses() public {
+        address[] memory whale = _enlistWith(1, 2_000 ether);
+        address[] memory honest = _enlistWith(6, 10 ether);
+        vm.prank(whale[0]);
+        unb.approve(address(dm), 0);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        uint64 b = _seedBlock(id);
+        vm.roll(b + 1);
+        vm.setBlockhash(b, keccak256("dead weight"));
+        uint256 calls = _drawAll(id);
+        assertGt(calls, 1, "one call's probes weren't enough");
+        address[5] memory drawn = _witnessesOf(id);
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "drawn, not given up");
+        for (uint256 i; i < 5; ++i) {
+            assertTrue(drawn[i] != whale[0], "never the pledger that can't post");
+            bool known;
+            for (uint256 j; j < honest.length; ++j) known = known || drawn[i] == honest[j];
+            assertTrue(known);
+        }
+    }
+
     /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
     /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
     function test_http_theClaimerCannotPickItsWitnesses() public {
@@ -3757,6 +3792,7 @@ contract LeanSettlementTest is Test {
     }
 
     function testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys(bytes32 seed) public {
+        vm.assume(seed != 0); // a zero hash is a seed block whose hash is gone: the round ends Expired, drawing nobody
         address[] memory ws = _enlist(8);
         // The claimer and the wallet are witnesses themselves, and one witness is an agent key of the wallet's, one
         // that has signed for it (a grant alone links nobody: `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`).
@@ -3767,9 +3803,12 @@ contract LeanSettlementTest is Test {
         uint64 b = _seedBlock(id);
         vm.roll(b + 1);
         vm.setBlockhash(b, seed);
-        dm.draw(id);
+        _drawAll(id);
         address[5] memory drawn = _witnessesOf(id);
-        if (drawn[0] == address(0)) return; // too few left to draw: refunded
+        // Five eligible wallets are left of eight, and a round draws until it has found them: every seed draws, so the
+        // check below always runs (external security review round 3, 2026-11-04: it used to return here for the seeds
+        // whose one call of 64 probes found fewer than five).
+        assertTrue(drawn[4] != address(0), "the round was drawn");
         for (uint256 i; i < 5; ++i) {
             assertTrue(drawn[i] != ws[0] && drawn[i] != ws[1] && drawn[i] != ws[2] && drawn[i] != siteWallet);
             for (uint256 j; j < i; ++j) {

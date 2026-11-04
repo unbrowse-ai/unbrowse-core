@@ -715,6 +715,47 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice, "the builder keeps its entry");
     }
 
+    /// External security review round 3, 2026-11-04: the credit window opens only at a claim that pays the entry's
+    /// use, as Settlement counts one (R6.27). A copier whose claim carries its copy with a line that pays nothing, or a
+    /// line it pays itself, starts no clock: long after the window would have closed, the original's earlier listing
+    /// still takes the credit back.
+    function test_aZeroOrSelfPaidLineNeverMakesACopysCreditFinal() public {
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        _claimWith(_one(copy), id, 0); // a line of nothing, which costs the copier nothing
+        // A line the copier pays its own entry, from its own deposit and agent key.
+        uint256 copierAgentPk = 0xC0C1;
+        usdc.faucet(copier, 100 ether);
+        vm.startPrank(copier);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(100 ether);
+        s.authorizeAgent(vm.addr(copierAgentPk), 100 ether, 0);
+        vm.stopPrank();
+        Batch memory b;
+        b.lines = new LeanSettlement.Line[](1);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, id, 10 ether, true, new address[](0), 0);
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = s.lineLeaf(b.lines[0]);
+        uint64 e = s.epoch();
+        b.vs = new LeanSettlement.Voucher[](1);
+        b.vs[0] = LeanSettlement.Voucher(copier, vm.addr(copierAgentPk), e, 10 ether, 0, 0, Merkle.root(leaves));
+        b.sigs = new bytes[](1);
+        b.sigs[0] = _sig(copierAgentPk, s.voucherDigest(b.vs[0]));
+        b.proofs = new bytes32[][](1);
+        b.proofs[0] = Merkle.proof(leaves, 0);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = TERMS;
+        ls.showAndClaim(_one(copy), terms, b.vs, b.sigs, b.lines, b.proofs);
+        (address c,,,) = s.entry(id);
+        assertEq(c, copier, "the copy is credited for now");
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        ls.correctCredit(original);
+        (c,,,) = s.entry(id);
+        assertEq(c, alice, "no clock started: the original takes its content back");
+    }
+
     /// Finding 7b (2026-11-04 review): a copier that shows its later copy before the original's first claim, with no
     /// line paid on it, starts no clock. However long the route then earns without anyone showing the original, the
     /// original's earlier root still takes the credit; the window opens only when that contest moves it, so a squatter
