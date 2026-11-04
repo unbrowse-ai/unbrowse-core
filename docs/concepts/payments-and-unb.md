@@ -49,7 +49,7 @@ nothing (R6.1).
   unstaking (R6.8, R6.9, R6.24).
 - **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond to any route
   (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
-  pro rata (R6.25, R6.26). Stake counts while the wallet verifies the route: within 4 epochs, its entry served a claimed
+  pro rata (R6.25, R6.26). Stake counts once the wallet verifies the route, and keeps counting until it is taken off (spec §91): its entry served a claimed
   line another identity paid, or it paid another identity's entry there at its price and the line was claimed (a check),
   from the epoch close after the first (R6.27, R6.29). Stake taken off cools for 30 epochs before it is free. Unassigned
   bond earns nothing.
@@ -134,7 +134,7 @@ Nothing here is an offer of any token or a promise of any price or return.
 claims, a two-epoch withdrawal delay: `deposit`, `authorizeAgent`, `claim` / `claimBatch`, `requestWithdraw`. One UNB
 bond per wallet, its stake on routes from zero (`RouteStakes.sol`, spec §85); half of every claim withheld through the
 UNB/USDC pool and staked on the claim's routes (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
-lapses, cooling, the warm-up (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73); fraud
+checks, cooling, the warm-up (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73, §91); fraud
 proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the accident vote and marks (spec §73.5);
 14-epoch vesting (`_vest`,
 `withdrawVested`); stake taken off a route cools 30 epochs and then leaves the bond, the wallet's own UNB withdrawable at
