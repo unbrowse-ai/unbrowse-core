@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
     }) });
     // A window of its own on Windows, without a console window beside it.
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
+    // The owner's token, from the Keychain item a macOS release keeps it in (src/api.zig).
+    if (target.result.os.tag == .macos) exe.root_module.linkFramework("Security", .{});
     // The web window's build (app/ui/dist), for `--web` in a build run from this tree.
     const options = b.addOptions();
     options.addOptionPathUntracked("ui_dist", b.path("../app/ui/dist"));
@@ -63,6 +65,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "nanoui", .module = nanoui }},
     }) });
     art(b, tests.root_module);
+    if (target.result.os.tag == .macos) tests.root_module.linkFramework("Security", .{});
     const run_tests = b.addRunArtifact(tests);
     // With UNB_SNAP_DIR the run writes each test's frame there: the point of it, so it always runs.
     if (b.graph.environ_map.get("UNB_SNAP_DIR") != null) run_tests.has_side_effects = true;
