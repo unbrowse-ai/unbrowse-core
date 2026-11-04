@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor, booksFor, LEAK_PROGRAM, JUROR_STAKE, routes2, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
+import {stakesFor, booksFor, LEAK_PROGRAM, JUROR_STAKE, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -215,8 +215,8 @@ contract LeanSettlementTest is Test {
         s.deposit(amount);
     }
 
-    /// Tops up `who`'s bond with `amount` UNB staked on `route` (R6.23, R6.24): its only way in besides withholding,
-    /// bounties and delegation.
+    /// Tops up `who`'s bond with `amount` UNB staked on `route` (R6.23, R6.24): its only way in besides withholding and
+    /// bounties.
     function _topUp(address who, bytes32 route, uint256 amount) internal {
         _fund(who, amount);
         RouteStakes st = s.stakes();
@@ -295,12 +295,12 @@ contract LeanSettlementTest is Test {
 
     /// `a`'s bond, `S_a`: its stake on every route, cooling included (spec §85).
     function _bond(address a) internal view returns (uint256 b) {
-        (b,,,,,) = s.bondOf(a);
+        (b,,,,) = s.bondOf(a);
     }
 
     /// `a`'s own UNB held by Settlement: its own stake, and what has cooled out of the bond.
     function _filled(address a) internal view returns (uint256 f) {
-        (,, f,,,) = s.bondOf(a);
+        (, f,,,) = s.bondOf(a);
     }
 
     /// Claims one passed line of `amount` on `entryId` under a voucher of `cumulative`, from the test payer/agent.
@@ -1780,18 +1780,16 @@ contract LeanSettlementTest is Test {
     // ─────────────────────────────────────────── the entry bond, listing, holding (R6.1 to R6.14, spec §85)
 
     function test_bond_startsAtZeroAndIsTheStakeOnRoutes() public {
-        // A wallet's bond is exactly its stake on routes, own and delegated, cooling included, from zero (spec §85).
-        (uint256 bond, uint256 own, uint256 filled, uint256 cooling, bool joined, bool left) = s.bondOf(contributor);
+        // A wallet's bond is exactly its own stake on routes, cooling included, from zero (spec §85).
+        (uint256 bond, uint256 filled, uint256 cooling, bool joined, bool left) = s.bondOf(contributor);
         assertEq(bond, 0, "every bond starts at zero (R6.8)");
-        assertEq(own, 0);
         assertEq(filled, 0);
         assertEq(cooling, 0);
         assertTrue(joined, "listing joined it, paying nothing (R6.5 retired)");
         assertFalse(left);
         _topUp(contributor, ROUTE_B, 4 ether);
-        (bond, own, filled,,,) = s.bondOf(contributor);
+        (bond, filled,,,) = s.bondOf(contributor);
         assertEq(bond, 4 ether, "a top-up is stake on the route it names (R6.23)");
-        assertEq(own, 4 ether);
         assertEq(filled, 4 ether);
         assertEq(bond, s.stakes().assigned(contributor), "S_a is the sum of its route stakes");
     }
@@ -1810,7 +1808,7 @@ contract LeanSettlementTest is Test {
         (address c,,, bool live) = s.entry(e);
         assertEq(c, nobody);
         assertTrue(live);
-        (uint256 bond,,,, bool joined,) = s.bondOf(nobody);
+        (uint256 bond,,, bool joined,) = s.bondOf(nobody);
         assertEq(bond, 0, "nothing posted, nothing priced");
         assertTrue(joined);
     }
@@ -1891,7 +1889,7 @@ contract LeanSettlementTest is Test {
         (,,, bool live) = s.entry(ENTRY_A);
         assertFalse(live);
         // One bond stands behind all entries; delisting takes no stake off a route.
-        (uint256 bond,,, uint256 cooling,,) = s.bondOf(contributor);
+        (uint256 bond,, uint256 cooling,,) = s.bondOf(contributor);
         assertEq(bond, SOME_STAKE);
         assertEq(cooling, 0);
     }
@@ -1981,7 +1979,7 @@ contract LeanSettlementTest is Test {
         emit LeanSettlement.Left(contributor);
         vm.prank(contributor);
         s.leave();
-        (uint256 bond,,, uint256 cooling, bool joined, bool left) = s.bondOf(contributor);
+        (uint256 bond,, uint256 cooling, bool joined, bool left) = s.bondOf(contributor);
         assertEq(bond, SOME_STAKE, "still its bond while it cools");
         assertEq(cooling, SOME_STAKE);
         assertFalse(joined);
@@ -2037,7 +2035,7 @@ contract LeanSettlementTest is Test {
         emit LeanSettlement.Joined(contributor, s.epoch());
         vm.prank(contributor);
         s.relistEntry(ENTRY_A);
-        (uint256 bond,,,, bool joined, bool left) = s.bondOf(contributor);
+        (uint256 bond,,, bool joined, bool left) = s.bondOf(contributor);
         assertEq(bond, 0, "nothing paid to join");
         assertTrue(joined);
         assertFalse(left);
@@ -2195,7 +2193,7 @@ contract LeanSettlementTest is Test {
         s.postRoot(root);
         assertEq(s.rootBlock(root), 42);
         // Nothing was asked of the poster: no bond posted, no token moved.
-        (uint256 bond,,,, bool joined,) = s.bondOf(stranger);
+        (uint256 bond,,, bool joined,) = s.bondOf(stranger);
         assertEq(bond, 0);
         assertFalse(joined);
         assertEq(unb.balanceOf(address(s)), held);
@@ -2735,7 +2733,7 @@ contract LeanSettlementTest is Test {
         _deploy(IUnbPool(address(0)));
     }
 
-    /// `w` stakes `amount` on `route`: its delegated and free UNB first, the rest a top-up it is funded for (R6.24).
+    /// `w` stakes `amount` on `route`: its free UNB first, the rest a top-up it is funded for (R6.24).
     function _stakeOn(address w, bytes32 route, uint256 amount) internal {
         RouteStakes st = s.stakes();
         _fund(w, amount);
@@ -2965,7 +2963,7 @@ contract LeanSettlementTest is Test {
     }
 
     /// A top-up is UNB the wallet sends with its stakeOn (R6.23): stake needs no bond posted first, and takes only what
-    /// its free and delegated UNB don't cover.
+    /// its free UNB doesn't cover.
     function test_pool_aTopUpSendsOnlyWhatTheStakeNeeds() public {
         RouteStakes st = s.stakes();
         vm.prank(contributor);
@@ -3141,11 +3139,9 @@ contract LeanSettlementTest is Test {
         }
     }
 
-    /// What the court reads as `v`'s juror stake on ROUTE_A: what has counted throughout, at most its own bond (R6.34).
-    function _held(address v, uint64 epochs) internal view returns (uint256 held) {
-        held = s.stakes().heldOn(ROUTE_A, v, epochs);
-        (, uint256 own,,,,) = s.bondOf(v);
-        if (held > own) held = own;
+    /// What the court reads as `v`'s juror stake on ROUTE_A: what has counted throughout (R6.34).
+    function _held(address v, uint64 epochs) internal view returns (uint256) {
+        return s.stakes().heldOn(ROUTE_A, v, epochs);
     }
 
     /// The juror's test reads own stake that has counted in every epoch of the last `fraud.juror_epochs` (R6.34, spec
@@ -3165,7 +3161,7 @@ contract LeanSettlementTest is Test {
         assertEq(_held(v, J), 0, "a new run, three epochs old");
     }
 
-    /// Stake added or delegated during a run isn't credited until a run starts after it, and stake taken off lowers the
+    /// Stake added during a run isn't credited until a run starts after it, and stake taken off lowers the
     /// credit at once: the clock never credits stake that wasn't there throughout (R6.34).
     function test_juror_theClockCreditsOnlyStakeThatWasThereThroughout() public {
         (address v, uint256 vpk) = _verifier("juror2", 5 ether);
@@ -3173,24 +3169,12 @@ contract LeanSettlementTest is Test {
         uint64 J = s.stakes().court().JUROR_EPOCHS();
         _keepChecking(v, vpk, 30);
         _stakeOn(v, ROUTE_A, 7 ether);
-        _delegate(makeAddr("juror2's delegator"), v, 50 ether);
         _keepChecking(v, vpk, J);
         assertEq(_held(v, J), 5 ether, "only the stake of the run's start");
         RouteStakes st_ = s.stakes();
         vm.prank(v);
         st_.unstakeFrom(ROUTE_A, 9 ether);
         assertEq(_held(v, J), 3 ether, "taking stake off lowers it at once");
-    }
-
-    /// The juror's test reads only the wallet's own stake (R6.34): delegated stake never makes a juror.
-    function test_juror_delegatedStakeIsNoJurorsStake() public {
-        (address v, uint256 vpk) = _verifier("juror3", 0);
-        _delegate(makeAddr("juror3's delegator"), v, 20 ether);
-        _stakeOn(v, ROUTE_A, 20 ether);
-        assertEq(_filled(v), 0, "all of it delegated");
-        uint64 J = s.stakes().court().JUROR_EPOCHS();
-        _keepChecking(v, vpk, J + 1);
-        assertEq(_held(v, J), 0, "none of it its own");
     }
 
     /// Settlement counts each wallet's live entries on a route as they are listed and end, for the juror's "no entry on
@@ -3212,71 +3196,38 @@ contract LeanSettlementTest is Test {
         assertEq(s.entriesOn(w, r), 0, "leaving ends every entry");
     }
 
-    // ─────────────────────────────────────────── delegation (R6.30)
-
-    /// `d` delegates `amount` to `w`, naming its identity: on a chain with no registry, the wallet itself (R6.30).
-    function _delegate(address d, address w, uint256 amount) internal {
-        unb.faucet(d, amount);
-        RouteStakes st = s.stakes();
-        vm.startPrank(d);
-        unb.approve(address(st), amount);
-        st.delegate(w, _agentId(w), amount, routes2(ROUTE_A, ROUTE_B));
-        vm.stopPrank();
-    }
+    // ─────────────────────────────────────────── no delegation (spec §89)
 
     function _agentId(address w) internal pure returns (string memory) {
         return vm.toLowercase(vm.toString(w));
     }
 
-    /// Any wallet with an identity may receive delegation, with no bond and no listing first (R6.30, spec §85); a
-    /// delegation naming another identity than the wallet's is refused.
-    function test_delegation_needsAnIdentityNotABond() public {
-        address w = makeAddr("never bonded");
-        address d = makeAddr("its delegator");
-        assertEq(_bond(w), 0);
-        unb.faucet(d, 2 ether);
-        RouteStakes st = s.stakes();
-        vm.startPrank(d);
-        unb.approve(address(st), 2 ether);
-        vm.expectRevert(RouteStakes.NoIdentity.selector);
-        st.delegate(w, _agentId(contributor), 1 ether, new bytes32[](0));
-        st.delegate(w, _agentId(w), 1 ether, new bytes32[](0));
-        vm.stopPrank();
-        assertEq(st.delegated(w), 1 ether);
-        assertEq(_bond(w), 0, "not in the bond until staked");
+    /// UNB enters a bond only as the wallet's own stake (R6.8, spec §89): the route stakes have no entrypoint to
+    /// delegate, undelegate, set a commission, withdraw a delegator's exit or read a vault, and hold no UNB.
+    function test_noDelegationEntrypointExists() public {
+        address st = address(s.stakes());
+        bytes[] memory calls = new bytes[](9);
+        calls[0] = abi.encodeWithSignature("delegate(address,string,uint256,bytes32[])", contributor, _agentId(contributor), 1, new bytes32[](0));
+        calls[1] = abi.encodeWithSignature("undelegate(address,uint256,bytes32[])", contributor, 1, new bytes32[](0));
+        calls[2] = abi.encodeWithSignature("setCommission(uint256)", 1000);
+        calls[3] = abi.encodeWithSignature("withdrawExit(address)", contributor);
+        calls[4] = abi.encodeWithSignature("delegated(address)", contributor);
+        calls[5] = abi.encodeWithSignature("vaultOf(address)", contributor);
+        calls[6] = abi.encodeWithSignature("positionOf(address,address)", contributor, payer);
+        calls[7] = abi.encodeWithSignature("kappaOf(address)", contributor);
+        calls[8] = abi.encodeWithSignature("split(bytes32,address)", ROUTE_A, contributor);
+        for (uint256 i; i < calls.length; ++i) {
+            (bool ok,) = st.call(calls[i]);
+            assertFalse(ok, "no such entrypoint");
+        }
+        _stakeOn(contributor, ROUTE_A, 3 ether);
+        assertEq(unb.balanceOf(st), 0, "the route stakes hold no UNB: every bond is held by Settlement as the wallet's own");
     }
 
-    /// A top-up pays for the stake it names and no more: stake still cooling on delegated UNB that has left the vault is
-    /// none of the wallet's to pay for (R6.23, R6.30).
-    function test_delegation_aTopUpNeverPaysForDelegatedStakeOnItsWayOut() public {
-        (address w,) = _verifier("exited", 0);
-        address d = makeAddr("leaving delegator");
-        _delegate(d, w, 10 ether);
-        RouteStakes st = s.stakes();
-        vm.prank(w);
-        st.stakeOn(ROUTE_A, 10 ether); // all of it delegated
-        (uint256 sh,,,,) = st.positionOf(w, d);
-        bytes32[] memory rs = new bytes32[](1);
-        rs[0] = ROUTE_A;
-        vm.prank(d);
-        st.undelegate(w, sh, rs); // its stake is trimmed off the route, cooling
-        assertEq(st.cooling(w), 10 ether);
-        unb.faucet(w, 5 ether);
-        vm.prank(w);
-        unb.approve(address(s), type(uint256).max);
-        vm.prank(w);
-        st.stakeOn(ROUTE_B, 1 ether);
-        assertEq(unb.balanceOf(w), 4 ether, "it paid for the one it staked");
-        assertEq(_filled(w), 1 ether);
-    }
-
-    /// Delegated UNB not staked earns its delegators nothing: their part is the delegated stake over the whole bond
-    /// (R6.30), so a vault idle beside the wallet's own stake takes none of what that stake earns.
-    function test_delegation_unstakedDelegationEarnsNothing() public {
+    /// Collecting pays the wallet everything its stake earned on the route: there is no delegators' part (R6.26, spec §89).
+    function test_collectPool_paysTheWholeEarningsToTheStaker() public {
         (address w, uint256 wpk) = _verifier("own-staked", 4 ether);
-        _stakeOn(w, ROUTE_A, 4 ether); // its own top-up
-        address d = makeAddr("idle delegator");
-        _delegate(d, w, 100 ether); // never staked
+        _stakeOn(w, ROUTE_A, 4 ether);
         RouteStakes st = s.stakes();
         _check(w, wpk, ENTRY_A, usd(1 ether));
         _warpEpochs(1);
@@ -3284,30 +3235,7 @@ contract LeanSettlementTest is Test {
         (,, uint256 e) = st.stakeOf(ROUTE_A, w);
         assertGt(e, 0);
         vm.prank(w);
-        assertEq(s.collectPool(ROUTE_A), e, "the wallet keeps all its own stake earned");
-        (,, uint256 dEarned,,) = st.positionOf(w, d);
-        assertEq(dEarned, 0, "the idle delegation earned nothing");
-    }
-
-    /// Delegated UNB counts in the bond once staked, and the wallet withdraws only its own (R6.30).
-    function test_delegation_countsInTheBondOnceStakedButOnlyOwnUnbonds() public {
-        RouteStakes st = s.stakes();
-        _stakeOn(contributor2, ROUTE_A, 15 ether);
-        _delegate(makeAddr("backer"), contributor2, 20 ether);
-        assertEq(_bond(contributor2), 15 ether, "delegated, not yet staked");
-        vm.prank(contributor2);
-        st.stakeOn(ROUTE_A, 20 ether);
-        assertEq(_bond(contributor2), 35 ether, "staked, it counts");
-        vm.prank(contributor2);
-        st.unstakeFrom(ROUTE_A, 35 ether);
-        _warpEpochs(UNBOND);
-        vm.startPrank(contributor2);
-        st.release(ROUTE_A);
-        vm.expectRevert(LeanSettlement.AboveFilled.selector);
-        s.unbond(15 ether + 1);
-        s.unbond(15 ether);
-        vm.stopPrank();
-        assertEq(st.delegated(contributor2), 20 ether, "the delegated UNB stays in its vault");
+        assertEq(s.collectPool(ROUTE_A), e, "the wallet keeps all its stake earned");
     }
 
     function _usdcOwed(address w) internal view returns (uint256) {
@@ -4035,7 +3963,7 @@ contract LeanSettlementTest is Test {
     }
 
     /// An enlisted witness is a wallet whose own stake counts (R6.27, spec §85 item 6): no stake, stake no check made
-    /// count, a pledge above what counts, or routes out of order are refused; delegated stake makes nobody a witness.
+    /// count, a pledge above what counts, or routes out of order are refused.
     function test_http_enlistingNeedsOwnCountedStakeToThePledge() public {
         bytes32[] memory rs = _routesA();
         address w = _named("unbonded");
@@ -4364,63 +4292,6 @@ contract LeanSettlementTest is Test {
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.forfeit(contributor, 1, address(0), 0);
     }
-    // ─────────────────────────────────────────── 2026-11-02 audit, R-2: a delegation splits what was earned first
-
-    /// R-2: what a wallet's stake earned before a delegation is split at the vault as it stood, so a delegator that
-    /// arrives just before a split, then leaves, takes none of the backlog the delegators before it backed.
-    function test_aLateDelegatorTakesNoneOfTheBacklog() public {
-        RouteStakes st = s.stakes();
-        (address w, uint256 wpk) = _verifier("jit-victim", 4 ether);
-        address honest = makeAddr("long-term delegator");
-        address atk = makeAddr("jit delegator");
-        _delegate(honest, w, 100 ether);
-        _stakeOn(w, ROUTE_A, 104 ether);
-        _check(w, wpk, ENTRY_A, usd(1 ether));
-        _warpEpochs(1);
-        for (uint256 i; i < 5; ++i) {
-            _lines(ENTRY_A, 1, usd(100 ether));
-            _check(w, wpk, ENTRY_A, usd(1 ether));
-            _warpEpochs(1);
-        }
-        (,, uint256 e) = st.stakeOf(ROUTE_A, w);
-        assertGt(e, 0, "w has a backlog of pool earnings");
-        uint256 honestFair = e * 100 ether / 104 ether;
-
-        _delegate(atk, w, 1000 ether);
-        st.split(ROUTE_A, w);
-        (uint256 sh,,,,) = st.positionOf(w, atk);
-        vm.prank(atk);
-        st.undelegate(w, sh, new bytes32[](0));
-
-        (,, uint256 atkEarned,,) = st.positionOf(w, atk);
-        (,, uint256 honestEarned,,) = st.positionOf(w, honest);
-        assertEq(atkEarned, 0, "the late delegator backed none of it");
-        assertApproxEqRel(honestEarned, honestFair, 0.01e18, "the delegator that backed it keeps its share");
-    }
-
-    /// A delegation must name every route the wallet's counting stake is on, in ascending order, so nothing it earned
-    /// is left unsplit; a list that misses one, or repeats one, is refused.
-    function test_aDelegationThatSkipsAStakedRouteIsRefused() public {
-        RouteStakes st = s.stakes();
-        (address w,) = _verifier("staked on two", 4 ether);
-        address d = makeAddr("delegator");
-        _delegate(makeAddr("first"), w, 100 ether);
-        _stakeOn(w, ROUTE_A, 50 ether);
-        _stakeOn(w, ROUTE_B, 50 ether);
-        unb.faucet(d, 10 ether);
-        vm.startPrank(d);
-        unb.approve(address(st), 10 ether);
-        bytes32[] memory one = new bytes32[](1);
-        one[0] = ROUTE_A;
-        vm.expectRevert(RouteStakes.NotSplit.selector);
-        st.delegate(w, _agentId(w), 10 ether, one);
-        bytes32[] memory twice = new bytes32[](2);
-        (twice[0], twice[1]) = (ROUTE_A, ROUTE_A);
-        vm.expectRevert(RouteStakes.NotSplit.selector);
-        st.delegate(w, _agentId(w), 10 ether, twice);
-        vm.stopPrank();
-    }
-
     // ─────────────────────────────────────────── 2026-11-02 audit, R-8: a check costs at least a cent
 
     /// A listing may price its route at almost nothing, but a line under `MIN_CHECK_CENTS` checks nothing, so a staker

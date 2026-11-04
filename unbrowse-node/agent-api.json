@@ -1168,63 +1168,6 @@
       ],
       "additionalProperties": false
     },
-    "Delegation": {
-      "title": "Delegation",
-      "type": "object",
-      "properties": {
-        "wallet": {
-          "type": "string"
-        },
-        "shares": {
-          "type": "string"
-        },
-        "unb": {
-          "type": "number"
-        },
-        "earned": {
-          "type": "number"
-        },
-        "exit": {
-          "type": "number"
-        },
-        "exit_epoch": {
-          "type": "integer"
-        },
-        "vault_unb": {
-          "type": "number"
-        },
-        "commission": {
-          "type": "number"
-        },
-        "next_commission": {
-          "type": "number"
-        },
-        "commission_from": {
-          "type": "integer"
-        },
-        "marked_until": {
-          "type": "integer"
-        },
-        "marks": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "wallet",
-        "shares",
-        "unb",
-        "earned",
-        "exit",
-        "exit_epoch",
-        "vault_unb",
-        "commission",
-        "next_commission",
-        "commission_from",
-        "marked_until",
-        "marks"
-      ],
-      "additionalProperties": false
-    },
     "Deployment": {
       "title": "Deployment",
       "type": "object",
@@ -1253,8 +1196,15 @@
         "escrow_wait": {
           "type": "integer"
         },
-        "delegate": {
-          "type": "string"
+        "bounties": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "chain_id": {
           "type": "integer"
@@ -1275,7 +1225,7 @@
         "dnssec",
         "domains",
         "escrow_wait",
-        "delegate",
+        "bounties",
         "chain_id",
         "block",
         "code"
@@ -1658,9 +1608,6 @@
         "verifying": {
           "$ref": "#/types/EarningsLine"
         },
-        "delegating": {
-          "$ref": "#/types/EarningsLine"
-        },
         "vesting": {
           "type": "number"
         },
@@ -1672,7 +1619,6 @@
         "routes",
         "serving",
         "verifying",
-        "delegating",
         "vesting",
         "withdrawable"
       ],
@@ -4653,9 +4599,6 @@
         "bond": {
           "type": "number"
         },
-        "bond_own": {
-          "type": "number"
-        },
         "bond_cooling": {
           "type": "number"
         },
@@ -4664,18 +4607,6 @@
         },
         "bond_left": {
           "type": "boolean"
-        },
-        "bond_delegated": {
-          "type": "number"
-        },
-        "commission": {
-          "type": "number"
-        },
-        "next_commission": {
-          "type": "number"
-        },
-        "commission_from": {
-          "type": "integer"
         },
         "marked_until": {
           "type": "integer"
@@ -4748,14 +4679,9 @@
         "pending_withdrawal",
         "withdraw_epoch",
         "bond",
-        "bond_own",
         "bond_cooling",
         "bond_free",
         "bond_left",
-        "bond_delegated",
-        "commission",
-        "next_commission",
-        "commission_from",
         "marked_until",
         "marks",
         "earned",
@@ -6039,31 +5965,8 @@
       }
     },
     {
-      "command": "collect_delegation",
-      "description": "Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "wallet": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "wallet"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "collectDelegation",
-        "py": "collect_delegation"
-      }
-    },
-    {
       "command": "collect_earnings",
-      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6168,56 +6071,6 @@
       "sdk": {
         "ts": "confirmations",
         "py": "confirmations"
-      }
-    },
-    {
-      "command": "delegate",
-      "description": "Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "wallet": {
-            "type": "string"
-          },
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "wallet",
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "delegate",
-        "py": "delegate"
-      }
-    },
-    {
-      "command": "delegation",
-      "description": "This wallet's delegation to a wallet: its shares and their UNB, earnings to collect, UNB leaving and when, and the wallet's vault, commission and mark.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "wallet": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "wallet"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/Delegation"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "delegation",
-        "py": "delegation"
       }
     },
     {
@@ -6406,7 +6259,7 @@
     },
     {
       "command": "earnings",
-      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
       "input": {
         "type": "object",
         "properties": {},
@@ -7452,29 +7305,6 @@
       }
     },
     {
-      "command": "set_commission",
-      "description": "Sets the commission this wallet keeps of its delegators' part of its pool earnings, in percent, answering the transaction; it takes effect after the unbonding delay.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "percent": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "percent"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "setCommission",
-        "py": "set_commission"
-      }
-    },
-    {
       "command": "set_pricing",
       "description": "Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling.",
       "input": {
@@ -7592,7 +7422,7 @@
     },
     {
       "command": "stake_route",
-      "description": "Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, checked as a side effect of use (ongoing checks come from frequent and recent users who stake on working routes).",
+      "description": "Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
       "input": {
         "type": "object",
         "properties": {
@@ -7632,33 +7462,6 @@
       "sdk": {
         "ts": "unbond",
         "py": "unbond"
-      }
-    },
-    {
-      "command": "undelegate",
-      "description": "Takes UNB delegated to a wallet out, answering the transaction: it leaves the bond now and withdraw_exit pays it after the unbonding delay. The wallet's stake is trimmed to fit its bond.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "wallet": {
-            "type": "string"
-          },
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "wallet",
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "undelegate",
-        "py": "undelegate"
       }
     },
     {
@@ -8151,29 +7954,6 @@
       "sdk": {
         "ts": "withdraw",
         "py": "withdraw"
-      }
-    },
-    {
-      "command": "withdraw_exit",
-      "description": "Withdraws UNB that finished leaving a wallet's delegation, answering the transaction.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "wallet": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "wallet"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "web": "sent",
-      "sdk": {
-        "ts": "withdrawExit",
-        "py": "withdraw_exit"
       }
     },
     {

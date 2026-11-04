@@ -272,7 +272,7 @@ abstract contract BountiesBase is Test {
 
     /// `w`'s own UNB held by Settlement: its own stake on routes and what has cooled out of the bond.
     function _filled(address w) internal view returns (uint256 f) {
-        (,, f,,,) = s.bondOf(w);
+        (, f,,,) = s.bondOf(w);
     }
 
     function _staked(bytes32 route, address w) internal view returns (uint256 x) {

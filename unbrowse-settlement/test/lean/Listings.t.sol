@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {booksFor, routes2, JUROR_STAKE} from "../utils/Stakes.sol";
+import {booksFor, JUROR_STAKE} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -263,9 +263,9 @@ abstract contract ListingsBase is Test {
 
     mapping(address => uint256) internal _withheldUsdc;
 
-    /// `w`'s own bond: its own part of its stake on routes (R6.16 forfeits it, R6.32 pays a quarter of it).
+    /// `w`'s bond: its stake on routes, all its own (R6.16 forfeits it, R6.32 pays a quarter of it).
     function _own(address w) internal view returns (uint256 o) {
-        (, o,,,,) = s.bondOf(w);
+        (o,,,,) = s.bondOf(w);
     }
 
     function _id(string memory content) internal pure returns (bytes32) {
@@ -298,7 +298,7 @@ contract ListingsTest is ListingsBase {
         assertEq(earned(alice), 5.5 ether);
         assertEq(s.escrow(keccak256("shop.example")), 3 ether);
         assertEq(usdc.balanceOf(platform), 0.5 ether);
-        (,,,, bool joined,) = s.bondOf(alice);
+        (,,, bool joined,) = s.bondOf(alice);
         assertTrue(joined, "the first credit joins the contributor, paying nothing (R6.8)");
     }
 
@@ -900,15 +900,7 @@ contract ListingsFraudTest is ListingsBase {
         court.close(pair);
     }
 
-    function _delegate(address d, address w, uint256 amount) internal {
-        unb.faucet(d, amount);
-        vm.startPrank(d);
-        unb.approve(address(st), amount);
-        st.delegate(w, _agentId(w), amount, routes2(route, HOME));
-        vm.stopPrank();
-    }
-
-    /// `w` stakes `amount` on `r`: UNB delegated to it first, the rest a top-up it is given here (R6.23, R6.24).
+    /// `w` stakes `amount` on `r`: its free UNB first, the rest a top-up it is given here (R6.23, R6.24).
     function _stake(address w, bytes32 r, uint256 amount) internal {
         unb.faucet(w, amount);
         vm.prank(w);
@@ -916,36 +908,35 @@ contract ListingsFraudTest is ListingsBase {
     }
 
     function _filled(address w) internal view returns (uint256 f) {
-        (,, f,,,) = s.bondOf(w);
+        (, f,,,) = s.bondOf(w);
     }
 
     // ── the fraudster (R6.16, R6.32; §73.5 item 3)
 
-    /// The fraudster loses its whole bond, the UNB delegated to it and every claim still vesting; its entries stop
-    /// being live. The reporter's share, a quarter of the fraudster's own bond, waits in the court and goes to the
-    /// earliest commitment revealed when the case closes; everything else is burned.
+    /// The fraudster loses its whole bond and every claim still vesting; its entries stop being live. The reporter's
+    /// share is a quarter of that whole bond, all of it the fraudster's own (R6.16, R6.32): it waits in the court and
+    /// goes to the earliest commitment revealed when the case closes; everything else is burned.
     function test_fraud_forfeitsTheWholeBondAndPaysTheCommittedReporter() public {
-        _delegate(makeAddr("alice's backer"), alice, 40 ether);
         _stake(alice, route, 30 ether);
         uint256 vesting = s.vestingOf(alice);
         assertGt(vesting, 0);
         uint256 supply = unb.totalSupply();
         uint256 buffer = s.burnBuffer();
-        uint256 own = _own(alice);
+        uint256 bond = st.assigned(alice);
+        assertGe(bond, 30 ether, "the top-up and the withheld stake, every route");
         _prove(reporter);
-        assertEq(unb.balanceOf(address(court)), own / 4, "a quarter of her own bond, held for the reporter");
-        assertEq(supply - unb.totalSupply(), own - own / 4 + 40 ether, "the rest of hers and all delegated");
-        (uint256 f,,,,, bool left) = s.bondOf(alice);
+        assertEq(unb.balanceOf(address(court)), bond / 4, "a quarter of her whole bond, held for the reporter");
+        assertEq(supply - unb.totalSupply(), bond - bond / 4, "the rest of it burned");
+        (uint256 f,,,, bool left) = s.bondOf(alice);
         assertEq(f, 0);
         assertTrue(left);
-        assertEq(st.delegated(alice), 0);
         assertEq(s.vestingOf(alice), 0, "claims still vesting are forfeited");
         assertGe(s.burnBuffer() - buffer, vesting, "and burned through the buffer");
         (,,, bool live) = s.entry(_id(CONTENT));
         assertFalse(live, "her entries stop being live");
         assertEq(st.frauds(alice), 1);
         _close(_pair(ALICE_PK, CONTENT));
-        assertEq(unb.balanceOf(reporter), own / 4);
+        assertEq(unb.balanceOf(reporter), bond / 4);
     }
 
     /// A proof revealed with no commitment still convicts, and its share is burned (§73.5 item 3).
@@ -1152,12 +1143,9 @@ contract ListingsFraudTest is ListingsBase {
         assertTrue(st.marked(payer));
     }
 
-    /// While marked, a backer's pool earnings on any route are burned when collected, its delegators' part too, until
-    /// the mark ends.
+    /// While marked, a backer's pool earnings on any route are burned when collected, all of them, until the mark ends.
     function test_fraud_aMarkedBackersEarningsAreBurned() public {
-        // The payer also verifies an honest route of the copier's, with a delegator behind it.
-        address d = makeAddr("payer's delegator");
-        _delegate(d, payer, 10 ether);
+        // The payer also verifies an honest route of the copier's.
         Listings.Listing[] memory l = new Listings.Listing[](1);
         uint256[] memory pks = new uint256[](1);
         l[0] = _listing(copier, "sha256:honest");
@@ -1186,35 +1174,25 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(s.collectPool(honest), 0);
         assertEq(s.vestingOf(payer), vesting, "nothing paid");
         assertGe(s.burnBuffer() - buffer, owed, "burned");
-        (,, uint256 dEarned,,) = st.positionOf(payer, d);
-        assertEq(dEarned, 0, "nothing reaches the vault while marked");
         _warp(90);
         assertFalse(st.marked(payer));
     }
 
     /// Self-reporting never pays (R6.32, `UnbVerify.self_report_loses`): the reporter's share is a quarter of the
-    /// fraudster's own bond and never of UNB delegated to it, so a fraudster that proves its own fraud from another
-    /// wallet loses at least three quarters of its own bond, and all of what its sybils delegated to it, whatever the
-    /// delegation (§73 review: 1M delegated against 50k own would otherwise net +212,500).
-    function testFuzz_fraud_selfReportNeverProfits(uint96 own, uint96 delegated, bool sybilDelegates) public {
-        uint256 o = bound(own, 0, 1_000_000 ether);
-        uint256 d = bound(delegated, 1, 10_000_000 ether);
+    /// fraudster's bond, all of it its own, so a fraudster that proves its own fraud from another wallet loses at least
+    /// three quarters of it, however much it staked.
+    function testFuzz_fraud_selfReportNeverProfits(uint96 own) public {
+        uint256 o = bound(own, 1, 10_000_000 ether);
         address sybil = makeAddr("alice's sybil");
-        address outsider = makeAddr("an outside delegator");
-        if (o != 0) {
-            unb.faucet(alice, o);
-            _stake(alice, HOME, o);
-        }
-        _delegate(sybilDelegates ? sybil : outsider, alice, d);
-        uint256 aliceOwn = _own(alice);
-        _stake(alice, route, d); // all of it, own and delegated, staked
-        uint256 groupBefore = unb.balanceOf(alice) + unb.balanceOf(sybil) + aliceOwn + (sybilDelegates ? d : 0);
+        _stake(alice, route, o);
+        uint256 bond = st.assigned(alice);
+        uint256 groupBefore = unb.balanceOf(alice) + unb.balanceOf(sybil) + _filled(alice);
         _prove(sybil);
         _close(_pair(ALICE_PK, CONTENT));
         uint256 groupAfter = unb.balanceOf(alice) + unb.balanceOf(sybil);
-        assertEq(unb.balanceOf(sybil), aliceOwn * 2500 / 10_000, "the share is of her own bond alone");
+        assertEq(unb.balanceOf(sybil), bond * 2500 / 10_000, "the share is of her whole bond");
         assertLt(groupAfter, groupBefore, "never profits");
-        assertLe(groupAfter + aliceOwn - aliceOwn * 2500 / 10_000 + (sybilDelegates ? d : 0), groupBefore);
+        assertLe(groupAfter + bond - bond * 2500 / 10_000, groupBefore);
     }
 
     // ── what proves (R6.15 (a))
@@ -1245,34 +1223,6 @@ contract ListingsFraudTest is ListingsBase {
         _revealExpecting(a, ALICE_PK, b, ALICE_PK, FraudCourt.Closed_.selector);
         Listings.Listing memory c = _listing(alice, "sha256:a-third-body");
         _revealExpecting(a, ALICE_PK, c, ALICE_PK, FraudCourt.NotTheirEntry.selector);
-    }
-
-    /// UNB on its way out of the fraudster's vault when the proof lands is burned with the rest; UNB that had finished
-    /// leaving before is the delegator's (R6.30).
-    function test_fraud_burnsExitsStillWaitingAndSparesFinishedOnes() public {
-        address early = makeAddr("early");
-        address late = makeAddr("late");
-        _delegate(early, alice, 3 ether);
-        _delegate(late, alice, 7 ether);
-        bytes32[] memory none = new bytes32[](0);
-        (uint256 sh,,,,) = st.positionOf(alice, early);
-        vm.prank(early);
-        st.undelegate(alice, sh, none);
-        _warp(31);
-        (sh,,,,) = st.positionOf(alice, late);
-        vm.prank(late);
-        st.undelegate(alice, sh, none);
-        uint256 supply = unb.totalSupply();
-        uint256 own = _own(alice);
-        _reveal(ALICE_PK, CONTENT, reporter);
-        assertEq(supply - unb.totalSupply(), own - own / 4 + 7 ether, "the waiting exit burned");
-        vm.prank(early);
-        assertEq(st.withdrawExit(alice), 3 ether, "the finished one is paid");
-        _warp(31);
-        vm.prank(late);
-        assertEq(st.withdrawExit(alice), 0);
-        assertEq(unb.balanceOf(late), 0);
-        assertEq(unb.balanceOf(address(st)), 0, "nothing left behind");
     }
 
     // ── per-entry checks and the listed price (R6.29, R6.31; fixes to core #116)
@@ -1548,7 +1498,7 @@ contract ListingsVoteTest is ListingsBase {
     }
 
     function _filled(address w) internal view returns (uint256 f) {
-        (,, f,,,) = s.bondOf(w);
+        (, f,,,) = s.bondOf(w);
     }
 
     function test_vote_jurorsAreEligibleAndOthersAreNot() public view {

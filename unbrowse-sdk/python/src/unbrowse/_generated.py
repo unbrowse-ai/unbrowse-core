@@ -331,21 +331,6 @@ class Cut(TypedDict):
     unit: Literal["items", "chars"]
 
 
-class Delegation(TypedDict):
-    wallet: str
-    shares: str
-    unb: float
-    earned: float
-    exit: float
-    exit_epoch: int
-    vault_unb: float
-    commission: float
-    next_commission: float
-    commission_from: int
-    marked_until: int
-    marks: int
-
-
 class Deployment(TypedDict):
     usdc: str
     usdc_decimals: int
@@ -355,7 +340,7 @@ class Deployment(TypedDict):
     dnssec: str
     domains: str
     escrow_wait: int
-    delegate: str
+    bounties: Optional[str]
     chain_id: int
     block: int
     code: str
@@ -489,7 +474,6 @@ class Earnings(TypedDict):
     routes: EarningsLine
     serving: EarningsLine
     verifying: EarningsLine
-    delegating: EarningsLine
     vesting: float
     withdrawable: float
 
@@ -1405,14 +1389,9 @@ class Wallet(TypedDict):
     pending_withdrawal: float
     withdraw_epoch: int
     bond: float
-    bond_own: float
     bond_cooling: float
     bond_free: float
     bond_left: bool
-    bond_delegated: float
-    commission: float
-    next_commission: float
-    commission_from: int
     marked_until: int
     marks: int
     earned: WalletEarned
@@ -1565,13 +1544,10 @@ OWNER_WEB: Dict[str, str] = {
     "check_route": "sent",
     "choose_browser": "sent",
     "claim_now": "sent",
-    "collect_delegation": "sent",
     "collect_earnings": "sent",
     "collect_pool": "sent",
     "confirm": "never",
     "confirmations": "never",
-    "delegate": "sent",
-    "delegation": "sent",
     "delete_route": "sent",
     "delist_all": "sent",
     "delist_route": "sent",
@@ -1619,7 +1595,6 @@ OWNER_WEB: Dict[str, str] = {
     "routes_on_chain": "sent",
     "save_settings": "sent",
     "sessions": "sent",
-    "set_commission": "sent",
     "set_pricing": "sent",
     "settings": "sent",
     "share_route": "sent",
@@ -1627,7 +1602,6 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "stake_route": "sent",
     "unbond": "sent",
-    "undelegate": "sent",
     "unlink": "sent",
     "unstake_route": "sent",
     "update_now": "sent",
@@ -1649,7 +1623,6 @@ OWNER_WEB: Dict[str, str] = {
     "wallet_renew": "sent",
     "wallet_restore": "asked",
     "withdraw": "sent",
-    "withdraw_exit": "sent",
     "withdraw_vested": "sent",
 }
 
@@ -1764,12 +1737,8 @@ class OwnerCommands:
         """Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through."""
         return self.command("claim_now")
 
-    def collect_delegation(self, wallet: str) -> str:
-        """Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim."""
-        return self.command("collect_delegation", {"wallet": wallet})
-
     def collect_earnings(self) -> List[str]:
-        """Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions."""
+        """Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions."""
         return self.command("collect_earnings")
 
     def collect_pool(self, id: str) -> str:
@@ -1783,14 +1752,6 @@ class OwnerCommands:
     def confirmations(self) -> List[ConfirmationsResultItem]:
         """The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal."""
         return self.command("confirmations")
-
-    def delegate(self, wallet: str, amount: float) -> str:
-        """Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission."""
-        return self.command("delegate", {"wallet": wallet, "amount": amount})
-
-    def delegation(self, wallet: str) -> Delegation:
-        """This wallet's delegation to a wallet: its shares and their UNB, earnings to collect, UNB leaving and when, and the wallet's vault, commission and mark."""
-        return self.command("delegation", {"wallet": wallet})
 
     def delete_route(self, id: str) -> None:
         """Deletes a kept route."""
@@ -1825,7 +1786,7 @@ class OwnerCommands:
         return self.command("earn_from_use", _args({"on": on}, budget_unb=budget_unb))
 
     def earnings(self) -> Earnings:
-        """What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals."""
+        """What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals."""
         return self.command("earnings")
 
     def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
@@ -1980,10 +1941,6 @@ class OwnerCommands:
         """The sessions the node keeps for sites: how many cookies each holds and when it was last refreshed, never a value."""
         return self.command("sessions")
 
-    def set_commission(self, percent: float) -> str:
-        """Sets the commission this wallet keeps of its delegators' part of its pool earnings, in percent, answering the transaction; it takes effect after the unbonding delay."""
-        return self.command("set_commission", {"percent": percent})
-
     def set_pricing(self, fee: float, auto: bool, floor: float, ceiling: float) -> Pricing:
         """Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling."""
         return self.command("set_pricing", {"fee": fee, "auto": auto, "floor": floor, "ceiling": ceiling})
@@ -2005,16 +1962,12 @@ class OwnerCommands:
         return self.command("sites")
 
     def stake_route(self, id: str, amount: float) -> str:
-        """Stakes UNB on any route, answering the transaction: UNB delegated to the wallet and its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, checked as a side effect of use (ongoing checks come from frequent and recent users who stake on working routes)."""
+        """Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
         return self.command("stake_route", {"id": id, "amount": amount})
 
     def unbond(self) -> str:
         """Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it."""
         return self.command("unbond")
-
-    def undelegate(self, wallet: str, amount: float) -> str:
-        """Takes UNB delegated to a wallet out, answering the transaction: it leaves the bond now and withdraw_exit pays it after the unbonding delay. The wallet's stake is trimmed to fit its bond."""
-        return self.command("undelegate", {"wallet": wallet, "amount": amount})
 
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
@@ -2099,10 +2052,6 @@ class OwnerCommands:
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""
         return self.command("withdraw")
-
-    def withdraw_exit(self, wallet: str) -> str:
-        """Withdraws UNB that finished leaving a wallet's delegation, answering the transaction."""
-        return self.command("withdraw_exit", {"wallet": wallet})
 
     def withdraw_vested(self) -> str:
         """Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested."""

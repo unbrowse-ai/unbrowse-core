@@ -158,7 +158,7 @@ contract DomainsHandler is Test {
     /// Every witness's own UNB in Settlement, staked and free: what witnessing must never move.
     function _bonds() private view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
-            (,, uint256 filled,,,) = s.bondOf(witnesses[i]);
+            (, uint256 filled,,,) = s.bondOf(witnesses[i]);
             sum += filled;
         }
     }
@@ -321,7 +321,7 @@ contract DomainsHandler is Test {
         try st.release(r) {} catch {}
         try s.unbond(bound(amount, 1, 10 ether)) {} catch {}
         // It pledges what it still holds, if it can, so the draw keeps finding it.
-        (, uint256 own,,,,) = s.bondOf(w);
+        (uint256 own,,,,) = s.bondOf(w);
         try dm.enlist(own, _routes(who % 12)) {} catch {}
         vm.stopPrank();
     }

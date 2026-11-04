@@ -621,9 +621,9 @@ contract FraudCourt {
         // A leak case (no proof on the route) has no vote: it takes no backer's stake to spare.
         if (C.fraudster == address(0) || C.proof == 0 || juror == C.fraudster) return false;
         LeanSettlement s = stakes.settlement();
-        (,,,,, bool left) = s.bondOf(juror);
+        (,,,, bool left) = s.bondOf(juror);
         if (left || s.entriesOn(juror, C.route) != 0) return false;
-        uint256 held = _held(s, juror, routes);
+        uint256 held = _held(juror, routes);
         if (held == 0 || held < jurorStake) return false;
         if (stakes.marked(juror) || stakes.payersOf(juror) < JUROR_PAYERS) return false;
         (uint256 staked,,) = stakes.stakeOf(C.route, juror);
@@ -633,8 +633,8 @@ contract FraudCourt {
     }
 
     /// @dev `juror`'s own stake that has counted in every epoch of the last `JUROR_EPOCHS` on `routes`, which must be
-    ///      strictly ascending so none counts twice, summed, and at most its own part of its bond (R6.34).
-    function _held(LeanSettlement s, address juror, bytes32[] calldata routes) private view returns (uint256 held) {
+    ///      strictly ascending so none counts twice, summed (R6.34).
+    function _held(address juror, bytes32[] calldata routes) private view returns (uint256 held) {
         bytes32 last;
         for (uint256 i; i < routes.length; ++i) {
             bytes32 r = routes[i];
@@ -642,8 +642,6 @@ contract FraudCourt {
             last = r;
             held += stakes.heldOn(r, juror, JUROR_EPOCHS);
         }
-        (, uint256 own,,,,) = s.bondOf(juror);
-        if (held > own) held = own;
     }
 
     /// @notice What a juror commits to: its vote, a salt, and itself.

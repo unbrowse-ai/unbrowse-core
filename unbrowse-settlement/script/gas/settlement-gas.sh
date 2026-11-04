@@ -181,7 +181,7 @@ FAILED=0
 # The route pool's claims below run in an epoch of their own, from a voucher's first line.
 warp_days 1
 
-row "== the route pool (R6.24 to R6.30; contributor, payer, a delegator) ==" ""
+row "== the route pool (R6.24 to R6.29; contributor, payer) ==" ""
 # The contributor's bond is the UNB withheld from its claims, staked on their routes; it stakes a thousandth of a UNB
 # more on r1, a top-up from its wallet (R6.23).
 send "(devnet) mint UNB to the contributor" $K0 $UNB "faucet(address,uint256)" $OWNER 400000$E18
@@ -196,13 +196,6 @@ warp_days 5
 claim_one "claim: the first line after the stake lapsed (lapse bucket fold, the check warms it again)" 0 $(entry r1) $CENT "[]" $CENT
 send "collectPool (pool earnings, as a claim)" $K1 $SET "collectPool(bytes32)" $(route r1)
 send "unstakeFrom (the top-up; it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
-send "(devnet) mint UNB to a delegator" $K0 $UNB "faucet(address,uint256)" $PAYER 10$E18
-send "approve the route stakes for UNB (delegator)" $K4 $UNB "approve(address,uint256)" $STAKES $(cast max-uint)
-# Every route the contributor may have stake counting on, strictly ascending, as `delegate` and `undelegate` take them.
-OWNED=$(for r in r1 r2 r3 s1; do route $r; done | sort | paste -sd, -)
-send "delegate 1 UNB (first)" $K4 $STAKES "delegate(address,string,uint256,bytes32[])" $OWNER $(echo $OWNER | tr A-F a-f) 1$E18 "[$OWNED]"
-send "setCommission" $K1 $STAKES "setCommission(uint256)" 2000
-send "undelegate (all of it)" $K4 $STAKES "undelegate(address,uint256,bytes32[])" $OWNER 1$E18 "[$OWNED]"
 
 send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
 warp_days 2
@@ -215,7 +208,6 @@ row "== the bond (owner key, UNB) ==" ""
 warp_days 30
 send "release (stake taken off a route, cooled: it leaves the bond)" $K1 $STAKES "release(bytes32)" $(route r1)
 send "unbond (own UNB out of the bond, no second wait)" $K1 $SET "unbond(uint256)" 1000000000000000
-send "withdrawExit (undelegated UNB, 30 epochs later)" $K4 $STAKES "withdrawExit(address)" $OWNER
 send "stakeOn (again, to leave with it cooling)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(route r1) 1000000000000000
 send "unstakeFrom (it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
 # Leaving needs every stake off its routes (R6.14): the halves withheld from its claims are on the routes they came from.
@@ -227,7 +219,7 @@ send "leave, stake still cooling (its entries leave the live set)" $K1 $SET "lea
 warp_days 30
 send "release (30 epochs after leaving)" $K1 $STAKES "release(bytes32)" $(route r1)
 for r in r2 r3 s1; do quiet - $K1 $STAKES "release(bytes32)" $(route $r); done
-FREE=$(cast call --rpc-url $RPC $SET "bondOf(address)(uint256,uint256,uint256,uint256,bool,bool)" $OWNER | sed -n 3p | cut -d' ' -f1)
+FREE=$(cast call --rpc-url $RPC $SET "bondOf(address)(uint256,uint256,uint256,bool,bool)" $OWNER | sed -n 2p | cut -d' ' -f1)
 send "unbond (30 epochs after leaving: all its own UNB)" $K1 $SET "unbond(uint256)" $FREE
 
 row "== earnings ==" ""

@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {Bond} from "./Bond.sol";
 
 /// @title RoutePool, stake on routes, the verifiers' pools and the backing forfeit (R6.24 to R6.33, spec §71, §73)
-/// @notice A wallet's bond is its stake on routes, own and delegated, cooling included (R6.24, spec §85): what it
+/// @notice A wallet's bond is its own stake on routes, cooling included (R6.24, spec §85): what it
 ///         has staked on any route, summed (`assigned`). Each route keeps a pool: the
 ///         part of every claimed passed line's contributor share that isn't the serving entry's (R6.25). The pool is
 ///         paid to the stake counted on the route, pro rata, through one running sum per route (R6.26): a claim adds
@@ -231,7 +231,7 @@ library RoutePool {
 
     /// @notice Stakes `amount` more of `who`'s on route `r` (R6.24). It counts from this epoch's close while the
     ///         wallet's checks on the route keep it counting (R6.27). `held` is the UNB the wallet holds unstaked or
-    ///         staked, its own and delegated to it; returns how far its stake now passes that, at most `amount`, which the
+    ///         staked; returns how far its stake now passes that, at most `amount`, which the
     ///         caller takes in as a top-up (R6.23). Cooling stake on the route that has finished cooling is freed first.
     function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 held, uint64 now_)
         internal
@@ -241,8 +241,7 @@ library RoutePool {
         _release(bk, s, who, now_);
         uint256 a = bk.assigned[who] + amount;
         if (a > type(uint128).max) revert OverBond();
-        // Never more than `amount`: stake still cooling may stand on delegated UNB already on its way out of the vault,
-        // which a top-up doesn't owe (R6.30).
+        // Never more than `amount`: a top-up pays only for the stake added now.
         if (a > held) over = a - held > amount ? amount : a - held;
         bk.assigned[who] = a;
         uint128 x = uint128(amount);

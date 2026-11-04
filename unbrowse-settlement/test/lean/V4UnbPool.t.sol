@@ -339,7 +339,7 @@ contract SettlementOnV4ForkTest is V4Fork {
     }
 
     function test_aClaimsWithheldHalfIsStakedThroughThePool() public {
-        (uint256 bond0,,,,,) = s.bondOf(earner);
+        (uint256 bond0,,,,) = s.bondOf(earner);
         assertEq(bond0, 0);
         // A 10-USDC line pays the contributor 55%; half of that, 2.75, is withheld and buys UNB for the bond.
         uint256 withheld = 2.75e6;
@@ -359,7 +359,7 @@ contract SettlementOnV4ForkTest is V4Fork {
             seen = true;
         }
         assertTrue(seen, "the claim withheld into the bond, through the pool");
-        (uint256 bond1,,,,,) = s.bondOf(earner);
+        (uint256 bond1,,,,) = s.bondOf(earner);
         assertEq(bond1, bought, "the bond is the UNB the quote named, staked");
         assertEq(unb.balanceOf(address(s)), bought, "Settlement holds it");
         assertEq(usdc.balanceOf(address(manager)) - kept, withheld - _cut(withheld), "the pool kept it less the hook's");

@@ -101,7 +101,7 @@ export type WalletGrant = W.WalletGrant;
 export type OwnerNodes = W.OwnerNodes;
 /** What the owner's wallet renews in one step before its grants run out. */
 export type WalletRenew = W.WalletRenew;
-/** What the wallet earned, by where it came from: its routes, serving, verifying and delegating. */
+/** What the wallet earned, by where it came from: its routes, serving and verifying. */
 export type Earnings = W.Earnings;
 /** One source's earnings: earned, vesting, withdrawable, withdrawn, withheld into the bond, to collect, held. */
 export type EarningsLine = W.EarningsLine;
