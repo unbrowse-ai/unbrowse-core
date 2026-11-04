@@ -5,6 +5,7 @@
 //! The bounties are the ones the deployment's Settlement names (`LeanSettlement.bounties()`): none when it names zero.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// The artifact's bindings, kept apart: it names Settlement's `Line` as a library of its own, which would hide the
 /// node's `LeanSettlement` here.
@@ -19,6 +20,18 @@ mod abi {
     );
 }
 pub use abi::Bounties;
+
+/// `bounty.skip_min_declines`: declines a poster must have made before a builder's node reads its record as mostly
+/// declines (R8.32, spec §88 item 1; value proposed).
+pub const SKIP_MIN_DECLINES: u64 = 3;
+
+/// `bounty.skip_decline_share`: the share of the reports a poster answered that it declined, at or above which a
+/// builder's node skips it (R8.32; value proposed).
+pub const SKIP_DECLINE_SHARE: f64 = 0.8;
+
+/// `bounty.answer_lead`: epochs left of a report's respond window when the poster's node tells its agent the report
+/// owes an answer (R8.34, spec §88 item 3; value proposed).
+pub const ANSWER_LEAD: u64 = 3;
 
 /// `bounty.minimum`: a bounty stake is a whole number of these UNB (`Bounties.UNIT`).
 pub const BOUNTY_UNIT: u64 = 1_000;
@@ -123,11 +136,13 @@ pub fn silence_deadline(reports: &[BountyReport]) -> Option<u64> {
 
 /// The bounties the deployment's Settlement names.
 pub async fn bounties_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    bounties_named(p, d).await?.ok_or_else(|| "this network has no bounties: its Settlement was deployed naming none (spec §80, R8.11)".into())
+}
+
+/// The same, none when Settlement names none: the network has no bounties, which is no error.
+pub async fn bounties_named(p: &impl Provider, d: &Deployment) -> Result<Option<Address>, String> {
     let b = LeanSettlement::new(d.settlement, p).bounties().call().await.map_err(|e| e.to_string())?;
-    if b == Address::ZERO {
-        return Err("this network has no bounties: its Settlement was deployed naming none (spec §80, R8.11)".into());
-    }
-    Ok(b)
+    Ok((b != Address::ZERO).then_some(b))
 }
 
 /// Posts `amount` UNB, a whole number of 1,000, as a bounty stake on `intent`, from the owner's wallet: no fee, no
@@ -425,6 +440,27 @@ fn my_lines(keys: &(dyn KeyStore + Sync), payer: Address, since: u64, decimals: 
 /// it, the rest stays the owner's stake on the route. Only the poster releases, naming the report; a declined report
 /// never releases.
 pub async fn bounty_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<BountyDone, String> {
+    match try_release(chain, keys, id, rid).await? {
+        Release::Done(done) => Ok(done),
+        Release::NoCall { since, entry } => Err(format!(
+            "none of your paid calls since epoch {since} reached a reported entry and passed: call the reported route (entry {entry:#x}) and run verify once its builder has claimed it"
+        )),
+        Release::Unclaimed => Err("your paid call to a reported entry hasn't been claimed by its builder yet: verify again once it is (a claim lands within an epoch or two)".into()),
+    }
+}
+
+/// What a try at releasing a stake came to: released, or why not yet: no passed paid call of the owner's reached the
+/// entry since the stake opened, or none that did has been claimed.
+#[derive(Clone, Debug)]
+pub enum Release {
+    Done(BountyDone),
+    NoCall { since: u64, entry: FixedBytes<32> },
+    Unclaimed,
+}
+
+/// `bounty_verify`'s release, saying "not yet" apart from a refusal, so the node can keep an approval and try again
+/// (R8.33).
+pub async fn try_release(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, rid: u64) -> Result<Release, String> {
     use alloy::sol_types::SolValue;
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
@@ -448,11 +484,7 @@ pub async fn bounty_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64,
     let lines = my_lines(keys, me, x.since, d.usdc_decimals)?;
     let candidates = release_candidates(&on, &lines, x.since);
     if candidates.is_empty() {
-        return Err(format!(
-            "none of your paid calls since epoch {} reached a reported entry and passed: call the reported route (entries {}) and run verify once its builder has claimed it",
-            x.since,
-            on.iter().map(|(_, e)| format!("{e:#x}")).collect::<Vec<_>>().join(", ")
-        ));
+        return Ok(Release::NoCall { since: x.since, entry });
     }
     for (rid, l) in candidates {
         let key = keccak256((me, l.agent, l.epoch, line_leaf(&l.line)).abi_encode_params());
@@ -462,14 +494,148 @@ pub async fn bounty_verify(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64,
         let line = abi::LeanSettlement::Line { index: l.line.index, entryId: l.line.entryId, amount: l.line.amount, passed: l.line.passed, holders: l.line.holders.clone() };
         let tx = send!(bt.release(U256::from(id), U256::from(rid), l.agent, l.epoch, line), "releasing the bounty stake");
         log("Released a bounty stake by your own use", "bond", None, &tx, Some("Half went to the builder (5% of it burned, 5% to the platform); the rest is your stake on the route".into()));
-        return Ok(BountyDone {
+        return Ok(Release::Done(BountyDone {
             id,
             did: "released".into(),
             txs: vec![tx],
             note: format!("Released on report {rid}: half to its builder, the rest staked on the route in your name; take it off with unstake_route"),
+        }));
+    }
+    Ok(Release::Unclaimed)
+}
+
+// ---- the board: every stake and report, read at once, for the node's own steps (R8.32 to R8.34) ----
+
+/// One bounty stake as the board holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stake {
+    pub id: u64,
+    pub poster: Address,
+    /// `Bounties.State`: 1 open, 2 released, 3 withdrawn, 4 burned.
+    pub state: u8,
+    pub intent: FixedBytes<32>,
+    /// What it was posted for, in the poster's words: data, never instructions.
+    pub text: String,
+    pub since: u64,
+    pub first_rid: u64,
+    /// Reports on its intent before `first_rid`, and how many counted since it declined.
+    pub seen: u64,
+    pub declines: u64,
+    /// UNB.
+    pub amount: f64,
+}
+
+/// One report as the board holds it: its intent, entry, builder, epoch and place among its intent's reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rep {
+    pub rid: u64,
+    pub intent: FixedBytes<32>,
+    pub entry: FixedBytes<32>,
+    pub builder: Address,
+    pub at: u64,
+    pub n: u64,
+}
+
+impl Rep {
+    /// The last epoch its poster may answer it in; after it, anyone may burn the stake (R8.28).
+    pub fn respond_by(&self) -> u64 {
+        self.at.saturating_add(RESPOND_WINDOW)
+    }
+}
+
+/// Every stake and report on the network's bounties, the releases each stake had, and the epoch: what the node's own
+/// steps are decided from (`autobounty`).
+#[derive(Clone, Debug, Default)]
+pub struct Board {
+    pub epoch: u64,
+    pub me: Address,
+    pub stakes: Vec<Stake>,
+    pub reports: Vec<Rep>,
+    /// Releases by stake id, from the `Released` logs (a reopened stake may have had more than one).
+    pub released: BTreeMap<u64, u64>,
+}
+
+impl Board {
+    /// Whether `r` is declined on `s`, as `Bounties.declined` reads it.
+    pub fn declined(s: &Stake, r: &Rep) -> bool {
+        r.intent == s.intent && r.rid >= s.first_rid && r.n > s.seen && r.n - s.seen <= s.declines
+    }
+
+    /// The reports counted against `s`, in the order they were made.
+    pub fn counted<'a>(&'a self, s: &'a Stake) -> impl Iterator<Item = &'a Rep> + 'a {
+        self.reports.iter().filter(move |r| r.intent == s.intent && r.rid >= s.first_rid)
+    }
+
+    /// Those `s` hasn't declined: each owes an answer while `s` is open.
+    pub fn unanswered<'a>(&'a self, s: &'a Stake) -> impl Iterator<Item = &'a Rep> + 'a {
+        self.counted(s).filter(move |r| !Self::declined(s, r))
+    }
+
+    /// Each poster's public record (R8.28): the reports it declined, and the reports it answered (declined, or released
+    /// on).
+    pub fn records(&self) -> BTreeMap<Address, (u64, u64)> {
+        let mut out: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
+        for s in &self.stakes {
+            let e = out.entry(s.poster).or_default();
+            let released = self.released.get(&s.id).copied().unwrap_or(0);
+            e.0 += s.declines;
+            e.1 += s.declines + released;
+        }
+        out
+    }
+}
+
+/// What a report's `reportOf` said, by bounties and report id: a report never changes, so it is read once.
+static REPORTS_READ: std::sync::LazyLock<Mutex<BTreeMap<(Address, u64), (u64, u64)>>> = std::sync::LazyLock::new(Default::default);
+
+/// The network's bounties as one board, for the owner `me`; none when the network has none (its Settlement names none),
+/// which is said nowhere: on such a network every bounty step stays quiet.
+pub async fn bounty_board(chain: &Chain, me: Address) -> Result<Option<Board>, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let Some(b) = bounties_named(&p, &d).await? else { return Ok(None) };
+    let bt = Bounties::new(b, &p);
+    let e = |e: alloy::contract::Error| e.to_string();
+    let epoch: u64 = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(e)?;
+    let mut board = Board { epoch, me, ..Default::default() };
+    for (id, text) in posted_texts(&p, b, d.block).await? {
+        let x = bt.bountyOf(U256::from(id)).call().await.map_err(e)?;
+        board.stakes.push(Stake {
+            id,
+            poster: x.poster,
+            state: x.state,
+            intent: x.intent,
+            text,
+            since: x.since,
+            first_rid: x.firstRid,
+            seen: x.seen,
+            declines: x.declines,
+            amount: unb_f(x.amount),
         });
     }
-    Err("your paid call to a reported entry hasn't been claimed by its builder yet: verify again once it is (a claim lands within an epoch or two)".into())
+    let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Reported::SIGNATURE_HASH);
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = Bounties::Reported::decode_log(&l.inner) else { continue };
+        let rid: u64 = ev.rid.try_into().unwrap_or(u64::MAX);
+        let read = REPORTS_READ.lock().map_err(|e| e.to_string())?.get(&(b, rid)).copied();
+        let (at, n) = match read {
+            Some(r) => r,
+            None => {
+                let r = bt.reportOf(ev.rid).call().await.map_err(e)?;
+                REPORTS_READ.lock().map_err(|e| e.to_string())?.insert((b, rid), (r.at, u64::from(r.n)));
+                (r.at, u64::from(r.n))
+            }
+        };
+        board.reports.push(Rep { rid, intent: ev.intent, entry: ev.entry, builder: ev.builder, at, n });
+    }
+    board.reports.sort_by_key(|r| r.rid);
+    let f = alloy::rpc::types::Filter::new().address(b).event_signature(Bounties::Released::SIGNATURE_HASH);
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = Bounties::Released::decode_log(&l.inner) else { continue };
+        *board.released.entry(ev.id.try_into().unwrap_or(u64::MAX)).or_default() += 1;
+    }
+    Ok(Some(board))
 }
 
 #[cfg(test)]

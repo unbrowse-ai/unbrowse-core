@@ -19,8 +19,8 @@ so. The counts below are counted from the rows of the two parts.
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
 | §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
-| §6–§11 (159 rules) | 70 | 11 | 1 | 10 | 65 | 2 |
-| **All 322** | **138** | **51** | **15** | **31** | **85** | **2** |
+| §6–§11 (163 rules) | 74 | 11 | 1 | 10 | 65 | 2 |
+| **All 326** | **142** | **51** | **15** | **31** | **85** | **2** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -30,6 +30,10 @@ Bounties (branch `feat/bounty-bounties`, 2 November 2026) rewrote §8 against th
 PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rules where staging's had 25: 15 built,
 15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
 builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).
+
+The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
+client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
+on by default, with `bounty auto off` to stop it.
 
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
 R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to the earliest root (`Listings.sol`:

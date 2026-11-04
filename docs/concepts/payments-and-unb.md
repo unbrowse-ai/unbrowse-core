@@ -93,6 +93,13 @@ A bounty is a **bounty stake**: UNB a holder locks on a route that doesn't exist
 - **Self-dealing** only moves the poster's own UNB, less the 10% burn and platform: it never profits (R8.29).
 - **Respond window** (R8.28, `bounty.respond_window` 30 epochs): a poster must verify or decline (free, public) each
   report within 30 epochs, or its whole stake burns; anyone may call the burn.
+- **The node does these steps by default** (spec §88, R8.32 to R8.35), each judged by the owner's agent: it reports a
+  listed route the agent says does an open bounty's intent (skipping posters whose public record is mostly declines:
+  `bounty.skip_min_declines` 3, `bounty.skip_decline_share` 0.8); it releases the owner's bounty when the agent uses a
+  reported route and says it does, or declines the report when it says it doesn't; and it tells the agent when a report
+  has `bounty.answer_lead` 3 epochs left, then declines what is unanswered at the window's last epoch, so a stake never
+  burns by silence. The owner switches it off with `unbrowse-node bounty auto off` or in Settings. These are client
+  rules: nothing on chain changes.
 
 ## Getting started, in the papers
 

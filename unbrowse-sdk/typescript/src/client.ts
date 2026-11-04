@@ -127,6 +127,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     fields: r.fields
       ? { returned: r.fields.returned ?? [], more: (r.fields.more ?? []).map((f) => ({ path: f.path, kind: f.kind, ...(f.example !== undefined && { example: f.example }) })), moreTotal: r.fields.more_total ?? 0, whole: r.fields.whole === true }
       : null,
+    ...(r.bounties && { bounties: r.bounties }),
   };
 }
 
@@ -420,11 +421,11 @@ export class UnbrowseNode {
    */
   async judge(j: Judgment, opts: { signal?: AbortSignal } = {}): Promise<JudgeResult> {
     const given = (v: string | undefined) => (v ? v : undefined);
-    const x = await this.primitive(
+    const x = (await this.primitive(
       "unbrowse_judge",
       { route_id: j.routeId, verdict: j.verdict, url: given(j.url), why: given(j.why), what: given(j.what), fields: j.fields?.length ? j.fields : undefined, writes: j.writes },
       opts.signal,
-    );
+    )) as W.JudgeResult;
     return {
       route: toRoute(x.route),
       wrongPages: (x.judged?.wrong_pages ?? []).map((w) => ({ page: w.page, why: w.why })),
@@ -433,6 +434,17 @@ export class UnbrowseNode {
       writes: x.judged?.writes === true,
       next: x.next ?? "",
     };
+  }
+
+  /**
+   * Answer what a call's `bounties` asked (spec §88), once each. `intent` (an `intent_id` from `bounties.judge`) with
+   * `right`: this route does that bounty's intent, and the node reports it for the bounty, free. `bounty` and `report`
+   * (from `bounties.release` or `bounties.owed`) with `right`: the reported route's answer does your owner's bounty, and
+   * the node releases it to the builder once your paid call is claimed; `wrong` declines the report.
+   */
+  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
+    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
+    return x as W.BountyAnswer;
   }
 
   /**
