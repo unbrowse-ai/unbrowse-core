@@ -1,49 +1,38 @@
 # Papers
 
-Owner, 28 Oct 2026: keep the papers focused and concise, move unnecessary detail to appendices, and structure them the way Bitcoin, Bittensor, Morpheus, Sia and Filecoin structure theirs.
+The design behind Unbrowse, as PDF and, for the papers written here, Markdown.
 
-## The set
+| Paper | What it covers |
+|---|---|
+| [*Internal APIs Are All You Need*](internal-apis-are-all-you-need.pdf) ([arXiv:2604.00694](https://arxiv.org/abs/2604.00694)) | The case: a site's own internal API answers an agent faster and more reliably than a browser driving the page, and one agent's discovery can serve every other |
+| [*Unbrowse in one page*](abstract.pdf) ([Markdown](abstract.md)) | The whole design on one page |
+| [*On Indexing the Entire Internet's APIs for Agents*](whitepaper.pdf) ([Markdown](whitepaper.md)) | The whitepaper: the map of the web's internal APIs as a commons, and the rules that keep it |
+| [*Two Currencies for a Commons*](economy.pdf) ([Markdown](economy.md)) | The economy: paying for use in dollars, paying for growth in UNB, the bond |
+| [*Keeping the Map True*](selection.pdf) ([Markdown](selection.md)) | Selection: ranking a route's entries, serving them, and checking them without raters |
+| [*Unbrowse Protocol Specification*](protocol.pdf) ([Markdown](protocol.md)) | Every rule and number. Normative: where a paper and the protocol differ, the protocol wins |
+| [*Mining the Machine Web*](mining-the-machine-web.pdf) | The academic version of the design |
+| [*Internal APIs Drift*](internal-apis-drift.pdf) | Keeping a shared map of first-party routes true as sites change (draft) |
 
-| Document | Job | Modelled on | Length |
-|---|---|---|---|
-| `abstract.md`: *Unbrowse in one page* | What it is, who pays, what UNB is for, tokenomics simplified, risks. For investors first. | Celestia's TIA overview, The Graph's tokenomics page (`STRUCTURE.md`) | about 1 page; numbers filled like the papers |
-| `whitepaper.md`: *On Indexing the Entire Internet's APIs for Agents* | The case and the mechanism, for crypto researchers and agent builders. Thesis: the map of the web's internal APIs is a commons, and Ostrom's rules make it last. | Bitcoin, Sia, Filecoin, Chainlink 2.0 (`STRUCTURE.md`) | body about 3.7k words; appendices for measurements, simulations, proofs, the constitution |
-| `economy.md` (companion) | The money: two currencies, the split, bounties, the bond, allocation, launch. | Morpheus's compute paper (one subsystem) | body ≤ 3.5k words + appendices |
-| `selection.md` (companion) | Keeping the map true: ranking, serving, liveness, checks without raters, attacks. | Same | body ≤ 3.5k words + appendices |
-| `../protocol/` | Every rule and number, normative. The papers fill their numbers from it. | Morpheus's yellow paper, Ethereum's specs | – |
-| `../arxiv/` | The academic paper, trimmed to the same structure (29 Oct 2026). | – | about 20 pages |
+Every file here except *Internal APIs Are All You Need* is a byte copy of unbrowse-papers' built output, with the
+numbers filled in from its `protocol/params.toml` (copied here as [`params.toml`](params.toml)). [`SOURCE.json`](SOURCE.json)
+names the papers commit and each file's hash. Never edit a copy: change the papers, then run
+`python3 -I papers/sync.py sync <unbrowse-papers checkout>`. CI runs `python3 -I papers/sync.py check`, which fails on a
+hand edit; `check --upstream <checkout>` also fails when the copies are behind `staging`.
+`python3 -I papers/params_check.py` checks that every number the code hard-codes equals `params.toml`
+([`params-map.json`](params-map.json) says where each lives, and lists the keys code has no value for and why).
 
-Retired and frozen in `archive/`:
-- whitepaper Draft 63 (78,500 words, 136 pages);
-- economy paper Draft 50 (34,500 words, 56 pages);
-- the proposal paper of 28 October (8,900 words).
+The copies come from `staging` at the commit in `SOURCE.json` (3993585, 4 November 2026), through spec §90: no sponsor
+or faucet (§76), no suggested price (§77), no ratings (§78), no relayer and no pay on fetch (§79), bounties as bounty
+stakes (§80), domains proven by HTTP witnesses (§81), change notices and serving budgets (§82), an escrow wait of 14
+epochs (§83), bounty release by the poster's own named call (§84), a bond that is stake only, from zero, with no
+global price (§85), a node that joins on its own wallet (§86), a witness that names the wrong wallet losing part of its
+deposit (§87, proposed), the node's bounty steps on by default (§88), no delegation (§89), and bounties in the first
+contract deployment, built as §84 says (§90). The *Mining the Machine Web* PDF was built on 1 November, before §83 to §90.
 
-## Rules
+The papers are the design and the protocol is normative. [Spec status](../docs/SPEC-STATUS.md) records, rule by rule,
+what this repository's code does about each rule, and every place where it doesn't yet follow the protocol.
 
-- **Structure (29 Oct 2026, `STRUCTURE.md`).** Each long paper opens with a 5–8 sentence "UNB in brief" block, then its abstract, and ends its introduction with a one-sentence map of the sections. The whitepaper runs problem, model, mechanism, governance, threat model, evaluation, limits; the economy paper runs who pays, what UNB does, supply, value flow, risks.
+## Licence
 
-- **One concern per paper, one mechanism per section.** If a section explains two mechanisms, split it.
-- **Body for the argument, appendices for evidence.** Measurements, simulation tables, derivations, theorem lists, worked examples and the history of the design go in appendices. A line with only `---` separates body from appendices.
-- **No protocol number is typed.** Write `{{key}}`, `{{key:n}}` or `{{key:pct}}` for a parameter in `protocol/params.toml`. Measured and modelled numbers are written inline, labelled, and sourced in an appendix.
-- **Ground before you lean.** The reader may rely on what the paper has already introduced, nothing more (the `writing-shape` method).
-- **Edit with `stop-slop`**: no em dashes, active voice, no "not X, it's Y", no quotable one-liners, no meta-joiners.
-- **Public by default.** Arc may be named; never name Argus or the launch partner, and never name Circle; no strategy. Explain UNB's value through its mechanism (stake, burn, fixed supply, use); no guaranteed returns or price targets.
-
-## Build
-
-```
-~/.local/bin/uv run tools/paper.py papers/whitepaper.md      # papers/build/whitepaper.{md,html}; fails on an unknown placeholder
-cd src && node render.mjs <abs papers/build/whitepaper.html> <abs papers/build/whitepaper.pdf> "On Indexing the Entire Internet's APIs for Agents"
-```
-
-## What the reference papers do (measured 28 Oct 2026)
-
-| Paper | Pages | Words | Shape |
-|---|---|---|---|
-| Bitcoin (2008) | 9 | 3,539 | 12 sections, one mechanism each; the math in one "Calculations" section; no appendix |
-| Sia (2014) | 8 | 3,931 | structure, contracts, proof of storage, attacks, ecosystem, token (Siafunds), economics |
-| Bittensor (2020, v2) | 17 | 5,264 | 12 short sections; proofs and derivations in an appendix |
-| Filecoin (2017) | 36 | 15,992 | formal definitions, then protocols, markets, consensus, open questions |
-| Morpheus | about 12 | 5,693 | concept white paper; contracts and distribution tables in a separate yellow paper; compute model in its own paper |
-
-Their abstracts run 5–8 sentences: problem, solution, mechanism, security assumption. The token gets one section near the end. Local copies are in `~/work/reference-papers/` and are not committed.
+The papers are © Lewis Tham and their co-authors. *Internal APIs Are All You Need* is also on arXiv under the licence
+shown there.
