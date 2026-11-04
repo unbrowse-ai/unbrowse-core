@@ -144,6 +144,16 @@ The browser add-on ([guides/the-browser.md](guides/the-browser.md)). None of the
 | `update channel stable\|canary\|auto` | Picks it; `auto` lets a hash of the node's identity place it |
 | `restart` | **Running node:** restarts once no call is under way, into the newest release unpacked here, else the same one; settings read at start (the chain, the peer network) take effect. Says so when no node runs |
 
+### passphrase and confirm
+
+The owner's yes on a node with no screen ([SECURITY.md](../SECURITY.md#the-owners-yes)). Both read from the terminal
+itself (`/dev/tty`, the console on Windows), never stdin.
+
+| Command | What it does and prints |
+|---|---|
+| `passphrase` | Sets the owner passphrase, 10 characters or more, typed twice; changing it asks for the one set now. The node keeps only its scrypt hash, sealed with the root key, in `~/.unbrowse/owner.passphrase` |
+| `confirm [--wait <seconds>]` | **Running node:** shows each question the node waits on the owner's yes for (the recovery phrase, a password, a key backup, a new key, an agent's cap, a wallet to link), and allows it with the owner passphrase typed there, or refuses it on Enter. With nothing waiting it waits two minutes for a question, or `--wait` |
+
 ### passkey
 
 Website passkeys, on by default; see the node [README](../unbrowse-node/README.md#website-passkeys-on-by-default) for
@@ -336,6 +346,11 @@ owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
+Six of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
+`wallet_export`, `wallet_restore`, `wallet_import` and `agent_set_cap` (`commands::asks_the_owner`). The node opens a
+dialog, or on a node with no screen waits on the owner passphrase (`confirm`). The web window's bridge asks nothing of
+its own.
+
 | Command | Body | What it does |
 |---|---|---|
 | `identity` | | The node's address, and whether its key was just created |
@@ -376,6 +391,8 @@ JPEG. An unknown command is refused.
 | `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
 | `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
 | `wallet_phrase` | | The recovery phrase: 12 seed words, which open this node's wallet in any wallet app, or an older node's 24 words, which bring back this node only |
+| `confirmations` | | The questions a node with no screen waits on the owner's yes for: `id`, `question`, `seconds_left`. Not sent by the web window |
+| `confirm` | `{id, passphrase}` | Allows a waiting question with the owner passphrase, or refuses it with none; 3 wrong refuse it, 5 wrong in a row lock all for 15 minutes. `unbrowse-node confirm` sends it from the terminal. Not sent by the web window |
 | `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
 | `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
 | `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
