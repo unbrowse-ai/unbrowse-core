@@ -674,6 +674,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "stake_route",
         description: "Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
+
         input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
         returns: tx,
         web: Web::Sent,
