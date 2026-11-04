@@ -1,0 +1,31 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "unbrowse",
+  "displayName": "Unbrowse",
+  "version": "0.1.0",
+  "description": "Use websites through the Unbrowse node on this machine: say what you want and get the site's own JSON back, with no browser once a route is learned.",
+  "author": {
+    "name": "Unbrowse",
+    "url": "https://unbrowse.ai"
+  },
+  "homepage": "https://unbrowse.ai",
+  "repository": "https://github.com/unbrowse-ai/unbrowse-core",
+  "license": "Apache-2.0",
+  "privacyPolicyUrl": "https://github.com/unbrowse-ai/unbrowse-core/blob/main/PRIVACY.md",
+  "keywords": ["web", "browser", "api", "scraping", "automation", "mcp"],
+  "userConfig": {
+    "agent_token": {
+      "type": "string",
+      "title": "Agent token",
+      "description": "The agent key's token: `unbrowse agent token` prints the one the node made on its first run; `unbrowse agent new <name>` (or the window's Money, Add agent) makes another and prints its setup once.",
+      "required": true,
+      "sensitive": true
+    },
+    "node_url": {
+      "type": "string",
+      "title": "Node address",
+      "description": "Where the Unbrowse node listens.",
+      "default": "http://127.0.0.1:7788"
+    }
+  }
+}
