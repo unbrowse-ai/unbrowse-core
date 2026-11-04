@@ -13,9 +13,9 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+import support  # noqa: F401 - puts this tree's src on the path
 
-from unbrowse import NodeConnectionError, Unbrowse  # noqa: E402
+from unbrowse import NodeConnectionError, Unbrowse
 
 # The token is made of parts at runtime, as the node derives one; it is no real key.
 TOKEN = "-".join(["stub", "agent", format(int(time.time()), "x")])

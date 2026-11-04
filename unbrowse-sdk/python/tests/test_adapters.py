@@ -1,24 +1,18 @@
-"""The framework adapters (unbrowse.adapters.langchain, unbrowse.adapters.openai_agents) against the fake node of
-test_client.py: the tools each gives and their schemas, one call through each tool, failures answered as the tool's
+"""The framework adapters (unbrowse.adapters.langchain, unbrowse.adapters.openai_agents) against the fake node
+(fake_node.py): the tools each gives and their schemas, one call through each tool, failures answered as the tool's
 result, and each framework's own tool-calling path with a scripted model, so no model API is called. The shared core
 runs everywhere; a framework's tests run where it is installed (``pip install unbrowse[langchain,openai-agents]``)."""
 
 import asyncio
 import json
-import sys
-import threading
 import unittest
-from http.server import ThreadingHTTPServer
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+from support import manifest
 
-import test_client  # noqa: E402
-from test_client import SEEN, TOKEN, Handler, last  # noqa: E402
-
-from unbrowse import UnbrowseNode  # noqa: E402
-from unbrowse.adapters import DEFAULT_TOOLS, TOOLS, chosen, run_tool  # noqa: E402
+import fake_node
+from fake_node import TOKEN, AgainstFakeNode, FakeNode
+from unbrowse import UnbrowseNode
+from unbrowse.adapters import DEFAULT_TOOLS, TOOLS, chosen, run_tool
 
 try:
     import langchain_core  # noqa: F401
@@ -33,47 +27,42 @@ try:
 except ImportError:
     HAS_AGENTS = False
 
-MANIFEST = json.loads((Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json").read_text())
-MCP = {p["tool"]: p for p in MANIFEST["primitives"]}
+def mcp():
+    """The MCP server's tools by name, from the node's manifest (skipping the test when it isn't beside the SDK)."""
+    return {p["tool"]: p for p in manifest()["primitives"]}
+
+
 DEFAULT = ["unbrowse_do", "unbrowse_search", "unbrowse_call", "unbrowse_logins", "unbrowse_whoami"]
 NO_BROWSER = "the node has no browser: install Chrome, or download Chrome for Testing in the Unbrowse app's Settings"
 
-_answer = test_client.answer
+class AdapterNode(FakeNode):
+    """The fake node, and a node with no browser asked to walk a page."""
+
+    def answer(self, method, path, query, headers, body):
+        if path == "/v1/do" and body and body.get("goal") == "read a page" and body.get("url"):
+            return 422, {"error": NO_BROWSER}
+        # A node with the browser add-on names the case and says how to get it, or that it is fetching it now.
+        if path == "/v1/do" and body and body.get("goal") in ("learn a page", "learn a page soon") and body.get("url"):
+            state = "missing" if body["goal"] == "learn a page" else "installing"
+            return 422, {"error": "this needs the node's browser", "code": "browser_missing", "browser": state, "missing": ["chromium"], "install": "unbrowse browser install", "fetch": state == "installing"}
+        # A tool sends only the arguments the model gave, as MCP does; the node reads one left out as empty (serde's
+        # defaults), and the fake reads every one.
+        if body is not None and path in ("/v1/do", "/v1/browse"):
+            body = {"url": "", "inputs": {}, "site": "", "goal": "", **body}
+        return fake_node.answer(method, path, query, headers, body, self.last_site)
 
 
-def answer(method, path, query, headers, body):
-    # The fake node of test_client.py, and a node with no browser asked to walk a page.
-    if path == "/v1/do" and body and body.get("goal") == "read a page" and body.get("url"):
-        return 422, {"error": NO_BROWSER}
-    # A node with the browser add-on names the case and says how to get it, or that it is fetching it now.
-    if path == "/v1/do" and body and body.get("goal") in ("learn a page", "learn a page soon") and body.get("url"):
-        state = "missing" if body["goal"] == "learn a page" else "installing"
-        return 422, {"error": "this needs the node's browser", "code": "browser_missing", "browser": state, "missing": ["chromium"], "install": "unbrowse browser install", "fetch": state == "installing"}
-    # A tool sends only the arguments the model gave, as MCP does; the node reads one left out as empty (serde's
-    # defaults), and the fake reads every one.
-    if body is not None and path in ("/v1/do", "/v1/browse"):
-        body = {"url": "", "inputs": {}, "site": "", "goal": "", **body}
-    return _answer(method, path, query, headers, body)
-
-
-class Server:
+class Server(AgainstFakeNode):
     @classmethod
     def setUpClass(cls):
-        test_client.answer = answer
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        test_client.answer = _answer
+        cls.fake = AdapterNode()
+        cls.base = cls.fake.base
 
     def node(self):
         return UnbrowseNode(token=TOKEN, base_url=self.base, session="s1")
 
 
-class CoreTest(Server, unittest.TestCase):
+class CoreTest(Server):
     """What every adapter shares, without a framework."""
 
     def test_the_five_tools_by_default_browse_only_when_asked(self):
@@ -84,9 +73,9 @@ class CoreTest(Server, unittest.TestCase):
             chosen(["scrape"])
 
     def test_every_tool_is_the_mcp_servers(self):
-        self.assertEqual([t["name"] for t in TOOLS.values()], list(MCP))
+        self.assertEqual([t["name"] for t in TOOLS.values()], list(mcp()))
         for t in TOOLS.values():
-            p = MCP[t["name"]]
+            p = mcp()[t["name"]]
             self.assertTrue(t["description"].endswith(p["description"]), t["name"])
             self.assertEqual(t["input_schema"]["properties"], p["input"]["properties"])
             self.assertEqual(t["input_schema"]["required"], p["input"].get("required", []))
@@ -97,15 +86,15 @@ class CoreTest(Server, unittest.TestCase):
         node, spec = self.node(), {t["name"]: t for t in TOOLS.values()}
         r = run_tool(node, spec["unbrowse_do"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": 42}, "pays": None})
         self.assertEqual(r["how"], "called")
-        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "42"}, "session": "s1"})
+        self.assertEqual(self.last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "42"}, "session": "s1"})
         self.assertEqual(run_tool(node, spec["unbrowse_search"], {"query": "hn"})["routes"][0]["id"], "hn-search")
-        self.assertEqual(last()["url"], "/v1/routes?q=hn")
+        self.assertEqual(self.last()["url"], "/v1/routes?q=hn")
         c = run_tool(node, spec["unbrowse_call"], {"route_id": "hn-search", "inputs": {"q": "zig"}})
         self.assertEqual((c["data"]["hits"][0]["title"], c["retry"]), ("zig", "as_is"))
         self.assertEqual(run_tool(node, spec["unbrowse_logins"], {})["logins"][0]["ref"], "vault:example.com:me")
         self.assertEqual(run_tool(node, spec["unbrowse_whoami"], {})["node"], "lewis-mac")
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
-        self.assertEqual(last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
+        self.assertEqual(self.last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
 
     def test_a_failed_call_is_the_tools_answer(self):
         node, do = self.node(), TOOLS["do"]
@@ -124,7 +113,7 @@ class CoreTest(Server, unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_LANGCHAIN, "langchain-core isn't installed: pip install 'unbrowse[langchain]'")
-class LangChainTest(Server, unittest.TestCase):
+class LangChainTest(Server):
     def tools(self, include=None):
         from unbrowse.adapters.langchain import unbrowse_tools
 
@@ -134,12 +123,12 @@ class LangChainTest(Server, unittest.TestCase):
         self.assertEqual(list(self.tools()), DEFAULT)
         tools = self.tools([*DEFAULT_TOOLS, "browse"])
         for name, t in tools.items():
-            self.assertTrue(t.description.endswith(MCP[name]["description"]))
-            self.assertEqual(t.args_schema["properties"], MCP[name]["input"]["properties"])
+            self.assertTrue(t.description.endswith(mcp()[name]["description"]))
+            self.assertEqual(t.args_schema["properties"], mcp()[name]["input"]["properties"])
             # What LangChain hands a model to call it with.
             from langchain_core.utils.function_calling import convert_to_openai_tool
 
-            self.assertEqual(convert_to_openai_tool(t)["function"]["parameters"]["properties"], MCP[name]["input"]["properties"])
+            self.assertEqual(convert_to_openai_tool(t)["function"]["parameters"]["properties"], mcp()[name]["input"]["properties"])
 
     def test_one_call_through_each_tool(self):
         t = self.tools([*DEFAULT_TOOLS, "browse"])
@@ -178,7 +167,7 @@ class LangChainTest(Server, unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_AGENTS, "openai-agents isn't installed: pip install 'unbrowse[openai-agents]'")
-class OpenAIAgentsTest(Server, unittest.TestCase):
+class OpenAIAgentsTest(Server):
     def tools(self, include=None):
         from unbrowse.adapters.openai_agents import unbrowse_tools
 
@@ -190,8 +179,8 @@ class OpenAIAgentsTest(Server, unittest.TestCase):
     def test_the_tools_and_their_schemas(self):
         self.assertEqual(list(self.tools()), DEFAULT)
         for name, t in self.tools([*DEFAULT_TOOLS, "browse"]).items():
-            self.assertTrue(t.description.endswith(MCP[name]["description"]))
-            self.assertEqual(t.params_json_schema["properties"], MCP[name]["input"]["properties"])
+            self.assertTrue(t.description.endswith(mcp()[name]["description"]))
+            self.assertEqual(t.params_json_schema["properties"], mcp()[name]["input"]["properties"])
             self.assertFalse(t.strict_json_schema)
 
     def test_one_call_through_each_tool(self):
@@ -237,7 +226,7 @@ class OpenAIAgentsTest(Server, unittest.TestCase):
         self.assertEqual(r.final_output, "The top story is rust.")
         out = [i for i in r.new_items if i.type == "tool_call_output_item"]
         self.assertEqual(json.loads(out[0].output)["how"], "called")
-        self.assertTrue(any(s["url"] == "/v1/do" for s in SEEN))
+        self.assertTrue(any(s["url"] == "/v1/do" for s in self.fake.seen))
 
 
 if __name__ == "__main__":

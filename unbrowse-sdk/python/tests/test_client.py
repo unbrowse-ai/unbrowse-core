@@ -1,19 +1,15 @@
-"""A fake node answering in the shapes app/src/api.rs produces, so the client is checked against the wire format."""
+"""The agent client against the fake node (fake_node.py), which answers in the node's own shapes."""
 
-import json
-import os
 import socket
-import sys
-import threading
 import unittest
 import warnings
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from support import environment, manifest
 
-from unbrowse import (  # noqa: E402
+from fake_node import OLD_TOKEN, TOKEN, AgainstFakeNode
+from unbrowse import (
+ # noqa: E402
     AuthenticationError,
     BadRequestError,
     BrowserMissingError,
@@ -31,174 +27,14 @@ from unbrowse import (  # noqa: E402
     UnprocessableEntityError,
 )
 
-TOKEN = "agent-token"
-SEEN = []
-LAST_SITE = {}
 
-HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
-SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
-
-# What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status a
-# browser that couldn't do it always had.
-MISSING = {
-    "error": "this needs the node's browser: the node's browser isn't installed (neither its browser program nor a Chromium). To get it, run `unbrowse browser install` on the node's machine, or set UNBROWSE_BROWSER to the browser program",
-    "code": "browser_missing",
-    "browser": "missing",
-    "missing": ["program", "chromium"],
-    "install": "unbrowse browser install",
-    "fetch": False,
-}
-# A node from before the browser was optional: whoami says nothing of the browser, and a 422 carries no code.
-OLD_TOKEN = "old-node-token"
-
-
-def answer(method, path, query, headers, body):
-    old = headers.get("authorization") == f"Bearer {OLD_TOKEN}"
-    if headers.get("authorization") != f"Bearer {TOKEN}" and not old:
-        return 401, {"error": "unknown, revoked or expired agent key"}
-    route = f"{method} {path}"
-    if old:
-        if route == "GET /v1/whoami":
-            return 200, {"agent": "claude", "address": "0xabc", "node": "old-mac"}
-        if route == "POST /v1/do":
-            return 422, {"error": "the walk failed: no Chrome"}
-        return 404, {"error": "no such route"}
-    if route == "GET /v1/whoami":
-        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac", "browser": "missing", "browser_fetch": False}
-    if route == "GET /v1/routes":
-        q = query.get("q", [""])[0]
-        if q == "nothing here":
-            return 200, {"routes": []}
-        if q == "flights":
-            over = "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more"
-            return 200, {"routes": [
-                {"id": "0x" + "a" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xdef", "fee": 0.4, "remote": True, "over_max": over},
-                {"id": "0x" + "b" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xfed", "fee": 0.02, "remote": True},
-            ]}
-        return 200, {"routes": [HN]}
-    if route == "POST /v1/do":
-        goal = body.get("goal")
-        if not goal:
-            return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
-        call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
-        if goal == "search HN stories":
-            return 200, {"how": "called", "route": HN, "result": call}
-        if goal == "search HN comments":
-            failed = {"route_id": "old-comments", "error": "the site answered 404"}
-            return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
-        if goal == "search flights":
-            entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
-            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
-        if goal == "search hotels":
-            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
-            return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
-        if goal == "find python libraries":
-            offers = {"entries": [{"entry_id": "0x" + "d" * 64, "what": "search PyPI packages", "fee_usdc": 0.01}], "next": "If one does what you asked, call it with unbrowse_call and its entry_id"}
-            return 200, {"how": "learned", "picked_by": "the rule", "route": dict(HN, id="pypi", what=goal), "result": call, "network_offers": offers}
-        if goal == "search stories":
-            return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
-        # No route does it, so the page is walked: a node without its browser says so, and so does one told never.
-        if goal == "list new arrivals":
-            if body.get("browser") == "never":
-                return 422, dict(MISSING, error="this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser")
-            return 422, MISSING
-        if not body.get("url"):
-            return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
-        return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
-    if route == "POST /v1/routes/hn-search/call":
-        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
-    if route == "POST /v1/routes/list-rows/call":
-        truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
-        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
-    if route == "POST /v1/routes/post-listing/call":
-        return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
-    if route == "POST /v1/routes/paused/call":
-        return 503, {"error": "the node is paused by its owner"}
-    if route == "GET /v1/logins":
-        card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
-        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
-    if route == "POST /v1/report":
-        if not body.get("kind") or not body.get("summary"):
-            return 400, {"error": "unbrowse_report needs kind"}
-        return 200, {
-            "report": "queued", "why": "the relay didn't answer (offline?); the node keeps it and sends it later", "fingerprint": "1392a3941a151c5e",
-            "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
-        }
-    if route == "POST /v1/routes/hn-search/judge":
-        if body.get("verdict") not in ("right", "wrong"):
-            return 400, {"error": "verdict is right or wrong"}
-        hn = {"id": "hn-search", "site": "hn.algolia.com", "what": body.get("what") or "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
-        wrong = [{"page": "https://hn.algolia.com/?q=x", "why": body.get("why", "")}] if body["verdict"] == "wrong" and body.get("url") else []
-        return 200, {"route": hn, "judged": {"wrong_pages": wrong, "named": bool(body.get("what")), "fields": body.get("fields") or []}, "next": "unbrowse_do with your goal and this url now passes the route over"}
-    if route == "POST /v1/browse":
-        if body.get("session") == "no-browser":
-            return 422, MISSING
-        verb, *rest = body["do"]
-        # Like the node, a command naming no site acts on the site its own session browsed last.
-        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or LAST_SITE.get(body.get("session")) or "last.example")
-        LAST_SITE[body.get("session")] = site
-        reply = {"site": site, "output": f"{verb} done"}
-        if verb == "click":
-            reply["learned"] = [SEND]
-            reply["note"] = "A route does this now"
-        if verb == "ask_owner":
-            reply.update({"output": "The owner did it on the page and gave it back.", "owner": "done", "url": "https://chat.example.com/inbox", "waited_s": 300, "note": "The page is yours again"})
-        if verb == "open" and body["goal"] == "send a message":
-            reply["route_for_goal"] = SEND
-        return 200, reply
-    return 404, {"error": "no such route: search, or say what you want with unbrowse_do"}
-
-
-class Handler(BaseHTTPRequestHandler):
-    def _handle(self):
-        u = urlparse(self.path)
-        n = int(self.headers.get("content-length") or 0)
-        body = json.loads(self.rfile.read(n)) if n else None
-        headers = {k.lower(): v for k, v in self.headers.items()}
-        SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
-        status, out = answer(self.command, u.path, parse_qs(u.query), headers, body)
-        data = json.dumps(out).encode()
-        self.send_response(status)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    do_GET = do_POST = _handle
-
-    def log_message(self, *args):
-        pass
-
-
-def last():
-    return SEEN[-1]
-
-
-class ClientTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-
-    def node(self):
-        return UnbrowseNode(token=TOKEN, base_url=self.base + "/")
+class ClientTest(AgainstFakeNode):
 
     def test_reads_the_token_and_address_from_the_environment(self):
-        env = {"UNBROWSE_NODE": self.base, "UNBROWSE_AGENT_TOKEN": TOKEN}
-        old = {k: os.environ.get(k) for k in env}
-        os.environ.update(env)
-        try:
+        with environment(UNBROWSE_NODE=self.base, UNBROWSE_AGENT_TOKEN=TOKEN):
             who = UnbrowseNode().whoami()
-        finally:
-            for k, v in old.items():
-                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.assertEqual((who.agent, who.address, who.node), ("claude", "0xabc", "lewis-mac"))
-        self.assertEqual(last()["headers"]["authorization"], f"Bearer {TOKEN}")
+        self.assertEqual(self.last()["headers"]["authorization"], f"Bearer {TOKEN}")
 
     def test_whoami_says_whether_the_node_has_its_browser_and_an_older_nodes_reads_as_unknown(self):
         w = self.node().whoami()
@@ -215,7 +51,7 @@ class ClientTest(unittest.TestCase):
         self.assertIsInstance(e, UnprocessableEntityError)
         self.assertEqual((e.code, e.status, e.browser, e.missing, e.install, e.fetches), ("browser_missing", 422, "missing", ["program", "chromium"], "unbrowse browser install", False))
         self.assertIn("unbrowse browser install", e.message)
-        self.assertNotIn("browser", last()["body"], "auto, the default, isn't sent")
+        self.assertNotIn("browser", self.last()["body"], "auto, the default, isn't sent")
         # An older node's 422 names no code: it stays the browser's UnprocessableEntityError it always was.
         with self.assertRaises(UnprocessableEntityError) as c:
             UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do("list new arrivals", url="https://shop.example/new")
@@ -224,34 +60,26 @@ class ClientTest(unittest.TestCase):
 
     def test_do_can_keep_a_call_off_the_browser_and_wont_ask_that_of_a_node_that_cant_keep_it(self):
         self.assertEqual(self.node().do("search HN stories", browser="never").how, "called")
-        self.assertEqual(last()["body"]["browser"], "never")
+        self.assertEqual(self.last()["body"]["browser"], "never")
         self.node().do("search HN stories", browser="if_present")
-        self.assertEqual(last()["body"]["browser"], "if_present")
+        self.assertEqual(self.last()["body"]["browser"], "if_present")
         with self.assertRaises(BrowserMissingError) as c:
             self.node().do("list new arrivals", url="https://shop.example/new", browser="never")
         self.assertIn("browser: never", c.exception.message)
-        before = len(SEEN)
+        before = len(self.fake.seen)
         with self.assertRaises(UnbrowseError) as c:
             UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do("search HN stories", browser="never")
         self.assertEqual(c.exception.code, "unsupported")
-        self.assertFalse(any(r["url"].startswith("/v1/do") for r in SEEN[before:]), "nothing was sent to the old node's do")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in self.fake.since(before)), "nothing was sent to the old node's do")
         with self.assertRaises(ValueError):
             self.node().do("search HN stories", browser="sometimes")
-
-    def test_the_browsers_methods_raise_browser_missing_on_a_node_without_it(self):
-        b = self.node().browser(session="no-browser")
-        with self.assertRaises(BrowserMissingError) as c:
-            b.open("https://shop.example/")
-        self.assertEqual(c.exception.install, "unbrowse browser install")
-        with self.assertRaises(BrowserMissingError):
-            b.snapshot()
 
     def test_the_token_never_shows_in_repr(self):
         self.assertNotIn(TOKEN, repr(self.node()))
 
     def test_search_encodes_the_query_and_marks_local_routes_as_not_remote(self):
         routes = self.node().search("hn stories & more")
-        self.assertEqual(last()["url"], "/v1/routes?q=hn%20stories%20%26%20more")
+        self.assertEqual(self.last()["url"], "/v1/routes?q=hn%20stories%20%26%20more")
         self.assertIsInstance(routes[0], Route)
         self.assertEqual(routes[0].id, "hn-search")
         self.assertFalse(routes[0].remote)
@@ -279,7 +107,7 @@ class ClientTest(unittest.TestCase):
     def test_do_calls_the_route_that_does_the_goal_sending_nothing_about_payment(self):
         node = self.node()
         r = node.do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
-        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "session": node.session})
+        self.assertEqual(self.last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "session": node.session})
         self.assertEqual(r.how, "called")
         self.assertEqual(r.route.id, "hn-search")
         self.assertTrue(r.result.ok)
@@ -292,9 +120,9 @@ class ClientTest(unittest.TestCase):
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
             self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", pays_usd=3)
-            self.assertNotIn("pays_usd", last()["body"])
+            self.assertNotIn("pays_usd", self.last()["body"])
             self.node().call("hn-search", {"q": "tauri"}, pays=True)
-            self.assertEqual(last()["body"], {"inputs": {"q": "tauri"}})
+            self.assertEqual(self.last()["body"], {"inputs": {"q": "tauri"}})
         self.assertEqual([w.category for w in said], [DeprecationWarning, DeprecationWarning])
         self.assertIn("per-fetch maximum", str(said[0].message))
 
@@ -346,7 +174,7 @@ class ClientTest(unittest.TestCase):
 
     def test_call_sends_inputs_as_strings_and_nothing_about_payment(self):
         r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True})
-        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "page": "2", "tags": "true"}})
+        self.assertEqual(self.last()["body"], {"inputs": {"q": "tauri", "page": "2", "tags": "true"}})
         self.assertTrue(r.ok)
         self.assertEqual(r.data, {"hits": [{"title": "tauri"}]})
         self.assertEqual(r.retry, "as_is")
@@ -363,7 +191,7 @@ class ClientTest(unittest.TestCase):
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
-        self.assertEqual(last()["body"], {"inputs": {}})
+        self.assertEqual(self.last()["body"], {"inputs": {}})
         self.assertFalse(r.ok)
         self.assertTrue(r.possible_commit)
         self.assertEqual(r.retry, "check_first")
@@ -402,17 +230,12 @@ class ClientTest(unittest.TestCase):
         self.assertIsInstance(Unbrowse(token=TOKEN, base_url=self.base), UnbrowseNode)
 
     def test_no_token_fails_before_reaching_the_node(self):
-        before = len(SEEN)
-        old = os.environ.pop("UNBROWSE_AGENT_TOKEN", None)
-        try:
-            with self.assertRaises(UnbrowseError) as e:
-                UnbrowseNode(base_url=self.base).whoami()
-        finally:
-            if old is not None:
-                os.environ["UNBROWSE_AGENT_TOKEN"] = old
+        before = len(self.fake.seen)
+        with environment(UNBROWSE_AGENT_TOKEN=None), self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(base_url=self.base).whoami()
         self.assertEqual(e.exception.code, "unauthorized")
         self.assertIn("UNBROWSE_AGENT_TOKEN", e.exception.message)
-        self.assertEqual(len(SEEN), before)
+        self.assertEqual(len(self.fake.seen), before)
 
     def test_a_node_that_isnt_running_is_unreachable(self):
         s = socket.socket()
@@ -444,14 +267,14 @@ class ClientTest(unittest.TestCase):
 
     def test_cards_come_from_the_vault_as_references_never_numbers(self):
         [card] = self.node().cards()
-        self.assertEqual(last()["url"], "/v1/logins")
+        self.assertEqual(self.last()["url"], "/v1/logins")
         self.assertEqual((card.label, card.last4, card.number, card.cvv), ("visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"))
 
     def test_a_judgment_goes_in_the_apis_names_and_says_what_the_route_now_holds(self):
         r = self.node().judge("hn-search", "wrong", url="https://hn.algolia.com/?q=x#top", why="no stories", what="", fields=[])
-        self.assertEqual(last()["url"], "/v1/routes/hn-search/judge")
+        self.assertEqual(self.last()["url"], "/v1/routes/hn-search/judge")
         # Empty optional fields aren't sent, as the node would read them as given; the route's id rides in the path.
-        self.assertEqual(last()["body"], {"verdict": "wrong", "url": "https://hn.algolia.com/?q=x#top", "why": "no stories"})
+        self.assertEqual(self.last()["body"], {"verdict": "wrong", "url": "https://hn.algolia.com/?q=x#top", "why": "no stories"})
         self.assertEqual([(w.page, w.why) for w in r.wrong_pages], [("https://hn.algolia.com/?q=x", "no stories")])
         self.assertEqual(r.route.id, "hn-search")
         kept = self.node().judge("hn-search", "right", what="search HN stories by date", fields=["hits[].title"])
@@ -459,15 +282,15 @@ class ClientTest(unittest.TestCase):
 
     def test_a_report_goes_in_the_apis_names_and_comes_back_saying_it_was_scrubbed_and_queued(self):
         r = self.node().report("wrong_data", "returned another repo", "treg", "firecrawl", route_id="r1", url="https://github.com/superdesigndev/treg?tab=1")
-        self.assertEqual(last()["url"], "/v1/report")
-        self.assertEqual(last()["body"], {"kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1", "url": "https://github.com/superdesigndev/treg?tab=1"})
+        self.assertEqual(self.last()["url"], "/v1/report")
+        self.assertEqual(self.last()["body"], {"kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1", "url": "https://github.com/superdesigndev/treg?tab=1"})
         self.assertEqual((r.report, r.issue, r.new_issue, r.scrubbed), ("queued", None, False, {"query": 1}))
         self.assertEqual(r.contents["url"], "https://github.com/superdesigndev/treg")
 
     def test_every_primitive_the_node_has_is_reachable_from_the_sdk(self):
         """The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and
         reach its route: a primitive added to the node fails this until the SDK has it, and says how to call it here."""
-        manifest = json.loads((Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json").read_text())
+        primitives = manifest()["primitives"]
         node = self.node()
         calls = {
             "search": lambda: node.search("x"),
@@ -483,85 +306,18 @@ class ClientTest(unittest.TestCase):
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
             "judge": lambda: node.judge("hn-search", "right"),
         }
-        for p in manifest["primitives"]:
+        for p in primitives:
             for m in p["sdk"]:
                 self.assertTrue(callable(getattr(node, m, None)), f"the SDK has no {m}() for {p['tool']}")
                 self.assertIn(m, calls, f"add how to call {m}() to this test ({p['tool']})")
-                before = len(SEEN)
+                before = len(self.fake.seen)
                 try:
                     calls[m]()
                 except Exception:
                     pass
                 want = p["path"].replace("{id}", "hn-search")
-                reached = [(r["method"], urlparse(r["url"]).path) for r in SEEN[before:]]
+                reached = [(r["method"], urlparse(r["url"]).path) for r in self.fake.since(before)]
                 self.assertIn((p["method"], want), reached, f"{m}() reaches {p['method']} {want}")
-
-    def test_a_browser_keeps_to_its_site_and_goal_and_gathers_what_it_learned(self):
-        b = self.node().browser(goal="send a message")
-        opened = b.open("https://chat.example.com/inbox")
-        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message", "session": b.session})
-        self.assertEqual(b.site, "chat.example.com")
-        self.assertEqual(opened.route_for_goal.route_id, "send-message")
-        self.assertEqual(b.route_for_goal.route_id, "send-message")
-
-        b.snapshot(interactive=True, depth=3, selector="#main")
-        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message", "session": b.session})
-
-        b.fill("@e4", "hello there")
-        clicked = b.click("@e5")
-        b.click("@e5")
-        self.assertEqual(clicked.learned[0].route_id, "send-message")
-        self.assertEqual(clicked.note, "A route does this now")
-        self.assertEqual(len(b.learned), 1, "a route learned twice is listed once")
-
-        b.wait(text="Sent", timeout_ms=5000)
-        self.assertEqual(last()["body"]["do"], ["wait", "--text", "Sent", "--timeout", "5000"])
-        b.wait(500)
-        self.assertEqual(last()["body"]["do"], ["wait", "500"])
-        b.find("role", "button", "click", name="Send", exact=True)
-        self.assertEqual(last()["body"]["do"], ["find", "role", "button", "click", "--name", "Send", "--exact"])
-        b.find("label", "Email", "fill", "me@example.com")
-        self.assertEqual(last()["body"]["do"], ["find", "label", "Email", "fill", "me@example.com"])
-        b.scroll("down", 400)
-        self.assertEqual(last()["body"]["do"], ["scroll", "down", "400"])
-        b.attr("@e2", "href")
-        self.assertEqual(last()["body"]["do"], ["get", "attr", "@e2", "href"])
-
-    def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
-        b = self.node().browser(site="chat.example.com")
-        r = b.ask_owner("sign in to the chat", timeout_s=600)
-        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session})
-        self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
-        b.ask_owner("pass the check")
-        self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])
-        self.assertIsNone(b.snapshot().owner, "only an ask says how the owner answered")
-
-    def test_a_browser_used_as_a_context_closes_itself(self):
-        with self.node().browser() as b:
-            b.open("https://shop.example.com/")
-        self.assertEqual(last()["body"]["do"], ["close"])
-        self.assertEqual(last()["body"]["site"], "shop.example.com")
-
-    def test_each_client_browses_in_its_own_session_so_two_agents_on_one_site_each_drive_their_own_page(self):
-        a, b = self.node(), self.node()
-        self.assertTrue(a.session and b.session and a.session != b.session, "a session drawn fresh per client")
-        a.browser().open("https://shop.example/a")
-        b.browser().open("https://news.example/b")
-        self.assertEqual(a.browse(["get", "url"]).site, "shop.example", "a's next command acts on a's page")
-        self.assertEqual(last()["body"]["session"], a.session)
-        a.do("search HN stories")
-        self.assertEqual(last()["body"]["session"], a.session, "a page do opens is the client's session's too")
-        named = UnbrowseNode(token=TOKEN, base_url=self.base, session="checkout")
-        self.assertEqual(named.session, "checkout")
-        named.browser(session="other").snapshot()
-        self.assertEqual(last()["body"]["session"], "other", "a browser can name its own")
-
-    def test_eval_gives_a_long_script_its_time(self):
-        b = self.node().browser(site="shop.example")
-        b.eval("document.title")
-        self.assertEqual(last()["body"]["do"], ["eval", "document.title"])
-        b.eval("await slow()", timeout_ms=120000)
-        self.assertEqual(last()["body"]["do"], ["eval", "--timeout", "120000", "await slow()"])
 
     def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
         self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})

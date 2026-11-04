@@ -9,10 +9,9 @@ import time
 import unittest
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parent.parent / "src"
-sys.path.insert(0, str(SRC))
+from support import SRC
 
-from unbrowse.cli import route  # noqa: E402
+from unbrowse.cli import route
 
 
 def unbrowse(*args, bin_dir=None):
