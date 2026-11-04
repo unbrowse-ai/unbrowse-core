@@ -7839,6 +7839,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "keyring",
+ "libc",
  "percent-encoding",
  "psl",
  "reqwest 0.12.28",
@@ -7857,6 +7858,7 @@ dependencies = [
  "unbrowse-learn",
  "unbrowse-net",
  "url",
+ "windows-sys 0.52.0",
  "zeroize",
 ]
 

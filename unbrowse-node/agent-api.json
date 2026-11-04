@@ -6105,6 +6105,72 @@
       }
     },
     {
+      "command": "confirm",
+      "description": "Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "passphrase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "confirm",
+        "py": "confirm"
+      }
+    },
+    {
+      "command": "confirmations",
+      "description": "The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "seconds_left": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "question",
+            "seconds_left"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "confirmations",
+        "py": "confirmations"
+      }
+    },
+    {
       "command": "delegate",
       "description": "Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission.",
       "input": {
