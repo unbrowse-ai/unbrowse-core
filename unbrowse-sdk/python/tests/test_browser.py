@@ -113,7 +113,7 @@ class Commands(unittest.TestCase):
                     raise BrowserMissingError("no browser", 422, "browser_missing")
                 return super().browse(args, **kw)
 
-        with self.assertRaisesRegex(RuntimeError, "the body"):
+        with self.assertRaisesRegex(RuntimeError, "the body"), self.assertWarnsRegex(RuntimeWarning, "failed too"):
             with Browser(Failing(), site="shop.example"):
                 raise RuntimeError("the body")
         with self.assertRaises(BrowserMissingError):

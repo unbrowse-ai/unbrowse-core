@@ -3,6 +3,7 @@ commands, sent word by word through ``UnbrowseNode.browse``."""
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, List, Optional, Union
 
 from .errors import UnbrowseError
@@ -54,11 +55,11 @@ class Browser:
         if exc_type is None:
             self.close()
             return
-        # The body failed: that's the error to see, so a close that fails too doesn't replace it.
+        # The body failed: that's the error to see, so a close that fails too is said as a warning, not raised over it.
         try:
             self.close()
-        except UnbrowseError:
-            pass
+        except UnbrowseError as e:
+            warnings.warn(f"closing {self.site}'s tab after the error failed too: {e}", RuntimeWarning, stacklevel=2)
 
     def run(self, *args: str) -> BrowseReply:
         """Any command the node's browser takes, word by word: ``run("get", "attr", "@e2", "href")``."""
