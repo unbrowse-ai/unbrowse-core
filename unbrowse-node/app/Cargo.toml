@@ -64,6 +64,11 @@ antithesis-coverage = ["antithesis", "dep:antithesis-instrumentation"]
 keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# The console, read with echo off for the owner passphrase (`tty`).
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console"] }
+[target.'cfg(unix)'.dependencies]
+# The terminal, read with echo off for the owner passphrase (`tty`).
+libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 

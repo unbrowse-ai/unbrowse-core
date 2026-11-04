@@ -1,25 +1,20 @@
 //! What the web window's page may ask of the owner's door over the app's
 //! bridge (web.zig). The bridge signs with the owner's token, which can do
 //! anything on the node, so it answers only the page the app loaded (by
-//! origin), only the commands that page sends, and asks the owner natively
-//! before a command that hands the page a secret or replaces the node's key:
-//! a page can call the bridge, it can't press a button in a native dialog.
+//! origin) and only the commands that page sends. It asks the owner nothing
+//! itself: the node opens its own dialog before a command that hands out a
+//! secret, replaces its key or lets an agent spend more, whoever sent it, so
+//! the owner answers once, where a page can't press the button.
 const std = @import("std");
 
 /// What the bridge does with one request from the page.
-pub const Verdict = union(enum) {
-    refuse,
-    send,
-    /// Send only once the owner says yes to this question in a native dialog.
-    ask: []const u8,
-};
+pub const Verdict = enum { refuse, send };
 
-/// The owner commands the web window (app/ui) sends, and those it asks the
-/// owner about first, with their questions: written from each command's `web`
-/// in the node's registry, so the bridge can't drift from the node.
+/// The owner commands the web window (app/ui) sends: written from each
+/// command's `web` in the node's registry, so the bridge can't drift from the
+/// node.
 const commands = @import("door_commands.zig");
 const sent = commands.sent;
-const asked = commands.asked;
 
 /// The one thing the page reads by GET: a walk's picture.
 const picture = "/owner/frame";
@@ -34,7 +29,6 @@ pub fn judge(method: []const u8, path: []const u8) Verdict {
     if (!std.mem.eql(u8, method, "POST")) return .refuse;
     if (!std.mem.startsWith(u8, path, "/owner/")) return .refuse;
     const cmd = path["/owner/".len..];
-    for (asked) |q| if (std.mem.eql(u8, cmd, q[0])) return .{ .ask = q[1] };
     for (sent) |c| if (std.mem.eql(u8, cmd, c)) return .send;
     return .refuse;
 }
@@ -74,10 +68,11 @@ test "the bridge sends the bond, pricing and the owner's hands as the node names
     }
 }
 
-test "a command that hands the page a secret waits on the owner" {
-    try std.testing.expect(judge("POST", "/owner/wallet_phrase") == .ask);
-    try std.testing.expect(judge("POST", "/owner/vault_reveal") == .ask);
-    try std.testing.expect(judge("POST", "/owner/wallet_restore") == .ask);
+test "a command that hands out a secret goes on to the node, which asks the owner itself" {
+    for ([_][]const u8{ "wallet_phrase", "vault_reveal", "wallet_export", "wallet_import", "wallet_restore", "agent_set_cap" }) |c| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .send);
+    }
 }
 
 test "a GET reads a walk's picture and nothing else" {

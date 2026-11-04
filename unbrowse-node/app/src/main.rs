@@ -1,6 +1,7 @@
 #[macro_use]
 mod antithesis;
 mod agents;
+mod agent_user;
 mod api;
 mod apischema;
 mod applinks;
@@ -27,6 +28,8 @@ mod listing;
 mod link;
 mod money;
 mod network;
+mod owner_dialog;
+mod tty;
 mod owner_nodes;
 mod earnings;
 mod passkey;
@@ -587,6 +590,17 @@ fn wallet_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Whether the shell may write a backup of the key: it reads the key from its store with no node and no token, so a
+/// key the OS keystore keeps from other programs (the macOS Keychain lets this program read it, and no other) goes
+/// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`root_in_file`)
+/// is open to this user's programs already, and the dialog would guard nothing.
+fn shell_export_allowed(keys: &dyn KeyStore, key_in_file: bool) -> Result<(), String> {
+    if key_in_file {
+        return Ok(());
+    }
+    owner_dialog::ask_blocking(keys, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+}
+
 /// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
 /// keeps the key it started with until it restarts). The passphrase is the first line on stdin, so it is never an
 /// argument a shell's history keeps. An export never writes over a file, and only its owner can read what it writes.
@@ -599,6 +613,12 @@ fn backup_cli(export: bool, file: &str) -> i32 {
     }
     let pass = line.trim_end_matches(['\n', '\r']);
     let path = std::path::Path::new(file);
+    if export {
+        if let Err(e) = root_store().and_then(|keys| shell_export_allowed(keys.as_ref(), root_in_file())) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
     let done = root_store().and_then(|keys| {
         if export {
             if root_address(keys.as_ref())?.is_none() {
@@ -1386,25 +1406,32 @@ fn agent_new(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let _ = open_identity(keys.as_ref());
-    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, store::api_port()) {
-        Ok(x) => x,
+    match new_agent_key(keys.as_ref(), name, cap, days) {
+        Ok((_, setup)) => {
+            println!("{setup}");
+            0
+        }
         Err(e) => {
             eprintln!("{e}");
-            return 1;
+            1
         }
-    };
+    }
+}
+
+/// A new agent key from a shell, authorised on the chain when the node is on the network, with its one-time setup.
+fn new_agent_key(keys: &(dyn KeyStore + Send + Sync), name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
+    let _ = open_identity(keys);
+    let (mut agent, setup) = agents::create(keys, name, cap, days, store::api_port())?;
     // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: joining grants the key
     // (`agents::keep_granted`).
     if link::on_network_now().is_none() {
         eprintln!("this agent uses this node's own and free routes now; once the node is on the network and its wallet holds USDC it pays for other people's routes too, up to its daily limit");
-        println!("{setup}");
-        return 0;
+        return Ok((agent, setup));
     }
     let chain = chain::Chain::default();
-    let authorised = tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+    let authorised = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?.block_on(async {
         chain.start().await?;
-        chain::authorize(&chain, keys.as_ref(), agent.index, cap, agent.expires).await
+        chain::authorize(&chain, keys, agent.index, cap, agent.expires).await
     });
     match authorised {
         Ok(tx) => {
@@ -1413,8 +1440,7 @@ fn agent_new(args: &[String]) -> i32 {
         }
         Err(e) => eprintln!("the key works for free routes; authorising it to pay failed: {e}"),
     }
-    println!("{setup}");
-    0
+    Ok((agent, setup))
 }
 
 /// `unbrowse-node agent token [index]`: the token of a live agent key, on its own line, for a program on this machine
@@ -1820,6 +1846,383 @@ fn restart_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `unbrowse-node passphrase`: sets the owner passphrase, or changes it, typed on this terminal. A node with no screen
+/// to show a dialog on takes it, typed on a terminal (`unbrowse-node confirm`), as the owner's yes for a command that
+/// hands out a secret (`owner_dialog`). Changing it takes the one set now. The node keeps only its slow hash, sealed
+/// with the root key, so this reads the key from its store (and makes it on a node that has never started).
+fn passphrase_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: unbrowse-node passphrase   set or change the owner passphrase, typed on this terminal");
+        return 2;
+    }
+    match root_store().and_then(|keys| set_passphrase(keys.as_ref())) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// The owner passphrase set or changed on this process's terminal, sealed with the key in `keys`.
+fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
+    if root_in_file() {
+        open_identity(keys)?;
+    }
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
+    let had = owner_dialog::passphrase(keys);
+    if let Ok(Some(record)) = &had {
+        let now = tty::read_secret("The owner passphrase set now: ")?;
+        if !owner_dialog::check(record, &now)? {
+            return Err("that isn't the owner passphrase set now: nothing was changed".into());
+        }
+    }
+    let min = unbrowse_core::owner_pass::MIN_CHARS;
+    let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
+    let again = tty::read_secret("The same again: ")?;
+    if *new != *again {
+        return Err("the two didn't match: nothing was changed".into());
+    }
+    let record = unbrowse_core::owner_pass::Record::new(&root, &new).map_err(|e| e.to_string())?;
+    owner_dialog::keep_passphrase(&record)?;
+    Ok(match had {
+        Ok(Some(_)) => "changed the owner passphrase".into(),
+        _ => "set the owner passphrase: on a node with no screen, answer its questions with `unbrowse-node confirm` on this machine's terminal".into(),
+    })
+}
+
+/// `unbrowse-node confirm [--wait <seconds>]`: answers, on this terminal, the questions a node with no screen waits on
+/// the owner's yes for: each is shown, and the owner passphrase typed here allows it; Enter alone refuses it. With
+/// nothing waiting, it waits for a question (two minutes, or `--wait`).
+fn confirm_cli(args: &[String]) -> i32 {
+    let wait = match args {
+        [] => owner_dialog::WAIT_SECS,
+        [flag, secs] if flag == "--wait" => match secs.parse::<u64>() {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
+                return 2;
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node confirm [--wait <seconds>]");
+            return 2;
+        }
+    };
+    match confirm_on_terminal(wait, &|cmd, body| owner_call_within(cmd, body, std::time::Duration::from_secs(owner_dialog::WAIT_SECS + 30))) {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// The questions waiting on the node, answered on this terminal, through `call` (the node's owner door).
+fn confirm_on_terminal(wait_secs: u64, call: &dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, String>) -> Result<String, String> {
+    tty::say("")?;
+    let started = std::time::Instant::now();
+    let waiting: Vec<owner_dialog::Confirmation> = loop {
+        let v = call("confirmations", serde_json::json!({}))?;
+        let list: Vec<owner_dialog::Confirmation> = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !list.is_empty() {
+            break list;
+        }
+        if started.elapsed().as_secs() >= wait_secs {
+            return Ok("nothing is waiting on the owner's yes".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let mut said = Vec::new();
+    for q in waiting {
+        tty::say(&format!("\n{}\n({} seconds left)\n", q.question, q.seconds_left))?;
+        loop {
+            let typed = tty::read_secret("Type the owner passphrase to allow it, or press Enter to refuse: ")?;
+            let passphrase = if typed.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(typed.to_string()) };
+            match call("confirm", serde_json::json!({ "id": q.id, "passphrase": passphrase })) {
+                Ok(v) => {
+                    said.push(v.as_str().unwrap_or("answered").to_string());
+                    break;
+                }
+                Err(e) if e.contains("more tries") => tty::say(&format!("{e}\n"))?,
+                Err(e) => {
+                    said.push(e);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(said.join("\n"))
+}
+
+const AGENT_USER_USAGE: &str = "usage: unbrowse-node agent-user install [--agent <index>] [--revoke-found] [--yes]   make the agents' OS user, unbrowse-agent, with a key of its own
+       unbrowse-node agent-user run -- <program> [args…]                            run an agent (claude, codex, a script) as that user
+       unbrowse-node agent-user status                                             check, as that user, that none of the owner's secrets can be read
+       unbrowse-node agent-user remove [--yes]                                     remove the user and its home";
+
+/// `unbrowse-node agent-user …`: agents as an OS user of their own (`agent_user`).
+fn agent_user_cli(args: &[String]) -> i32 {
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let done = match args.first().map(String::as_str) {
+        Some("install") => {
+            let index = match args.iter().position(|a| a == "--agent").map(|i| args.get(i + 1).and_then(|v| v.parse::<u32>().ok())) {
+                None => Ok(None),
+                Some(Some(i)) => Ok(Some(i)),
+                Some(None) => Err(AGENT_USER_USAGE.to_string()),
+            };
+            index.and_then(|i| agent_user_install(i, flag("--revoke-found"), flag("--yes")))
+        }
+        Some("run") => {
+            let program: Vec<String> = args.iter().skip(1).skip_while(|a| *a == "--").cloned().collect();
+            if program.is_empty() {
+                Err(AGENT_USER_USAGE.to_string())
+            } else {
+                return agent_user_run(&program);
+            }
+        }
+        Some("status") => agent_user_status(),
+        Some("remove") => agent_user_remove(flag("--yes")),
+        _ => {
+            eprintln!("{AGENT_USER_USAGE}");
+            return 2;
+        }
+    };
+    match done {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// The owner's OS user name, as the system has it.
+fn owner_user_name() -> Result<String, String> {
+    if cfg!(windows) {
+        return std::env::var("USERNAME").map_err(|_| "USERNAME isn't set".to_string());
+    }
+    let out = std::process::Command::new("id").arg("-un").output().map_err(|e| format!("id -un: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Whether the agents' OS user is there already.
+fn agent_user_exists() -> bool {
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("net");
+        c.args(["user", agent_user::NAME]);
+        c
+    } else {
+        let mut c = std::process::Command::new("id");
+        c.args(["-u", agent_user::NAME]);
+        c
+    };
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Runs `steps` in order, each one's stdin fed from its own `stdin`, stopping at the first that fails.
+fn run_steps(steps: &[agent_user::Step]) -> Result<(), String> {
+    use std::io::Write;
+    for s in steps {
+        eprintln!("- {}", s.what);
+        let mut c = std::process::Command::new(&s.argv[0]);
+        c.args(&s.argv[1..]).stdin(if s.stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::inherit() });
+        let mut child = c.spawn().map_err(|e| format!("{}: {e}", s.argv[0]))?;
+        if let (Some(text), Some(mut pipe)) = (&s.stdin, child.stdin.take()) {
+            pipe.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("couldn't {} ({}: {status}): nothing after it was done", s.what, s.argv.join(" ")));
+        }
+    }
+    Ok(())
+}
+
+/// Shows `steps` and asks the owner to go ahead, on the terminal, unless `yes`.
+fn go_ahead(steps: &[agent_user::Step], yes: bool) -> Result<(), String> {
+    let plan: String = steps.iter().map(|s| format!("  - {}\n", s.what)).collect();
+    if yes {
+        eprint!("{plan}");
+        return Ok(());
+    }
+    let typed = tty::read_line(&format!("This will:\n{plan}Go ahead? [y/N] "))?;
+    if matches!(typed.trim(), "y" | "Y" | "yes") { Ok(()) } else { Err("nothing was done".into()) }
+}
+
+/// The keystore item that keeps the agent user's Windows password, for `run`: in the owner's Credential Manager, which
+/// the agent user can't read.
+fn agent_user_password() -> Result<KeychainStore, String> {
+    KeychainStore::new("unbrowse-agent-user", agent_user::NAME).map_err(|e| e.to_string())
+}
+
+fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Result<String, String> {
+    let os = agent_user::this_os();
+    let owner = owner_user_name()?;
+    let data = store::home();
+    // An older node, or a copy, may have left the node's folder open to other users.
+    let tightened = agent_user::keep_folder_private(&data)?;
+    let keys = root_store()?;
+    // A node that has never started makes its key here, as `agent new` does.
+    open_identity(keys.as_ref())?;
+    let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| format!("the node's key: {e}"))?;
+    let now = store::now();
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
+    // Agents set up as the owner's user hold their tokens in the owner's files, where any program of that user reads them.
+    let found: Vec<(std::path::PathBuf, agents::Agent)> = {
+        let tokens: Vec<String> = live.iter().map(|a| agents::token_of(&root, a)).collect();
+        agent_user::token_copies(&store::user_home(), &data, &tokens, 3)
+            .into_iter()
+            .filter_map(|p| {
+                let text = std::fs::read_to_string(&p).ok()?;
+                let a = live.iter().zip(&tokens).find(|(_, t)| text.contains(t.as_str()))?.0.clone();
+                Some((p, a))
+            })
+            .collect()
+    };
+    let agent = match index {
+        Some(i) => {
+            let a = live.iter().find(|a| a.index == i).cloned().ok_or(format!("no live agent key {i}"))?;
+            if found.iter().any(|(_, f)| f.index == i) {
+                return Err(format!("agent key {i}'s token is in the owner's files already, where the owner's programs read it: give the agent user a new key (leave out --agent)"));
+            }
+            a
+        }
+        None => new_agent_key(keys.as_ref(), &format!("agents (OS user {})", agent_user::NAME), agents::AUTO_CAP_USDC, 365)?.0,
+    };
+    let env = agent_user::env_file(store::api_port(), &agents::token_of(&root, &agent));
+    let mac_id = if os == agent_user::Os::Mac {
+        let list = |what: &[&str]| std::process::Command::new("dscl").args(what).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        agent_user::free_mac_id(&list(&[".", "-list", "/Users", "UniqueID"]), &list(&[".", "-list", "/Groups", "PrimaryGroupID"]))
+    } else {
+        None
+    };
+    let there = agent_user_exists();
+    let mut steps: Vec<agent_user::Step> = agent_user::install_steps(os, &owner, &env, mac_id)?.into_iter().filter(|s| !(there && s.make)).collect();
+    if os == agent_user::Os::Windows && !there {
+        let mut raw = [0u8; 24];
+        getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+        let password = format!("Ub-{}", hex::encode(raw));
+        agent_user_password()?.set(password.as_bytes()).map_err(|e| e.to_string())?;
+        if let Some(s) = steps.first_mut() {
+            s.stdin = Some(format!("{password}\n"));
+        }
+    }
+    go_ahead(&steps, yes)?;
+    run_steps(&steps)?;
+    let mut said = vec![format!(
+        "{} the OS user {} with agent key {} ({}). Run an agent as it: `unbrowse-node agent-user run -- <program>`. Check it: `unbrowse-node agent-user status`.",
+        if there { "Refreshed" } else { "Made" },
+        agent_user::NAME,
+        agent.index,
+        agent.name
+    )];
+    if !tightened.is_empty() {
+        said.push(format!("Made {} paths in {} readable by you alone.", tightened.len(), data.display()));
+    }
+    if !found.is_empty() {
+        said.push("These files of yours hold an agent key's token, which any program running as you can read. Remove the token from them, and set that agent up as the agent user instead:".into());
+        for (p, a) in &found {
+            said.push(format!("  {} (agent key {}, {})", p.display(), a.index, a.name));
+        }
+        if revoke_found {
+            let mut indexes: Vec<u32> = found.iter().map(|(_, a)| a.index).collect();
+            indexes.sort();
+            indexes.dedup();
+            for i in indexes {
+                agents::revoke(i)?;
+                said.push(format!("Revoked agent key {i}: its token no longer works."));
+            }
+        } else {
+            said.push("`--revoke-found` revokes those keys once their agents run as the agent user.".into());
+        }
+    }
+    Ok(said.join("\n"))
+}
+
+fn agent_user_run(program: &[String]) -> i32 {
+    let status = if cfg!(windows) {
+        let password = match agent_user_password().and_then(|k| k.get().map_err(|e| e.to_string())?.ok_or_else(|| "no password kept for the agent user: run `unbrowse-node agent-user install` first".to_string())) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &agent_user::run_windows_script(program)])
+            .stdin(std::process::Stdio::piped())
+            .spawn();
+        child.and_then(|mut c| {
+            use std::io::Write;
+            if let Some(mut pipe) = c.stdin.take() {
+                pipe.write_all(&password)?;
+                pipe.write_all(b"\n")?;
+            }
+            c.wait()
+        })
+    } else {
+        let argv = agent_user::run_argv(program);
+        std::process::Command::new(&argv[0]).args(&argv[1..]).status()
+    };
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("couldn't run it as {}: {e}", agent_user::NAME);
+            1
+        }
+    }
+}
+
+fn agent_user_status() -> Result<String, String> {
+    if !agent_user_exists() {
+        return Err(format!("there is no OS user {}: `unbrowse-node agent-user install` makes it", agent_user::NAME));
+    }
+    let data = store::home();
+    let paths = agent_user::owner_secrets(&data);
+    let readable: Vec<String> = if cfg!(windows) {
+        let list = paths.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''"))).collect::<Vec<_>>().join(",");
+        let probe = format!("foreach ($f in @({list})) {{ try {{ if (Test-Path -PathType Container $f) {{ Get-ChildItem $f -ErrorAction Stop | Out-Null }} else {{ Get-Content $f -TotalCount 1 -ErrorAction Stop | Out-Null }}; Write-Output $f }} catch {{}} }}");
+        // Written in the agent's own folder, which the owner reads too: the owner's temp folder is closed to it.
+        let out = agent_user::home(agent_user::Os::Windows).join("probe.txt");
+        let _ = std::fs::remove_file(&out);
+        let code = agent_user_run(&["powershell".into(), "-NoProfile".into(), "-Command".into(), format!("& {{ {probe} }} | Out-File -Encoding utf8 '{}'", out.to_string_lossy())]);
+        if code != 0 {
+            return Err(format!("couldn't run the check as {} (exit {code})", agent_user::NAME));
+        }
+        std::fs::read_to_string(&out).unwrap_or_default().lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect()
+    } else {
+        let argv = agent_user::probe_argv(&paths);
+        let out = std::process::Command::new(&argv[0]).args(&argv[1..]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("couldn't run the check as {}: {} (is the sudoers rule there? `agent-user install` writes it)", agent_user::NAME, String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+    };
+    if !readable.is_empty() {
+        return Err(format!("{} can read these of the owner's:\n  {}\n`unbrowse-node agent-user install` makes them the owner's alone again", agent_user::NAME, readable.join("\n  ")));
+    }
+    Ok(format!("{} is there, and can read none of the {} paths in {} (the owner's token, keys and secrets)", agent_user::NAME, paths.len(), data.display()))
+}
+
+fn agent_user_remove(yes: bool) -> Result<String, String> {
+    let steps = agent_user::remove_steps(agent_user::this_os());
+    go_ahead(&steps, yes)?;
+    run_steps(&steps)?;
+    if cfg!(windows) {
+        let _ = agent_user_password().and_then(|k| k.delete().map_err(|e| e.to_string()));
+    }
+    Ok(format!("Removed the OS user {}. Its agent key still works until you revoke it (the window's Money, Agents, or the SDK's agent_revoke).", agent_user::NAME))
 }
 
 /// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
@@ -2664,7 +3067,14 @@ fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
 /// one entry in `commands::OWNER_COMMANDS`.
 pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
     match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
-        Some(c) => c.run(node, &a).await,
+        Some(c) => {
+            // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
+            // that reached here proves only that the caller runs as this user.
+            if let Some(question) = commands::asks_the_owner(cmd, &a).filter(|_| c.has_its_arguments(&a)) {
+                owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
+            }
+            c.run(node, &a).await
+        }
         None => Err(OwnerError::Unknown),
     }
 }
@@ -2886,9 +3296,9 @@ pub async fn top_up(n: &Node) -> bool {
 use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
-const NODE_COMMAND_WORDS: [&str; 23] = [
+const NODE_COMMAND_WORDS: [&str; 26] = [
     "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain", "bounty",
-    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "--help",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
 fn main() {
@@ -2967,6 +3377,15 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("reports") {
         std::process::exit(report::cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("passphrase") {
+        std::process::exit(passphrase_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("confirm") {
+        std::process::exit(confirm_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("agent-user") {
+        std::process::exit(agent_user_cli(&args[2..]));
     }
     // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
     // neither starts a node (a second one, behind the one already serving, fights it for the port).
@@ -3156,6 +3575,86 @@ mod tests {
         assert!(!is_host("a/b.com"));
         assert!(forget_session("../../etc/passwd".into()).is_err());
         assert!(store::load_route("../x").is_none());
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. `unbrowse-node wallet export` reads the key from its
+    /// store with no node and no token, so another program running as the owner's user could run it: a key the OS
+    /// keystore keeps goes out of the shell only on the owner's yes in the node's own dialog.
+    #[test]
+    fn the_shell_writes_a_backup_of_a_keystore_key_only_on_the_owners_yes() {
+        let _home = store::scratch_home("shell-export");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        owner_dialog::answer_in_test(None);
+        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("dialog"), "no screen: no backup");
+        owner_dialog::answer_in_test(Some(false));
+        assert!(shell_export_allowed(&keys, false).is_err(), "the owner said no");
+        owner_dialog::answer_in_test(Some(true));
+        assert!(shell_export_allowed(&keys, false).is_ok());
+        assert_eq!(owner_dialog::asked_in_test().len(), 3);
+        owner_dialog::answer_in_test(None);
+        assert!(shell_export_allowed(&keys, true).is_ok(), "a key in a file is this user's to read already");
+        assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell
+    /// with no screen takes the owner passphrase, typed on its own terminal, as the owner's yes for a backup of a
+    /// keystore key; a wrong one or none writes nothing, and with no terminal it is refused.
+    #[test]
+    fn a_shell_with_no_screen_takes_the_owner_passphrase_on_its_terminal() {
+        let home = store::scratch_home("shell-no-screen");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        owner_dialog::answer_in_test(None);
+        let owners = "the owner's own words";
+        owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(&keys).unwrap(), owners, 10).unwrap()).unwrap();
+        tty::test::type_in(&[owners]);
+        assert!(shell_export_allowed(&keys, false).is_ok(), "the owner's passphrase on the terminal");
+        assert!(tty::test::said().iter().any(|t| t.contains("write a backup of this node's key")), "the terminal showed the question");
+        tty::test::type_in(&["not them", "nor these", "nor those"]);
+        assert!(shell_export_allowed(&keys, false).is_err(), "three wrong ones");
+        tty::test::type_in(&[""]);
+        assert!(shell_export_allowed(&keys, false).is_err(), "Enter alone refuses");
+        tty::test::type_in(&[]);
+        assert!(shell_export_allowed(&keys, false).unwrap_err().contains("terminal"), "no terminal: refused");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// `unbrowse-node passphrase` sets the passphrase typed twice on the terminal, sealed with the node's key; changing
+    /// it takes the one set now. `unbrowse-node confirm` shows each waiting question there and sends what the owner
+    /// types to the node, and Enter alone refuses.
+    #[test]
+    fn the_owner_sets_the_passphrase_and_answers_on_a_terminal() {
+        let home = store::scratch_home("shell-passphrase");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        tty::test::type_in(&["the owner's own words", "the owner's own wordz"]);
+        assert!(set_passphrase(&keys).unwrap_err().contains("didn't match"));
+        tty::test::type_in(&["short", "short"]);
+        assert!(set_passphrase(&keys).is_err(), "too short");
+        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        assert!(set_passphrase(&keys).unwrap().starts_with("set"));
+        let record = owner_dialog::passphrase(&keys).unwrap().expect("kept");
+        assert_eq!(record.log_n, unbrowse_core::owner_pass::LOG_N, "at the real cost");
+        tty::test::type_in(&["a guess at them"]);
+        assert!(set_passphrase(&keys).unwrap_err().contains("isn't the owner passphrase"), "changing it takes the one set now");
+        // confirm: what the node lists, answered with what is typed.
+        let sent = std::cell::RefCell::new(Vec::new());
+        let node = |cmd: &str, body: serde_json::Value| -> Result<serde_json::Value, String> {
+            sent.borrow_mut().push((cmd.to_string(), body.clone()));
+            match cmd {
+                "confirmations" => Ok(serde_json::json!([{ "id": "q1", "question": "Show the phrase?", "seconds_left": 99 }, { "id": "q2", "question": "Export the key?", "seconds_left": 98 }])),
+                _ if body["passphrase"] == "typo" => Err("that isn't the owner passphrase: 2 more tries for this question".into()),
+                _ if body["passphrase"].is_null() => Ok(serde_json::json!("refused")),
+                _ => Ok(serde_json::json!("allowed")),
+            }
+        };
+        tty::test::type_in(&["typo", "the owner's own words", ""]);
+        assert_eq!(confirm_on_terminal(0, &node).unwrap(), "allowed\nrefused");
+        let sent = sent.into_inner();
+        assert_eq!(sent.iter().filter(|(c, _)| c == "confirm").map(|(_, b)| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["q1", "q1", "q2"]);
+        assert!(tty::test::said().iter().any(|t| t.contains("Export the key?")));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A backup exported on one machine restores on another (a second data dir): the same address, agent keys and

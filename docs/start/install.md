@@ -90,7 +90,9 @@ The window talks to the node over `127.0.0.1` with the owner's token, and closin
 agents ([the-app.md](the-app.md)). On a machine no one opens the window on, `unbrowse start` is the node, and its own
 commands (`unbrowse agent new`, `vault`, `session`, `wallet restore` and the rest) run from a shell
 ([CLI.md §2](../CLI.md#2-unbrowse-node-commands)). To keep it running, make it a service
-([OPERATIONS.md §7](../OPERATIONS.md#7-running-a-node-as-a-service)).
+([OPERATIONS.md §7](../OPERATIONS.md#7-running-a-node-as-a-service)). Run your agents as their own OS user, never as
+yourself: `unbrowse-node agent-user install`, then `unbrowse-node agent-user run -- <agent>`
+([agents-os-user.md](../guides/agents-os-user.md)).
 
 - **Where it listens.** `127.0.0.1:7788`, the `api_port` setting; a new port takes effect at the next start
   ([node-settings.md](../reference/node-settings.md)).
