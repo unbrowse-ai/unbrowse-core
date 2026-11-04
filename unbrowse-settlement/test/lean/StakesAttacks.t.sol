@@ -14,8 +14,8 @@ contract BountyAfterFreezeTest is BountiesBase {
     /// route as bounty: once the proof unfreezes it, `reopen` pulls it back into the bounty, which opens again (R8.5).
     function test_aSparedBountyStakeStillReturnsToTheBounty() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         assertEq(_staked(ROUTE_A, poster), 5 * K);
         _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
 

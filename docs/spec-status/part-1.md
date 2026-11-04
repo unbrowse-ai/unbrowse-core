@@ -45,9 +45,9 @@ is **n/a**.
 | §1 | 35 | 13 | 8 | 6 | 3 | 5 | 0 |
 | §2 | 30 | 16 | 10 | 1 | 1 | 2 | 0 |
 | §3 | 37 | 15 | 11 | 3 | 5 | 3 | 0 |
-| §4 | 32 | 18 | 4 | 2 | 4 | 4 | 0 |
+| §4 | 33 | 18 | 5 | 2 | 4 | 4 | 0 |
 | §5 | 22 | 6 | 6 | 0 | 8 | 2 | 0 |
-| **All** | **163** | **68** | **40** | **14** | **21** | **20** | **0** |
+| **All** | **164** | **68** | **41** | **14** | **21** | **20** | **0** |
 
 Chapter 5's ranking is built (roadmap item 7, 31 October 2026): every node computes each entry's standing from the
 chain's claimed lines, keeps a default per route, and explores unverified entries. Spec §78 removed ratings.
@@ -200,7 +200,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R3.11 | A server releases only at the schedule's price, after checking deposit, key and the free-failure cap | client | **partly** | `network.rs` `verify_body_voucher`: the voucher names this entry and body at no less than the fee, the key is authorised and live, spendable covers it, the epoch is open, single use, and the key's cap has room (R1.22, `agent_room`); a payer whose backstop claim is overdue, or whose signed counts contradict this server's lines, is refused (`backstop_overdue`, `refused`). The server reads whether the payer's next failure is free (`share.rs` `release`, `chain::fail_free`) and serves either way (R4.24). Gap: one price for every payer |
 | R3.12 | Cache fetched details; pay a detail fee only on a miss | client | **built** | A body kept after a passed use runs again with no payment (`share.rs` `keep`, `cached`; `a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing`). A route the node learned itself is free to its own agents, listed or not: no voucher, no line, nothing held under the cap (`api/call.rs` `run_route`). Only a body fetched from another node is paid, once, on the fetch |
 | R3.13 | `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptRoot, sig }` | contract | **built** | `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptsRoot }` (`LeanSettlement.sol`), signed by the agent key under EIP-712 (`voucherDigest`), the signature beside it in a claim; the counts feed the free-failure cap (`FailureCap.count`, R4.21). Nothing goes on chain per call |
-| R3.14 | `Line { entry, kind, amount, passed, author, domainHash, server, unanswered }` | contract | **differs** | `Line { index, entryId, amount, passed, holders[] }`: no kind, author, domain or unanswered field; several servers may be named |
+| R3.14 | `Line { entry, kind, amount, passed, author, domainHash, server, unanswered, bounty }` | contract | **differs** | `Line { index, entryId, amount, passed, holders[], bounty }`: there is no kind, author, domain or unanswered field, and several servers may be named. `bounty` is as the spec says (spec §84): zero, or `Bounties.naming(stake, report)`. `lineLeaf` hashes it last, so the voucher's signature covers it |
 | R3.15 | A line is added at the fetch; the next voucher marks it passed; a passed line stays claimable | contract | **partly** | One line per use is written after the call with its mark (`chain/claims.rs` `Reserved::network_line`), fixed once a voucher covers it (`running_voucher`), and stays claimable in its window (`test_claim_runningVoucher_lineStaysSpent`). Gap: there is no separate mark after the fetch |
 | R3.16 | Commit-reveal of the passed flag is OPEN | — | **n/a** | OPEN (owner) |
 | R3.17 | A line passes only on status, bound final host, strict schema, a non-null field, a shape hash | client | **partly** | The pass mark is the replay's: status 200 to 399 or as recorded, and a top-level shape likeness (`replay.rs`, `answers_like`). The full check is written and tested in `verify.rs` `verify` (M1 to M4) and not on the pass path |
@@ -260,6 +260,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R4.28 | Removed (spec §79): no pay on fetch for a gated payer | — | **n/a** | Retired by spec §79. A server that applies the gate declines or serves at the listed price (R4.27) |
 | R4.29 | The contract keeps only the cap `ρ` as a backstop | contract | **built** | `FailureCap` holds the cap and nothing of a false-fail gate: past `ρ·max(n, N)` a failed line pays in full whatever any estimate says (`_excess`, `test_freeFailure_pastTheCapPaysAsAPassedLine`) |
 | R4.30 | Removed (spec §79): no `payOnFetch` | — | **n/a** | Retired by spec §79. A payer pays only by voucher against a deposit (R1.2, R3.13) |
+| R4.33 | A claimed passed line counts only at `max(route fee, fees.smallest_unit)`; one below is paid as it says and counts for nothing else | contract | **partly** | The counting test is `passed && amount != 0 && amount >= feeOf[contributor]`. It is the same in `_claim` (checks and payers, R6.27, R6.34) and in `Bounties.named` (releases, `test_aLineForLessThanTheFeeNeverReleases`). A line below it is still paid. The route fee is the contributor's one on-chain detail fee (`feeOf`), not a per-payer price from the signed listing, except in `FraudCourt.check`, which reads the listed price. One unit is USDC's smallest, $0.000001 at Arc's 6 decimals |
 | R4.31 | No x402 on any path; the only paid hop is between nodes | — | **built** | The paid hop is the body fetch between nodes (`share.rs` `fetch`, `release`); the site call carries no payment (`api/call.rs` `run_route`) |
 
 ---

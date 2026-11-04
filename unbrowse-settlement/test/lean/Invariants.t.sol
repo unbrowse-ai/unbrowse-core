@@ -375,7 +375,7 @@ contract SettlementHandler is Test {
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i, "burst")));
             uint256 amount = bound(r >> 128, 1, 10 * ONE);
-            ls[i] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, false, new address[](0));
+            ls[i] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, false, new address[](0), 0);
             total += amount;
         }
         Signed memory x;
@@ -420,7 +420,7 @@ contract SettlementHandler is Test {
             // One line in eight is a skill call.
             bytes32 on = (r >> 96) % 8 == 0 ? skillId : ids[r % 3];
             if (on == skillId) skillLines += 1;
-            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, on, amount, (r >> 64) % 3 != 0, hs);
+            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, on, amount, (r >> 64) % 3 != 0, hs, 0);
             total += amount;
         }
         if (k == 0) return;
@@ -616,7 +616,7 @@ contract SettlementHandler is Test {
     function _payLine(uint256 amount) private {
         uint64 e = s.epoch();
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0));
+        ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0), 0);
         _claimAs(payer, AGENT_PK, e, ls, amount);
         claims += 1;
     }
@@ -638,7 +638,7 @@ contract SettlementHandler is Test {
         if (balance < amount) return;
         uint256 i = route % 3;
         uint256 before = _contributorsFilled();
-        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, ids[i], amount, true, new address[](0)));
+        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, ids[i], amount, true, new address[](0), 0));
         checks += 1;
         // A check is a claim like any: when it withholds into a contributor's bond, the run has done that too.
         if (_contributorsFilled() > before) withheldClaims += 1;

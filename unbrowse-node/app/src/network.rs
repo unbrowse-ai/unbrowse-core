@@ -679,6 +679,7 @@ mod tests {
             amount: U256::ZERO,
             passed,
             holders: vec![],
+            bounty: U256::ZERO,
             proof: vec![],
         };
         let held = vec![line(0, false, 1, 0), line(1, false, 2, 0)];

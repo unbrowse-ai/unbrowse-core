@@ -27,9 +27,11 @@ interface IBurnable {
     function burn(uint256 amount) external;
 }
 
-/// @dev What Settlement asks of the bounties it names: that they name it back.
+/// @dev What Settlement asks of the bounties it names: that they name it back, and that they hear each claimed line
+///      that names a bounty stake (`Bounties.named`, R8.26).
 interface INamesSettlement {
     function settlement() external view returns (address);
+    function named(address payer, uint64 epoch, bytes32 entryId, uint256 amount, bool passed, uint256 bounty) external;
 }
 
 /// @title Unbrowse Settlement, the lean design (spec §27)
@@ -85,12 +87,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
+    ///         `bounty` is zero, or names one bounty stake and one report on it (`Bounties.naming`: the stake's id in the
+    ///         high 128 bits, the report's in the low) when the payer's call is its named call (R3.14, R8.26). The leaf
+    ///         covers it, so the voucher's signature does: whoever claims the line can't add, change or strip it.
     struct Line {
         uint256 index;
         bytes32 entryId;
         uint256 amount;
         bool passed;
         address[] holders;
+        uint256 bounty;
     }
 
     struct Account {
@@ -227,6 +233,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         `fraud.reporter_share`).
     uint256 private constant REPORTER_BPS = 2500;
 
+    /// @notice The gas a claimed line that names a bounty stake gives the bounties to judge it and release the stake
+    ///         (`Bounties.named`): about twice what a release takes on cold storage. A claim sent with too little left
+    ///         to give it all of this reverts whole, so whoever submits a named line can't starve the release and still
+    ///         have the line paid.
+    uint256 private constant BOUNTY_GAS = 1_000_000;
+
     // ─────────────────────────────────────────────────────────────── state
 
     /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
@@ -265,9 +277,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         alone writes to it, in claims. Its `failFree` and `chargeableFailures` say whether a payer's failed line
     ///         is free.
     FailureCap public immutable failures;
-    /// @notice the bounties (`Bounties`, spec §80), deployed just before this contract and naming it; zero for
+    /// @notice The bounties (`Bounties`, spec §80, §84), deployed just before this contract and naming it; zero for
     ///         none. Their one power here is `bounty`: staking UNB they pay in on a route in a wallet's name, the
-    ///         builder's part as its ordinary stake (R8.10) and the poster's rest as bounty stake (R8.27).
+    ///         builder's part as its ordinary stake (R8.10) and the poster's rest as bounty stake (R8.27). Each claimed
+    ///         line whose `bounty` field is set is told to them (`named`), which is how a named call releases a stake.
     address public immutable bounties;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
@@ -387,6 +400,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error WrongStakes();
     error WrongPool();
     error Refused(NoSwap why);
+    error LowGas();
 
     /// @param pool_ The UNB/USDC pool every swap goes through, for good; zero for none (then nothing is swapped).
     /// @param stakes_ The route stakes' books, deployed just before with this contract's address and epoch length; any
@@ -1089,7 +1103,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             bytes.concat(
                 keccak256(
                     abi.encode(
-                        line.index, line.entryId, line.amount, line.passed, keccak256(abi.encodePacked(line.holders))
+                        line.index,
+                        line.entryId,
+                        line.amount,
+                        line.passed,
+                        keccak256(abi.encodePacked(line.holders)),
+                        line.bounty
                     )
                 )
             )
@@ -1214,6 +1233,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         o.burn += amount - paid - platformCut - toContributor;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index, line.passed);
+        // A line naming a bounty stake releases it when it is the poster's named call (R8.26); the bounties judge, and
+        // nothing they do can stop the line being paid as it says. The gas is checked first, so a release can't be
+        // starved away by the claim's sender.
+        if (line.bounty != 0 && bounties != address(0)) {
+            if (gasleft() < BOUNTY_GAS + BOUNTY_GAS / 32) revert LowGas();
+            try INamesSettlement(bounties).named{gas: BOUNTY_GAS}(
+                v.payer, v.epoch, line.entryId, amount, line.passed, line.bounty
+            ) {} catch {}
+        }
     }
 
     /// @dev Splits the serving share `share` equally among the distinct servers the line names (R4.3, R7.6). A seeder

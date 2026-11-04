@@ -139,7 +139,7 @@ class BountyAuto(TypedDict):
 
 class BountyDone(TypedDict):
     id: int
-    did: Literal["posted", "reported", "released", "declined", "withdraw_requested", "withdrawn"]
+    did: Literal["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]
     txs: List[str]
     note: str
 
@@ -150,8 +150,8 @@ class BountyReport(TypedDict):
     builder: str
     at: int
     respond_by: int
-    counted: bool
-    declined: bool
+    status: Literal["live", "declined", "void", "answered", "released"]
+    late: bool
 
 
 class BountyView(TypedDict):
@@ -1705,7 +1705,7 @@ class OwnerCommands:
         return self.command("bounty_auto", _args({}, on=on))
 
     def bounty_decline(self, id: int, report: Optional[int] = None) -> BountyDone:
-        """Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn."""
+        """Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn."""
         return self.command("bounty_decline", _args({"id": id}, report=report))
 
     def bounty_list(self, mine: Optional[bool] = None) -> List[BountyView]:
@@ -1717,7 +1717,7 @@ class OwnerCommands:
         return self.command("bounty_post", {"intent": intent, "amount": amount})
 
     def bounty_report(self, id: int, route: str) -> BountyDone:
-        """Reports a route this node lists (or an entry id of the wallet's) as the answer to a bounty stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake."""
+        """Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake."""
         return self.command("bounty_report", {"id": id, "route": route})
 
     def bounty_show(self, id: int) -> BountyView:
@@ -1725,11 +1725,11 @@ class OwnerCommands:
         return self.command("bounty_show", {"id": id})
 
     def bounty_verify(self, id: int, report: int) -> BountyDone:
-        """Releases one of the owner's open bounty stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count."""
+        """The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count."""
         return self.command("bounty_verify", {"id": id, "report": report})
 
     def bounty_withdraw(self, id: int) -> BountyDone:
-        """Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays."""
+        """Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays."""
         return self.command("bounty_withdraw", {"id": id})
 
     def browsers(self) -> Browsers:

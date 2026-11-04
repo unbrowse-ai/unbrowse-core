@@ -92,6 +92,7 @@ sol! {
             uint256 amount;
             bool passed;
             address[] holders;
+            uint256 bounty;
         }
         function check(
             Voucher calldata v, bytes calldata agentSig, Line calldata l, bytes32[] calldata proof, address staker,
@@ -151,11 +152,6 @@ fn leak_mock() -> bool {
     cfg!(test) || std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
 }
 
-/// Whether a devnet's deploy makes the bounties (spec §80): only when asked, by `UNBROWSE_DEVNET_BOUNTIES=1`, and only
-/// on a local devnet (`deploy_as` refuses any other chain).
-fn with_bounties() -> bool {
-    std::env::var("UNBROWSE_DEVNET_BOUNTIES").is_ok_and(|v| v.trim() == "1")
-}
 sol!(
     #[sol(rpc)]
     UNB,
@@ -223,6 +219,7 @@ sol! {
             uint256 amount;
             bool passed;
             address[] holders;
+            uint256 bounty;
         }
         function digest(Listing calldata l) external view returns (bytes32);
         function show(Shown[] calldata shown) external;
@@ -450,6 +447,10 @@ pub struct Deployment {
     /// (`Domains.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
+    /// The bounties Settlement names (`LeanSettlement.bounties()`, spec §80, §84): every deployment made since bounties
+    /// ship by default (R8.11, 4 November 2026) has them. None in a deployment made before, or a file that names none.
+    #[serde(default)]
+    pub bounties: Option<Address>,
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
@@ -468,6 +469,7 @@ impl Default for Deployment {
             dnssec: Address::ZERO,
             domains: Address::ZERO,
             escrow_wait: 0,
+            bounties: None,
             chain_id: 0,
             block: 0,
             code: String::new(),

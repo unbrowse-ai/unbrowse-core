@@ -29,11 +29,18 @@ and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its fol
 Bounties (branch `feat/bounty-bounties`, 2 November 2026) rewrote §8 against the papers' bounty-stake chapter (papers
 PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rules where staging's had 25: 15 built,
 15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
-builder 50% of what remains. No deployment ships them by default (R8.11 OPEN).
+builder 50% of what remains.
+
+Spec §84 (3 November 2026; core PR #205, 4 November 2026) moved the bounties onto its rules. The release is the
+poster's named call: a receipt line's `bounty` field names one stake and one report (R3.14), and Settlement's claim of
+that line releases the stake (R8.26). Reports are filed per stake, with single and batch declines (R8.4, R8.28, R8.31).
+A line counts only at `max(fee, 1 unit)` (R4.33). The owner decided R8.11 on 4 November 2026: every deployment ships the
+bounties (`DeployLean`, `chain deploy`, the devnet).
 
 The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
 client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
-on by default, with `bounty auto off` to stop it.
+on by default, with `bounty auto off` to stop it. Since §84 a release is the node naming the owner's next paid call to the
+reported entry once the agent says yes; the node then claims that line itself.
 
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
 R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to the earliest root (`Listings.sol`:
