@@ -164,7 +164,7 @@ itself (`/dev/tty`, the console on Windows), never stdin.
 
 | Command | What it does and prints |
 |---|---|
-| `passphrase` | Sets the owner passphrase, 10 characters or more, typed twice; changing it asks for the one set now. The node keeps only its scrypt hash, sealed with the root key, in `~/.unbrowse/owner.passphrase` |
+| `passphrase` | Sets the owner passphrase, 10 characters or more, typed twice; setting the first one takes the owner's yes (the dialog, or with no screen a code shown on the terminal and typed back), and changing it asks for the one set now. The node keeps only its scrypt hash, sealed with the root key, in `~/.unbrowse/owner.passphrase` |
 | `confirm [--wait <seconds>]` | **Running node:** shows each question the node waits on the owner's yes for (the recovery phrase, a password, a key backup, a new key, an agent's cap, a wallet to link), and allows it with the owner passphrase typed there, or refuses it on Enter. With nothing waiting it waits two minutes for a question, or `--wait` |
 
 ### passkey
@@ -359,8 +359,10 @@ owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
-Six of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
-`wallet_export`, `wallet_restore`, `wallet_import` and `agent_set_cap` (`commands::asks_the_owner`). The node opens a
+Nine of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
+`wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, and `save_settings`
+when it raises `max_fetch_usdc` or `check_budget_usdc` (`commands::asks_the_owner`). A withdrawal to a linked wallet
+the node didn't seal asks too (SECURITY.md, "Linking a wallet"). The node opens a
 dialog, or on a node with no screen waits on the owner passphrase (`confirm`). The web window's bridge asks nothing of
 its own.
 
