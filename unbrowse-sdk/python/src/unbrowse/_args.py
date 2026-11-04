@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Union, get_args
 
 from . import _generated as wire
 
@@ -13,7 +13,7 @@ Value = Union[str, int, float, bool]
 BrowserMode = Literal["auto", "if_present", "never"]
 """Whether ``do`` may use the node's browser (see ``do``)."""
 
-_BROWSER_MODES = ("auto", "if_present", "never")
+_BROWSER_MODES = get_args(BrowserMode)
 
 Verdict = Literal["right", "wrong"]
 """What ``judge`` says of a route's answer."""
@@ -46,7 +46,7 @@ def add_do_options(args: wire.DoArgs, browser: Optional[BrowserMode], fields: Op
         args["fields"] = list(fields)
 
 
-def do_page(p: Union[str, Mapping[str, Any]]) -> wire.DoArgsPagesItem:
+def page_arg(p: Union[str, Mapping[str, Any]]) -> wire.DoArgsPagesItem:
     """One of ``do_pages``' pages as the node takes it: a url alone, or with a goal and inputs of its own."""
     if isinstance(p, str) and p:
         return {"url": p}
@@ -72,4 +72,4 @@ def input_string(v: Value) -> str:
     return str(v)
 
 
-__all__ = ["Value", "BrowserMode", "Verdict", "ReportKind", "ReportTool", "input_string", "add_do_options", "do_page", "input_strings"]
+__all__ = ["Value", "BrowserMode", "Verdict", "ReportKind", "ReportTool", "input_string", "add_do_options", "page_arg", "input_strings"]

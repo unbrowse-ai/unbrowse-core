@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._deprecated import deprecated
 from .programs import WINDOWS, app_bundle, bin_dir, exe, missing_programs_hint, skill_dir
-from .programs import make_runnable as runnable
+from . import programs as _programs
 
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
@@ -80,20 +80,20 @@ def install_skill(to: Optional[str] = None) -> Path:
     return dest
 
 
-def make_runnable(d: Path, programs: Iterable[str]) -> None:
+def make_programs_runnable(d: Path, programs: Iterable[str]) -> None:
     """Gives the ``programs`` in ``d`` their run mode (``programs.make_runnable``). One whose mode can't be given
     couldn't run either: that's said, as the install's fault, rather than the run failing later with a bare permission
     error."""
     for p in programs:
         f = d / exe(p)
         try:
-            runnable(f)
+            _programs.make_runnable(f)
         except OSError as e:
             raise CliError(f"{f} isn't runnable and can't be made so ({e.strerror}): reinstall unbrowse, or set UNBROWSE_BIN") from None
 
 
 def _open_bundle(app: Path) -> int:
-    make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
+    make_programs_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
     try:
         # The app the package found, by its own path, through macOS's own launcher.
         return subprocess.call([_OPEN, str(app)], timeout=_OPEN_TIMEOUT_S)  # nosec B603
@@ -107,7 +107,7 @@ def _open_window(d: Optional[Path]) -> int:
     if d is None or not (d / exe("unbrowse-window")).exists():
         raise CliError(f"there's no Unbrowse app here. {missing_programs_hint('The window')}")
     window = d / exe("unbrowse-window")
-    make_runnable(d, (*PROGRAMS, "unbrowse-window"))
+    make_programs_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would, so nothing waits for it.
     try:
         subprocess.Popen([str(window)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_detached())  # nosec B603 - the package's own window
@@ -136,7 +136,7 @@ def run(program: str, args: List[str]) -> int:
     d = bin_dir()
     path = str(d / exe(program)) if d else (shutil.which(program) or program)
     if d:
-        make_runnable(d, PROGRAMS)
+        make_programs_runnable(d, PROGRAMS)
     try:
         # Windows has no exec: the program runs as a child for as long as it runs (the node runs until stopped, so
         # nothing times it out), and its exit code is this one's.
@@ -175,6 +175,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return e.status
 
 
+def make_runnable(d: Path, programs: Iterable[str]) -> None:
+    """Deprecated: ``make_programs_runnable``, under the name it had before."""
+    deprecated("unbrowse.cli.make_runnable()", "call make_programs_runnable()")
+    make_programs_runnable(d, programs)
+
+
 def route(args: List[str]) -> Tuple[str, List[str]]:
     """Deprecated: ``program_for``, under the name it had before."""
     deprecated("unbrowse.cli.route()", "call program_for()")
@@ -187,7 +193,7 @@ def missing(what: str) -> str:
     return missing_programs_hint(what)
 
 
-__all__ = ["main", "program_for", "install_skill", "open_app", "run", "CliError"]
+__all__ = ["main", "program_for", "make_programs_runnable", "install_skill", "open_app", "run", "CliError"]
 
 
 if __name__ == "__main__":

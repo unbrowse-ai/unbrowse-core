@@ -193,6 +193,23 @@ class FindingTheNode(unittest.TestCase):
             self.assertEqual(started.said(), "up")
         started.stop()
 
+    def test_something_on_the_port_that_isnt_http_reads_as_no_node(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def answer_garbage():
+            conn, _ = listener.accept()
+            conn.recv(1024)
+            conn.sendall(b"NOT HTTP\r\n\r\n")
+            conn.close()
+
+        threading.Thread(target=answer_garbage, daemon=True).start()
+        try:
+            self.assertFalse(start._node_answers(f"http://127.0.0.1:{listener.getsockname()[1]}"))
+        finally:
+            listener.close()
+
     def test_a_node_program_that_cant_run_is_said_as_unreachable(self):
         with tempfile.TemporaryDirectory() as d:
             program = Path(d, "unbrowse-node")
@@ -215,14 +232,15 @@ class FindingTheNode(unittest.TestCase):
 class AutoStart(unittest.TestCase):
     def test_requests_from_several_threads_start_one_node(self):
         started = []
+        nowhere = f"http://127.0.0.1:{free_port()}"
 
         def slow_start(**opts):
             started.append(opts)
             time.sleep(0.2)
             # A node address nothing answers at: each request then fails as unreachable, after the one start.
-            return start.FoundNode("http://127.0.0.1:9", "tok", None)
+            return start.FoundNode(nowhere, "tok", None)
 
-        node = UnbrowseNode(auto_start={"port": 9})
+        node = UnbrowseNode(auto_start={"port": free_port()}, timeout=2)
 
         def ask():
             try:
@@ -237,7 +255,7 @@ class AutoStart(unittest.TestCase):
             for t in threads:
                 t.join()
         self.assertEqual(len(started), 1)
-        self.assertEqual(node.base_url, "http://127.0.0.1:9")
+        self.assertEqual(node.base_url, nowhere)
 
     def test_a_start_that_fails_is_tried_again_on_the_next_request(self):
         calls = []
@@ -246,12 +264,13 @@ class AutoStart(unittest.TestCase):
             calls.append(opts)
             raise BadRequestError("no", 0, "bad_request")
 
-        node = UnbrowseNode(auto_start=True, token="t", base_url="http://127.0.0.1:9")
+        nowhere = f"http://127.0.0.1:{free_port()}"
+        node = UnbrowseNode(auto_start=True, token="t", base_url=nowhere)
         with mock.patch("unbrowse.client.ensure_node", failing):
             for _ in range(2):
                 with self.assertRaises(BadRequestError):
                     node.whoami()
-        self.assertEqual(calls, [{"base_url": "http://127.0.0.1:9", "token": "t"}] * 2)
+        self.assertEqual(calls, [{"base_url": nowhere, "token": "t"}] * 2)
 
 
 if __name__ == "__main__":

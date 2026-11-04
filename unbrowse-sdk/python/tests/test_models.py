@@ -9,7 +9,7 @@ import support  # noqa: F401 - puts this tree's src on the path
 
 from unbrowse import models
 from unbrowse._deprecated import deprecated
-from unbrowse.models._read import flag_of, number_of, text_of
+from unbrowse.models._read import flag_of, number_of, optional_of, text_of
 from unbrowse.models.account import Card, Whoami
 from unbrowse.models.call import AnswerField, AnswerFields, CallResult
 from unbrowse.models.do import DoResult, PagesResult, RouteFailure
@@ -59,8 +59,8 @@ class Routes(unittest.TestCase):
     def test_an_entry_the_node_says_nothing_about_counts_as_unverified(self):
         self.assertTrue(Reputation.of({"default": False}).unverified)
         self.assertFalse(Reputation.of({"unverified": False}).unverified)
-        self.assertIsNone(Reputation.of(None))
-        self.assertIsNone(Reputation.of({}))
+        self.assertIsNone(optional_of(Reputation.of, {"reputation": None}, "reputation"), "no record, no reputation")
+        self.assertIsNone(optional_of(Reputation.of, {"reputation": {}}, "reputation"), "an empty record says nothing")
 
 
 class Calls(unittest.TestCase):
@@ -77,7 +77,7 @@ class Calls(unittest.TestCase):
     def test_an_answers_fields_are_read_by_path_and_others_passed_over(self):
         f = AnswerFields.of({"returned": ["items[].name"], "more": [{"path": "items[].price", "kind": "number", "example": "3"}, "junk", {"path": "items[].url", "kind": "string", "example": 4}], "more_total": 2, "whole": False})
         self.assertEqual(f.more, [AnswerField("items[].price", "number", "3"), AnswerField("items[].url", "string", None)])
-        self.assertIsNone(AnswerFields.of(None), "a node from before fields")
+        self.assertIsNone(CallResult.of({"ok": True}).fields, "a node from before fields")
 
     def test_a_call_from_an_empty_record_is_a_failed_call_with_nothing_to_retry(self):
         r = CallResult.of({})
@@ -85,6 +85,11 @@ class Calls(unittest.TestCase):
 
 
 class Do(unittest.TestCase):
+    def test_a_way_a_newer_node_names_is_kept_as_it_sent_it(self):
+        r = DoResult.of({"how": "replayed", "route": ROUTE, "result": CALL})
+        self.assertEqual((r.how, r.route.id, r.result.ok), ("replayed", "hn-search", True))
+        self.assertEqual((DoResult.of({}).how, DoResult.of({}).route), ("called", None))
+
     def test_each_way_do_went_reads_its_own_fields(self):
         called = DoResult.of({"how": "called", "route": ROUTE, "result": CALL})
         self.assertEqual((called.how, called.route.id, called.result.ok), ("called", "hn-search", True))
@@ -98,7 +103,7 @@ class Do(unittest.TestCase):
     def test_a_route_that_failed_first_is_named_by_its_route_or_its_entry(self):
         self.assertEqual(RouteFailure.of({"route_id": "old", "error": "404"}), RouteFailure("old", "404"))
         self.assertEqual(RouteFailure.of({"entry_id": "0xe", "error": None}), RouteFailure("0xe", None))
-        self.assertIsNone(RouteFailure.of(None))
+        self.assertIsNone(DoResult.of({"how": "called", "route_failed": None}).route_failed)
         r = DoResult.of({"how": "network", "entry": {}, "result": CALL, "route_failed": {"entry_id": "0xe", "error": "502"}})
         self.assertEqual(r.route_failed, RouteFailure("0xe", "502"))
 

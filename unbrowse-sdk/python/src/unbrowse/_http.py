@@ -11,9 +11,9 @@ import urllib.parse
 import urllib.request
 import warnings
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, NoReturn, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, overload
 
-from .errors import CLASSES, CODES, error_for
+from .errors import CLASSES, CODES, UnbrowseError, error_for
 from .local import DEFAULT_NODE
 
 # do may walk a page, and a call may heal by walking it again: both can take minutes. The owner's calls can too.
@@ -48,8 +48,8 @@ def parse_json(text: str) -> Any:
         return None
 
 
-def _refused(e: urllib.error.HTTPError) -> NoReturn:
-    """Raises the node's refusal as the error its code (or else its status) names, with the node's reason."""
+def _refusal(e: urllib.error.HTTPError) -> UnbrowseError:
+    """The node's refusal as the error its code (or else its status) names, with the node's reason."""
     text = e.read().decode("utf-8", "replace")
     parsed = parse_json(text)
     said = parsed if isinstance(parsed, dict) else {}
@@ -57,15 +57,15 @@ def _refused(e: urllib.error.HTTPError) -> NoReturn:
     # A code the node names (``browser_missing``) says more than the status; a node from before codes names none.
     named = said.get("code")
     code = named if isinstance(named, str) and named in CLASSES else CODES.get(e.code, f"http_{e.code}")
-    raise error_for(str(why), e.code, code, parsed if parsed is not None else text) from None
+    return error_for(str(why), e.code, code, parsed if parsed is not None else text)
 
 
-def _unreachable(base_url: str, why: object) -> NoReturn:
-    raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({why})", 0, "unreachable") from None
+def _unreachable(base_url: str, why: object) -> UnbrowseError:
+    return error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({why})", 0, "unreachable")
 
 
-def _timed_out(timeout: Optional[float]) -> NoReturn:
-    raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
+def _timed_out(timeout: Optional[float]) -> UnbrowseError:
+    return error_for(f"the node didn't answer within {timeout} s", 0, "timeout")
 
 
 @contextmanager
@@ -76,22 +76,32 @@ def node_failures(base_url: str, timeout: Optional[float]) -> Iterator[None]:
     try:
         yield
     except urllib.error.HTTPError as e:
-        _refused(e)
+        raise _refusal(e) from None
     except urllib.error.URLError as e:
         if isinstance(e.reason, (socket.timeout, TimeoutError)):
-            _timed_out(timeout)
-        _unreachable(base_url, e.reason)
+            raise _timed_out(timeout) from None
+        raise _unreachable(base_url, e.reason) from None
     except (socket.timeout, TimeoutError):
-        _timed_out(timeout)
+        raise _timed_out(timeout) from None
     except (ConnectionError, http.client.HTTPException) as e:
-        _unreachable(base_url, e)
+        raise _unreachable(base_url, e) from None
+
+
+@overload
+def send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: Literal[False] = ...) -> Any: ...
+
+
+@overload
+def send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: Literal[True]) -> http.client.HTTPResponse: ...
 
 
 def send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
     """One request to the node: the answer as JSON (None for an empty answer or JSON's null), or with ``raw`` the open
     response itself (a stream, a picture), which the caller reads inside ``node_failures`` and closes. An answer that
-    isn't JSON raises ``UnbrowseError`` (``bad_gateway``). Without a token it goes unsigned, for a proxy in front of the
-    node that signs it."""
+    isn't JSON raises ``UnbrowseError`` (``bad_gateway``).
+
+    Without a token it goes unsigned. Only the owner's client sends that, for a proxy in front of the node that signs
+    it; the agent client refuses first (``errors.no_token``), since an agent key is always its own."""
     headers = {"authorization": f"Bearer {token}"} if token else {}
     data = None
     if body is not None:
@@ -113,4 +123,28 @@ def send(base_url: str, token: Optional[str], method: str, path: str, body: Opti
         raise error_for(f"the node answered {method} {path} with something that isn't JSON: {text[:200]!r}", 0, "bad_gateway", text) from None
 
 
-__all__ = ["DEFAULT_NODE", "DEFAULT_TIMEOUT", "node_url", "warn_if_cleartext", "node_failures", "parse_json", "send"]
+def sse_events(lines: Iterable[bytes]) -> Iterator[Tuple[str, Any]]:
+    """Server-sent events as ``(name, payload)`` pairs, from the lines of the stream: the payload parsed as JSON, or
+    the text when it isn't JSON. An event with no name is ``message``; comment lines are passed over."""
+    name = "message"
+    data: List[str] = []
+    for raw in lines:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            if data:
+                text = "\n".join(data)
+                parsed = parse_json(text)
+                yield name, parsed if parsed is not None or text == "null" else text
+            name, data = "message", []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        value = value[1:] if value.startswith(" ") else value
+        if field == "event":
+            name = value
+        elif field == "data":
+            data.append(value)
+
+
+__all__ = ["DEFAULT_NODE", "DEFAULT_TIMEOUT", "node_url", "warn_if_cleartext", "node_failures", "parse_json", "send", "sse_events"]

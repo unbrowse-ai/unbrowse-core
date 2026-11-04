@@ -53,9 +53,7 @@ class Reputation:
     version: int = 0
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["Reputation"]:
-        if not isinstance(d, dict) or not d:
-            return None
+    def of(cls, d: Mapping[str, Any]) -> "Reputation":
         return cls(
             default=d.get("default") is True,
             # An entry is unverified until the node says otherwise: a node that doesn't say counts it as unverified.

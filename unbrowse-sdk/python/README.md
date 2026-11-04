@@ -304,7 +304,8 @@ token, requests go unsigned, for a proxy in front of the node that signs them; w
 There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
 password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
 with its arguments in order, required ones first. An optional argument left as None isn't sent. Records come back as
-the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a record goes back as it came:
+the node's own snake-case dicts, typed as TypedDicts in `wire` (`from unbrowse import wire`, then `wire.Settings`: it is
+the package's name for its generated module, not a module of its own), so a record goes back as it came:
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 

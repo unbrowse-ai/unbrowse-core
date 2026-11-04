@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 
 from ._read import int_of, number_of, optional_of, record_of, records_of, text_of, texts_of
 from .call import AnswerField, CallResult
@@ -22,9 +22,7 @@ class RouteFailure:
     error: Optional[str]
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["RouteFailure"]:
-        if not isinstance(d, dict) or not d:
-            return None
+    def of(cls, d: Mapping[str, Any]) -> "RouteFailure":
         # A network entry that failed is named by its entry; the public shape has one id for either.
         return cls(route_id=text_of(d, "route_id") or text_of(d, "entry_id") or "", error=text_of(d, "error"))
 
@@ -51,8 +49,9 @@ class NetworkSkipped:
     why: str
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["NetworkSkipped"]:
-        if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
+    def of(cls, d: Mapping[str, Any]) -> Optional["NetworkSkipped"]:
+        # A record without its list of entries says nothing was passed over.
+        if not isinstance(d.get("entries"), list):
             return None
         entries = [SkippedEntry.of(e) for e in records_of(d, "entries")]
         return cls(entries=entries, max_fetch_usdc=number_of(d, "max_fetch_usdc") or 0.0, why=text_of(d, "why") or "")
@@ -79,8 +78,9 @@ class NetworkOffers:
     next: str
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["NetworkOffers"]:
-        if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
+    def of(cls, d: Mapping[str, Any]) -> Optional["NetworkOffers"]:
+        # A record without its list of entries offers nothing.
+        if not isinstance(d.get("entries"), list):
             return None
         entries = [OfferedEntry.of(e) for e in records_of(d, "entries")]
         return cls(entries=entries, next=text_of(d, "next") or "")
@@ -96,9 +96,7 @@ class PaymentRefused:
     why: str
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["PaymentRefused"]:
-        if not isinstance(d, dict):
-            return None
+    def of(cls, d: Mapping[str, Any]) -> "PaymentRefused":
         return cls(entry_id=text_of(d, "entry_id") or "", error=text_of(d, "error") or "", why=text_of(d, "why") or "")
 
 
@@ -200,7 +198,8 @@ class DoResult:
     ``payment_refused`` one whose fee this agent's daily limit or balance couldn't cover.
     """
 
-    how: DoHow
+    how: Union[DoHow, str]
+    """One of ``DoHow``; a way a newer node names is kept as it sent it, with the route and result the record holds."""
     route: Optional[Route] = None
     result: Optional[CallResult] = None
     picked_by: Optional[str] = None
@@ -243,10 +242,10 @@ class DoResult:
                 network_offers=offers,
                 payment_refused=refused,
             )
-        # ``called`` and ``learned`` carry the route and its call. A way of doing it this client doesn't know reads as
-        # a call, with the route and result the record holds, or none.
+        # ``called`` and ``learned`` carry the route and its call; a way this client doesn't know keeps the node's word
+        # and reads whatever route and result the record holds.
         return cls(
-            how="learned" if how == "learned" else "called",
+            how=how if isinstance(how, str) and how else "called",
             route=optional_of(Route.of, d, "route"),
             result=CallResult.of(record_of(d, "result")),
             picked_by=text_of(d, "picked_by"),

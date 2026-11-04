@@ -13,12 +13,13 @@ from . import _generated as wire
 from ._generated import PRIMITIVES, primitive_request
 from ._deprecated import deprecated
 from ._http import DEFAULT_TIMEOUT, node_url, send, warn_if_cleartext
-from ._args import BrowserMode, ReportKind, ReportTool, Value, Verdict, add_do_options, do_page, input_string, input_strings
+from ._args import BrowserMode, ReportKind, ReportTool, Value, Verdict, add_do_options, input_strings, page_arg
 from .browser import Browser
 from .errors import error_for, no_token
 from .local import node_address
+from .models._read import records_of
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, Login, PagesResult, ReportResult, Route, Whoami
-from .start import START_OPTIONS, FoundNode, Output, Started, ensure_node
+from .start import START_OPTIONS, FoundNode, Output, Started, StartOptions, ensure_node
 
 # Published from this module before errors.py and _http.py held them, so ``from unbrowse.client import NotFoundError``
 # keeps working; the package root is where to import them now. Each is named ``as`` itself: a re-export, not a use.
@@ -55,7 +56,8 @@ class UnbrowseNode:
     browser on the node, so agents browsing the same site at once each read and drive their own page, even on one key.
     It defaults to one drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
 
-    ``auto_start`` (``True``, or the options ``start`` takes as a dict, checked here) starts the node on this machine on the first
+    ``auto_start`` (``True``, or a dict of the node's start options, ``start.StartOptions``: home, port, program, token,
+    base_url, ready_timeout, env and output, checked here; ``timeout`` and ``session`` are this constructor's own) starts the node on this machine on the first
     request when none answers, as ``Unbrowse.start()`` does; ``close()`` stops it again. Until that first request,
     ``base_url`` is the address named here; the start then sets it to the node's. Requests from several threads at once
     start one node, not one each.
@@ -67,7 +69,7 @@ class UnbrowseNode:
         base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
         session: Optional[str] = None,
-        auto_start: Union[bool, Mapping[str, Any]] = False,
+        auto_start: Union[bool, StartOptions] = False,
     ):
         named = base_url or os.environ.get("UNBROWSE_NODE")
         self.base_url = node_url(named or node_address())
@@ -197,7 +199,7 @@ class UnbrowseNode:
         This node's and other contributors' (``remote=True``, with their fetch fee; ``over_max`` on one the owner's
         per-fetch maximum rules out), ranked together. An empty query lists every local route.
         """
-        return [Route.of(x) for x in self.primitive("unbrowse_search", {"query": query}).get("routes") or [] if isinstance(x, dict)]
+        return [Route.of(x) for x in records_of(self.primitive("unbrowse_search", {"query": query}), "routes")]
 
     def do(
         self,
@@ -269,7 +271,7 @@ class UnbrowseNode:
         the node says which it is only in its answer, so give a goal that only reads when the node may be that old.
         ``browser="never"`` is refused before sending to a node that can't honour it, as ``do`` refuses it.
         """
-        args: wire.DoArgs = {"goal": goal, "pages": [do_page(p) for p in pages], "inputs": input_strings(inputs), "session": self.session}
+        args: wire.DoArgs = {"goal": goal, "pages": [page_arg(p) for p in pages], "inputs": input_strings(inputs), "session": self.session}
         add_do_options(args, browser, fields)
         r = self.primitive("unbrowse_do", args)
         if r.get("how") != "pages":
@@ -303,13 +305,13 @@ class UnbrowseNode:
 
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
-        return [Login.of(x) for x in self._logins().get("logins") or [] if isinstance(x, dict)]
+        return [Login.of(x) for x in records_of(self._logins(), "logins")]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
         checkout asks for. Fill one into a page with the browser (``fill(target, card.number)``): the node types it,
         and asks the owner to approve the payment first. Card numbers never leave the node."""
-        return [Card.of(x) for x in self._logins().get("cards") or [] if isinstance(x, dict)]
+        return [Card.of(x) for x in records_of(self._logins(), "cards")]
 
     def _logins(self) -> Dict[str, Any]:
         return self.primitive("unbrowse_logins", {})
@@ -416,7 +418,7 @@ class UnbrowseNode:
         return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
 
 
-def _auto_start_options(auto_start: Union[bool, Mapping[str, Any]], named: Optional[str], token: Optional[str]) -> Optional[Dict[str, Any]]:
+def _auto_start_options(auto_start: Union[bool, StartOptions], named: Optional[str], token: Optional[str]) -> Optional[Dict[str, Any]]:
     """What an ``auto_start`` client starts its node with: the address only when it was named, a token only when it was
     given, and the options ``auto_start`` names on top. None for a client that doesn't start one. An option ``start``
     doesn't take raises ``TypeError`` here, not on the first request."""
@@ -442,4 +444,4 @@ def _warn_pay_args_deprecated(pays_usd: Optional[float], pays: bool) -> None:
         deprecated("pays_usd/pays", "nothing is sent for them, since the node pays a route's fee itself, up to its owner's per-fetch maximum", stacklevel=4)
 
 
-__all__ = ["UnbrowseNode", "BrowserMode", "Value", "Verdict", "ReportKind", "ReportTool", "input_string"]
+__all__ = ["UnbrowseNode", "BrowserMode", "Value", "Verdict", "ReportKind", "ReportTool"]

@@ -106,6 +106,20 @@ class Commands(unittest.TestCase):
         self.assertIsNone(b.route_for_goal, "a new page without one clears it")
         self.assertEqual(b.goal, "change my name")
 
+    def test_a_failing_body_is_the_error_seen_even_when_closing_fails_too(self):
+        class Failing(StubNode):
+            def browse(self, args, **kw):
+                if args == ["close"]:
+                    raise BrowserMissingError("no browser", 422, "browser_missing")
+                return super().browse(args, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, "the body"):
+            with Browser(Failing(), site="shop.example"):
+                raise RuntimeError("the body")
+        with self.assertRaises(BrowserMissingError):
+            with Browser(Failing(), site="shop.example"):
+                pass
+
     def test_leaving_a_browser_that_never_opened_a_page_sends_nothing(self):
         node = StubNode()
         with Browser(node):

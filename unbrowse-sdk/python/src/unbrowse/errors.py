@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Type
 
+from ._generated import BrowserState
+
 # The code for each HTTP status the node answers with; another status is ``http_<status>``.
 CODES: Dict[int, str] = {
     400: "bad_request",
@@ -95,13 +97,15 @@ class BrowserMissingError(UnprocessableEntityError):
         return self.body.get(name) if isinstance(self.body, dict) else None
 
     @property
-    def browser(self) -> str:
+    def browser(self) -> BrowserState:
         """The browser as the node saw it: ``missing``, ``installing`` (fetching it now: try again in a minute) or
         ``present``. The node raises this error because the browser is missing, so a body without a known state reads
         as ``missing``."""
         b = self._field("browser")
-        if b in ("present", "installing"):
-            return str(b)
+        if b == "present":
+            return "present"
+        if b == "installing":
+            return "installing"
         return "missing"
 
     @property

@@ -5,6 +5,7 @@ Each test module imports this first."""
 
 import json
 import os
+import socket
 import sys
 import threading
 import unittest
@@ -27,6 +28,15 @@ def manifest() -> Dict[str, Any]:
     if not MANIFEST.exists():
         raise unittest.SkipTest(f"needs the node's manifest at {MANIFEST}: run the tests from the unbrowse-core monorepo")
     return json.loads(MANIFEST.read_text())
+
+
+def closed_port() -> int:
+    """A port on 127.0.0.1 nothing listens on: one just bound and let go."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 @contextmanager

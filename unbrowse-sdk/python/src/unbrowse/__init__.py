@@ -1,6 +1,7 @@
 """Python client for the Unbrowse node on your machine: say what you want from a website and get the site's own answer,
 and drive the node's browser by hand when a page needs it. ``UnbrowseOwner`` runs the node as its owner; ``wire`` holds
-the node's records as they cross the wire, generated from its agent-api.json."""
+the node's records as they cross the wire, generated from its agent-api.json. ``wire`` is an attribute of the package
+(``from unbrowse import wire``), the generated module under the name it's used by, not a module to import from."""
 
 from . import _generated as wire
 from ._generated import OwnerCommands as OwnerCommands  # the generated base UnbrowseOwner extends; import UnbrowseOwner

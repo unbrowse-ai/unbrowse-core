@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import json
+import http.client
 import math
 import os
 import urllib.parse
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, cast
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional, Tuple, cast, overload
 
 from . import _generated as wire
 from ._generated import OwnerCommands
 from ._deprecated import deprecated
-from ._http import DEFAULT_TIMEOUT, node_failures, node_url, send, warn_if_cleartext
+from ._http import DEFAULT_TIMEOUT, node_failures, node_url, send, sse_events, warn_if_cleartext
 from .errors import AuthenticationError, error_for
 from .local import node_address
 
@@ -61,19 +62,29 @@ class UnbrowseOwner(OwnerCommands):
         # Never the token.
         return f"UnbrowseOwner(base_url={self.base_url!r})"
 
-    def _send(self, method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
+    @contextmanager
+    def _signed_or_said(self) -> Iterator[None]:
+        # Unsigned, and no proxy signed it: say where the token is rather than only that the node refused.
         try:
-            return send(self.base_url, self._token, method, path, body, timeout, raw=raw)
+            yield
         except AuthenticationError as e:
             if self._token:
                 raise
-            # Unsigned, and no proxy signed it: say where the token is rather than only that the node refused.
             raise error_for(
                 f"{e.message}: no owner token was sent. Pass token=, set UNBROWSE_OWNER_TOKEN, or read the node's with unbrowse.local.owner_token()",
                 e.status,
                 e.code,
                 e.body,
             ) from None
+
+    def _send(self, method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float]) -> Any:
+        with self._signed_or_said():
+            return send(self.base_url, self._token, method, path, body, timeout)
+
+    def _open(self, path: str, timeout: Optional[float]) -> http.client.HTTPResponse:
+        # A GET whose answer is read as it comes (a picture, a stream), inside node_failures, and closed by the caller.
+        with self._signed_or_said():
+            return send(self.base_url, self._token, "GET", path, None, timeout, raw=True)
 
     def command(self, name: str, args: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
         """Any owner command by the node's name for it, with its arguments as the node takes them:
@@ -88,10 +99,17 @@ class UnbrowseOwner(OwnerCommands):
         """This node's own address alone: where to send it gas (``identity``)."""
         return self.identity()["address"]
 
+    @overload
+    def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> wire.NewAgent: ...
+
+    @overload
+    def agent_create(self, name: str, *, days: int, cap_unb: float) -> wire.NewAgent: ...
+
     def agent_create(self, name: str, cap_usdc: Optional[float] = None, days: Optional[int] = None, cap_unb: Optional[float] = None) -> wire.NewAgent:
         """Make an agent key: ``cap_usdc`` is the most it spends a day, in USDC, and ``days`` how long it lasts; both are
         needed. Its setup is answered once. ``cap_unb`` is the same cap under its old name, deprecated: the signature
-        takes ``cap_usdc`` as optional only so that code passing ``cap_unb`` instead still runs."""
+        takes ``cap_usdc`` as optional only so that code passing ``cap_unb`` instead still runs, and the overloads keep
+        both required for a type checker either way."""
         if cap_unb is not None:
             deprecated("agent_create(cap_unb=...)", "pass cap_usdc (the amount is USDC)")
         cap = cap_usdc if cap_usdc is not None else cap_unb
@@ -128,7 +146,7 @@ class UnbrowseOwner(OwnerCommands):
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
-        res = self._send("GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
+        res = self._open(f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", self.timeout)
         with res, node_failures(self.base_url, self.timeout):
             return bytes(res.read())
 
@@ -139,39 +157,10 @@ class UnbrowseOwner(OwnerCommands):
         again then, and refetch what you show, since events sent while the line was down are gone. Close the
         generator to hang up."""
         # No timeout: the line stays open for as long as the node sends. A read that fails is the node's failure too.
-        res = self._send("GET", "/owner/events", None, None, raw=True)
+        res = self._open("/owner/events", None)
         with res, node_failures(self.base_url, None):
             yield "open", None
             yield from sse_events(res)
 
 
-def sse_events(lines: Iterable[bytes]) -> Iterator[Tuple[str, Any]]:
-    """Server-sent events as ``(name, payload)`` pairs, from the lines of the stream: the payload parsed as JSON, or
-    the text when it isn't JSON. An event with no name is ``message``; comment lines are passed over."""
-    name = "message"
-    data: List[str] = []
-    for raw in lines:
-        line = raw.decode("utf-8", "replace").rstrip("\r\n")
-        if not line:
-            if data:
-                yield name, _payload("\n".join(data))
-            name, data = "message", []
-            continue
-        if line.startswith(":"):
-            continue
-        field, _, value = line.partition(":")
-        value = value[1:] if value.startswith(" ") else value
-        if field == "event":
-            name = value
-        elif field == "data":
-            data.append(value)
-
-
-def _payload(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return text
-
-
-__all__ = ["UnbrowseOwner", "BOUNTY_UNIT", "check_bounty_amount", "sse_events"]
+__all__ = ["UnbrowseOwner", "BOUNTY_UNIT", "check_bounty_amount"]

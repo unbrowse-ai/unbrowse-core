@@ -18,7 +18,7 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
 
 from .._deprecated import deprecated
-from .._args import input_string
+from .._args import input_string, page_arg
 from ..client import UnbrowseNode
 from ..errors import BrowserMissingError, UnbrowseError
 from ._tools import TOOLS
@@ -91,7 +91,10 @@ def _tool_args(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[st
         # Only the tool's own arguments; a model in non-strict mode may send None for one it leaves out.
         if k not in props or v is None:
             continue
-        args[k] = _input_strings(v) if _is_string_map(props[k]) and isinstance(v, dict) else v
+        args[k] = _model_inputs_as_strings(v) if _is_string_map(props[k]) and isinstance(v, dict) else v
+    # do's pages carry inputs of their own, which go as the client's do_pages sends them.
+    if isinstance(args.get("pages"), list):
+        args["pages"] = [_model_page(p) for p in args["pages"]]
     # Every page this client opens is in its own session, as the MCP server keeps each client's: a session the model
     # names is one of this client's.
     if "session" in props:
@@ -113,10 +116,17 @@ def run_tool(node: UnbrowseNode, spec: Dict[str, Any], given: Optional[Dict[str,
         return tool_error(e)
 
 
-def _input_strings(given: Dict[str, Any]) -> Dict[str, str]:
+def _model_inputs_as_strings(given: Dict[str, Any]) -> Dict[str, str]:
     # A map of strings (a route's inputs): a scalar the model wrote goes as the client sends it (input_string), a list
     # or a record as its JSON.
     return {n: input_string(x) if isinstance(x, (str, int, float, bool)) else json.dumps(x) for n, x in given.items()}
+
+
+def _model_page(page: Any) -> Any:
+    # A page the model wrote, as do_pages sends one: its inputs as strings, and a page that isn't one raises ValueError.
+    if isinstance(page, dict) and isinstance(page.get("inputs"), dict):
+        page = {**page, "inputs": _model_inputs_as_strings(page["inputs"])}
+    return page_arg(page)
 
 
 def make_tools(make: Callable[[UnbrowseNode, Dict[str, Any]], T], node: Optional[UnbrowseNode] = None, include: Optional[Iterable[str]] = None) -> List[T]:

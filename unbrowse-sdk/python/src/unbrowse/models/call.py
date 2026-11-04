@@ -7,7 +7,7 @@ from typing import Any, List, Literal, Mapping, Optional, get_args
 
 from .. import _generated as wire
 from .._deprecated import deprecated
-from ._read import choice_of, int_of, number_of, optional_of, records_of, text_of, texts_of
+from ._read import choice_of, int_of, number_of, optional_of, records_in, records_of, text_of, texts_of
 
 Retry = wire.Retry
 """What the caller may do with a call that did not pass.
@@ -49,8 +49,9 @@ class AnswerField:
 
     @classmethod
     def all_of(cls, fields: Any) -> List["AnswerField"]:
-        """Each field record in a list the node answered, passing over anything that isn't one."""
-        return [cls.of(f) for f in fields if isinstance(f, dict)] if isinstance(fields, list) else []
+        """Each field record in a list the node answered (not under a key of its own: ``PagesResult.fields``' values),
+        passing over anything that isn't one."""
+        return [cls.of(f) for f in records_in(fields)]
 
 
 @dataclass
@@ -64,10 +65,8 @@ class AnswerFields:
     whole: bool
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["AnswerFields"]:
-        if not isinstance(d, dict):
-            return None
-        return cls(returned=texts_of(d, "returned"), more=AnswerField.all_of(d.get("more")), more_total=int_of(d, "more_total"), whole=d.get("whole") is True)
+    def of(cls, d: Mapping[str, Any]) -> "AnswerFields":
+        return cls(returned=texts_of(d, "returned"), more=[AnswerField.of(f) for f in records_of(d, "more")], more_total=int_of(d, "more_total"), whole=d.get("whole") is True)
 
 
 @dataclass
@@ -82,9 +81,7 @@ class Truncated:
     note: str
 
     @classmethod
-    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["Truncated"]:
-        if not isinstance(d, dict):
-            return None
+    def of(cls, d: Mapping[str, Any]) -> "Truncated":
         return cls(
             kept_bytes=int_of(d, "kept_bytes"),
             total_bytes=int_of(d, "total_bytes"),

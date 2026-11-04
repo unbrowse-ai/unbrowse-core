@@ -40,10 +40,14 @@ def record_of(d: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return v if isinstance(v, dict) else {}
 
 
+def records_in(v: Any) -> List[Mapping[str, Any]]:
+    """The records in the list ``v``, passing over anything in it that isn't one; none when ``v`` isn't a list."""
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
 def records_of(d: Mapping[str, Any], key: str) -> List[Mapping[str, Any]]:
     """The records in the list ``d[key]``, passing over anything in it that isn't one."""
-    v = d.get(key)
-    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+    return records_in(d.get(key))
 
 
 def texts_of(d: Mapping[str, Any], key: str) -> List[str]:

@@ -7,7 +7,7 @@ import asyncio
 import json
 import unittest
 
-from support import manifest
+from support import closed_port, manifest
 
 import fake_node
 from fake_node import TOKEN, AgainstFakeNode, FakeNode
@@ -101,6 +101,14 @@ class CoreTest(Server):
         self.assertEqual(run_tool(node, spec["unbrowse_browse"], {"do": ["open", "https://chat.example.com"], "session": "b"})["output"], "open done")
         self.assertEqual(self.last()["body"]["session"], "s1:b", "a session the model names is one of this client's")
 
+    def test_pages_from_a_model_go_as_do_pages_sends_them(self):
+        node = self.node()
+        r = run_tool(node, TOOLS["do"], {"goal": "price", "pages": ["https://c.example/btc", {"url": "https://c.example/eth", "inputs": {"n": 2, "flag": True, "tags": ["a"]}}]})
+        self.assertEqual(r["how"], "pages")
+        self.assertEqual(self.last()["body"]["pages"], [{"url": "https://c.example/btc"}, {"url": "https://c.example/eth", "inputs": {"n": "2", "flag": "true", "tags": '["a"]'}}])
+        bad = run_tool(node, TOOLS["do"], {"goal": "price", "pages": [{"goal": "no url"}]})
+        self.assertEqual(bad["code"], "error", "a page without a url is the tool's answer, never sent")
+
     def test_browser_never_from_a_model_is_refused_on_a_node_that_cant_keep_it(self):
         old = UnbrowseNode(token=fake_node.OLD_TOKEN, base_url=self.base)
         before = len(self.fake.seen)
@@ -120,7 +128,7 @@ class CoreTest(Server):
         self.assertIn("`unbrowse browser install` on the node's machine", named["hint"])
         fetching = run_tool(node, do, {"goal": "learn a page soon", "url": "https://example.com/page"})
         self.assertIn("fetching its browser now: try again in a minute", fetching["hint"])
-        down = UnbrowseNode(token=TOKEN, base_url="http://127.0.0.1:9", timeout=2)
+        down = UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{closed_port()}", timeout=2)
         self.assertEqual(run_tool(down, TOOLS["whoami"], {})["code"], "unreachable")
 
 

@@ -5,6 +5,7 @@ and fetches its browser only when a goal needs it (or never, when its owner says
 from __future__ import annotations
 
 import atexit
+import http.client
 import inspect
 import os
 import subprocess  # nosec B404 - starting the package's own node program is this module's job
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import IO, Any, Deque, Dict, Literal, Mapping, NamedTuple, Optional, Union
+from typing import IO, Any, Deque, Dict, Literal, Mapping, NamedTuple, Optional, TypedDict, Union
 
 from ._deprecated import deprecated
 from ._http import node_url
@@ -38,6 +39,8 @@ _NO_KEY_YET = 3
 # How many of its last lines a node that failed to come up shows, of the ones kept.
 _KEPT_LINES = 20
 _SHOWN_LINES = 8
+# How long a stopped node's last output has to be read before its pipe is closed.
+_PUMP_DRAIN_S = 1
 
 
 def _node_answers(base_url: str) -> bool:
@@ -48,16 +51,19 @@ def _node_answers(base_url: str) -> bool:
             return True
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
+        # Nothing there, or something that isn't an HTTP server: either way, no node answers.
         return False
 
 
 class Started:
     """A node this started, which ``stop`` ends."""
 
-    def __init__(self, proc: "subprocess.Popen[bytes]", output: Deque[str]):
+    def __init__(self, proc: "subprocess.Popen[bytes]", output: Deque[str], pump: Optional[threading.Thread] = None):
         self._proc = proc
         self._output = output
+        # The thread that reads the node's output into ``output``, when it's kept.
+        self._pump = pump
         atexit.register(self._at_exit)
 
     @property
@@ -87,6 +93,9 @@ class Started:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
+        # The node has ended, so its output ends too: let the reader take its last lines before the pipe closes.
+        if self._pump is not None:
+            self._pump.join(timeout=_PUMP_DRAIN_S)
         if self._proc.stdout is not None:
             self._proc.stdout.close()
 
@@ -114,9 +123,11 @@ def _launch(program: Path, env: Mapping[str, str], output: Output) -> Started:
         proc = subprocess.Popen([str(program)], env=dict(env), stdin=subprocess.DEVNULL, stdout=kept_out, stderr=kept_err)  # nosec B603 - the package's own node program
     except OSError as e:
         raise _cant_run(program, e) from None
-    if proc.stdout is not None:
-        threading.Thread(target=_pump_output, args=(proc.stdout, kept), daemon=True).start()
-    return Started(proc, kept)
+    if proc.stdout is None:
+        return Started(proc, kept)
+    pump = threading.Thread(target=_pump_output, args=(proc.stdout, kept), daemon=True)
+    pump.start()
+    return Started(proc, kept, pump)
 
 
 def _agent_token(program: Path, env: Mapping[str, str], deadline: float) -> str:
@@ -232,6 +243,19 @@ def ensure_node(
     return FoundNode(url, tok, started)
 
 
+class StartOptions(TypedDict, total=False):
+    """``ensure_node``'s options as a record, which ``auto_start`` takes; test_start checks it names the same ones."""
+
+    home: Union[str, Path, None]
+    port: Optional[int]
+    program: Union[str, Path, None]
+    token: Optional[str]
+    base_url: Optional[str]
+    ready_timeout: float
+    env: Optional[Mapping[str, Optional[str]]]
+    output: Output
+
+
 START_OPTIONS = tuple(inspect.signature(ensure_node).parameters)
 """The options ``ensure_node`` takes, read from its signature, as ``Unbrowse.start`` and ``auto_start`` pass them."""
 
@@ -242,4 +266,4 @@ def bring(**options: Any) -> FoundNode:
     return ensure_node(**options)
 
 
-__all__ = ["ensure_node", "FoundNode", "START_OPTIONS", "Started"]
+__all__ = ["ensure_node", "FoundNode", "StartOptions", "START_OPTIONS", "Started"]

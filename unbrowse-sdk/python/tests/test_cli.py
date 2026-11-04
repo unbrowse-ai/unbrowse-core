@@ -13,7 +13,7 @@ from support import SRC
 
 from unittest import mock
 
-from unbrowse.cli import CliError, install_skill, main, make_runnable, program_for
+from unbrowse.cli import CliError, install_skill, main, make_programs_runnable, program_for
 
 
 def unbrowse(*args, bin_dir=None):
@@ -31,8 +31,8 @@ class Cli(unittest.TestCase):
             program.chmod(0o644)
             with mock.patch.object(Path, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
                 with self.assertRaisesRegex(CliError, "reinstall unbrowse"):
-                    make_runnable(Path(d), ["unb"])
-            make_runnable(Path(d), ["unb", "not-there"])
+                    make_programs_runnable(Path(d), ["unb"])
+            make_programs_runnable(Path(d), ["unb", "not-there"])
             self.assertTrue(os.access(program, os.X_OK), "given its mode; a program that isn't there is left")
 
     def test_a_skill_that_cant_be_copied_is_said_as_a_cli_error(self):
@@ -47,6 +47,8 @@ class Cli(unittest.TestCase):
             self.assertEqual(cli.route(["start"]), ("unbrowse-node", []))
         with self.assertWarns(DeprecationWarning):
             self.assertIn("UNBROWSE_BIN", cli.missing("The window"))
+        with tempfile.TemporaryDirectory() as d, self.assertWarns(DeprecationWarning):
+            cli.make_runnable(Path(d), ["unb"])
 
     def test_a_failure_is_one_line_on_stderr_and_its_exit_code(self):
         with mock.patch("unbrowse.cli.install_skill", side_effect=CliError("this package carries no skill")), mock.patch("sys.stderr") as err:

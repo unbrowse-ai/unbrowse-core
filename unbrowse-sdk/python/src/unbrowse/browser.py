@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Union
 
+from .errors import UnbrowseError
 from .models import BrowseReply, LearnedRoute
 
 if TYPE_CHECKING:
@@ -46,10 +47,18 @@ class Browser:
     def __enter__(self) -> "Browser":
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, exc_type: Optional[type], *exc: object) -> None:
         # Closing lets the node learn the flow while the tab still holds its session.
-        if self.site:
+        if not self.site:
+            return
+        if exc_type is None:
             self.close()
+            return
+        # The body failed: that's the error to see, so a close that fails too doesn't replace it.
+        try:
+            self.close()
+        except UnbrowseError:
+            pass
 
     def run(self, *args: str) -> BrowseReply:
         """Any command the node's browser takes, word by word: ``run("get", "attr", "@e2", "href")``."""
