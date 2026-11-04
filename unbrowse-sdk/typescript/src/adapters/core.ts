@@ -2,8 +2,8 @@
 // adapter (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type; the
 // tools themselves (TOOLS) are generated into tools.ts.
 import { UnbrowseNode, type UnbrowseNodeOptions } from "../client.js";
-import { BrowserMissingError, UnbrowseError, errorFor } from "../errors.js";
-import { inputStrings } from "../convert.js";
+import { BrowserMissingError, UnbrowseError, browserFacts, errorFor, type ErrorCode } from "../errors.js";
+import { inputStrings } from "../args.js";
 import type { AgentPrimitives, PrimitiveArgs } from "../generated.js";
 import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 
@@ -24,8 +24,11 @@ export type UnbrowseToolsOptions = {
   include?: readonly (ToolName | `unbrowse_${ToolName}`)[];
 };
 
-/** A failed tool call, as the MCP server answers one (`{ error }`), with the client's `code` for it. */
-export type ToolError = { error: string; code: string; hint?: string };
+/**
+ * A failed tool call, as the MCP server answers one (`{ error }`), with the client's `code` for it: an `ErrorCode`, or
+ * `error` for a failure that wasn't the node's (a framework's, a bug's).
+ */
+export type ToolError = { error: string; code: ErrorCode | "error" | (string & {}); hint?: string };
 
 /** The client the tools use: the one given, one made from the options given, or `new Unbrowse()` (env). */
 export function nodeOf(node?: UnbrowseNode | UnbrowseNodeOptions): UnbrowseNode {
@@ -36,8 +39,9 @@ export function nodeOf(node?: UnbrowseNode | UnbrowseNodeOptions): UnbrowseNode 
 export function selectTools(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   const names = opts.include ?? DEFAULT_TOOLS;
   return names.map((n) => {
-    const short = (n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n) as ToolName;
-    const spec = TOOLS[short];
+    const short = n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n;
+    // Own keys only: a name a caller passes is never read as one of Object's (`constructor`).
+    const spec = Object.hasOwn(TOOLS, short) ? TOOLS[short as ToolName] : undefined;
     if (!spec) throw errorFor(`no Unbrowse tool ${n}: there are ${Object.keys(TOOLS).join(", ")}`, 0, "bad_request");
     return spec;
   });
@@ -46,10 +50,15 @@ export function selectTools(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
 /** @deprecated The same as `selectTools`, under its earlier name (legacy.ts). */
 export const chosen = selectTools;
 
-/** What runs one tool against the node: its input in, the answer the model reads out. */
+/** @internal What runs one tool against the node: its input in, the answer the model reads out. */
 export type RunTool = (input: unknown) => Promise<unknown>;
 
 /**
+ * @internal What every adapter's `unbrowseTools(node?, opts?)` is made of. Each tool is the node's MCP tool of the same
+ * name, with its description and input schema, and answers what the MCP server would: the node's JSON, or `{ error,
+ * code }` when a call fails, so the model reads what went wrong. `node` defaults to `new Unbrowse()`, which reads
+ * `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
+ *
  * One framework tool per tool `include` asks for, in its order: `make` wraps each spec, with the call that runs it
  * against `node` (the client given, one made from the options given, or `new Unbrowse()`).
  */
@@ -58,7 +67,7 @@ export function buildTools<T>(node: UnbrowseNode | UnbrowseNodeOptions | undefin
   return selectTools(opts).map((spec) => make(spec, (input) => runTool(client, spec, input)));
 }
 
-/** The same tools keyed by name (`unbrowse_do`, ...), for a framework that takes a tool set. */
+/** @internal The same tools keyed by name (`unbrowse_do`, ...), for a framework that takes a tool set. */
 export function buildToolSet<T>(node: UnbrowseNode | UnbrowseNodeOptions | undefined, opts: UnbrowseToolsOptions, make: (spec: ToolSpec, run: RunTool) => T): Record<string, T> {
   return Object.fromEntries(buildTools(node, opts, (spec, run) => [spec.name, make(spec, run)] as const));
 }
@@ -71,9 +80,10 @@ const NO_BROWSER = /has no browser|downloading its browser/i;
 const WORKS_WITHOUT_BROWSER = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
 
 function browserHint(e: UnbrowseError): string {
-  const said = (e.body ?? {}) as { browser?: unknown; install?: unknown };
-  if (said.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${WORKS_WITHOUT_BROWSER}.`;
-  if (typeof said.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${WORKS_WITHOUT_BROWSER}; the owner gets the browser with \`${said.install}\` on the node's machine.`;
+  // The class reads the node's answer; another copy's error, or an older node's words, are read the same way here.
+  const facts = e instanceof BrowserMissingError ? { browser: e.browser, install: e.install } : browserFacts(e.body);
+  if (facts.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${WORKS_WITHOUT_BROWSER}.`;
+  if (typeof facts.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${WORKS_WITHOUT_BROWSER}; the owner gets the browser with \`${facts.install}\` on the node's machine.`;
   return `This node has no browser, so it can't walk a page it hasn't learned. ${WORKS_WITHOUT_BROWSER}; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.`;
 }
 

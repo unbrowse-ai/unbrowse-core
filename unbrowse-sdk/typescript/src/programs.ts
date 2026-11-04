@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { env } from "./http.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -47,10 +48,10 @@ function platformDir(): string | undefined {
  * Applications. `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
-  const env = process.env.UNBROWSE_APP;
-  if (!env && process.platform !== "darwin") return undefined;
+  const named = env("UNBROWSE_APP");
+  if (!named && process.platform !== "darwin") return undefined;
   const pkg = platformDir();
-  const places = env ? [env] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
+  const places = named ? [named] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
   return places.filter((a): a is string => !!a).find((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
 }
 
@@ -59,8 +60,8 @@ export function appBundle(): string | undefined {
  * else the platform package's `bin`. `undefined` when none has them, and the programs are then looked up on PATH.
  */
 export function binDir(): string | undefined {
-  const env = process.env.UNBROWSE_BIN;
-  if (env) return env;
+  const named = env("UNBROWSE_BIN");
+  if (named) return named;
   const app = appBundle();
   const pkg = platformDir();
   return [app && join(app, "Contents", "MacOS"), pkg && join(pkg, "bin")]

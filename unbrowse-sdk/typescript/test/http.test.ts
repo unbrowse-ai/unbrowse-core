@@ -2,7 +2,7 @@
 // answer reads, and how each way a request fails is named.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_NODE, DEFAULT_TIMEOUT_MS, env, retarget, send, sendRaw, tokenOf, transportFor, type Transport } from "../src/http.js";
+import { DEFAULT_NODE, DEFAULT_TIMEOUT_MS, authHeader, env, resetCleartextWarnings, retarget, send, sendForBlob, sendRaw, tokenOf, transportFor, type Transport } from "../src/http.js";
 import { BrowserMissingError, NodeConnectionError, NodeTimeoutError, NotFoundError, UnbrowseError } from "../src/errors.js";
 
 type Sent = { url: string; init: RequestInit };
@@ -201,6 +201,46 @@ test("retargeting a token to another machine over http warns as a new transport 
       process.off("warning", listen);
       assert.equal(warnings.length, 1);
       assert.match(warnings[0] ?? "", /10\.7\.7\.7/);
+      done();
+    });
+  });
+});
+
+test("a body that stops coming fails as a timeout, as a request that never answered does", async () => {
+  const stalled = (s: Sent) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"partial":'));
+        s.init.signal?.addEventListener("abort", () => c.error(s.init.signal?.reason));
+      },
+    });
+    return new Response(body, { status: 200 });
+  };
+  const e = await failure(send(fake(stalled, { timeoutMs: 30 }).t, "GET", "/v1/whoami"));
+  assert.ok(e instanceof NodeTimeoutError, `a timeout, not ${e.name}`);
+  const blob = await failure(sendForBlob(fake(stalled, { timeoutMs: 30 }).t, "GET", "/owner/frame?walk="));
+  assert.ok(blob instanceof NodeTimeoutError);
+});
+
+test("the authorization a request carries is the token as a Bearer", () => {
+  assert.equal(authHeader({ ...fake(() => json(200, {})).t, token: "abc" }), "Bearer abc");
+  assert.equal(authHeader({ ...fake(() => json(200, {})).t, token: undefined }), undefined);
+  assert.equal(authHeader({ ...fake(() => json(200, {})).t, token: () => "fresh" }), "Bearer fresh");
+});
+
+test("a host is warned of again once the warnings are reset", () => {
+  const warnings: string[] = [];
+  const listen = (w: Error & { code?: string }) => {
+    if (w.code === "UNBROWSE_CLEARTEXT_TOKEN") warnings.push(w.message);
+  };
+  process.on("warning", listen);
+  return new Promise<void>((done) => {
+    transportFor({ baseUrl: "http://10.1.2.3:7788", token: "t" }, "X");
+    resetCleartextWarnings();
+    transportFor({ baseUrl: "http://10.1.2.3:7788", token: "t" }, "X");
+    setImmediate(() => {
+      process.off("warning", listen);
+      assert.equal(warnings.length, 1, "warned before this test, and once again after the reset");
       done();
     });
   });

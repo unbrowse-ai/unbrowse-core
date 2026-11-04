@@ -11,6 +11,10 @@ export const DEFAULT_PORT = 7788;
  */
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
+/** Where each client reads its token when none is given. */
+export const AGENT_TOKEN_ENV = "UNBROWSE_AGENT_TOKEN";
+export const OWNER_TOKEN_ENV = "UNBROWSE_OWNER_TOKEN";
+
 /** How long one request waits by default: `do` may walk a page, and a call may heal by walking it again. */
 export const DEFAULT_TIMEOUT_MS = 330_000;
 
@@ -72,7 +76,13 @@ export function retarget(t: Transport, baseUrl: string, token?: TokenSource): Tr
 }
 
 const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/i;
+/** The hosts already warned of: once per host for the process, as Node's own warnings are. */
 const warned = new Set<string>();
+
+/** @internal Forgets the hosts warned of, so a test can see a warning again. */
+export function resetCleartextWarnings(): void {
+  warned.clear();
+}
 
 /**
  * A token is the key to the node: sent over plain http to another machine, anyone on the way reads it. That still
@@ -100,8 +110,8 @@ export type SendOptions = { body?: unknown; signal?: AbortSignal; accept?: strin
  * fails, as `bad_response`.
  */
 export async function send<T = unknown>(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<T> {
-  const res = await exchange(t, method, path, opts);
-  const text = await res.text();
+  const { res, failed } = await exchange(t, method, path, opts);
+  const text = await res.text().catch((e: unknown) => Promise.reject(failed(e)));
   const parsed = parse(text);
   if (!res.ok) throw refusal(res, text, parsed);
   if (parsed === NOT_JSON || parsed === undefined) {
@@ -110,37 +120,61 @@ export async function send<T = unknown>(t: Transport, method: "GET" | "POST", pa
   return parsed as T;
 }
 
-/** One request to the node, answering the response itself when the node took it (a picture, a stream of events). */
+/** One request to the node, answering the response itself when the node took it (a stream of events). */
 export async function sendRaw(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<Response> {
-  const res = await exchange(t, method, path, opts);
+  const { res } = await exchange(t, method, path, opts);
   if (res.ok) return res;
   const text = await res.text();
   throw refusal(res, text, parse(text));
 }
 
-async function exchange(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions): Promise<Response> {
+/** One request to the node, answering its body as bytes (a picture); a body that stops coming fails as a request does. */
+export async function sendForBlob(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<Blob> {
+  const { res, failed } = await exchange(t, method, path, opts);
+  if (!res.ok) {
+    const text = await res.text();
+    throw refusal(res, text, parse(text));
+  }
+  return res.blob().catch((e: unknown) => Promise.reject(failed(e)));
+}
+
+/**
+ * Sends the request: its response, and how a failure while it goes (or while its body is read, which the same
+ * timeout governs) is named: the caller's own abort as itself, else `timeout` or `unreachable`.
+ */
+async function exchange(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions): Promise<{ res: Response; failed: (e: unknown) => unknown }> {
   const limit = opts.timeoutMs ?? t.timeoutMs;
   const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
   const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
+  const failed = (e: unknown): unknown => {
+    if (opts.signal?.aborted) return e;
+    if (timeout?.aborted) return errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout", undefined, { cause: e });
+    return errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable", undefined, { cause: e });
+  };
   try {
-    return await t.fetch(`${t.baseUrl}${path}`, {
+    const res = await t.fetch(`${t.baseUrl}${path}`, {
       method,
       headers: headersFor(t, opts),
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
     });
+    return { res, failed };
   } catch (e) {
-    if (opts.signal?.aborted) throw e;
-    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable", undefined, { cause: e });
+    throw failed(e);
   }
+}
+
+/** The `Authorization` a request carries: the token as a Bearer, or none without one. */
+export function authHeader(t: Transport): string | undefined {
+  const token = tokenOf(t);
+  return token ? `Bearer ${token}` : undefined;
 }
 
 /** The token, and what the body is and what the answer may be, when there are such. */
 function headersFor(t: Transport, opts: SendOptions): Record<string, string> {
   const h: Record<string, string> = {};
-  const token = tokenOf(t);
-  if (token) h.authorization = `Bearer ${token}`;
+  const auth = authHeader(t);
+  if (auth) h.authorization = auth;
   if (opts.body !== undefined) h["content-type"] = "application/json";
   if (opts.accept) h.accept = opts.accept;
   return h;

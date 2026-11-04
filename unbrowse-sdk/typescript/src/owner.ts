@@ -1,7 +1,8 @@
 import { errorFor, type UnbrowseError } from "./errors.js";
 import { EventStream } from "./events.js";
 import { OwnerCommands, type BountyDone, type OwnerArgs, type OwnerCommandTypes, type OwnerResult } from "./generated.js";
-import { send, sendRaw, transportFor, type TokenSource, type Transport } from "./http.js";
+import { OWNER_TOKEN_ENV, send, sendForBlob, transportFor, type TokenSource, type Transport } from "./http.js";
+import { warnIgnored } from "./legacy.js";
 import type { NewAgent, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 export type UnbrowseOwnerOptions = {
@@ -63,13 +64,16 @@ export function checkBountyAmount(amount: number): void {
  * The owner's token can do anything on the node, the vault included. Keep it on this machine.
  */
 export class UnbrowseOwner extends OwnerCommands {
-  readonly baseUrl: string;
   private transport: Transport;
 
   constructor(opts: UnbrowseOwnerOptions = {}) {
     super();
-    this.transport = transportFor(opts, "UNBROWSE_OWNER_TOKEN");
-    this.baseUrl = this.transport.baseUrl;
+    this.transport = transportFor(opts, OWNER_TOKEN_ENV);
+  }
+
+  /** The node's address: every request goes here. */
+  get baseUrl(): string {
+    return this.transport.baseUrl;
   }
 
   /**
@@ -89,8 +93,7 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /** The latest picture of a walk as a JPEG; the newest walk's when `walk` is left out. */
   async frame(walk = "", opts: { signal?: AbortSignal } = {}): Promise<Blob> {
-    const res = await sendRaw(this.transport, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { signal: opts.signal });
-    return res.blob();
+    return sendForBlob(this.transport, "GET", `/owner/frame?walk=${encodeURIComponent(walk)}`, { signal: opts.signal });
   }
 
   /** This node's own address alone: where to send it gas (`identity`). */
@@ -130,6 +133,7 @@ export class UnbrowseOwner extends OwnerCommands {
   createAgent(...args: [NewAgentKey] | [string, number, number]): Promise<NewAgent> {
     const key: NewAgentKey = args.length === 1 ? args[0] : { name: args[0], capUsdc: args[1], days: args[2] };
     const cap = "capUsdc" in key ? key.capUsdc : key.capUnb;
+    if (key.approvalUsd !== undefined) warnIgnored("approvalUsd", "no call waits for the owner; the key's cap is capUsdc");
     // The cap goes under its old name too (`cap_unb`), the one a node before 13.7.0 reads (legacy.ts).
     return super.createAgent(key.name, cap, key.days, cap);
   }

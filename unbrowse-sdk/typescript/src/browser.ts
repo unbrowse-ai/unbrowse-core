@@ -185,7 +185,7 @@ export class Browser {
 
   /** Read something off the page: `get("text", "@e1")`, `get("title")`, `get("url")`. */
   get(what: GetWhat, target?: string): Promise<BrowseReply> {
-    return this.run(...["get", what, ...(target ? [target] : [])]);
+    return target ? this.run("get", what, target) : this.run("get", what);
   }
 
   /** An element's attribute. */

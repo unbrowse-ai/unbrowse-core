@@ -32,7 +32,7 @@ without one, and `Unbrowse.start()` starts it for you when none is running:
 import { Unbrowse, BrowserMissingError } from "unbrowse";
 
 const node = await Unbrowse.start(); // starts unbrowse-node with no window, waits, reads an agent token
-console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, browserOption: true }
+console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, takesBrowserOption: true, ... }
 const [route] = await node.search("hn.algolia.com"); // other nodes' routes too, with their fee
 if (route) console.log((await node.call(route.id, { q: "rust" })).data); // a plain HTTP call: no browser
 try {
@@ -415,8 +415,9 @@ try {
 A few codes have no class of their own and come as a plain `UnbrowseError` (`ErrorCode` lists every code):
 `bad_gateway` (502: a proxy in front of the node couldn't reach it), `bad_response` (the node answered with something
 the client can't read: not JSON, or not the shape asked for), `unsupported` (the node is from before what was asked:
-status 0 when nothing was sent, the answer's status when an older node already ran it), `start_failed` (status 0: the
-node on this machine couldn't be started or asked for a token) and `http_<status>` for any other status. Status 0 means
+status 0 when nothing was sent, the answer's status when an older node already ran it), `start_failed` (status 0: a
+node was found or started but no client can use it: its program gave no token, or the client was closed meanwhile; a
+node that couldn't be found or brought up is a `NodeConnectionError`) and `http_<status>` for any other status. Status 0 means
 no answer came from the node: it wasn't reached, or the client refused before sending (no token, `checkBountyAmount`,
 an unknown tool name for `selectTools`). An error made from another one carries it as `cause` (the failed fetch).
 
@@ -431,7 +432,7 @@ bodies use the API's snake case; results come back camel-cased. A token bound ov
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
 | `search(query)` | `GET /v1/routes?q=` |
-| `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
+| `do(goal, { url?, inputs?, browser?, fields? })` | `POST /v1/do` (`goal`, `url`, `inputs`, `browser`, `fields`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
 | `doPages(goal, pages, { inputs?, fields? })` | `POST /v1/do` (`goal`, `pages`, `inputs`) |
@@ -440,9 +441,10 @@ bodies use the API's snake case; results come back camel-cased. A token bound ov
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
-
-Every method takes `{ signal }` last, to stop waiting.
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
+
+Every method takes `{ signal }` last, to stop waiting. A spend option kept from before the node paid fees itself
+(`paysUsd`, `pays`, `approvalUsd`) is ignored, and Node.js says so once (`UNBROWSE_IGNORED_OPTION`).
 
 ## Fixed in this version
 
@@ -460,7 +462,16 @@ Every method takes `{ signal }` last, to stop waiting.
 - Setting `node.baseUrl` moves every request, where it moved only `mcpServer()`.
 - An `autoStart` client starts the node again after `close()`, where it went on talking to the stopped one.
 - The owner's event stream backs off when the line drops at once, stops waiting the moment it is closed, and reports
-  a failure (once while it repeats) when no `onError` is given, where it retried silently.
+  a failure (once while it repeats) when no `onError` is given, where it retried silently. A line end cut between its
+  `\r` and `\n` by the network no longer splits an event, and a line that carried events and then broke starts its
+  wait over.
+- An answer whose body stops coming is a `NodeTimeoutError`, where it rejected with the runtime's own abort error; an
+  answer too unlike the API's shapes to read is `bad_response`, where it threw a `TypeError`.
+- `Unbrowse.start({ program })` with a program that isn't there says so by its path, where it ran the platform
+  package's node instead; closing a client while its `autoStart` runs leaves no node attached to it.
+- `selectTools` refuses a name that is one of Object's own (`constructor`), and `unbrowse skill` says why it couldn't
+  put the skill where asked, where it threw.
+- `do` and `browse` leave out an empty `url`, `site` or `goal`, as the node reads a missing one.
 
 ## Develop
 

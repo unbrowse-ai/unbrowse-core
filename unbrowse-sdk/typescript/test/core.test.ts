@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_TOOLS, TOOLS, asText, buildToolSet, buildTools, chosen, nodeOf, runTool, selectTools, toolError } from "../src/adapters/core.js";
 import { UnbrowseNode } from "../src/client.js";
-import { errorFor } from "../src/errors.js";
+import { BadRequestError, UnbrowseError, errorFor } from "../src/errors.js";
 
 type Sent = { url: string; body: unknown };
 
@@ -98,4 +98,14 @@ test("a tool asking do to keep off the browser is refused, unsent, by a node fro
   assert.equal(answer.code, "unsupported");
   assert.match(answer.error ?? "", /from before do's browser option/);
   assert.deepEqual(sent.map((s) => new URL(s.url).pathname), ["/v1/whoami"], "nothing went to do");
+});
+
+test("a tool name that is one of Object's own is no tool", () => {
+  // @ts-expect-error a caller in plain JavaScript may pass any name
+  assert.throws(() => selectTools({ include: ["constructor"] }), (e: unknown) => e instanceof BadRequestError && e.status === 0 && /no Unbrowse tool constructor/.test(e.message));
+});
+
+test("an answer too unlike the wire's to read is bad_response, never a TypeError", async () => {
+  const { node } = client(() => Response.json({ routes: 3 }));
+  await assert.rejects(node.search("x"), (e: unknown) => e instanceof UnbrowseError && e.code === "bad_response" && e.cause instanceof TypeError);
 });

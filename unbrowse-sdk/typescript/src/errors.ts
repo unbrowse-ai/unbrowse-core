@@ -29,7 +29,9 @@ export type ErrorCode =
  *   the shape asked for
  * - `unsupported`: the node is from before what was asked. Status 0 when this client refused to send it; the answer's
  *   status when an older node had already run the request and answered in its older shape
- * - `start_failed` (status 0): the node on this machine couldn't be started or asked for a token
+ * - `start_failed` (status 0): the node on this machine started, or was found, but no client can use it: its program
+ *   couldn't give an agent token, the client was closed while it started, or start.js wasn't there to load. A node
+ *   that couldn't be found or brought up is `unreachable` (a `NodeConnectionError`), with what it wrote
  * - `http_<status>`: any other status the node answers with
  *
  * Status 0 means no answer came from the node: it wasn't reached, or this client refused before sending (no token,
@@ -39,7 +41,8 @@ export class UnbrowseError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly code: string,
+    /** Why, in one word: an `ErrorCode`, or a code from another version of this package. */
+    readonly code: ErrorCode | (string & {}),
     readonly body?: unknown,
     /** `cause`: the error this one stands for (the failed fetch, the file that didn't read). */
     options?: { cause?: unknown },
@@ -101,11 +104,18 @@ export class BrowserMissingError extends UnprocessableEntityError {
     return this.fetchesBrowser;
   }
 
-  /** What the node said about its browser, in its answer's own fields. */
-  private said(): { browser?: unknown; missing?: unknown; install?: unknown; fetch?: unknown } {
-    return typeof this.body === "object" && this.body !== null ? this.body : {};
+  private said(): BrowserFacts {
+    return browserFacts(this.body);
   }
 }
+/** What a node without its browser says of it, in its answer's own fields: read by `BrowserMissingError` and the tools. */
+export type BrowserFacts = { browser?: unknown; missing?: unknown; install?: unknown; fetch?: unknown };
+
+/** The browser fields of an answer, or none when it isn't an object. */
+export function browserFacts(body: unknown): BrowserFacts {
+  return typeof body === "object" && body !== null ? body : {};
+}
+
 /** 503: the node is paused by its owner, or waiting for Keychain access. */
 export class NodeUnavailableError extends UnbrowseError {}
 /** Status 0: the node isn't running, or nothing answers at its address. */

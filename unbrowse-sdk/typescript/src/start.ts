@@ -4,9 +4,10 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { errorFor, noAgentToken } from "./errors.js";
-import { env, trimBase } from "./http.js";
+import { AGENT_TOKEN_ENV, env, trimBase } from "./http.js";
 import { nodeAddress, nodeHome, nodePort } from "./local.js";
 import type { FoundNode, Started, StartOptions } from "./options.js";
+import type { TokenSource } from "./http.js";
 import { nodeProgram, platformPackage } from "./programs.js";
 
 export type { StartOptions } from "./options.js";
@@ -18,7 +19,7 @@ const PROBE_TIMEOUT_MS = 2_000;
 /** How long a node asked to stop has before it is killed. */
 const STOP_GRACE_MS = 10_000;
 
-/** Whether anything answers HTTP at `base`. */
+/** Whether anything answers HTTP plan `base`. */
 async function isUp(base: string, f: typeof fetch): Promise<boolean> {
   try {
     const r = await f(`${base}/v1/node/proof?challenge=${"00".repeat(32)}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
@@ -46,20 +47,21 @@ function captureTail(child: ChildProcess): () => string {
 /** Runs `unbrowse-node agent token` until the node has made its first agent key, and answers its token. */
 async function agentToken(program: string, nodeEnv: NodeJS.ProcessEnv, deadline: number): Promise<string> {
   for (;;) {
-    const { code, out, err } = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    const { code, out, err, failure } = await new Promise<{ code: number | null; out: string; err: string; failure?: Error }>((resolve) => {
       const p = spawn(program, ["agent", "token"], { env: nodeEnv, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
       let err = "";
       p.stdout.on("data", (b) => (out += b));
       p.stderr.on("data", (b) => (err += b));
-      p.on("error", (e) => resolve({ code: -1, out: "", err: e.message }));
+      p.on("error", (e) => resolve({ code: -1, out: "", err: e.message, failure: e }));
       p.on("close", (code) => resolve({ code, out, err }));
     });
     const token = out.trim();
     if (code === 0 && token) return token;
     // 3: no agent key yet; the node makes its first once its key is open.
     if (code !== 3 || Date.now() > deadline) {
-      throw errorFor(`couldn't get an agent token from the node: ${err.trim() || `unbrowse-node agent token exited ${code}`}`, 0, "start_failed");
+      const why = err.trim() || `unbrowse-node agent token exited ${code}`;
+      throw errorFor(`couldn't get an agent token from the node: ${why}`, 0, "start_failed", undefined, failure && { cause: failure });
     }
     await sleep(500);
   }
@@ -93,7 +95,7 @@ function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | 
 }
 
 /** How to reach the node a client talks to, and how to start one there: its address, program, environment and deadline. */
-type StartPlan = { baseUrl: string; home: string; nodeEnv: NodeJS.ProcessEnv; program: string | undefined; deadline: number };
+type StartPlan = { baseUrl: string; home: string; nodeEnv: NodeJS.ProcessEnv; program: string | undefined; programAsked: string | undefined; deadline: number };
 
 /**
  * The address: `baseUrl`, else 127.0.0.1 on the port named or the home's when either is named here, else the node's
@@ -109,26 +111,30 @@ export function planStart(opts: StartOptions): StartPlan {
     home,
     nodeEnv: { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env },
     program: nodeProgram(opts.program),
+    programAsked: opts.program,
     deadline: Date.now() + (opts.readyTimeoutMs ?? READY_TIMEOUT_MS),
   };
 }
 
-/** Starts the node at the endpoint unless one answers there already, and waits until it does: the process it started, if any. */
-async function ensureRunning(at: StartPlan, f: typeof fetch, output: "ignore" | "inherit"): Promise<Started | null> {
-  if (await isUp(at.baseUrl, f)) return null;
-  if (!at.program) {
+/** Starts the node the plan names unless one answers plan its address already, and waits until it does: the process it started, if any. */
+async function ensureRunning(plan: StartPlan, f: typeof fetch, output: "ignore" | "inherit"): Promise<Started | null> {
+  if (await isUp(plan.baseUrl, f)) return null;
+  if (plan.programAsked !== undefined && !plan.program) {
+    throw errorFor(`no node answers plan ${plan.baseUrl}, and the unbrowse-node asked for isn't there: ${plan.programAsked}`, 0, "unreachable");
+  }
+  if (!plan.program) {
     throw errorFor(
-      `no node answers at ${at.baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
+      `no node answers plan ${plan.baseUrl}, and there's no unbrowse-node here to start: install Unbrowse (npm install -g unbrowse, or pip install unbrowse; ${platformPackage()} brings the node for this machine), or set UNBROWSE_BIN to the folder that holds unbrowse-node`,
       0,
       "unreachable",
     );
   }
-  const launched = launch(at.program, at.nodeEnv, output);
-  while (!(await isUp(at.baseUrl, f))) {
-    if (launched.exited() || Date.now() > at.deadline) {
+  const launched = launch(plan.program, plan.nodeEnv, output);
+  while (!(await isUp(plan.baseUrl, f))) {
+    if (launched.exited() || Date.now() > plan.deadline) {
       await launched.started.stop();
       const why = launched.lastOutput();
-      throw errorFor(`the node at ${at.program} didn't come up at ${at.baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
+      throw errorFor(`the node plan ${plan.program} didn't come up plan ${plan.baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
     }
     await sleep(250);
   }
@@ -139,12 +145,12 @@ async function ensureRunning(at: StartPlan, f: typeof fetch, output: "ignore" | 
  * The token for the node: the one given, else `UNBROWSE_AGENT_TOKEN` for a node this neither started nor was given the
  * home of (a token in the environment may be another node's), else the node's own, asked of its program.
  */
-async function resolveToken(opts: StartOptions, at: StartPlan, started: Started | null): Promise<string> {
+async function resolveToken(opts: StartOptions, plan: StartPlan, started: Started | null): Promise<TokenSource> {
   const own = started !== null || Boolean(opts.home);
-  const token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
+  const token = opts.token ?? (own ? undefined : env(AGENT_TOKEN_ENV));
   if (token) return token;
-  if (!at.program) throw noAgentToken();
-  return await agentToken(at.program, at.nodeEnv, at.deadline);
+  if (!plan.program) throw noAgentToken();
+  return await agentToken(plan.program, plan.nodeEnv, plan.deadline);
 }
 
 /**
@@ -152,10 +158,10 @@ async function resolveToken(opts: StartOptions, at: StartPlan, started: Started 
  * stop when this started it. @internal
  */
 export async function findOrStartNode(opts: StartOptions = {}): Promise<FoundNode> {
-  const at = planStart(opts);
-  const started = await ensureRunning(at, opts.fetch ?? globalThis.fetch.bind(globalThis), opts.output ?? "ignore");
+  const plan = planStart(opts);
+  const started = await ensureRunning(plan, opts.fetch ?? globalThis.fetch.bind(globalThis), opts.output ?? "ignore");
   try {
-    return { baseUrl: at.baseUrl, token: await resolveToken(opts, at, started), started };
+    return { baseUrl: plan.baseUrl, token: await resolveToken(opts, plan, started), started };
   } catch (e) {
     await started?.stop();
     throw e;

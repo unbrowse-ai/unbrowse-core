@@ -109,8 +109,13 @@ function main(args: string[]): number {
     case "app":
       return openApp();
     case "skill":
-      console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
-      return 0;
+      try {
+        console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
+        return 0;
+      } catch (e) {
+        console.error(`unbrowse: can't put the skill there (${(e as Error).message})`);
+        return 1;
+      }
     case "postinstall":
       // A global install puts the skill where Claude Code reads skills, when Claude Code is here. It never fails the
       // install.

@@ -137,13 +137,20 @@ export type HandsPage = W.HandsPage;
 export type HandsInput = W.HandsInput;
 
 /** How a request the node's browser saw was sorted while learning. */
-export type Sort = "page" | "data" | "asset" | "gate" | "noise";
-export type Scored = { index: number; method: string; host: string; path: string; score: number; noise: boolean };
-/** What the node's browser sees while a learn runs: paths, statuses and sizes, never headers or bodies. */
-export type Eye =
+export type RequestSort = "page" | "data" | "asset" | "gate" | "noise";
+/** A request the learner scored as a candidate for the goal's call. */
+export type ScoredRequest = { index: number; method: string; host: string; path: string; score: number; noise: boolean };
+/** @deprecated The same as `RequestSort` (legacy.ts). */
+export type Sort = RequestSort;
+/** @deprecated The same as `ScoredRequest` (legacy.ts). */
+export type Scored = ScoredRequest;
+/** @deprecated The same as `WalkEvent` (legacy.ts). */
+export type Eye = WalkEvent;
+/** What the node's browser sees while a learn runs (the `eye` event): paths, statuses and sizes, never headers or bodies. */
+export type WalkEvent =
   | { kind: "started"; walk: string; url: string; goal: string; agent: string }
-  | { kind: "seen"; walk: string; n: number; method: string; host: string; path: string; status: number; bytes: number; sort: Sort }
-  | { kind: "scored"; walk: string; exchanges: number; candidates: Scored[] }
+  | { kind: "seen"; walk: string; n: number; method: string; host: string; path: string; status: number; bytes: number; sort: RequestSort }
+  | { kind: "scored"; walk: string; exchanges: number; candidates: ScoredRequest[] }
   | { kind: "picked"; walk: string; index: number; method: string; host: string; path: string; by: string; reasons: string[] }
   | { kind: "saved"; walk: string; route: string; what: string; site: string; steps: number; inputs: string[] }
   | { kind: "failed"; walk: string; error: string };
@@ -176,7 +183,7 @@ export type OwnerEvents = {
   chain: null;
   /** The Keychain handed over the root key: refetch `identity`. */
   identity: null;
-  eye: Eye;
+  eye: WalkEvent;
   call: CallEvent;
   /** A new picture of a walk: fetch it with `frame(walk)`. */
   frame: FrameNote;

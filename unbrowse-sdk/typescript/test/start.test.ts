@@ -82,7 +82,7 @@ test("start runs the node with no browser, waits for it, reads its token, and cl
   assert.equal(node.baseUrl, `http://127.0.0.1:${port}`);
   const who = await node.whoami();
   assert.equal(who.node, "stub");
-  assert.deepEqual(await node.capabilities(), { browser: "missing", fetchesBrowser: true, browserOption: true });
+  assert.deepEqual(await node.capabilities(), { browser: "missing", fetchesBrowser: true, takesBrowserOption: true, browserOption: true });
   assert.match(readFileSync(join(h, "stub.log"), "utf8"), /started .*nowhere/, "the node got the environment it was given");
   await node.close();
   assert.equal(await answers(port), false, "close stopped the node it started");
@@ -156,4 +156,10 @@ test("a node started gets the home, the port and the environment it was given", 
   assert.equal(at.program, program);
   assert.ok(at.deadline <= Date.now() + 5);
   assert.equal(planStart({ home: h }).nodeEnv.UNBROWSE_PORT, process.env.UNBROWSE_PORT, "no port named: none set beyond the environment's");
+});
+
+test("an unbrowse-node asked for that isn't there is said, by its path, never swapped for another", async () => {
+  const port = await freePort();
+  const missing = join(dir, "no-such-node");
+  await assert.rejects(Unbrowse.start({ program: missing, home: home("missing"), port }), (e: unknown) => e instanceof NodeConnectionError && e.message.includes(missing));
 });

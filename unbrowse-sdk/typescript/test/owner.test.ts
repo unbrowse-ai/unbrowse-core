@@ -4,8 +4,6 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../src/index.js";
 import type { Money, NodeInfo, Settings } from "../src/owner-types.js";
 
@@ -17,7 +15,7 @@ type Seen = { method?: string; url: string; headers: http.IncomingHttpHeaders; b
 /** An owner command's arguments, as the client sent them on the wire. */
 type Args = Record<string, any>;
 /** The command an owner entry in agent-api.json describes. */
-type OwnerEntry = { command: string; sdk: { ts: string }; input: { required?: string[]; allOf?: unknown } };
+type OwnerEntry = { command: string; sdk: { ts: string }; input: { required?: string[]; allOf?: unknown; properties?: Record<string, { type?: string | string[] }> } };
 const seen: Seen[] = [];
 const streams: http.ServerResponse[] = [];
 let server: http.Server;
@@ -256,38 +254,45 @@ test("passkeys and updates read as the node keeps them", async () => {
   assert.equal((await o.updateStatus()).latest, "13.2.0");
 });
 
-// Every command the client sends by name is one the node's owner door answers: the client follows the node's commands,
-// read from the node's agent-api.json in this repository (the tests run in it: client.test.ts and adapters.test.ts read
-// the same file).
-test("every command the client sends is one the node answers", () => {
+// The client against the node's own list of owner commands (agent-api.json, read in this repository): every command
+// has the method its entry names, and calling every method, each with an argument of the type its schema says, sends
+// each command by its own name with the arguments it requires, under the node's names for them.
+test("every owner command has its method, and each method sends its command with the node's argument names", async () => {
   const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
-  const answered = new Set(api.owner.map((c) => c.command));
-  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
-  // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js), read
-  // as compiled beside this test, where no type arguments stand between `command` and its name.
-  const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8")).join("\n");
-  const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
-  assert.ok(sent.length > 40);
-  assert.deepEqual(sent.filter((c) => !answered.has(c)), [], "commands the node doesn't answer");
-});
-
-// The other way round: every command the node answers has the method its entry names, and that method reaches it.
-test("every command the node answers has its method", async () => {
-  const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
-  const o = owner() as unknown as Record<string, () => Promise<unknown>>;
-  for (const c of api.owner) {
-    assert.equal(typeof o[c.sdk.ts], "function", `UnbrowseOwner has no ${c.sdk.ts}() for ${c.command}`);
+  assert.ok(api.owner.length > 60, "the node's commands were read");
+  const o = owner() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const sentBy = new Map<string, Seen>();
+  for (const c of api.owner.filter((c) => !c.input.allOf)) {
+    const method = o[c.sdk.ts];
+    assert.equal(typeof method, "function", `UnbrowseOwner has no ${c.sdk.ts}() for ${c.command}`);
+    const args = (c.input.required ?? []).map((k) => sample(c.input.properties?.[k]));
+    const before = seen.length;
+    await method?.apply(o, args).catch(() => {});
+    const request = seen.slice(before).find((r) => r.url.startsWith("/owner/"));
+    assert.ok(request, `${c.sdk.ts}() sent nothing`);
+    sentBy.set(c.command, request);
   }
-  // A command with no arguments goes out by its own name.
-  const before = seen.length;
-  for (const c of api.owner.filter((c) => !c.input.required?.length && !c.input.allOf)) await o[c.sdk.ts]().catch(() => {});
-  const reached = new Set(seen.slice(before).map((r) => r.url.replace(/^\/owner\//, "")));
-  assert.deepEqual(api.owner.filter((c) => !c.input.required?.length && !c.input.allOf && !reached.has(c.command)).map((c) => c.command), []);
+  for (const [command, request] of sentBy) {
+    assert.equal(request.url, `/owner/${command}`, `${command} goes out by its own name`);
+    const required = api.owner.find((c) => c.command === command)?.input.required ?? [];
+    assert.deepEqual(required.filter((k) => !(k in (request.body ?? {}))), [], `${command} sends what it requires`);
+  }
+  assert.ok(sentBy.size > 100);
 });
 
-function nodeApi() {
-  // Compiled to build/test/: the repository's root is four folders up.
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "unbrowse-node", "agent-api.json");
+/** A value of the type a schema names, as a model or a caller might send one: whole thousands for numbers (a bounty). */
+function sample(schema: { type?: string | string[] } | undefined): unknown {
+  const type = Array.isArray(schema?.type) ? schema.type.find((t) => t !== "null") : schema?.type;
+  if (type === "number" || type === "integer") return 1000;
+  if (type === "boolean") return true;
+  if (type === "array") return [];
+  if (type === "object") return {};
+  return "x";
+}
+
+function nodeApi(): URL {
+  // Compiled to build/test/: the repository's root is four folders up, as client.test.ts and adapters.test.ts read it.
+  return new URL("../../../../unbrowse-node/agent-api.json", import.meta.url);
 }
 
 test("the owner takes over a site's page, drives it and gives it back", async () => {

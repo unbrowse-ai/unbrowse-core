@@ -173,3 +173,46 @@ test("without onError, a failure is reported once while it repeats, not at every
     assert.equal(reported.length, 1, "three refusals in a row, said once");
     assert.ok(reported[0] instanceof UnbrowseError && reported[0].code === "unauthorized");
   }));
+
+test("a line end cut between its CR and its LF is one line end, not two", async () => {
+  const s = server();
+  const stream = new EventStream(s.transport);
+  const got: unknown[] = [];
+  let opened = false;
+  stream.on("open", () => (opened = true));
+  stream.on("call", (p) => got.push(p));
+  await until(() => opened);
+  s.write(0, "event: call\r");
+  s.write(0, '\ndata: {"phase":"start"}\r');
+  s.write(0, "\n\r");
+  s.write(0, "\n");
+  await until(() => got.length === 1);
+  assert.deepEqual(got, [{ phase: "start" }], "the event keeps its name and its data");
+  stream.close();
+});
+
+test("a line that carried events and then broke starts its wait over", () =>
+  onMockClock(async () => {
+    let connection = 0;
+    const lines: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const fetch = async () => {
+      connection++;
+      return new Response(new ReadableStream<Uint8Array>({ start: (c) => void lines.push(c) }), { status: 200 });
+    };
+    const transport: Transport = { baseUrl: "http://127.0.0.1:7788", timeoutMs: 1000, fetch: fetch as typeof globalThis.fetch };
+    const stream = new EventStream(transport, () => {});
+    await settle();
+    lines[0]?.error(new Error("connection reset"));
+    await settle();
+    mock.timers.tick(500);
+    await settle();
+    assert.equal(connection, 2, "an empty line that broke waits half a second");
+    lines[1]?.enqueue(new TextEncoder().encode("event: activity\ndata: null\n\n"));
+    await settle();
+    lines[1]?.error(new Error("connection reset"));
+    await settle();
+    mock.timers.tick(500);
+    await settle();
+    assert.equal(connection, 3, "it carried an event, so the wait is half a second again, not a second");
+    stream.close();
+  }));

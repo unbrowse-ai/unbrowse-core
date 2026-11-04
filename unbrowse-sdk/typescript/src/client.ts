@@ -1,9 +1,11 @@
 import { Browser, type BrowserOptions } from "./browser.js";
-import { fieldsArg, inputStrings, omitEmpty, reportTool, toBrowseReply, toCallResult, toDoResult, toJudgeResult, toPagesResult, toReportResult, toRoute, toWhoami } from "./convert.js";
+import { fieldsArg, inputStrings, omitEmpty, pageArg, reportTool } from "./args.js";
+import { warnIgnored } from "./legacy.js";
+import { toBrowseReply, toCallResult, toDoResult, toJudgeResult, toPagesResult, toReportResult, toRoute, toWhoami } from "./convert.js";
 import { errorFor, noAgentToken } from "./errors.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
-import { env, retarget, send, tokenOf, transportFor, type Transport } from "./http.js";
+import { AGENT_TOKEN_ENV, authHeader, retarget, send, tokenOf, transportFor, type Transport } from "./http.js";
 import type { FoundNode, Started, StartOptions, UnbrowseNodeOptions } from "./options.js";
 import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, Login, Report, ReportResult, Route, Whoami } from "./types.js";
 
@@ -14,8 +16,13 @@ export type { UnbrowseNodeOptions } from "./options.js";
 
 // Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
 const START_MODULE = "./start.js";
-function starter(): Promise<typeof import("./start.js")> {
-  return import(/* @vite-ignore */ START_MODULE);
+async function starter(): Promise<typeof import("./start.js")> {
+  try {
+    return await import(/* @vite-ignore */ START_MODULE);
+  } catch (e) {
+    // A bundle that left start.js out (a page's, or a Node app's that inlined this package) can't start a node.
+    throw errorFor(`can't load ${START_MODULE} to start the node (Node.js only, beside this package): ${(e as Error).message}`, 0, "start_failed", undefined, { cause: e });
+  }
 }
 
 /**
@@ -30,10 +37,12 @@ export class UnbrowseNode {
   private started: Started | null = null;
   private autoStart: StartOptions | null;
   private starting: Promise<void> | null = null;
+  /** Counts `close()`s, so a start still on its way when the client is closed knows not to take over. */
+  private closings = 0;
   private caps: Promise<Capabilities> | null = null;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
-    this.transport = transportFor(opts, "UNBROWSE_AGENT_TOKEN");
+    this.transport = transportFor(opts, AGENT_TOKEN_ENV);
     this.session = opts.session ?? globalThis.crypto.randomUUID();
     this.autoStart = autoStartOptions(opts);
   }
@@ -72,6 +81,7 @@ export class UnbrowseNode {
    */
   async close(): Promise<void> {
     const s = this.started;
+    this.closings++;
     this.started = null;
     this.starting = null;
     this.caps = null;
@@ -89,7 +99,14 @@ export class UnbrowseNode {
       // A token given in the options goes with it; one in the environment is for the start to weigh (it may be another
       // node's).
       const opts: StartOptions = { ...this.autoStart, fetch: this.transport.fetch };
-      this.takeOver(await (await starter()).findOrStartNode(opts));
+      const closings = this.closings;
+      const found = await (await starter()).findOrStartNode(opts);
+      if (closings !== this.closings) {
+        // Closed while it started: what it started is stopped, not taken over.
+        await found.started?.stop();
+        throw errorFor("this client was closed while its node started", 0, "start_failed");
+      }
+      this.takeOver(found);
     })();
     try {
       await this.starting;
@@ -112,7 +129,7 @@ export class UnbrowseNode {
    * here, before anything is sent, by a node from before the option, which would read past it and may open its browser.
    */
   async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
-    if (tool === "unbrowse_do" && (args as PrimitiveArgs<"unbrowse_do">).browser === "never" && !(await this.capabilitiesOnce()).browserOption) {
+    if (tool === "unbrowse_do" && (args as PrimitiveArgs<"unbrowse_do">).browser === "never" && !(await this.capabilitiesOnce()).takesBrowserOption) {
       throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
     }
     const req = primitiveRequest(tool, args);
@@ -126,7 +143,7 @@ export class UnbrowseNode {
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
   async whoami(opts: Signal = {}): Promise<Whoami> {
-    return toWhoami(await this.primitive("unbrowse_whoami", {}, opts.signal));
+    return read(await this.primitive("unbrowse_whoami", {}, opts.signal), toWhoami);
   }
 
   /**
@@ -136,7 +153,8 @@ export class UnbrowseNode {
    */
   async capabilities(opts: Signal = {}): Promise<Capabilities> {
     const w = await this.whoami(opts);
-    return { browser: w.browser ?? "unknown", fetchesBrowser: w.fetchesBrowser === true, browserOption: w.browser !== undefined };
+    const takes = w.browser !== undefined;
+    return { browser: w.browser ?? "unknown", fetchesBrowser: w.fetchesBrowser === true, takesBrowserOption: takes, browserOption: takes };
   }
 
   /**
@@ -169,7 +187,7 @@ export class UnbrowseNode {
    */
   async search(query = "", opts: Signal = {}): Promise<Route[]> {
     const r = await this.primitive("unbrowse_search", { query }, opts.signal);
-    return r.routes.map(toRoute);
+    return read(r, (x) => x.routes.map(toRoute));
   }
 
   /**
@@ -183,12 +201,15 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    const r = await this.primitive("unbrowse_do", { goal, url: opts.url ?? "", ...this.doArgs(opts) }, opts.signal);
-    return toDoResult<T>(r);
+    const r = await this.primitive("unbrowse_do", { goal, url: omitEmpty(opts.url), ...this.doArgs(opts) }, opts.signal);
+    // One url asked is never answered as several pages.
+    if (r.how === "pages") throw errorFor("the node answered several pages to one", ANSWERED, "bad_response", r);
+    return read(r, (x) => toDoResult<T>(x));
   }
 
   /** What `do` sends beside the goal and its pages: the inputs, this client's session, and the options set. */
   private doArgs(opts: DoOptions | DoPagesOptions) {
+    warnIfPaying(opts);
     return {
       inputs: inputStrings(opts.inputs ?? {}),
       session: this.session,
@@ -213,9 +234,10 @@ export class UnbrowseNode {
    * (`how: "browse"`) and isn't opened: ask `do` for it alone. At most 100 pages.
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
-    const asked = pages.map(pageArg);
-    const r = await this.primitive("unbrowse_do", { goal, pages: asked, ...this.doArgs(opts) }, opts.signal);
-    return toPagesResult<T>(r);
+    const r = await this.primitive("unbrowse_do", { goal, pages: pages.map(pageArg), ...this.doArgs(opts) }, opts.signal);
+    // A node from before pages ran `do` for the goal and answered one: the status says it answered.
+    if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", ANSWERED, "unsupported", r);
+    return read(r, (x) => toPagesResult<T>(x));
   }
 
   /**
@@ -225,9 +247,10 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
+    warnIfPaying(opts);
     const args = { route_id: routeId, inputs: inputStrings(inputs), fields: fieldsArg(opts.fields) };
     const r = await this.primitive("unbrowse_call", args, opts.signal);
-    return toCallResult<T>(r);
+    return read(r, (x) => toCallResult<T>(x));
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
@@ -264,10 +287,11 @@ export class UnbrowseNode {
       route_id: omitEmpty(r.routeId),
       goal: omitEmpty(r.goal),
       url: omitEmpty(r.url),
-      tool: reportTool(omitEmpty(r.tool)),
+      // A tool name this client doesn't know goes as given, for the node to take or refuse.
+      tool: reportTool(omitEmpty(r.tool)) as PrimitiveArgs<"unbrowse_report">["tool"],
       error: omitEmpty(r.error),
     };
-    return toReportResult(await this.primitive("unbrowse_report", args, opts.signal));
+    return read(await this.primitive("unbrowse_report", args, opts.signal), toReportResult);
   }
 
   /**
@@ -287,7 +311,7 @@ export class UnbrowseNode {
       fields: fieldsArg(j.fields),
       writes: j.writes,
     };
-    return toJudgeResult(await this.primitive("unbrowse_judge", args, opts.signal));
+    return read(await this.primitive("unbrowse_judge", args, opts.signal), toJudgeResult);
   }
 
   /**
@@ -303,8 +327,8 @@ export class UnbrowseNode {
    * method per command; this is what it sends through.
    */
   async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
-    const r = await this.primitive("unbrowse_browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session }, opts.signal, opts.timeoutMs);
-    return toBrowseReply(r);
+    const body = { do: args, site: omitEmpty(opts.site), goal: omitEmpty(opts.goal), session: opts.session ?? this.session };
+    return read(await this.primitive("unbrowse_browse", body, opts.signal, opts.timeoutMs), toBrowseReply);
   }
 
   /**
@@ -313,24 +337,36 @@ export class UnbrowseNode {
    * now, so it doesn't start a node (`autoStart`): make a request first, or use `Unbrowse.start()`.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    const token = tokenOf(this.transport);
-    if (!token) throw noAgentToken();
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${token}` } };
+    const auth = authHeader(this.transport);
+    if (!auth) throw noAgentToken();
+    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: auth } };
   }
 }
 
-/** One page `doPages` asks for, as the node takes it: its inputs as strings. */
-function pageArg(p: PageAsk) {
-  return typeof p === "string" ? { url: p } : { url: p.url, goal: omitEmpty(p.goal), inputs: p.inputs && inputStrings(p.inputs) };
+/** A spend option from before the node paid fees itself: said once, since it no longer limits anything. */
+function warnIfPaying(opts: CallOptions): void {
+  if (opts.paysUsd !== undefined || opts.pays !== undefined) warnIgnored("paysUsd/pays", "the node pays a route's fee up to the owner's per-fetch maximum (setMaxFetch)");
+}
+
+/** The status of an answer the client reads: the transport hands over only answers the node gave as OK. */
+const ANSWERED = 200;
+
+/** An answer read into this package's shape; one too unlike the wire's to read is `bad_response`, never a TypeError. */
+function read<Wire, R>(answer: Wire, convert: (w: Wire) => R): R {
+  try {
+    return convert(answer);
+  } catch (e) {
+    if (!(e instanceof TypeError)) throw e;
+    throw errorFor(`the node answered in a shape this client can't read (${e.message})`, ANSWERED, "bad_response", answer, { cause: e });
+  }
 }
 
 /**
  * What `autoStart` starts with: the client's own options, then the ones it names. The address goes with them only
- * when it was named (here or as `UNBROWSE_NODE`); else the start finds it from the home and port it's given.
+ * when it was named here; else the start finds it (`UNBROWSE_NODE`, else the home and port it's given).
  */
 function autoStartOptions(opts: UnbrowseNodeOptions): StartOptions | null {
   const { autoStart, baseUrl, ...rest } = opts;
   if (!autoStart) return null;
-  const named = baseUrl ?? env("UNBROWSE_NODE");
-  return { ...rest, ...(named && { baseUrl: named }), ...(typeof autoStart === "object" ? autoStart : {}) };
+  return { ...rest, ...(baseUrl && { baseUrl }), ...(typeof autoStart === "object" ? autoStart : {}) };
 }

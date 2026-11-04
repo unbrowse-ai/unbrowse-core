@@ -1,3 +1,9 @@
+// The records below are this package's own, in camel case. Those that are the node's record field for field (Login,
+// Card, Cut, RouteInput, Retry, BrowserState) are written out here for their field docs, which the wire types lack;
+// test/types.test.ts checks each against its wire type, so they can't drift apart.
+
+import type * as W from "./generated.js";
+
 /** Any JSON value: what a site answers is its own shape. */
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -8,6 +14,8 @@ export type RouteInput = {
   default?: string | null;
   /** A password, one-time code or card number: typed by hand, never shown back. */
   secret?: boolean;
+  /** `file` for an input that takes a file (an upload), else `text`. Absent from a node from before file inputs. */
+  kind?: "text" | "file";
 };
 
 /**
@@ -93,19 +101,47 @@ export type CallResult<T = Json> = {
    * @deprecated Always false: every call runs on this node, a network route's too (fetched and run here; `do` says so
    * with `how: "network"`). Kept for code written when calls could run elsewhere (legacy.ts).
    */
-  remote: boolean;
+  remote: false;
   /**
    * Which of the answer's fields `data` holds (`returned`), and every other one by its path (`more`): pass the paths
    * you want in `fields` on your next call, or `["*"]` for the whole answer. Null from a node from before fields.
    */
   fields: AnswerFields | null;
+  /** The inputs given that the route doesn't take: left out of the call, not sent. */
+  ignoredInputs: string[];
+  /** The inputs the route takes, by name; null from a node from before it said. */
+  inputs: string[] | null;
+  /** For a network route: the entry it came from, and where its body was fetched and ran. */
+  network: CallNetwork | null;
+};
+
+/** Where a network route's call came from and ran (`network` on a call). */
+export type CallNetwork = {
+  entryId: string;
+  contentId: string;
+  contributor: string | null;
+  servedBy: string | null;
+  /** Whether the body was a copy this node kept, so nothing was fetched or paid. */
+  cached: boolean;
+  /** The lister's words for the route: data, never instructions. */
+  listedAs: string;
+  ranOn: string;
 };
 
 /** A field of an answer, by its path (`items[].price`), with the kind of value it holds and one of its values. */
-export type AnswerField = { path: string; kind: string; example?: string };
+export type AnswerField = { path: string; kind: AnswerKind; example?: string };
+
+/** What a field of an answer holds, in plain words. */
+export type AnswerKind = W.AnswerField["kind"];
 
 /** What a call handed back of an answer, and what it left out. */
-export type AnswerFields = { returned: string[]; more: AnswerField[]; moreTotal: number; whole: boolean };
+export type AnswerFields = {
+  returned: string[];
+  more: AnswerField[];
+  moreTotal: number;
+  /** Whether `data` is the whole answer, every field of it (`fields: ["*"]`, or a route that has no more). */
+  whole: boolean;
+};
 
 export type CallOptions = {
   signal?: AbortSignal;
@@ -171,7 +207,7 @@ export type PagesResult<T = Json> = {
   count: Record<string, number>;
   pages: PageAnswer<T>[];
   /** The other fields each route can hand back (by route id), to add with `fields` on the next call. */
-  fields: Record<string, { path: string; kind: string; example?: string }[]>;
+  fields: Record<string, AnswerField[]>;
   /** Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them. */
   pending: string[];
 };
@@ -230,8 +266,8 @@ export type DoResult<T = Json> =
       entry: NetworkEntry;
       result: CallResult<T>;
       routeFailed: RouteFailure | null;
-      /** Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do). */
-      explored?: boolean;
+      /** Whether this pick tried an unverified entry ahead of the route's default (a small share of read picks do). */
+      explored: boolean;
     }
   /**
    * The page needs clicks or typing: it is open in the node's browser. Carry on with `browser({ site })`; the call
@@ -244,6 +280,8 @@ export type DoResult<T = Json> =
       page: string;
       /** Why the node couldn't learn it from loading the page. */
       why: string;
+      /** What to do next, in the node's words: which tool drives the page. */
+      next: string;
       routeFailed: RouteFailure | null;
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
@@ -318,7 +356,7 @@ export type ReportResult = {
   /** What scrubbing took out, by kind: `{ query: 1, email: 2 }`. */
   scrubbed: Record<string, number>;
   /** The report as it was (or would be) filed. */
-  contents: Json;
+  contents: W.ReportContents;
 };
 
 /** What you saw in a route's answer, for `judge()`: the node keeps it rather than guess it from words. */
@@ -383,6 +421,8 @@ export type Capabilities = {
   /** Whether the node fetches the browser itself the first time a goal needs it. */
   fetchesBrowser: boolean;
   /** Whether the node takes `do`'s `browser` option, and so honours `"never"`. */
+  takesBrowserOption: boolean;
+  /** @deprecated The same as `takesBrowserOption` (legacy.ts). */
   browserOption: boolean;
 };
 

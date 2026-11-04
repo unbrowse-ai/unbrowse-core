@@ -95,3 +95,11 @@ test("without an app bundle, unbrowse app starts the window beside the programs,
   for (let i = 0; i < 50 && !existsSync(said); i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(readFileSync(said, "utf8").trim(), "unbrowse-window");
 });
+
+test("a skill that can't be put where asked is said plainly, not thrown", () => {
+  const blocker = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "a-file");
+  writeFileSync(blocker, "not a folder");
+  const r = spawnSync(process.execPath, [cli, "skill", join(blocker, "unbrowse")]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr.toString(), /^unbrowse: can't put the skill there/);
+});

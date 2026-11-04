@@ -15,3 +15,6 @@ export const agent = new UnbrowseOwner({ token: () => "owner" }).createAgent(key
 const spec: ToolSpec = selectTools({ include: ["do"] })[0] ?? TOOLS.do;
 export const answered = runTool(node, spec, { goal: "x" });
 export const raw = client.browse(["get", "url"], {});
+// The client's plumbing for the framework tools isn't part of what it publishes.
+// @ts-expect-error primitive() is internal
+export const internal = node.primitive;

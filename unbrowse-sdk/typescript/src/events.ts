@@ -20,6 +20,8 @@ export class EventStream {
   private aborter = new AbortController();
   /** The last failure reported without an `onError`, so a stream retrying the same failure says it once. */
   private lastReported: string | null = null;
+  /** Whether the line open now (or last) carried an event. */
+  private carried = false;
 
   constructor(
     private transport: Transport,
@@ -66,12 +68,16 @@ export class EventStream {
         if (!res.body) throw errorFor("the node's event stream had no body", res.status, "bad_response");
         this.lastReported = null;
         this.emit("open", null);
-        // The wait starts over only once the line carried an event: one that opens and drops at once still backs off.
-        if (await this.read(res.body)) wait = RETRY_FIRST_MS;
+        this.carried = false;
+        await this.read(res.body);
       } catch (e) {
         if (this.closed) return;
         this.failed(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable", undefined, { cause: e }));
       }
+      // The wait starts over once the line carried an event, however it ended: one that opens and drops at once (or
+      // fails to open) backs off.
+      if (this.carried) wait = RETRY_FIRST_MS;
+      this.carried = false;
       if (this.closed) return;
       await this.pause(wait);
       wait = Math.min(wait * 2, RETRY_LONGEST_MS);
@@ -80,9 +86,9 @@ export class EventStream {
 
   private failed(e: UnbrowseError) {
     if (this.onError) return this.onError(e);
-    const said = `${e.code}: ${e.message}`;
-    if (said === this.lastReported) return;
-    this.lastReported = said;
+    const failureKey = `${e.code}: ${e.message}`;
+    if (failureKey === this.lastReported) return;
+    this.lastReported = failureKey;
     report(e);
   }
 
@@ -99,30 +105,57 @@ export class EventStream {
     });
   }
 
-  /** Reads the stream's events until it ends: whether it carried any. */
-  private async read(body: ReadableStream<Uint8Array>): Promise<boolean> {
+  /** Reads the stream's events until it ends, noting when one came (`carried`). */
+  private async read(body: ReadableStream<Uint8Array>): Promise<void> {
     const reader = body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let carried = false;
+    const lines = new LineEnds();
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) return carried;
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
-        let end: number;
-        while ((end = buf.indexOf("\n\n")) >= 0) {
-          const event = parseEvent(buf.slice(0, end));
+        if (done) return;
+        for (const block of lines.blocks(value)) {
+          const event = parseEvent(block);
           if (event) {
-            carried = true;
+            this.carried = true;
             this.emit(event.name, event.payload);
           }
-          buf = buf.slice(end + 2);
         }
       }
     } finally {
       reader.releaseLock();
     }
+  }
+}
+
+/**
+ * The stream's bytes as blocks of lines, one per event. A line ends in `\r\n`, `\r` or `\n`; a `\r` that ends a chunk is
+ * held until the next, since the `\n` that may follow it belongs to the same line end.
+ */
+export class LineEnds {
+  private decoder = new TextDecoder();
+  private buf = "";
+  private heldCr = false;
+
+  /** The blocks the bytes complete, in order. */
+  blocks(bytes: Uint8Array): string[] {
+    let text = this.decoder.decode(bytes, { stream: true });
+    if (this.heldCr) {
+      // The held \r ends a line, with the \n that follows it if one does.
+      text = "\n" + (text.startsWith("\n") ? text.slice(1) : text);
+      this.heldCr = false;
+    }
+    if (text.endsWith("\r")) {
+      this.heldCr = true;
+      text = text.slice(0, -1);
+    }
+    this.buf += text.replace(/\r\n?/g, "\n");
+    const out: string[] = [];
+    let end: number;
+    while ((end = this.buf.indexOf("\n\n")) >= 0) {
+      out.push(this.buf.slice(0, end));
+      this.buf = this.buf.slice(end + 2);
+    }
+    return out;
   }
 }
 

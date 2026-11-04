@@ -1,9 +1,7 @@
 /**
- * Unbrowse as OpenAI Agents SDK tools: `new Agent({ name, instructions, tools: unbrowseTools() })`.
- *
- * Each tool is the node's MCP tool of the same name, with its description and input schema, and answers what the MCP
- * server would, as JSON text: the node's answer, or `{ error, code }` when a call fails, so the model reads what went
- * wrong. The tools aren't strict: a route's `inputs` is an open map, which strict mode can't describe.
+ * Unbrowse as OpenAI Agents SDK tools: `new Agent({ name, instructions, tools: unbrowseTools() })`. Each answers the
+ * node's JSON as text, as the MCP server would (`buildTools` in core.ts says how). The tools aren't strict: a route's
+ * `inputs` is an open map, which strict mode can't describe.
  */
 import { tool, type FunctionTool } from "@openai/agents";
 import type { UnbrowseNode, UnbrowseNodeOptions } from "../client.js";
@@ -11,10 +9,7 @@ import { asText, buildTools, type UnbrowseToolsOptions } from "./core.js";
 
 export { DEFAULT_TOOLS, TOOLS, type ToolName, type UnbrowseToolsOptions } from "./core.js";
 
-/**
- * The Unbrowse tools as OpenAI Agents function tools. `node` defaults to `new Unbrowse()`, which reads
- * `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
- */
+/** The Unbrowse tools as OpenAI Agents function tools. */
 export function unbrowseTools(node?: UnbrowseNode | UnbrowseNodeOptions, opts: UnbrowseToolsOptions = {}): FunctionTool[] {
   return buildTools(
     node,

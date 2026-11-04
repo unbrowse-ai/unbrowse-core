@@ -1,9 +1,14 @@
 // The options a client of the agent API takes, and those for the node it starts: in a module of their own, so the
 // client (client.ts) and the starting (start.ts, Node.js only) each read them without reading each other.
 
+import type { TokenSource } from "./http.js";
+
 export type UnbrowseNodeOptions = {
-  /** The agent token from the setup the Unbrowse app shows when it makes the key. Defaults to `UNBROWSE_AGENT_TOKEN`. */
-  token?: string;
+  /**
+   * The agent token from the setup the Unbrowse app shows when it makes the key, or a function read for each request.
+   * Defaults to `UNBROWSE_AGENT_TOKEN`.
+   */
+  token?: TokenSource;
   /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. */
   baseUrl?: string;
   /** Per-request timeout. Defaults to 330 s: `do` may walk a page, and a call may heal by walking it again. */
@@ -41,4 +46,4 @@ export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
 };
 
 /** What a client needs of the node it found or started: its address, a token for it, and the process it started. @internal */
-export type FoundNode = { baseUrl: string; token: string; started: Started | null };
+export type FoundNode = { baseUrl: string; token: TokenSource; started: Started | null };

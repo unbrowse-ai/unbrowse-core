@@ -171,6 +171,7 @@ const node = () => new UnbrowseNode({ token: TOKEN, baseUrl: base + "/" });
 const last = () => seen[seen.length - 1];
 
 test("reads the token and address from the environment", async () => {
+  const was = { node: process.env.UNBROWSE_NODE, token: process.env.UNBROWSE_AGENT_TOKEN };
   process.env.UNBROWSE_NODE = base;
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
@@ -178,8 +179,11 @@ test("reads the token and address from the environment", async () => {
     assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", fetchesBrowser: false, browserFetch: false });
     assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
   } finally {
-    delete process.env.UNBROWSE_NODE;
-    delete process.env.UNBROWSE_AGENT_TOKEN;
+    // As it found them: a shell that sets either keeps it for the tests after this one.
+    for (const [k, v] of [["UNBROWSE_NODE", was.node], ["UNBROWSE_AGENT_TOKEN", was.token]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 
@@ -208,7 +212,7 @@ test("do calls the route that does the goal, sending nothing about payment", asy
   assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, session: n.session });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
-  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: [], inputs: null, network: null });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
@@ -265,7 +269,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, truncated: null, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false, fields: null, ignoredInputs: [], inputs: null, network: null });
 });
 
 test("a call whose answer was cut down says where, how much, and where the whole of it is", async () => {
@@ -345,10 +349,10 @@ test("logins are references only", async () => {
 
 test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
   assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", fetchesBrowser: false, browserFetch: false });
-  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
+  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, takesBrowserOption: true, browserOption: true });
   const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
   assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });
-  assert.deepEqual(await old.capabilities(), { browser: "unknown", fetchesBrowser: false, browserOption: false });
+  assert.deepEqual(await old.capabilities(), { browser: "unknown", fetchesBrowser: false, takesBrowserOption: false, browserOption: false });
 });
 
 test("a goal that needs the browser the node lacks throws BrowserMissingError, saying what and how", async () => {
@@ -390,7 +394,7 @@ test("the browser's methods throw BrowserMissingError on a node without it", asy
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {
   const b = node().browser({ site: "chat.example.com" });
   const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
-  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", session: b.session });
   assert.equal(r.owner, "done");
   assert.equal(r.url, "https://chat.example.com/inbox");
   await b.askOwner("pass the check");
@@ -401,7 +405,7 @@ test("a browser asks the owner for what only they can do, and hears how it went"
 test("a browser keeps to its site and goal, and gathers what it learned", async () => {
   const b = node().browser({ goal: "send a message" });
   const opened = await b.open("https://chat.example.com/inbox");
-  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: b.session });
+  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], goal: "send a message", session: b.session });
   assert.equal(b.site, "chat.example.com");
   assert.equal(opened.routeForGoal?.routeId, "send-message");
   assert.equal(b.routeForGoal?.routeId, "send-message");
@@ -564,3 +568,13 @@ test("candidates is verifyCandidates under its earlier name: the same request", 
   assert.deepEqual([last().method, last().url], [first.method, first.url]);
   assert.match(first.url, /verify/);
 });
+
+test("closing a client while its node starts leaves nothing taken over, and the next request starts again", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, autoStart: { baseUrl: base } });
+  const first = n.whoami();
+  await n.close();
+  await assert.rejects(first, (e: unknown) => e instanceof UnbrowseError && e.code === "start_failed" && /closed while its node started/.test(e.message));
+  assert.equal((await n.whoami()).node, "lewis-mac", "a request after close starts (here: finds) the node again");
+  await n.close();
+});
+
