@@ -176,24 +176,24 @@ There is no bond price to close (spec §85), so no write pays for quiet epochs: 
 
 ### Bounties
 
-`Bounties.sol` (spec §80, papers PR lekt9/unbrowse-papers#46, merged to staging 6ab23ea). No deployment ships it by default (R8.11 OPEN):
-the node's `chain::deploy` names none. Where a Settlement names bounties, the owner works them without calldata:
+`Bounties.sol` (spec §80, §84). Every deployment ships it (R8.11, decided 4 November 2026): `DeployLean`, the node's
+`chain deploy` and the devnet. The owner works bounties without calldata:
 `unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
 `bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). By default the node also
-reports, releases and declines for the owner as its agent judges (spec §88, `bounty auto`), with the same calls below. The node signs each with its
-own key; an amount that isn't whole thousands is refused before anything is signed. Gas from the forge gas report on
-`test/lean/Bounties.t.sol`, not from a chain.
+reports, names and declines for the owner as its agent judges (spec §88, `bounty auto`), with the same calls below. The
+node signs each with its own key, and refuses an amount that isn't whole thousands before anything is signed. Gas is from
+the forge gas report on `test/lean/Bounties.t.sol` and `BountiesAttacks.t.sol`, not from a chain.
 
 | Action | Call | Gas (forge) | Token | Who |
 |---|---|---:|---|---|
-| Post a bounty stake (`bounty post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 207,656 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
-| Report an entry (`bounty report`) | `Bounties.report(intent, entryId)` | 133,449 median | | The entry's own builder |
-| Release on the poster's own passed paid call (`bounty verify <id> <report>`) | `Bounties.release(id, rid, agent, epoch, line)`, or `releaseFor(…, sig)` with the poster's EIP-712 verify | up to 452,514 | 5% of the stake burned, 5% to the platform, the builder's 40% into its bond then vesting, the poster's 50% into its bond, staked on the route | The poster, naming the report (anyone with its signature, `releaseFor`); only its own claimed line for at least the entry's fee works; a declined report never releases |
-| Move a failed route's stake | `Bounties.reopen(id)`, then `release` on the next report | 147,400 median, then `release` | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
-| Collect a vested builder grant | `Bounties.collect(gid)` | up to 73,796 | to the builder, or burned on a fraud before it vested | Anyone, 14 epochs on |
-| Withdraw an unreleased stake (`bounty withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,346 + 38,498 median | back in full, once every report counted when the withdrawal was asked is declined | The poster |
-| Decline reports (`bounty decline`) | `Bounties.decline(id, rid)`: `rid` and every report before it, one write | 55,207 median | free | The poster, within 30 epochs of the report |
-| Burn a silent stake | `Bounties.burnSilent(id, rid)` | 44,041 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report |
+| Post a bounty stake (`bounty post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 210,630 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
+| Report an entry against a stake (`bounty report`) | `Bounties.report(id, entryId)` | 186,794 median | | The entry's own builder, one live report per stake |
+| Release by a named call (`bounty verify <id> <report>`, or the agent's yes) | no call of its own. The poster's next passed paid line to the reported entry carries `bounty = naming(id, rid)`. Settlement's claim of that line calls `Bounties.named` | about 512,000 more in the claim on cold storage. The claim must carry `BOUNTY_GAS` (1,000,000) for it, or it reverts | 5% of the stake burned and 5% to the platform; the builder's 40% staked on the route as its bond; the poster's 50% staked on the route in its bond | Whoever claims the line, under the poster's own voucher. Only a counting line releases: passed, at least the entry's fee. A declined report never releases |
+| Move a failed route's stake | `Bounties.reopen(id)`, then a named call to the next report | 220,118 median, then the claim | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
+| Withdraw an unreleased stake (`bounty withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,292 + 37,223 median | back in full, once a batch decline answers every report filed before the request | The poster |
+| Decline a report (`bounty decline <id> <report>`) | `Bounties.decline(rid)` | 32,038 median | free | The poster, within 30 epochs of the report |
+| Decline every report on a stake (`bounty decline <id>`) | `Bounties.declineThrough(id, rid)`: every live report on the stake up to `rid`, one write | 35,587 median | free | The poster |
+| Burn a silent stake | `Bounties.burnSilent(rid)` | 36,694 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report filed before any withdrawal request |
 
 ### The operator's actions
 
