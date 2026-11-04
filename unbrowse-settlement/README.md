@@ -152,10 +152,9 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `_kept[payer][agent][epoch]` | the most generous terms a key held for an epoch before a re-authorisation lowered them |
 | `_claimed[payer][agent][epoch]` | the total claimed under one voucher stream |
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)` |
-| `_bond[wallet]` | `filled`, `base`, `joinedEpoch`, `baseEpoch`, `joined`, `left`, `tenure`, `unbonding`, `unbondAt` |
-| `bondPrice`, `_closeAt[epoch]`, the join window | the network bond price and its history |
+| `_bond[wallet]` | `filled`, `joined`, `left`, `tenure`: the bond is the wallet's stake on routes in `RouteStakes` (R6.24, spec §85), so this holds no price, balance or schedule of its own |
 | `_vesting[wallet][14]`, `_matured[wallet]` | claims still vesting, one bucket per epoch, and vested ones folded out |
-| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `passed` (passed lines claimed for its current contributor), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
+| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
 | `feeOf[contributor]` | the contributor's fee, one price for every entry it lists |
 | `holding[holder][routeId]` | a public note that a node serves a route |
 | `escrow[domainHash]` | each domain's escrow; who it is paid to is `Domains`'s |
