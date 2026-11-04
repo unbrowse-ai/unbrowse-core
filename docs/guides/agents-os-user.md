@@ -117,7 +117,7 @@ still works until you revoke it (the window's Money, Agents, or the SDK's `agent
 |---|---|---|---|
 | The user | `useradd --system --user-group`: no password, its own group, shell `/bin/sh` | `dscl`: UID and GID free below 500 (hidden), its own group (never `staff`), password `*`, `IsHidden 1` | `New-LocalUser`, a standard user in `Users` only, with a random password kept in the owner's Credential Manager |
 | Its home | `/var/lib/unbrowse-agent`, 0700 | `/Users/unbrowse-agent`, 0700 | `%ProgramData%\Unbrowse\agent`, no inherited access, only it, the owner and SYSTEM |
-| Running as it | sudoers rule, `sudo -u` | sudoers rule, `sudo -u` | `Start-Process -Credential` |
+| Running as it | sudoers rule, `sudo -u` | sudoers rule, `sudo -u` | a process started with its logon (`ProcessStartInfo`) |
 | The owner's secrets | `~/.unbrowse` 0700, its files without group or other bits; Secret Service per user | the same; the Keychain per user | the owner's profile, which only the owner, SYSTEM and Administrators can open; Credential Manager per user |
 
 ## What it doesn't close
