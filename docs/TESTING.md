@@ -154,8 +154,9 @@ Two of them print what they measure:
 
 - `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines and prints each receipt's gas beside the claim model
   (`chain::CLAIM_GAS`). It fails if a claim takes more than the model, or the model is 15% or more above it. On
-  1 November 2026, on Settlement v2: 274,292 gas for one line (model 278,800), 2,539,498 for 40 (model 2,572,000),
-  and 1,535,830 for 10 lines paying 11 wallets (model 1,564,000). It prints every shape before judging any.
+  3 November 2026, on the stake-only bond (every claim of a listing wallet withholds half and stakes it, R6.9):
+  302,795 gas for one line (model 314,500), 2,622,144 for 40 (model 2,674,000), and 1,933,241 for 10 lines paying 11
+  wallets (model 1,957,000). It prints every shape before judging any.
 - `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
   the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent
   key is granted on the chain.
@@ -211,11 +212,15 @@ USDC counts as an ERC-20.
 `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
 don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
 their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
-binding that seasons returns its deposits and may change hands after; a witness that left, or hasn't its answer deposit
+binding that seasons returns its deposits and may change hands after; a witness that unstaked, or hasn't its answer deposit
 at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
 backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
 block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
-a hash that is gone burns the deposit). `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
+a hash that is gone burns the deposit). Since spec §85 item 6 they also check the stake-weighted draw: dust-stake
+wallets are almost never drawn, so a majority of witnesses costs a majority of pledged stake; each answer deposit is
+10% of its witness's pledge and a re-check deposits the largest one held; a witness that pledges again after a request,
+or whose stake lapsed, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
+fees are USDC, a failed request's rest joining the burn buffer. `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
 that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
 still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
 `a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`

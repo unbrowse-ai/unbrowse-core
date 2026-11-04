@@ -555,7 +555,7 @@ pub(crate) mod tests {
         chain::mint_stand_in(&anvil.url(), &circle, net.usdc, owner, 10.0).await;
         let Ok(chain::Mode::Live(l)) = chain::chosen() else { panic!("arc-testnet") };
         let seed = chain::PoolSeed { usdc: 10.0, unb: 10.0 };
-        let (_, file) = chain::deploy_shared(&l, n.keys.as_ref(), Some(seed)).await.expect("deployed");
+        let (_, file) = chain::deploy_shared(&l, n.keys.as_ref(), Some(seed), &chain::DEVNET_OPEN).await.expect("deployed");
         n.chain.find_settlement().await.expect("Settlement found");
         assert_eq!(n.chain.deployed().unwrap().settlement, file.deployment.unwrap().settlement);
 

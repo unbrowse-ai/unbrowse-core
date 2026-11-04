@@ -150,8 +150,10 @@ pub(super) async fn route_stakers(p: &impl Provider, stakes: Address, from: u64,
     Ok(out)
 }
 
-/// Closes a case once its vote is over, then settles every backer its proof froze: their share of the cap is burned
-/// and they are marked, unless the backers were spared.
+/// Closes a case, in up to two steps (R6.16, R6.34): once its vote is over, the court decides whether the backers are
+/// spared, and the node settles every backer its proof froze (their share of the cap is burned and they are marked,
+/// unless spared); once no earlier commitment can still be revealed, `claims.vest` after the first reveal, the court
+/// pays the reporter's share. Called after both, one call does both.
 pub async fn fraud_close(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
@@ -324,7 +326,18 @@ pub async fn vote_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
     let salt = keccak256(format!("{me:#x}/{pair:#x}/{}", store::now()).as_bytes());
     let c = court.voteCommitment(pair, accidental, salt, me).call().await.map_err(|e| e.to_string())?;
-    let tx = send!(court.commitVote(pair, c), "committing the vote");
+    // The juror's own stake is read on the routes it has counted on throughout (R6.34): every route it holds stake on,
+    // in ascending order, as the court takes them.
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let mut routes = Vec::new();
+    for r in staked_routes(&p, st_addr, d.block, me).await? {
+        if !st.stakeOf(r, me).call().await.map_err(|e| e.to_string())?.staked.is_zero() {
+            routes.push(r);
+        }
+    }
+    routes.sort();
+    let tx = send!(court.commitVote(pair, c, routes), "committing the vote");
     Ok((tx, format!("{salt:#x}")))
 }
 
