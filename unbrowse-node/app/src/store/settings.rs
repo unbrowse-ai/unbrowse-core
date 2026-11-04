@@ -122,10 +122,15 @@ fn claim_gas_share() -> f64 {
 /// A claim gas share the owner may set: a share of what a claim pays, zero or more. Zero claims only once lines fill
 /// a batch or their epoch is over.
 pub fn check_claim_gas_share(share: f64) -> Result<f64, String> {
-    if share.is_finite() && share >= 0.0 {
-        Ok(share)
+    non_negative(share, "the share of a claim its gas may cost is a number, zero or more")
+}
+
+/// `x` when it is a number, zero or more; else `why`.
+fn non_negative(x: f64, why: &str) -> Result<f64, String> {
+    if x.is_finite() && x >= 0.0 {
+        Ok(x)
     } else {
-        Err("the share of a claim its gas may cost is a number, zero or more".into())
+        Err(why.into())
     }
 }
 
@@ -134,9 +139,7 @@ impl Settings {
     pub fn claim_gas_share(&self) -> f64 {
         check_claim_gas_share(self.claim_gas_share).unwrap_or(crate::chain::CLAIM_GAS_SHARE)
     }
-}
 
-impl Settings {
     /// The verifying-by-use budget the node holds to; one it can't read is off.
     pub fn auto_stake(&self) -> f64 {
         check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
@@ -144,7 +147,7 @@ impl Settings {
 
     /// The check budget the node holds to; one it can't read spends nothing.
     pub fn check_budget(&self) -> f64 {
-        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
+        check_check_budget(self.check_budget_usdc).unwrap_or(0.0)
     }
 
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
@@ -152,9 +155,7 @@ impl Settings {
     pub fn max_fetch(&self) -> f64 {
         check_max_fetch(self.max_fetch_usdc).unwrap_or(0.0)
     }
-}
 
-impl Settings {
     /// The listing writes a day the node makes by itself.
     pub fn list_per_day(&self) -> u32 {
         if self.share_routes == ShareMode::Off {
@@ -192,11 +193,12 @@ fn max_fetch() -> f64 {
 
 /// A per-fetch maximum the owner may set: a sum of USDC, zero or more.
 pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
-    if usdc.is_finite() && usdc >= 0.0 {
-        Ok(usdc)
-    } else {
-        Err("the most the node pays to fetch one route is a sum of USDC, zero or more".into())
-    }
+    non_negative(usdc, "the most the node pays to fetch one route is a sum of USDC, zero or more")
+}
+
+/// A check budget the owner may set: a sum of USDC an epoch, zero or more.
+pub fn check_check_budget(usdc: f64) -> Result<f64, String> {
+    non_negative(usdc, "the check budget is a sum of USDC, zero or more")
 }
 
 /// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
@@ -208,11 +210,7 @@ fn check_budget() -> f64 {
 
 /// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
 pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
-    if unb.is_finite() && unb >= 0.0 {
-        Ok(unb)
-    } else {
-        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
-    }
+    non_negative(unb, "the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more")
 }
 
 /// Which routes the node lists by itself.

@@ -23,10 +23,13 @@
 //! wallet's grant and deposit as it checks any payer's. *(contract for the grant and the deposit; client for which payer
 //! a node names.)*
 
+use std::sync::Arc;
+
 use alloy::primitives::Address;
 use serde::Serialize;
 
-use crate::{agents, chain, link, store, node::St};
+use crate::node::Node;
+use crate::{agents, chain, link, store};
 
 /// A call the owner's wallet sends, as any wallet takes one: where to, and the calldata.
 #[derive(Serialize)]
@@ -50,7 +53,7 @@ pub struct Grant {
 }
 
 /// The owner's wallet linked to this node.
-fn wallet(node: St) -> Result<Address, String> {
+fn wallet(node: &Arc<Node>) -> Result<Address, String> {
     let l = link::signed_in(node).ok_or(NO_LINK)?;
     l.owner.parse().map_err(|_| format!("the sign-in names no wallet: {}", l.owner))
 }
@@ -65,7 +68,7 @@ fn covers(have: Option<(f64, u64)>, cap: f64, expires: u64) -> bool {
 
 /// The calls the owner's wallet sends to grant this node's live keys against its own deposit, at the cap and expiry
 /// each has here. The node can't send them: a grant is its payer's own.
-pub async fn grant(node: St<'_>) -> Result<Grant, String> {
+pub async fn grant(node: &Arc<Node>) -> Result<Grant, String> {
     let w = wallet(node)?;
     // A grant the wallet has sent since the last pass is taken now, not at the next hourly one.
     follow(node).await;
@@ -90,7 +93,7 @@ pub const RENEW_BEFORE_SECS: u64 = agents::RENEW_BEFORE_SECS;
 /// The grants the sign-in page sends from the owner's wallet for this node's live keys, at each key's cap and expiry
 /// (never without one). Without `wallet` (a first sign-in, the wallet not known yet), every live key; with it, only
 /// those the wallet doesn't grant at that cap and expiry. Empty off a deployment.
-pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::PageGrant> {
+pub async fn page_grants(node: &Arc<Node>, wallet: Option<Address>) -> Vec<link::PageGrant> {
     let Ok(d) = node.chain.deployed() else { return vec![] };
     let mut out = Vec::new();
     for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
@@ -106,7 +109,7 @@ pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::Pag
 }
 
 /// The soonest a wallet grant to one of this node's live keys runs out, when that is within `RENEW_BEFORE_SECS`.
-async fn renew_due(node: St<'_>, w: Address) -> Option<u64> {
+async fn renew_due(node: &Arc<Node>, w: Address) -> Option<u64> {
     let now = store::now();
     let mut soonest = None;
     for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > now) {
@@ -134,7 +137,7 @@ pub fn pays_from_wallet(granted: bool, free: f64, need: f64) -> bool {
 /// effect from the next voucher epoch when the key already has lines in this one, so a stream keeps the payer it began
 /// under. Run each background pass, with the keys' upkeep (`agents::keep_granted`), and whenever the owner looks
 /// (`grant`, `list`), so a grant the wallet just sent is taken at once.
-pub async fn follow(node: St<'_>) {
+pub async fn follow(node: &Arc<Node>) {
     let Ok(w) = wallet(node) else { return };
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
     // A deposit that couldn't be read leaves every key's payer as it is, until a pass that can read it.
@@ -200,7 +203,7 @@ pub struct OwnerNodes {
     pub renew_by: Option<u64>,
 }
 
-pub async fn list(node: St<'_>) -> Result<OwnerNodes, String> {
+pub async fn list(node: &Arc<Node>) -> Result<OwnerNodes, String> {
     let w = wallet(node)?;
     follow(node).await;
     let mine = agents::list();

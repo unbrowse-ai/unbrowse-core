@@ -22,7 +22,7 @@ pub use agent_browser_core::cdp;
 
 pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step};
 pub use client::RouteClient;
-pub use identity::{at_or_under, on_site, same_site, site_of};
+pub use identity::{at_or_under, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
 pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
 pub use replay::{replay_http, HttpReplay, ReplayError};

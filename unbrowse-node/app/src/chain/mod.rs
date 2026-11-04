@@ -143,7 +143,7 @@ sol!(
 /// The pinned leak program's verifying key (`unbrowse-leak-prover vkey`): the program, and so the detector version it
 /// runs (`fraud.detector`), that a leak proof must be a proof of. Rebuilt with the prover whenever the detector or the
 /// program changes, and checked against the prover's own answer in the prover's tests.
-pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
+pub const LEAK_PROGRAM: &str = include_str!("../../../prover/program.vkey");
 
 /// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one.
 fn leak_mock() -> bool {
@@ -792,20 +792,63 @@ mod served;
 mod discovery;
 mod reputation;
 mod bounty;
-pub use live_network::*;
-pub use amounts::*;
-pub use deploy::*;
-pub use gas::*;
-pub use wallet::*;
-pub use stake::*;
-pub use court::*;
-pub use claims::*;
-pub use entries::*;
-pub use grants::*;
-pub use served::*;
-pub use discovery::*;
-pub use reputation::*;
-pub use bounty::*;
+
+// Each part's items, named: `pub` for the node, `pub(crate)` and private for the other parts (`super::*`).
+pub use live_network::{existing_var, home_network_file, network_file, v4_pool, Existing, Missing, NetworkFile, V4Pool, V4_VARS};
+use live_network::usable;
+pub use amounts::{gas_f, gas_units, unb_f, unb_units, usdc_f, usdc_fee_units, usdc_units, UNB_DECIMALS};
+use amounts::{units, whole, Round};
+pub use deploy::{deploy_shared, PoolSeed};
+use deploy::deploy_as;
+pub use gas::{gas_price, gas_short, GasShort};
+pub(crate) use gas::{as_signer, can_send, log, logs, needs_gas, short_of, WRITE_GAS};
+use gas::{log_windows, paying, settlement_logs, DEPLOY_GAS};
+pub use wallet::{deposit, faucet, money_parts, request_withdraw, signed_unclaimed, to_fund, top_up, wallet, withdraw_to, SPLIT, WalletView};
+pub(crate) use wallet::approve;
+pub use stake::{check_due, collect_delegation, collect_pool, delegate, delegation, entry_route, free_bond, leave, pool_inflow, post_bond, release_route, request_unbond, route_key, route_pool, route_stake, set_commission, stake_route, unbond, unbond_due, undelegate, unstake_route, withdraw_exit, CHECK_EVERY, Delegation, RouteStake};
+pub(crate) use stake::{fixed, keep_fixed, staked_routes, stakes_of};
+pub use court::{fraud_close, fraud_commit, fraud_reveal, leak_case, leak_close, leak_commit, leak_reveal, leak_verifier_is_mock, leaks_since, mark_broken, register_backers, show_listing, vote_commit, vote_reveal, LeakEvent, ProofListing, ProofListings};
+use court::{court_of, sig_bytes};
+pub use claims::{burn_batch, check_lines, claim, claim_due, claim_reserve, earners, fail_free, line_leaf, proves, receipts, reserve, running_voucher, spent_key, voucher_digest, CLAIM_BATCH, CLAIM_GAS, CLAIM_GAS_SHARE, ClaimWhen, Receipt, Reserved, Running};
+#[cfg(test)]
+pub use claims::{add_network_receipt, add_receipt};
+pub(crate) use claims::Claim;
+use claims::{chargeable_failures, claim_size, ledger, unclaimed, CLAIMING};
+pub use entries::{content_entry_id, delist_entry, domain_hash, entry_id, fee_of, fee_of_wallet, hold_entry, holds_of, is_holding, latest_block, listings_of, paid_since, post_root, relist_entry, root_block, set_fee, EntryView};
+#[cfg(test)]
+pub use entries::{entry, hold, list_entry, test_entry};
+pub use grants::{advance_day, agent_grant, agent_spend, agent_terms, authorize, authorize_call, current_epoch, grant_of, granted_by, payer_of, revoke};
+pub use served::{backstop_overdue, board, chain_time, check_stream, claim_for_others, claim_owed, owe, owed_key, owed_of, spendable, spendable_usdc, stream, withdraw_vested_to, BoardRow, PaidLine};
+pub(crate) use served::backstop_due;
+use served::paid_out;
+pub use discovery::{agent_room, check_agent, domain, entry_by_hash, listed_entries, owner_address};
+use discovery::credited;
+pub use reputation::standings;
+pub use bounty::{bounty_decline, bounty_list, bounty_post, bounty_report, bounty_show, bounty_units, bounty_verify, bounty_withdraw, BountyDone, BountyView};
+
+// Named only by the tests.
+#[cfg(test)]
+use live_network::{named_by_env, read_network_file};
+#[cfg(test)]
+pub use deploy::mainnet_guard;
+#[cfg(test)]
+use deploy::v4_guard;
+#[cfg(test)]
+use gas::LOG_WINDOW;
+#[cfg(test)]
+pub use wallet::gas_is_usdc;
+#[cfg(test)]
+use wallet::DEPOSIT_AUTH_SECS;
+#[cfg(test)]
+pub use claims::{burn_offset, claim_fits, voucher_over};
+#[cfg(test)]
+pub(crate) use claims::merkle;
+#[cfg(test)]
+use claims::{chargeable, covered_by, line_of, receipts_path};
+#[cfg(test)]
+use served::BACKSTOP_WAIT;
+#[cfg(test)]
+pub use reputation::reputation_history;
 
 #[cfg(test)]
 mod tests;

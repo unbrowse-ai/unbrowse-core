@@ -55,7 +55,6 @@ pub struct Node {
     pub(crate) share: share::Share,
 }
 
-pub(crate) type St<'a> = &'a Arc<Node>;
 
 pub(crate) fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
     let id = load_or_create(store).map_err(|e| e.to_string())?;
@@ -126,7 +125,7 @@ pub(crate) fn host_name() -> String {
         .to_lowercase()
 }
 
-pub(crate) fn identity(node: St) -> Result<IdentityView, String> {
+pub(crate) fn identity(node: &Arc<Node>) -> Result<IdentityView, String> {
     node.identity.reading().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
 }
 

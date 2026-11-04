@@ -15,10 +15,6 @@ pub(super) enum Sent {
     Frame(usize),
 }
 
-/// Whether a frame's text carries a value, as typed or as it would sit inside a JSON string.
-pub fn frame_carries(data: &str, value: &str) -> bool {
-    carries_text(data, value)
-}
 
 pub(super) fn json_escaped(v: &str) -> String {
     let quoted = serde_json::to_string(v).unwrap_or_default();
@@ -128,7 +124,7 @@ pub(super) fn socket_route(session: &unbrowse_learn::session::Session, j: usize,
         (r, _) => r.is_some(),
     };
     let values = frame_values(session, since, until, page);
-    let carries_a_value = |d: &str| values.iter().any(|(_, v, _)| frame_carries(d, v));
+    let carries_a_value = |d: &str| values.iter().any(|(_, v, _)| carries_text(d, v));
     let opening = mine
         .iter()
         .filter(|e| e.kind == "sent" && e.opcode == 1 && e.t <= open.t + 3.0 && e.t < frame.t)

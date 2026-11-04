@@ -8,9 +8,7 @@ use super::*;
 /// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
 /// never tried again another way: it may have landed.
 pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
-    if store::load_settings().paused {
-        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
-    }
+    unpaused()?;
     let goal = body.goal.trim().to_string();
     if goal.is_empty() {
         return Err(Fail::Status(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));

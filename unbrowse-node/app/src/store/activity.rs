@@ -43,9 +43,9 @@ impl Activity {
         self
     }
 
-    /// The UNB it moved.
-    pub fn unb(mut self, unb: impl Into<Option<f64>>) -> Activity {
-        self.unb = unb.into();
+    /// What it moved, as the struct's `unb` field holds it: USDC for fees, deposits and earnings, UNB for the bond.
+    pub fn amount(mut self, amount: impl Into<Option<f64>>) -> Activity {
+        self.unb = amount.into();
         self
     }
 

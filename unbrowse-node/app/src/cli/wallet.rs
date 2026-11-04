@@ -74,7 +74,7 @@ pub(crate) fn backup_cli(export: bool, file: &str) -> i32 {
             }
             let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| e.to_string())?;
             let v = export_root(&root, pass)?;
-            write_private(path, v.backup.as_bytes())?;
+            create_private(path, v.backup.as_bytes())?;
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
@@ -98,7 +98,7 @@ pub(crate) fn backup_cli(export: bool, file: &str) -> i32 {
 }
 
 /// Writes a new file only its owner can read; one already there is never written over.
-pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn create_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);

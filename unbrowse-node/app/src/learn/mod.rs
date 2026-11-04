@@ -34,7 +34,7 @@ pub(crate) use pick::named_things;
 pub(crate) use for_goal::learn_goal;
 pub(crate) use for_goal::{learn_goal_as, learn_plain, Plain};
 pub(crate) use browsing::{doc_of, end_flow, learn_auto, learn_now, search};
-pub(crate) use over_socket::{chosen_header, frame_carries, frame_kind, frame_word};
+pub(crate) use over_socket::{chosen_header, frame_kind, frame_word};
 use walking::{answer_of, candidate, carries, is_candidate, reports_an_event, view_of, walk_id};
 use inputs::{clef, pages_learned_for, with_other_pages};
 use keeping::{keep_as, page_address, reports_the_page, route_of, save_learned, words};

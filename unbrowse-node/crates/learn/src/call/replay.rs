@@ -252,18 +252,7 @@ pub fn replay_reseeded(
             let step = &graph.steps[root - 1];
             let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph))?;
             let url = request_url(step, &values)?;
-            let mut headers: Vec<(String, String)> = Vec::new();
-            let mut cookies = Vec::new();
-            for (loc, value) in &values {
-                match loc {
-                    Loc::Header(name) => headers.push((name.clone(), value.clone())),
-                    Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
-                    _ => {}
-                }
-            }
-            if !cookies.is_empty() {
-                headers.push(("cookie".into(), cookies.join("; ")));
-            }
+            let headers = request_headers(&values);
             let body = request_body(root, step, &values)?.map(String::into_bytes);
             let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
             fetch.reseed(&req)?;
@@ -341,18 +330,7 @@ pub fn replay_ledgered(
         }
         let values = realize(graph, n, step, inputs, fetch, &responses, &fresh)?;
         let url = request_url(step, &values)?;
-        let mut headers: Vec<(String, String)> = Vec::new();
-        let mut cookies = Vec::new();
-        for (loc, value) in &values {
-            match loc {
-                Loc::Header(name) => headers.push((name.clone(), value.clone())),
-                Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
-                _ => {}
-            }
-        }
-        if !cookies.is_empty() {
-            headers.push(("cookie".into(), cookies.join("; ")));
-        }
+        let mut headers = request_headers(&values);
         script_shape(step, &url, &mut headers);
         if let Some(Body::Upload { input, protocol, .. }) = &step.body {
             let raw = inputs.get(input).ok_or_else(|| ReplayError::MissingInput(input.clone()))?;
@@ -669,6 +647,24 @@ fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, St
             }
         }
     }
+}
+
+/// The headers a step sends: its header values, and its cookie values as one `cookie` header. The reseed sends them
+/// as they are; a call adds what its answer's shape asks for on top (`script_shape`).
+fn request_headers(values: &[(Loc, String)]) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut cookies = Vec::new();
+    for (loc, value) in values {
+        match loc {
+            Loc::Header(name) => headers.push((name.clone(), value.clone())),
+            Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
+            _ => {}
+        }
+    }
+    if !cookies.is_empty() {
+        headers.push(("cookie".into(), cookies.join("; ")));
+    }
+    headers
 }
 
 fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {

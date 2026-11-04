@@ -12,9 +12,7 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    if store::load_settings().paused {
-        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
-    }
+    unpaused()?;
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
     if route.is_none() && !is_network_entry(&id) {
@@ -139,7 +137,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         // made, so it makes no line, and the body is set aside (R2.28). The place under the cap is given back.
         Err(share::NoBody { why, refused: true, .. }) => {
             store::log_activity(&store::Activity::new(a.name.clone(), listed.proven.listing.site.clone(), format!("Set aside the body of entry {:.10}…", entry_hex.trim_start_matches("0x")), "network", "refused")
-                .unb(0.0)
+                .amount(0.0)
                 .note(why.clone()));
             node.events.emit("activity", ());
             return Err(Fail::Status(StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
@@ -152,7 +150,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             }
             let line = held.network_line(entry, None, false);
             store::log_activity(&store::Activity::new(a.name.clone(), listed.proven.listing.site.clone(), format!("No node served the body of entry {:.10}…", entry_hex.trim_start_matches("0x")), "network", "failed")
-                .unb(0.0)
+                .amount(0.0)
                 .note(match line {
                     Ok(_) => why.clone(),
                     Err(e) => format!("{why}; the failed line wasn't written: {e}"),
@@ -177,7 +175,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         );
         share::keep(node, &got.route, &paying.body).await.map_err(|e| Fail::Status(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         store::log_activity(&store::Activity::new(a.name.clone(), got.route.site.clone(), format!("Fetched another contributor's route (entry {:.10}…), which writes; the goal only reads, so nothing ran", entry_hex.trim_start_matches("0x")), "network", "kept")
-            .unb(line.amount)
+            .amount(line.amount)
             .note("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".to_string()));
         node.events.emit("activity", ());
         let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
@@ -294,7 +292,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if let (Some(u), Some(f)) = (&paying, &route.fetched) {
         store::log_activity(&store::Activity::new(a.name.clone(), route.site.clone(), format!("Used another contributor's route (entry {:.10}…), its body served by {}", f.entry_id.trim_start_matches("0x"), u.server.map(|s| format!("{s:#x}")).unwrap_or_else(|| "a node".into())), "network", if r.ok { "passed" } else { "failed" })
             .ms(r.ms)
-            .unb(paid)
+            .amount(paid)
             .note(note));
     }
     node.events.tell("call", &started.end(&r, paid));

@@ -295,9 +295,7 @@ pub(super) fn browse_session(a: &Agent, named: &str) -> String {
 /// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
 pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::web::hands::Pay) -> Result<(), Fail> {
-    if store::load_settings().paused {
-        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
-    }
+    unpaused()?;
     if crate::web::hands::asks().iter().any(|x| x.site == on) {
         return Err(Fail::Status(StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
     }
@@ -352,9 +350,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
 /// agent's call waits until they give it back, or until its time is up. The agent hears how it went and where the
 /// page is now, never what was typed. The session the owner earned stays in the site's profile.
 pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
-    if store::load_settings().paused {
-        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
-    }
+    unpaused()?;
     let (why, wait) = crate::web::hands::parse_ask(args).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))?;
     let (named, session2) = (site.trim().to_string(), session.to_string());
     let on = tokio::task::spawn_blocking(move || -> Result<String, String> {

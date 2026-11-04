@@ -1253,10 +1253,12 @@ fn a_mistyped_argument_is_refused_never_read_as_empty_or_zero() {
 /// failed inside the node is the node's 500.
 #[test]
 fn a_missing_browser_is_answered_as_the_browsers_422() {
-    let f = Fail::BrowserMissing("no browser here".into());
+    let missing = crate::browsers::Missing { message: "no browser here".into(), lacking: vec!["program"], state: "missing" };
+    let f = Fail::BrowserMissing(missing);
     let (status, body) = f.answer();
     assert_eq!((status, f.status()), (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::UNPROCESSABLE_ENTITY));
     assert_eq!((body["error"].as_str(), body["code"].as_str()), (Some("no browser here"), Some("browser_missing")));
+    assert_eq!(body["missing"], json!(["program"]), "what the browser lacked for the goal's own need, not another's");
     let (status, body) = Fail::Status(StatusCode::CONFLICT, "busy".into()).answer();
     assert_eq!((status, body), (StatusCode::CONFLICT, json!({ "error": "busy" })));
 }

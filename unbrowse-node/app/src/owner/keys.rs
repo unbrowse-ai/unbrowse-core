@@ -1,11 +1,13 @@
 //! The owner's commands on what the node keeps secret: the vault's logins, the root key's seed words, its backup and
 //! its restore, and the browser a passkey command acts in.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use unbrowse_core::{FileStore, KeyStore, KeychainStore};
 
 use crate::sync::Shared;
-use crate::node::{open_identity, root_in_file, vault_keep, DEV, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, St};
+use crate::node::{open_identity, root_in_file, vault_keep, Node, DEV, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
 use crate::{web::applinks, web::passkey, store, vault};
 
 pub(crate) fn vault_list() -> Vec<vault::Login> {
@@ -13,12 +15,12 @@ pub(crate) fn vault_list() -> Vec<vault::Login> {
 }
 
 /// The vault's store for the window's commands, with the node's key once the Keychain has handed it over.
-pub(crate) fn node_vault(node: St) -> Result<vault::Keep, String> {
+pub(crate) fn node_vault(node: &Arc<Node>) -> Result<vault::Keep, String> {
     vault_keep(node.key().map(|k| k as &dyn KeyStore))
 }
 
 /// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
-pub(crate) async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, String> {
+pub(crate) async fn vault_import(node: &Arc<Node>, text: String) -> Result<vault::Imported, String> {
     let keep = node_vault(node)?;
     tokio::task::spawn_blocking(move || {
         let mut apps = applinks::AppSites::new();
@@ -28,15 +30,15 @@ pub(crate) async fn vault_import(node: St<'_>, text: String) -> Result<vault::Im
     .map_err(|e| e.to_string())?
 }
 
-pub(crate) fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
+pub(crate) fn vault_add(node: &Arc<Node>, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
     vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
 }
 
-pub(crate) fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
+pub(crate) fn vault_remove(node: &Arc<Node>, site: String, account: String) -> Result<(), String> {
     vault::remove(&node_vault(node)?, &site, &account)
 }
 
-pub(crate) fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
+pub(crate) fn vault_reveal(node: &Arc<Node>, site: String, account: String) -> Result<String, String> {
     vault::reveal(&node_vault(node)?, node.key()?, &site, &account)
 }
 
@@ -49,7 +51,7 @@ pub(crate) fn vault_rotate(site: String, account: String) -> Result<vault::Login
 /// from them, which open this node's wallet in any wallet app, or 24 words for an older node, which bring back this
 /// node only (its wallet goes into a wallet app through `wallet export`). The word count says which. Shown in the
 /// window on the owner's ask; no agent can ask for it, and the shell never prints it.
-pub(crate) fn wallet_phrase(node: St) -> Result<String, String> {
+pub(crate) fn wallet_phrase(node: &Arc<Node>) -> Result<String, String> {
     let phrase = unbrowse_core::recovery::phrase(node.key()?).map_err(|e| e.to_string())?;
     log_key_event(match phrase {
         unbrowse_core::recovery::Phrase::Seed(_) => "Showed the recovery phrase (12 seed words)",
@@ -67,7 +69,7 @@ pub(crate) struct RestoreView {
 
 /// Brings back the root key its words make: 12 seed words, or an older node's 24 words. The key it replaces is kept
 /// in the Keychain first.
-pub(crate) fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
+pub(crate) fn wallet_restore(node: &Arc<Node>, words: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = restore_root(keys, &words)?;
     *node.identity.writing() = Some(open_identity(keys));
@@ -111,7 +113,7 @@ pub(crate) struct BackupView {
 /// An encrypted backup of the node's key (spec §76.1 item 1.4): the root key, which is the node's wallet with its
 /// identity, deposit, bond and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
 /// any wallet that imports one. Shown to the owner only: no agent can ask for it.
-pub(crate) fn wallet_export(node: St, passphrase: String) -> Result<BackupView, String> {
+pub(crate) fn wallet_export(node: &Arc<Node>, passphrase: String) -> Result<BackupView, String> {
     let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
     let v = export_root(&root, &passphrase)?;
     log_key_event("Exported an encrypted backup of the node's key");
@@ -126,7 +128,7 @@ pub(crate) fn export_root(root: &unbrowse_core::RootKey, passphrase: &str) -> Re
 /// Brings back the key an encrypted backup holds, on this machine or a new one, keeping the key it replaces. The node
 /// is that node from here: its wallet, identity, deposit and agent keys. Its owner signs in again, since a sign-in names
 /// the key it was made for.
-pub(crate) fn wallet_import(node: St, backup: String, passphrase: String) -> Result<RestoreView, String> {
+pub(crate) fn wallet_import(node: &Arc<Node>, backup: String, passphrase: String) -> Result<RestoreView, String> {
     let keys = node.key()?;
     let done = import_root(keys, &backup, &passphrase)?;
     *node.identity.writing() = Some(open_identity(keys));
@@ -160,7 +162,7 @@ mod tests {
     use unbrowse_core::{load_or_create, FileStore, KeyStore};
 
     use super::*;
-    use crate::cli::wallet::write_private;
+    use crate::cli::wallet::create_private;
     use crate::store;
 
     /// A backup exported on one machine restores on another (a second data dir): the same address, agent keys and
@@ -176,8 +178,8 @@ mod tests {
         let v = export_root(&root, &pass).unwrap();
         assert_eq!(v.address, root.address().to_checksum());
         let file = old_home.join("node.backup.json");
-        write_private(&file, v.backup.as_bytes()).unwrap();
-        assert!(write_private(&file, b"{}").is_err(), "an export never writes over a file");
+        create_private(&file, v.backup.as_bytes()).unwrap();
+        assert!(create_private(&file, b"{}").is_err(), "an export never writes over a file");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
 

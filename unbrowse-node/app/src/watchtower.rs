@@ -184,7 +184,7 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     if let Some(tx) = &paid.tx {
         let n = paid.claimed.len();
         store::log_activity(&Activity::new("Node", "Settlement", format!("Claimed {n} line{} for payers whose nodes were away", if n == 1 { "" } else { "s" }), "claim", "done")
-            .unb(paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum::<f64>())
+            .amount(paid.claimed.iter().map(|o| d.usdc_f(o.amount)).sum::<f64>())
             .tx(tx.clone())
             .note("As their watchtower: the lines pay the payees they name, and this node only paid the gas".to_string()));
     }

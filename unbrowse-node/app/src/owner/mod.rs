@@ -15,7 +15,7 @@ use std::time::UNIX_EPOCH;
 use serde::Serialize;
 use unbrowse_core::KeyStore;
 
-use crate::node::{vault_keep, Node, NodeInfo, St};
+use crate::node::{vault_keep, Node, NodeInfo};
 use crate::{agents, api, autostake, chain, link, run, share, store, vault};
 
 pub enum OwnerError {
@@ -53,7 +53,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
     }
 }
 
-pub(crate) fn node_info(node: St) -> NodeInfo {
+pub(crate) fn node_info(node: &Arc<Node>) -> NodeInfo {
     node.info.clone()
 }
 
@@ -130,7 +130,7 @@ pub(crate) fn settings() -> store::Settings {
 pub(crate) fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
     store::check_max_fetch(settings.max_fetch_usdc)?;
     store::check_auto_stake(settings.auto_stake_unb)?;
-    store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
+    store::check_check_budget(settings.check_budget_usdc)?;
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
@@ -151,7 +151,7 @@ pub(crate) fn delete_route(id: String) -> Result<(), String> {
     store::delete_route(&id)
 }
 
-pub(crate) async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
+pub(crate) async fn call_route(node: &Arc<Node>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // The owner runs a kept copy of another contributor's route only while it is still listed, as agents do.
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
@@ -189,7 +189,7 @@ pub(crate) struct NewAgent {
 
 /// Creates the key and, once the node is on the network, sets its cap and expiry on the chain (authorizeAgent), so the
 /// contract enforces them too. A local node writes nothing to the chain: joining grants it (`agents::keep_granted`).
-pub(crate) async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
+pub(crate) async fn agent_create(node: &Arc<Node>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
     if link::on_network(node).is_none() {
         node.events.emit("activity", ());
@@ -221,7 +221,7 @@ pub(crate) fn agent_set_cap(node: &Arc<Node>, index: u32, cap_usdc: f64) -> Resu
 /// node signs nothing more for it. Then on the chain (vouchers signed before
 /// still pay, nothing signed after does, US-004); a chain that is down or no longer knows the key is said in the
 /// log, and never leaves the key live here.
-pub(crate) async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String> {
+pub(crate) async fn agent_revoke(node: &Arc<Node>, index: u32) -> Result<agents::Agent, String> {
     let a = agents::revoke(index)?;
     if a.tx.is_some() {
         let on_chain = match node.key() {

@@ -16,7 +16,7 @@ use crate::trace::{Exchange, Trace};
 pub fn site_page(site: &str) -> impl Fn(&Exchange) -> bool + '_ {
     move |e: &Exchange| {
         let host = e.url.host_str().unwrap_or_default();
-        e.is_main_document() && crate::identity::on_site(host, site) && !e.is_refused()
+        e.is_main_document() && crate::identity::same_site(host, site) && !e.is_refused()
     }
 }
 

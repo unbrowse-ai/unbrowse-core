@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use unbrowse_learn::identity::{at_or_under, on_site, same_site, site_of};
+use unbrowse_learn::identity::{at_or_under, same_site, site_of};
 
 use crate::store::{self, Activity};
 use crate::sync::Locked;
@@ -89,17 +89,13 @@ pub fn tab_of(session: &str) -> String {
     format!("u{}", hex::encode(&Keccak256::digest(session.as_bytes())[..8]))
 }
 
-/// Notes that `session`'s tab acted on `site`'s browser last.
-fn in_front(site: &str, session: &str) {
+/// Notes that `session`'s tab acted on `site`'s browser last, which brings it to the front: the tab the owner's
+/// window shows, as for an agent asking them.
+pub fn to_front(site: &str, session: &str) {
     let tab = tab_of(session);
     let mut tabs = TABS.locked();
     tabs.retain(|h| !(h.site == site && h.tab == tab));
     tabs.push(Held { site: site.to_string(), tab, session: session.to_string(), at: std::time::Instant::now() });
-}
-
-/// Brings `session`'s tab on `site` to the front: the one the owner's window shows, as for an agent asking them.
-pub fn to_front(site: &str, session: &str) {
-    in_front(site, session);
 }
 
 /// The tab of `site`'s browser the owner sees: the one whose session acted there last.
@@ -479,7 +475,7 @@ fn own_exchange(line: &str, suffix: &str) -> bool {
     v["type"] == "exchange"
         && v.pointer("/entry/request/url")
             .and_then(|u| u.as_str())
-            .is_some_and(|u| on_site(u, suffix))
+            .is_some_and(|u| same_site(u, suffix))
 }
 
 /// Whether anything was typed on `site` lately.
@@ -708,7 +704,7 @@ pub fn act(args: &[String], to: Target) -> Result<String, String> {
             drop(opened);
             // The node's own heal is never the page the owner is shown.
             if session != HEAL {
-                in_front(&site, session);
+                to_front(&site, session);
             }
         }
         out
@@ -905,7 +901,7 @@ pub fn fill_from_vault(args: &[String], to: Target, keys: &dyn unbrowse_core::Ke
         keep_filled(&mut filled);
     }
     browsed(session, &site);
-    in_front(&site, session);
+    to_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
     let mut typed = TYPED.locked();
     typed.push((site, r.name()));
@@ -1022,7 +1018,7 @@ pub fn fill_card(args: &[String], to: Target, keys: &dyn unbrowse_core::KeyStore
         keep_filled(&mut filled);
     }
     browsed(session, &site);
-    in_front(&site, session);
+    to_front(&site, session);
     // What a request carries of this typing: the reference for a named field, the value itself for the others.
     let mut typed = TYPED.locked();
     typed.push((site, if r.field.is_secret() { r.name() } else { value.to_string() }));
@@ -1540,8 +1536,8 @@ mod tests {
     #[test]
     fn a_route_one_session_learned_is_never_named_to_another() {
         let site = "learned.example";
-        super::in_front(site, "8:a");
-        super::in_front(site, "8:b");
+        super::to_front(site, "8:a");
+        super::to_front(site, "8:b");
         super::note_learned(site, "8:a", "read-archive");
         super::note_learned(site, "8:b", "post-listing");
         super::note_learned(site, "8:a", "read-archive");
@@ -1571,8 +1567,8 @@ mod tests {
     fn the_owner_sees_the_tab_of_the_session_that_asked() {
         let site = "front.example";
         assert_eq!(super::front_tab(site), None);
-        super::in_front(site, "10:a");
-        super::in_front(site, "10:b");
+        super::to_front(site, "10:a");
+        super::to_front(site, "10:b");
         assert_eq!(super::front_tab(site), Some(super::tab_of("10:b")));
         super::to_front(site, "10:a");
         assert_eq!(super::front_tab(site), Some(super::tab_of("10:a")));
@@ -1585,14 +1581,14 @@ mod tests {
     #[test]
     fn while_an_ask_waits_the_owner_sees_the_asking_sessions_tab() {
         let site = "asking.example";
-        super::in_front(site, "12:a");
+        super::to_front(site, "12:a");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let asking = super::tab_of("12:a");
         let waiting = rt.spawn(async move { crate::web::hands::ask("asking.example", Some(&asking), "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}).await });
         while !crate::web::hands::asks().iter().any(|a| a.site == site) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        super::in_front(site, "12:b");
+        super::to_front(site, "12:b");
         assert_eq!(super::shown_tab(site), Some(super::tab_of("12:a")), "the asking session's page, not the last to act");
         crate::web::hands::answer(site, crate::web::hands::Answer::Done);
         rt.block_on(waiting).unwrap();
@@ -1616,7 +1612,7 @@ mod tests {
         assert_eq!(super::closing(None, &mine, 0), Closing::Browser);
         // The heal tab is never another session's.
         let site = "heal.example";
-        super::in_front(site, super::HEAL);
+        super::to_front(site, super::HEAL);
         assert_eq!(super::others(site, &mine), 0);
     }
 
@@ -1684,7 +1680,7 @@ mod tests {
             super::note_learned("bounded.example", &format!("14:{n}"), "r");
         }
         assert!(super::LEARNED.locked().len() <= super::LEARNED_KEPT);
-        super::in_front("bounded.example", "14:gone");
+        super::to_front("bounded.example", "14:gone");
         super::note_learned("bounded.example", "14:gone", "r2");
         super::set_goal("bounded.example", "14:gone", "read");
         super::forget_session("bounded.example", "14:gone");

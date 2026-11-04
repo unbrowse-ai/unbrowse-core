@@ -67,7 +67,7 @@ use judge::do_judge;
 use remote::{node_proof, reserve_leaf, reserve_roots, retired_remote_call, serve_remote_receipt};
 use mcp::{mcp, strings};
 use window::{owner_command, owner_events, owner_frame, owner_only, write_owner_token, Door};
-use fail::{refuse, reply};
+use fail::{refuse, reply, unpaused};
 
 #[cfg(test)]
 mod tests;
@@ -288,6 +288,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["verify"],
         cli: "verify",
         run: |node, _, args| Box::pin(async move {
+            unpaused()?;
             let amount = number_arg(&args, "amount")?;
             crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| Fail::Status(StatusCode::BAD_REQUEST, e))
         }),
@@ -463,7 +464,7 @@ pub(crate) fn manifest() -> Value {
     let mut owner: Vec<&crate::owner::commands::OwnerCommand> = crate::owner::commands::OWNER_COMMANDS.iter().collect();
     owner.sort_by_key(|c| c.name);
     json!({
-        "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
+        "about": "The node's API, written from PRIMITIVES in app/src/api/mod.rs (the agent API), OWNER_COMMANDS in app/src/owner/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
         "version": 2,
         "types": crate::apischema::types(),
         "primitives": PRIMITIVES.iter().map(|p| {

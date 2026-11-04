@@ -180,7 +180,7 @@ pub(crate) async fn claim_loop(n: &Arc<Node>) {
         // node's own within a minute, not at the next hourly upkeep.
         owner_nodes::follow(n).await;
         top_up(n).await;
-        // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
+        // Every chain call it makes is bounded (chain/rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
         #[cfg(feature = "antithesis")]
         sut_sometimes!(

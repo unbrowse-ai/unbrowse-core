@@ -83,7 +83,7 @@ pub(super) fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, do
                                     let mime = s("mimeType");
                                     let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
                                     if pages.contains(&s("requestId")) {
-                                        door = !unbrowse_learn::identity::on_site(&host, site) || unbrowse_learn::trace::REFUSED.contains(&status);
+                                        door = !unbrowse_learn::identity::same_site(&host, site) || unbrowse_learn::trace::REFUSED.contains(&status);
                                     }
                                     eye(Eye::Seen {
                                         walk: walk.to_string(),
@@ -200,7 +200,7 @@ pub(super) fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: u
         .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
         .map(|(index, e)| candidate(index, e))
         .collect::<Vec<Candidate>>();
-    candidates.sort_by_key(|c| (!unbrowse_learn::identity::on_site(&c.host, site), std::cmp::Reverse(c.bytes)));
+    candidates.sort_by_key(|c| (!unbrowse_learn::identity::same_site(&c.host, site), std::cmp::Reverse(c.bytes)));
     WalkView { walk: id.to_string(), url: url.to_string(), site: site.to_string(), exchanges: trace.exchanges.len(), cookies, gates, candidates }
 }
 
@@ -250,7 +250,7 @@ pub(super) fn carries(e: &Exchange, typed: &[String]) -> bool {
 pub(super) fn empty_third_party_event(e: &Exchange, site: &str) -> bool {
     e.method == "POST"
         && e.url.path() == "/"
-        && !unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
+        && !unbrowse_learn::identity::same_site(e.url.host_str().unwrap_or_default(), site)
         && e.response_mime.starts_with("text/plain")
         && e.response_body.as_deref().is_none_or(|b| b.trim().is_empty())
 }
@@ -276,7 +276,7 @@ pub(super) fn is_candidate(e: &Exchange, site: &str) -> bool {
         return false;
     }
     let html = e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html");
-    let document = html && unbrowse_learn::identity::on_site(host, site);
+    let document = html && unbrowse_learn::identity::same_site(host, site);
     if !document {
         if reports_an_event(e, site) {
             return false;

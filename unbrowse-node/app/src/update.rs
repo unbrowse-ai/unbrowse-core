@@ -911,18 +911,14 @@ pub fn browser_package() -> Result<Vec<u8>, UpdateError> {
         return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into());
     }
     let machine = platform().ok_or("there is no released browser for this machine")?;
-    browser_tarball(&registry(), &builtin_root(), RELEASE_KEY, RUNNING, machine, &versions(), now())
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    browser_tarball(&registry(), &builtin_root(), RELEASE_KEY, RUNNING, machine, &versions(), store::now())
 }
 
 /// The node's place for a rollout: its owner's channel, and its identity once the key is open.
 fn place(node: Option<&crate::node::Node>) -> Place {
     let chosen = store::load_settings().update_channel.as_deref().and_then(Channel::parse);
     let seed = node.and_then(|n| n.identity.read().ok()?.as_ref()?.as_ref().ok().map(|v| v.address.clone()));
-    Place { chosen, seed, now: now() }
+    Place { chosen, seed, now: store::now() }
 }
 
 /// One check, its result said in the status: the version unpacked, if there was a newer one for this node.

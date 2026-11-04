@@ -493,7 +493,7 @@ pub async fn leave(node: &Node) {
 }
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
-pub async fn listings_changed() {
+pub fn listings_changed() {
     OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *OWN.locked() = None;
 }
@@ -501,7 +501,7 @@ pub async fn listings_changed() {
 /// Announces a site the node has just listed a route for, and watches it: the node's own notices for it go out on
 /// its topic.
 pub async fn provide(node: &Node, domain: &str) {
-    listings_changed().await;
+    listings_changed();
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");

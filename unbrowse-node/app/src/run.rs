@@ -71,10 +71,6 @@ pub struct Truncated {
 /// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
 /// A call as the window sees it: the light leaves the agent on `start` and the door answers on `end`.
 #[derive(Clone, Serialize)]
 pub struct CallEvent {
@@ -112,19 +108,19 @@ impl CallEvent {
             paid_usdc: None,
             paid_unb: None,
             at: store::now(),
-            at_ms: now_ms(),
+            at_ms: store::now_ms(),
         }
     }
 
     /// The same call answered.
     pub fn end(&self, res: &CallResult, paid: Option<f64>) -> Self {
-        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_usdc: paid, paid_unb: paid, at: store::now(), at_ms: now_ms(), ..self.clone() }
+        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_usdc: paid, paid_unb: paid, at: store::now(), at_ms: store::now_ms(), ..self.clone() }
     }
 
     /// The same call, failed before the site answered (no such route, a missing input, the node's own error).
     pub fn failed(&self) -> Self {
-        let ms = now_ms().saturating_sub(self.at_ms);
-        CallEvent { phase: "end", ok: Some(false), ms: Some(ms), paid_usdc: None, paid_unb: None, at: store::now(), at_ms: now_ms(), ..self.clone() }
+        let ms = store::now_ms().saturating_sub(self.at_ms);
+        CallEvent { phase: "end", ok: Some(false), ms: Some(ms), paid_usdc: None, paid_unb: None, at: store::now(), at_ms: store::now_ms(), ..self.clone() }
     }
 }
 
@@ -515,7 +511,7 @@ fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
     let dir = store::home().join("answers");
     unbrowse_learn::client::private_dir(&dir).ok()?;
     let name: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
-    let path = dir.join(format!("{}-{name}.json", now_ms()));
+    let path = dir.join(format!("{}-{name}.json", store::now_ms()));
     unbrowse_learn::client::write_private(&path, &serde_json::to_vec(v).ok()?).ok()?;
     let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     old.sort();

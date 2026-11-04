@@ -22,7 +22,7 @@ mod pricing;
 
 pub use routes::{body_bound, changes_state, delete_route, excluded_host, keep_learned, load_held, load_route, load_routes, over_bound, page_key, retire_route, route_bytes, route_writes, save_held, save_route, update_route, walked_hosts, Fetched, HeldRoute, Listing, Piece, Route, RouteInput, SocketRoute, Stored, WrongPage};
 pub use activity::{log_activity, log_activity_in, read_activity, Activity};
-pub use settings::{api_port, check_auto_stake, check_claim_gas_share, check_max_fetch, load_settings, save_settings, settings_readable, Settings, ShareMode};
+pub use settings::{api_port, check_auto_stake, check_check_budget, check_claim_gas_share, check_max_fetch, load_settings, save_settings, settings_readable, Settings, ShareMode};
 #[cfg(test)]
 pub use routes::{Judged, RouteStats};
 #[cfg(test)]
@@ -69,6 +69,12 @@ pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Milliseconds since the Unix epoch, for timing a call or a passkey's counter.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
+}
+
+/// Seconds since the Unix epoch.
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

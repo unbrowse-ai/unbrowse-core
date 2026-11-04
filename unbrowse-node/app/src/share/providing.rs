@@ -61,7 +61,7 @@ pub(super) async fn release(node: &Node, from: PeerId, content_id: &str, payment
     // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
     let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
     store::log_activity(&store::Activity::new(format!("peer:{from}"), site, format!("Served a route's body to {:#x}", v.payer), "body", "done")
-        .unb(e.fee)
+        .amount(e.fee)
         .note(format!(
             "Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. {}",
             if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }

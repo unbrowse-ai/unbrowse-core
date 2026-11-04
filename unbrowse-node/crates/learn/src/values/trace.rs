@@ -343,7 +343,7 @@ impl Trace {
         let mut inside = false;
         for (i, e) in self.exchanges.iter().enumerate() {
             if e.is_main_document() {
-                let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
+                let own = e.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {

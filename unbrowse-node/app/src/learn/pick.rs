@@ -19,7 +19,7 @@ pub(super) fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_valu
         let e = &trace.exchanges[c.index];
         // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call and its
         // answer says back what was asked: a search API that passes the page along (`client_url=`) answers the page.
-        let answers_the_ask = unbrowse_learn::identity::on_site(&c.host, &view.site)
+        let answers_the_ask = unbrowse_learn::identity::same_site(&c.host, &view.site)
             && e.response_body.as_deref().is_some_and(|b| query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(b, v)) && answer_of(e).len() > 2);
         if !c.page && !answers_the_ask && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
             out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
@@ -76,7 +76,7 @@ pub(super) fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_valu
         if !c.page {
             score += 2.0; // a data call over the page's HTML
         }
-        if unbrowse_learn::identity::on_site(&c.host, &view.site) {
+        if unbrowse_learn::identity::same_site(&c.host, &view.site) {
             score += 1.0;
         }
         score += (c.bytes as f64 / 1024.0).ln_1p();
@@ -138,7 +138,7 @@ pub(super) fn names_it(text: &str, thing: &str) -> bool {
 /// 2xx), and `read`, what the agent read off it.
 pub(super) fn page_shown<'e>(pages: impl IntoIterator<Item = &'e Exchange>, url: &str, read: &[String]) -> unbrowse_learn::shown::Shown {
     let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
-    let own = |e: &&Exchange| e.is_main_document() && (200..300).contains(&e.status) && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), &site);
+    let own = |e: &&Exchange| e.is_main_document() && (200..300).contains(&e.status) && unbrowse_learn::identity::same_site(e.url.host_str().unwrap_or_default(), &site);
     unbrowse_learn::shown::Shown::of(pages.into_iter().filter(own), read, url)
 }
 
@@ -151,7 +151,7 @@ pub(super) fn page_shown<'e>(pages: impl IntoIterator<Item = &'e Exchange>, url:
 /// is never held to how its answer writes it; neither is the page's own document.
 pub(super) fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str, asked: &[String]) -> Option<String> {
     let host = e.url.host_str().unwrap_or_default();
-    let own = unbrowse_learn::identity::on_site(host, site);
+    let own = unbrowse_learn::identity::same_site(host, site);
     if own && e.is_main_document() {
         return None;
     }

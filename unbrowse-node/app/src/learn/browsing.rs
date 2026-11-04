@@ -401,7 +401,7 @@ impl Flow<'_> {
             if unbrowse_learn::verify::telemetry_endpoint(&e.url, req.as_ref(), None) {
                 return true;
             }
-            let off_site = e.url.host_str().is_some_and(|h| !unbrowse_learn::identity::on_site(h, site));
+            let off_site = e.url.host_str().is_some_and(|h| !unbrowse_learn::identity::same_site(h, site));
             let root = matches!(e.url.path(), "" | "/");
             let no_answer = e.response_body.as_deref().map(|b| b.trim().is_empty()).unwrap_or(true);
             e.method.eq_ignore_ascii_case("POST") && off_site && root && no_answer
@@ -413,7 +413,7 @@ impl Flow<'_> {
             t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e)
         });
         let frame = session.sockets.iter().position(|f| {
-            f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
+            f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| unbrowse_learn::trace::carries_text(d, &value))
         });
         match (call.map(Sent::Call), frame.map(Sent::Frame)) {
             (Some(c), Some(f)) => Some(if self.when(f) < self.when(c) { f } else { c }),

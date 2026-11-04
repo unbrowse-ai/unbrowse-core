@@ -900,7 +900,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     }
     if let Some(tx) = &tx {
         store::log_activity(&Activity::new("Node", "Settlement", format!("Claimed {claimed} receipt line{}", if claimed == 1 { "" } else { "s" }), "claim", "done")
-            .unb(total)
+            .amount(total)
             .tx(tx.clone())
             .note(format!("Split on chain (USDC): {}", SPLIT.said())));
     }
@@ -919,7 +919,7 @@ pub(super) fn tell_unpayable(agent: u32, epoch: u64, refused: &[&Receipt]) {
             continue;
         }
         store::log_activity(&Activity::new("Node", "Settlement", format!("A receipt line the chain won't pay (agent {agent}, epoch {epoch}, line {})", r.index), "claim", "failed")
-            .unb(r.amount)
+            .amount(r.amount)
             .note("Claiming it alone is refused (past the key's cap or the voucher), so it is left out and every other line is paid".to_string()));
     }
 }

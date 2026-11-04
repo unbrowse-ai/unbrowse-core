@@ -632,10 +632,6 @@ struct Guard {
 
 static GUARDS: Mutex<Vec<Arc<Guard>>> = Mutex::new(Vec::new());
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
 fn guard_of(site: &str, at: &str) -> Option<Arc<Guard>> {
     let mut all = GUARDS.locked();
     all.retain(|g| g.alive.load(Ordering::SeqCst));
@@ -722,10 +718,10 @@ fn after_sign_in(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBu
 /// stays the owner's.
 fn arm(g: &Guard, site: &str, minutes: u64, how: How) -> Armed {
     let mut armed = g.armed.locked();
-    let mut until = now_ms() + minutes.clamp(1, 30) * 60_000;
+    let mut until = store::now_ms() + minutes.clamp(1, 30) * 60_000;
     let mut how = how;
     if let Some((was, was_how)) = *armed {
-        if was > now_ms() {
+        if was > store::now_ms() {
             until = until.max(was);
             if was_how == How::Manual {
                 how = How::Manual;
@@ -918,8 +914,8 @@ impl Watcher<'_> {
         if kind != "page" || id.is_empty() || self.pages.contains_key(id) {
             return;
         }
-        let on_site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| fits(h, self.site()))).unwrap_or(false);
-        if matches!(self.browser, Browser::At(_)) && !on_site {
+        let same_site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| fits(h, self.site()))).unwrap_or(false);
+        if matches!(self.browser, Browser::At(_)) && !same_site {
             return;
         }
         if let Ok(page) = self.attach(id).await {
@@ -1169,7 +1165,7 @@ impl Watcher<'_> {
     /// sign-in just now, or the owner's), else refused (it leaves the page on this pass, and the owner is told to
     /// delete it on the site).
     fn new_credential(&mut self, c: &Value, id: &str) {
-        let armed = self.guard.armed.locked().filter(|(until, _)| now_ms() < *until).map(|(_, how)| how);
+        let armed = self.guard.armed.locked().filter(|(until, _)| store::now_ms() < *until).map(|(_, how)| how);
         let secret = Secret::from_cdp(c);
         match (secret, armed) {
             (Some(s), Some(how)) if fits(&s.rp_id, self.site()) && allowed_in(self.dir, self.site()).is_ok() => match keep(self.dir, self.sealer, &s, how) {
@@ -1207,7 +1203,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("unbrowse-passkey-{name}-{}-{}", std::process::id(), now_ms()));
+        let d = std::env::temp_dir().join(format!("unbrowse-passkey-{name}-{}-{}", std::process::id(), store::now_ms()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1709,7 +1705,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err(), "no sign-in, no authenticator");
 
         let armed = after_sign_in("localhost", &browser, &keys, dir.clone()).expect("on by default, no setting written");
-        assert!(armed.until > now_ms());
+        assert!(armed.until > store::now_ms());
         let registered = run_on_page(&rt, &chrome.ws, &page, "login()").expect("the site's offer is taken");
         wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
         let kept = View::from(&list_in(&dir)[0]);

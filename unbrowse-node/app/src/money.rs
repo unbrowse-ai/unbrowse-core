@@ -6,10 +6,13 @@
 //! Every sum is a decimal string of USDC, except `earnings.security_hold`, which is UNB points. The node never offers
 //! to withdraw the balance from here: the deposit's withdrawal stays under Advanced.
 
+use std::sync::Arc;
+
 use alloy::primitives::Address;
 use serde::Serialize;
 
-use crate::{agents, chain, link, store, node::St};
+use crate::node::Node;
+use crate::{agents, chain, link, store};
 
 #[derive(Serialize, Debug)]
 pub struct Money {
@@ -104,7 +107,7 @@ fn points(x: f64) -> String {
 }
 
 /// The Money screen's reply for this node.
-pub async fn of(node: St<'_>) -> Result<Money, String> {
+pub async fn of(node: &Arc<Node>) -> Result<Money, String> {
     let keys = node.key()?;
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();

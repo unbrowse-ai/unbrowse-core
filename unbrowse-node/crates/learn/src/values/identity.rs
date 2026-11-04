@@ -45,11 +45,6 @@ pub fn same_site(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Whether `host` is on the site `site` names.
-pub fn on_site(host: &str, site: &str) -> bool {
-    same_site(host, site)
-}
-
 /// Whether `host` is `name` or below it, by whole labels: what an owner's
 /// exclusion list means, where a name is taken as written rather than as a site.
 pub fn at_or_under(host: &str, name: &str) -> bool {
@@ -100,10 +95,10 @@ mod tests {
         assert_eq!(site_of("alice.github.io"), "alice.github.io");
         assert_eq!(site_of("bob.github.io"), "bob.github.io");
         assert!(!same_site("alice.github.io", "bob.github.io"));
-        assert!(!on_site("bob.github.io", "alice.github.io"));
+        assert!(!same_site("bob.github.io", "alice.github.io"));
         // The suffix itself has no registrable domain: it is only its own site.
         assert_eq!(site_of("github.io"), "github.io");
-        assert!(!on_site("alice.github.io", "github.io"));
+        assert!(!same_site("alice.github.io", "github.io"));
         assert_eq!(site_of("shop.vercel.app"), "shop.vercel.app");
         assert!(!same_site("shop.vercel.app", "apps.vercel.app"));
     }
@@ -148,10 +143,10 @@ mod tests {
     /// labels, never by tail.
     #[test]
     fn a_name_that_merely_ends_in_the_site_is_not_on_it() {
-        assert!(!on_site("notshop.example", "shop.example"));
-        assert!(!on_site("shop.example.attacker.net", "shop.example"));
-        assert!(on_site("shop.example", "shop.example"));
-        assert!(on_site("api.shop.example", "shop.example"));
+        assert!(!same_site("notshop.example", "shop.example"));
+        assert!(!same_site("shop.example.attacker.net", "shop.example"));
+        assert!(same_site("shop.example", "shop.example"));
+        assert!(same_site("api.shop.example", "shop.example"));
         // An exclusion names a host or a name under it, by whole labels too.
         assert!(at_or_under("shop.example", "shop.example"));
         assert!(at_or_under("api.shop.example", "shop.example"));

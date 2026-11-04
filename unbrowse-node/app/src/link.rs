@@ -19,6 +19,7 @@
 //! says how much and where to send it). Its listings need no gas: they are signed and travel between nodes, and a
 //! payer's claim shows them on chain.
 
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,8 @@ use alloy::primitives::{Address, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{store, node::St};
+use crate::node::Node;
+use crate::store;
 use crate::sync::{Locked, Shared};
 
 /// How long a sign-in in the browser is waited for.
@@ -104,7 +106,7 @@ pub fn nonce() -> Result<String, String> {
 
 /// `add_funds`: the page that adds funds (`fund_page`), opened in the owner's browser, at the smallest top-up that
 /// starts the node. Answers the page and whether it opened.
-pub async fn add_funds(node: St<'_>) -> Result<Value, String> {
+pub async fn add_funds(node: &Arc<Node>) -> Result<Value, String> {
     let m = crate::money::of(node).await?;
     let url = m.add_funds_url.ok_or("payments aren't open on this network yet: there's nothing to add funds to")?;
     let opened = open(&url).is_ok();
@@ -176,7 +178,7 @@ pub fn load(node: &str) -> Option<Link> {
 }
 
 /// The owner's link, when they linked a wallet to this node. Joining needs none (`on_network`).
-pub fn signed_in(node: St) -> Option<Link> {
+pub fn signed_in(node: &Arc<Node>) -> Option<Link> {
     load(&crate::node::identity(node).ok()?.address)
 }
 
@@ -212,7 +214,7 @@ pub fn on_network_since(node: &str) -> Option<u64> {
 }
 
 /// `on_network_since` for this node.
-pub fn on_network(node: St) -> Option<u64> {
+pub fn on_network(node: &Arc<Node>) -> Option<u64> {
     on_network_since(&crate::node::identity(node).ok()?.address)
 }
 
@@ -254,7 +256,7 @@ fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
 }
 
 /// `link_status`: the linked owner, and whether a sign-in is waited on.
-pub fn status(node: St) -> Result<Value, String> {
+pub fn status(node: &Arc<Node>) -> Result<Value, String> {
     let me = crate::node::identity(node)?.address;
     let w = waiting();
     let on = w.nonce.is_some() && w.since.is_some_and(|t| t.elapsed() < WAIT);
@@ -270,7 +272,7 @@ pub const IDENTITY_USDC: f64 = 0.05;
 /// identity registration needs once (`identity_usdc`, a few cents: all a node that only earns ever needs); its deposit
 /// against the floor it keeps, and about how much to send for the rest (`fund_usdc`). Null off a live chain, where the
 /// devnet pays its own gas. `address` is where to send it.
-pub async fn funding(node: St<'_>) -> Result<Value, String> {
+pub async fn funding(node: &Arc<Node>) -> Result<Value, String> {
     let short = needs_funds(node).await?;
     let live = node.chain.network().map(|n| n.name);
     let address = crate::node::identity(node)?.address;
@@ -297,7 +299,7 @@ pub async fn funding(node: St<'_>) -> Result<Value, String> {
 }
 
 /// On a live chain, what the node's key lacks for gas; `None` on the devnet or when it can pay.
-async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, String> {
+async fn needs_funds(node: &Arc<Node>) -> Result<Option<crate::chain::GasShort>, String> {
     if node.chain.network().is_none() {
         return Ok(None);
     }
@@ -306,7 +308,7 @@ async fn needs_funds(node: St<'_>) -> Result<Option<crate::chain::GasShort>, Str
 
 /// `link_start`: a fresh nonce, the sign-in page opened in the owner's browser, and the node waiting for what the
 /// owner signs there. Starting again drops the earlier wait.
-pub async fn start(node: St<'_>) -> Result<Value, String> {
+pub async fn start(node: &Arc<Node>) -> Result<Value, String> {
     let me = crate::node::identity(node)?.address;
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
@@ -345,7 +347,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 /// (§76.2 item 3): the sign-in page opened in the owner's browser in its renewal mode, which sends every grant the
 /// node asks for from the wallet in one go, and the same calls for a wallet of the owner's own (`nodes renew`). The
 /// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
-pub async fn renew(node: St<'_>) -> Result<Value, String> {
+pub async fn renew(node: &Arc<Node>) -> Result<Value, String> {
     let me = crate::node::identity(node)?.address;
     let l = signed_in(node).ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
     let owner: Address = address(&l.owner)?;
@@ -365,7 +367,7 @@ pub async fn renew(node: St<'_>) -> Result<Value, String> {
 /// What follows a link, by the site or by the owner's own wallet: the node is on the network from now on, if it wasn't (R1.35).
 /// It tells the site (with telemetry on), says once what signing in does, and wakes what waited on it: joining the peer
 /// network, which registers the identity; the agents' spending keys, granted on the chain; and listing.
-pub fn linked(node: St, link: &Link) {
+pub fn linked(node: &Arc<Node>, link: &Link) {
     send_event(node, "owner_linked");
     let s = store::load_settings();
     store::log_activity(&store::Activity::new("You", "", "Linked a wallet", "key", "done")
@@ -399,7 +401,7 @@ pub fn signed_in_note(mode: store::ShareMode) -> String {
 
 /// `link_message`: the message the owner's own wallet signs to sign in without the website (R1.13), with a nonce the
 /// node draws now. Any wallet signs it as a plain message (EIP-191, `personal_sign`), on any chain.
-pub fn link_message(node: St, owner: &str) -> Result<Value, String> {
+pub fn link_message(node: &Arc<Node>, owner: &str) -> Result<Value, String> {
     let me = crate::node::identity(node)?.address;
     let owner = address(owner)?;
     let mut raw = [0u8; 16];
@@ -411,7 +413,7 @@ pub fn link_message(node: St, owner: &str) -> Result<Value, String> {
 
 /// `link_wallet`: signs the owner in with what their own wallet signed of `link_message`'s message: the wallet and
 /// nonce must be the ones the node drew, and the signature the wallet's.
-pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Result<Value, String> {
+pub fn link_wallet(node: &Arc<Node>, owner: &str, nonce: &str, signature: &str) -> Result<Value, String> {
     let me = crate::node::identity(node)?.address;
     let owner = address(owner)?;
     let drawn = waiting().wallet.clone();
@@ -427,7 +429,7 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
 }
 
 /// `unlink`: forgets the owner's signature. The owner's wallet is untouched; signing in again links it again.
-pub fn unlink(node: St) -> Result<Value, String> {
+pub fn unlink(node: &Arc<Node>) -> Result<Value, String> {
     send_event(node, "owner_unlinked");
     forget()?;
     node.events.emit("identity", ());
@@ -439,7 +441,7 @@ pub fn unlink(node: St) -> Result<Value, String> {
 /// Only for a node whose owner linked it, since the owner told the site who they are by signing in, and only while
 /// the node's telemetry is on (`telemetry.rs`; its own events stay anonymous). Never a site, route or input. Sent in
 /// the background: nothing waits on it and nothing fails because of it.
-pub fn send_event(node: St, ev: &str) {
+pub fn send_event(node: &Arc<Node>, ev: &str) {
     if !crate::telemetry::on() {
         return;
     }
@@ -460,7 +462,7 @@ pub fn send_event(node: St, ev: &str) {
 }
 
 /// The event as the site reads it, `e` the exact text the node's key signed; `None` for a node no owner linked.
-fn signed(node: St, ev: &str) -> Result<Option<Value>, String> {
+fn signed(node: &Arc<Node>, ev: &str) -> Result<Option<Value>, String> {
     use alloy::signers::SignerSync;
     let me = crate::node::identity(node)?.address;
     let Some(l) = load(&me) else { return Ok(None) };

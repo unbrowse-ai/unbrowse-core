@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::node::{Node, St};
+use crate::node::Node;
 use crate::{agents, api, autostake, chain, leak, link, listing, peers, recipe, share, store, watchtower};
 
-pub(crate) async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> {
+/// Tells the window something changed on the chain (its `activity` event), and hands back the write's result as it
+/// was: what an owner command answers once its transaction went out, or didn't.
+pub(crate) fn with_activity(node: &Node, r: Result<String, String>) -> Result<String, String> {
     node.events.emit("activity", ());
     r
 }
@@ -26,7 +28,7 @@ pub(crate) struct Checked {
 /// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at least at the price its signed
 /// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
 /// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
-pub(crate) async fn check_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
+pub(crate) async fn check_route(node: &Arc<Node>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
     run_check(node, &id, None, inputs).await
 }
 
@@ -97,7 +99,7 @@ pub(crate) async fn run_check(node: &Arc<Node>, id: &str, through: Option<alloy:
 pub(crate) const STARTING_FEE: f64 = 0.01;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
-pub(crate) async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+pub(crate) async fn list_route(node: &Arc<Node>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
     let Some(since) = link::on_network(node) else {
@@ -152,7 +154,7 @@ pub(crate) async fn list_route(node: St<'_>, id: String) -> Result<store::Route,
 
 /// The owner sets the node's fee, and whether it follows demand between a floor and a ceiling. Turning the auto
 /// mode on starts its count afresh from this block.
-pub(crate) async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f64) -> Result<store::Pricing, String> {
+pub(crate) async fn set_pricing(node: &Arc<Node>, fee: f64, auto: bool, floor: f64, ceiling: f64) -> Result<store::Pricing, String> {
     if fee <= 0.0 || (auto && (floor <= 0.0 || ceiling < floor)) {
         return Err(if fee <= 0.0 { "set a fee above zero" } else { "set a floor above zero and a ceiling at or above it" }.into());
     }
@@ -170,7 +172,7 @@ pub(crate) async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, 
         p.ceiling = ceiling;
     }
     if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
-        done(node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+        with_activity(node, chain::set_fee(&node.chain, node.key()?, fee, None).await)?;
         share::announce_reprice(node);
     }
     store::save_pricing(&p)?;
@@ -210,7 +212,7 @@ pub(crate) async fn reprice(node: &Node) -> Result<(), String> {
 
 /// Delists the route, and keeps it off the network: the node never lists it again by itself until the owner shares
 /// it again (`autolist::share_route`).
-pub(crate) async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+pub(crate) async fn delist_route(node: &Arc<Node>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
     // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
@@ -231,7 +233,7 @@ pub(crate) async fn delist_route(node: St<'_>, id: String) -> Result<store::Rout
         }
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
-    peers::listings_changed().await;
+    peers::listings_changed();
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
     if let Some(e) = entry {
         share::announce_delist(node, &route.site, e).await;
@@ -240,7 +242,7 @@ pub(crate) async fn delist_route(node: St<'_>, id: String) -> Result<store::Rout
     Ok(route)
 }
 
-pub(crate) async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
+pub(crate) async fn hold_route(node: &Arc<Node>, id: String, on: bool) -> Result<(), String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     let entry = route.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| route.fetched.as_ref().map(|f| f.entry_id.clone())).ok_or("the route has no entry: list it first")?;
     chain::hold_entry(&node.chain, node.key()?, &entry, on).await?;
@@ -283,6 +285,6 @@ pub(crate) async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32
 }
 
 /// The owner's claim: every line that can be paid goes now, worth its gas or not.
-pub(crate) async fn claim_now(node: St<'_>) -> Result<u32, String> {
+pub(crate) async fn claim_now(node: &Arc<Node>) -> Result<u32, String> {
     claim_all(node, chain::ClaimWhen::Now).await
 }

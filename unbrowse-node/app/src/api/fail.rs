@@ -11,9 +11,9 @@ use super::Reply;
 pub(crate) enum Fail {
     /// The HTTP status that says what kind of failure it is, and why.
     Status(StatusCode, String),
-    /// What it needed was the browser (`browsers::Missing`): agents hear 422 with `"code": "browser_missing"` and what
-    /// the browser lacks (`answer`).
-    BrowserMissing(String),
+    /// What it needed was the browser (`browsers::Missing`): agents hear 422 with `"code": "browser_missing"`, what
+    /// the browser lacked for that need and its state then (`answer`).
+    BrowserMissing(crate::browsers::Missing),
 }
 
 impl Fail {
@@ -28,7 +28,8 @@ impl Fail {
     /// Why, in words.
     pub(crate) fn message(&self) -> &str {
         match self {
-            Fail::Status(_, m) | Fail::BrowserMissing(m) => m,
+            Fail::Status(_, m) => m,
+            Fail::BrowserMissing(m) => &m.message,
         }
     }
 
@@ -40,7 +41,8 @@ impl Fail {
 
     pub(crate) fn into_message(self) -> String {
         match self {
-            Fail::Status(_, m) | Fail::BrowserMissing(m) => m,
+            Fail::Status(_, m) => m,
+            Fail::BrowserMissing(m) => m.message,
         }
     }
 
@@ -48,11 +50,7 @@ impl Fail {
     /// and what it lacks, so a client from before the code reads it as the browser's 422 it always was.
     pub(crate) fn answer(&self) -> (StatusCode, Value) {
         match self {
-            Fail::BrowserMissing(m) => {
-                let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
-                body["error"] = json!(m);
-                (StatusCode::UNPROCESSABLE_ENTITY, body)
-            }
+            Fail::BrowserMissing(m) => (StatusCode::UNPROCESSABLE_ENTITY, m.body()),
             Fail::Status(s, m) => (*s, json!({ "error": m })),
         }
     }
@@ -61,7 +59,7 @@ impl Fail {
 /// A primitive's failure for a goal that needed the browser.
 impl From<crate::browsers::Missing> for Fail {
     fn from(m: crate::browsers::Missing) -> Fail {
-        Fail::BrowserMissing(m.message)
+        Fail::BrowserMissing(m)
     }
 }
 
@@ -86,4 +84,12 @@ pub(super) fn reply(r: Result<Value, Fail>) -> Reply {
             (status, Json(body))
         }
     }
+}
+
+/// Nothing that spends or acts runs while the owner has paused the node: every such primitive starts here.
+pub(super) fn unpaused() -> Result<(), Fail> {
+    if crate::store::load_settings().paused {
+        return Err(Fail::Status(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    Ok(())
 }

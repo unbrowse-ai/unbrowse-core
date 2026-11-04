@@ -156,10 +156,6 @@ fn cut(s: &str, n: usize) -> String {
     }
 }
 
-fn name_words(key: &str) -> Vec<String> {
-    goal::key_words(key)
-}
-
 /// A field's own name: the last key of its path (`items[].price.amount` is `amount`, under `price`).
 fn leaf(path: &str) -> &str {
     let last = path.rsplit('.').next().unwrap_or(path);
@@ -186,12 +182,12 @@ fn records_of(path: &str) -> &str {
 fn names(path: &str, word: &str) -> bool {
     let want = singular(word);
     let inside = &path[records_of(path).len()..];
-    keys(inside).iter().any(|k| name_words(k).iter().any(|w| singular(w) == want))
+    keys(inside).iter().any(|k| goal::key_words(k).iter().any(|w| singular(w) == want))
 }
 
 /// Whether a field's own key is a price of the moment by its words (`tick.close`, `bestBid`, `last`).
 fn traded(path: &str) -> bool {
-    name_words(leaf(path)).iter().any(|w| goal::TRADED.contains(&w.as_str()))
+    goal::key_words(leaf(path)).iter().any(|w| goal::TRADED.contains(&w.as_str()))
 }
 
 fn singular(w: &str) -> &str {
@@ -253,7 +249,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
     for list in &lists {
         let named = NAMES.iter().filter_map(|n| {
-            usable.iter().find(|f| records_of(&f.path) == *list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text")
+            usable.iter().find(|f| records_of(&f.path) == *list && goal::key_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text")
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
@@ -262,7 +258,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     // only looks like money (a banner's "from $10"), then the records' names, then the rest the goal names; each in
     // the answer's order. A page's state names the goal's words in hundreds of labels before it gets to the price.
     let amount = |f: &Field| f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
-    let own = |f: &Field, w: &str| name_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
+    let own = |f: &Field, w: &str| goal::key_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
     let rank = |f: &Field| -> usize {
         let money_word = wanted.iter().filter(|w| w.shape == Shape::Money);
         let looked = wanted.iter().any(|w| match w.shape {
@@ -273,7 +269,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
         });
         let mut words = money_word.map(|w| w.word.as_str());
         // A price asked for as it is now: the key's own figure of the moment first, a figure over a span after.
-        let span = |f: &Field| wanted.iter().any(|w| w.now) && goal::over_a_span(&name_words(leaf(&f.path)));
+        let span = |f: &Field| wanted.iter().any(|w| w.now) && goal::over_a_span(&goal::key_words(leaf(&f.path)));
         let now = |f: &Field| wanted.iter().any(|w| w.now) && traded(&f.path);
         if amount(f) && !span(f) && (now(f) || wanted.iter().any(|w| w.shape == Shape::Money && own(f, &w.word))) {
             0
@@ -281,7 +277,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
             1
         } else if looked {
             2
-        } else if NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
+        } else if NAMES.iter().any(|n| goal::key_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
             3
         } else {
             4
@@ -580,8 +576,8 @@ mod tests {
 
     #[test]
     fn names_are_read_by_their_words() {
-        assert_eq!(name_words("last_price_dollars"), ["last", "price", "dollars"]);
-        assert_eq!(name_words("yesAskDollars"), ["yes", "ask", "dollars"]);
+        assert_eq!(goal::key_words("last_price_dollars"), ["last", "price", "dollars"]);
+        assert_eq!(goal::key_words("yesAskDollars"), ["yes", "ask", "dollars"]);
         assert!(names("data.coinInfo.price", "prices"));
         assert!(names("results[].full_price.amount", "price"));
         assert!(!names("markets[].close_time", "markets"), "a list's name is not its records' field");

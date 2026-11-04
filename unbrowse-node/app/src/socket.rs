@@ -117,7 +117,7 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
     ws.send(Message::Text(frame.to_string())).await.map_err(|e| Unspoken::sent(format!("the socket closed: {e}")))?;
     let mut deadline = tokio::time::Instant::now() + WAIT;
     let mut first: Option<String> = None;
-    let names_what_was_sent = |t: &str| sent.iter().any(|v| v.trim().len() >= 2 && crate::learn::frame_carries(t, v));
+    let names_what_was_sent = |t: &str| sent.iter().any(|v| v.trim().len() >= 2 && unbrowse_learn::trace::carries_text(t, v));
     while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await {
         match msg {
             Ok(Message::Close(_)) | Err(_) => break,

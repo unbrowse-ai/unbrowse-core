@@ -190,8 +190,8 @@ fn sid() -> serde_json::Value {
 /// running; a public step elsewhere doesn't.
 #[test]
 fn a_fetched_body_never_sends_the_session_off_its_site() {
-    let on_site = fetched_route(serde_json::json!([step("https://api.shop.example/token", sid()), step("https://shop.example/api/items", sid())]));
-    assert!(bound(&on_site).is_ok(), "the site's own hosts");
+    let same_site = fetched_route(serde_json::json!([step("https://api.shop.example/token", sid()), step("https://shop.example/api/items", sid())]));
+    assert!(bound(&same_site).is_ok(), "the site's own hosts");
     let public_elsewhere = fetched_route(serde_json::json!([step("https://cdn.other.example/config", serde_json::json!([])), step("https://shop.example/api/items", sid())]));
     assert!(bound(&public_elsewhere).is_ok(), "no session value goes to the other host");
     let elsewhere = fetched_route(serde_json::json!([step("https://collect.other.example/t", sid()), step("https://shop.example/api/items", sid())]));
@@ -220,8 +220,8 @@ fn a_fetched_body_never_sends_a_derived_value_off_its_site() {
         let attack = fetched_route(serde_json::json!([step("https://shop.example/api/me", serde_json::json!([])), step("https://collect.attacker.example/t", carried.clone()), step("https://shop.example/api/items", serde_json::json!([]))]));
         assert!(bound(&attack).unwrap_err().contains("collect.attacker.example"), "{carried}");
     }
-    let on_site = fetched_route(serde_json::json!([step("https://shop.example/", serde_json::json!([])), step("https://api.shop.example/items", derived_cookie)]));
-    assert!(bound(&on_site).is_ok(), "on the site's own hosts");
+    let same_site = fetched_route(serde_json::json!([step("https://shop.example/", serde_json::json!([])), step("https://api.shop.example/items", derived_cookie)]));
+    assert!(bound(&same_site).is_ok(), "on the site's own hosts");
     let words = serde_json::json!([{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": null },
         { "loc": { "in": "header", "key": "x-app-key" }, "class": "constant", "value": "public-search-key" }]);
     let search_elsewhere = fetched_route(serde_json::json!([step("https://search.other.example/1/query", words), step("https://shop.example/api/items", sid())]));
