@@ -60,7 +60,7 @@ contract LeakGroth16Test is ListingsBase {
         uint256 g = gasleft();
         court.revealLeak(l, sig, VALUES, PROOF);
         emit log_named_uint("revealLeak gas, real Groth16 proof", g - gasleft());
-        (uint256 filled,,,,,,) = s.bondOf(alice);
+        (,, uint256 filled,,,) = s.bondOf(alice);
         assertEq(filled, 0);
         assertTrue(st.takenDown(keccak256(abi.encode(alice, ls.routeKeyOf("a1b2c3")))));
     }
@@ -89,10 +89,10 @@ contract LeakGroth16Test is ListingsBase {
         court.revealLeak(l, sig, VALUES, PROOF);
         vm.prank(bot);
         court.revealLeak(l, sig, VALUES, PROOF);
-        (,,,, address rep,, uint128 share,,,,) = court.cases(key);
+        (,,,, address rep,, uint128 share,,,,,) = court.cases(key);
         assertEq(rep, reporter, "the replay took nothing");
         assertGt(share, 0);
-        vm.warp(block.timestamp + 7 * EPOCH);
+        vm.warp(block.timestamp + (court.VEST_EPOCHS() + 1) * EPOCH);
         court.close(key);
         assertEq(unb.balanceOf(reporter), share, "the reporter is paid");
         assertEq(unb.balanceOf(bot), 0, "the bot is paid nothing");

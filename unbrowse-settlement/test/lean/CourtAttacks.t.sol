@@ -60,10 +60,10 @@ contract CourtAttacksTest is ListingsBase {
     /// still convicts.
     function test_aSmartAccountRotatingItsKeyStillEquivocated() public {
         RotatingAccount w = new RotatingAccount(alice);
-        unb.faucet(address(w), BOND_OPEN);
+        unb.faucet(address(w), OWN_STAKE);
         vm.startPrank(address(w));
         unb.approve(address(s), type(uint256).max);
-        s.postBond(BOND_OPEN);
+        st.stakeOn(HOME, OWN_STAKE);
         vm.stopPrank();
         Listings.Listing[] memory one = new Listings.Listing[](1);
         one[0] = _listing(address(w), W_CONTENT);
@@ -83,7 +83,7 @@ contract CourtAttacksTest is ListingsBase {
         vm.prank(reporter);
         court.reveal(a, sa, b, sb);
         assertEq(st.frauds(address(w)), 1, "convicted");
-        (uint256 f,,,,,,) = s.bondOf(address(w));
+        (,, uint256 f,,,) = s.bondOf(address(w));
         assertEq(f, 0, "bond forfeited");
     }
 

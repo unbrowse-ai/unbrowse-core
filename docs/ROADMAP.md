@@ -275,6 +275,10 @@ Already done in the same spirit:
     set a fee floor and delist. Shares paid before an overturn stay paid; later ones follow the new result. It may set
     an execute price or declare hosts only once the binding has stood 90 epochs with no re-check open. The escrow from
     before the binding waits for DNSSEC. A DNSSEC proof always wins, before seasoning and after it.
+  - Since spec §85 item 6 (3 November 2026), the amounts above that were shares of the retired bond floor are not:
+    the request deposit and the witness fee are USDC amounts the owner sets (OPEN, deploys pass 0), an answer deposit
+    is 10% of the witness's pledge (its own counted stake), the draw is weighed by that pledge, and a re-check deposits
+    the largest answer deposit still held, in UNB.
   - A false answer is handled by the re-check, not as a kind of provable fraud (R6.15): a majority's fetch isn't a
     mechanical proof, and R6.16 would take the whole bond and the wallet's entries.
   - The node honours the site policy (`sitepolicy.rs`): an entry under the floor is refused, saying the floor; a

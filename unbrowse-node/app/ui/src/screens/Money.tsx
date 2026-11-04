@@ -6,7 +6,6 @@ import { type OwnerLink } from "../core";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
-import { Progress } from "@/components/quartz/ui/progress";
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
@@ -19,7 +18,7 @@ import { Advanced } from "../parts/Advanced";
 import { amount, count, date, duration, short, usd } from "../lib/money";
 import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
 
-type Move = "faucet" | "deposit" | "withdraw" | "bond" | "unbond" | null;
+type Move = "faucet" | "deposit" | "withdraw" | null;
 
 /** A decimal string of USDC from the node, as dollars. */
 const dollars = (s: string | null | undefined) => usd(Number(s ?? 0));
@@ -413,37 +412,31 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
   );
 }
 
-/** Advanced: the security hold (the bond), in UNB points. */
+/** Advanced: the security hold (the bond), in UNB points: exactly the stake on routes, from zero (spec §85). */
 function BondPanel({ wallet: d }: { wallet: WalletData | null }) {
   const act = useAction();
-  const [move, setMove] = useState<Move>(null);
-  const unbondReady = d && d.bond_unbonding > 0 && d.epoch >= d.bond_unbond_epoch;
-  const above = d ? Math.max(0, d.bond_filled - d.bond_target) : 0;
+  const free = d?.bond_free ?? 0;
   return (
     <Panel>
       <PanelHeader>
         <PanelTitle>Security hold</PanelTitle>
-        <PanelMeta>Join price now {amount(d?.join_price ?? 0, { decimals: 0 })} UNB points</PanelMeta>
+        <PanelMeta>Staked on routes</PanelMeta>
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <Progress mode="meter" value={d?.bond_filled ?? 0} max={Math.max(d?.bond_target ?? 0, 1)} warnAt={null} failAt={null} aria-label="UNB points held against the hold's target" />
         <p className="type-body text-text-1 data">
-          {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB points held{d && d.bond_assigned > 0 ? `, ${amount(d.bond_assigned, { decimals: 0 })} of them backing routes` : ""}.
+          {amount(d?.bond ?? 0, { decimals: 0 })} UNB points staked on routes
+          {d && d.bond > d.bond_own ? `, ${amount(d.bond - d.bond_own, { decimals: 0 })} of them delegated to you` : ""}.
         </p>
         <BondExplained />
-        {d && d.bond_unbonding > 0 && (
-          <p className="type-body-sm text-text-2">
-            {amount(d.bond_unbonding)} UNB points on their way back{unbondReady ? ", ready now." : `, free from epoch ${d.bond_unbond_epoch}.`}
-          </p>
+        {d && d.bond_cooling > 0 && (
+          <p className="type-body-sm text-text-2">{amount(d.bond_cooling)} UNB points taken off routes and cooling, still part of the hold.</p>
         )}
+        {free > 0 && <p className="type-body-sm text-text-2">{amount(free)} UNB points have cooled out of the hold and are yours to take back.</p>}
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="secondary" onClick={() => setMove("bond")}>Add to the hold</Button>
-          <Button size="sm" variant="secondary" onClick={() => setMove("unbond")} disabled={!(above > 0)}>Release some</Button>
-          {unbondReady && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Take back released points</Button>}
+          {free > 0 && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Take back free points</Button>}
         </div>
         {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       </PanelBody>
-      {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
     </Panel>
   );
 }
@@ -497,22 +490,16 @@ const MOVES: Record<Exclude<Move, null>, { title: string; description?: string; 
   faucet: { title: "Get test USDC and UNB", cmd: "faucet", button: "Mint test money", unit: "USDC" },
   deposit: { title: "Move to the deposit", cmd: "deposit", button: "Move", unit: "USDC" },
   withdraw: { title: "Ask to withdraw", description: "It leaves the deposit in two days.", cmd: "request_withdraw", button: "Ask to withdraw", unit: "USDC" },
-  bond: { title: "Add UNB points to the security hold", description: "The hold earns nothing by itself.", cmd: "post_bond", button: "Add to the hold", unit: "UNB" },
-  unbond: { title: "Release UNB points", description: "Only points above the hold's target can leave. They come back after 30 days.", cmd: "request_unbond", button: "Release", unit: "UNB" },
 };
 
-/** What a move can take at most: the wallet's USDC for a deposit, its UNB for the bond, the deposit, the bond above target. */
+/** What a move can take at most: the wallet's USDC for a deposit, the deposit for a withdrawal. */
 function maxOf(move: Exclude<Move, null>, w: WalletData | null): number | undefined {
   if (!w) return undefined;
   switch (move) {
     case "deposit":
       return w.held;
-    case "bond":
-      return w.unb_held;
     case "withdraw":
       return w.deposit;
-    case "unbond":
-      return Math.max(0, w.bond_filled - w.bond_target);
     case "faucet":
       return undefined;
   }
@@ -683,13 +670,13 @@ export function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
   );
 }
 
-/** The bond, said plainly (spec §74.3: the bond is the UNB a listing wallet locks behind its identity). */
+/** The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity). */
 export function BondExplained() {
   return (
     <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
-      <li>Your security hold is UNB points held behind your identity. It is what a proven fraud takes, and the only thing it takes.</li>
-      <li>You put nothing in up front. Until the hold is full, up to half of each payout goes into it; after that you're paid in full.</li>
-      <li>It comes back 30 days after you stop sharing routes. Its value can change.</li>
+      <li>Your security hold is the UNB points you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.</li>
+      <li>You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.</li>
+      <li>Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.</li>
       <li>Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.</li>
     </ul>
   );

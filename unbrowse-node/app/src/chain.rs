@@ -102,7 +102,7 @@ sol! {
         function commit(bytes32 c) external;
         function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
         function markBroken(string calldata routeId, uint64 version) external;
-        function commitVote(bytes32 pair, bytes32 c) external;
+        function commitVote(bytes32 pair, bytes32 c, bytes32[] calldata routes) external;
         function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
         function close(bytes32 pair) external;
         function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
@@ -114,7 +114,7 @@ sol! {
         function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
         function cases(bytes32 pair) external view returns (
             address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
-            uint32 votes, uint32 accidental, bool closed, bytes32 broken
+            uint32 votes, uint32 accidental, bool decided, bool closed, bytes32 broken
         );
         function revealLeak(Listing calldata l, bytes calldata sig, bytes calldata publicValues, bytes calldata proof) external;
         function leakOf(bytes32 digest) external pure returns (bytes32);
@@ -252,12 +252,54 @@ sol! {
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26, protocol/params.toml [bond], [claims]): a 24-hour epoch, one entry bond per wallet with a
-/// 50,000 UNB floor and a 250,000 UNB opening price, unbonding over 30 epochs (it must outlast the 14-epoch vesting).
+/// Spec values (§26, protocol/params.toml [claims]): a 24-hour epoch, and stake taken off a route cooling 30 epochs
+/// before it leaves the bond (it must outlast the 14-epoch vesting). The bond is stake on routes only, from zero, with
+/// no price (spec §85).
 pub const EPOCH: u64 = 86_400;
-pub const BOND_FLOOR: u64 = 50_000;
-pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
+/// `claims.vest`: a claim vests this many epochs after it is made, and a fraud commitment not revealed within it is void
+/// (R6.14, R6.16).
+pub const VEST_EPOCHS: u64 = 14;
+/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `fraud.juror_stake` (R6.34),
+/// in whole UNB; `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and
+/// `domain.minority_loss` (spec §87), a share of an answer deposit. None has a default: `chain deploy` takes each from
+/// the owner (`--juror-stake`, `--domain-deposit`, `--witness-fee`, `--minority-loss`), and the contracts refuse zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenValues {
+    pub juror_stake: f64,
+    pub domain_deposit: f64,
+    pub witness_fee: f64,
+    pub minority_loss: f64,
+}
+
+impl OpenValues {
+    /// The values as the constructors take them: UNB and USDC (of `usdc_decimals`) in smallest units, the share in
+    /// basis points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the
+    /// deposit, as the contracts check, so a deploy is refused before anything is sent.
+    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256, U256), String> {
+        let unb = amounts::units(self.juror_stake, UNB_DECIMALS, Round::Down);
+        let deposit = amounts::units(self.domain_deposit, usdc_decimals, Round::Down);
+        let fee = amounts::units(self.witness_fee, usdc_decimals, Round::Down);
+        let bps = self.minority_loss * 10_000.0;
+        if unb.is_zero() {
+            return Err("--juror-stake (fraud.juror_stake) must be some UNB above zero".into());
+        }
+        if deposit.is_zero() || fee.is_zero() {
+            return Err("--domain-deposit and --witness-fee (domain.deposit, domain.witness_fee) must each be some USDC above zero".into());
+        }
+        if fee.saturating_mul(U256::from(5u8)) > deposit {
+            return Err("--domain-deposit must cover the five witnesses' fees (5 × --witness-fee)".into());
+        }
+        if !(bps >= 1.0 && bps <= 10_000.0 && bps.fract() == 0.0) {
+            return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
+        }
+        Ok((unb, deposit, fee, U256::from(bps as u64)))
+    }
+}
+
+/// The devnet's own stand-ins for the open values: the node's private test chain needs some to deploy itself, and these
+/// are never a live network's (`chain deploy` takes the owner's). Not protocol values.
+pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { juror_stake: 1_000.0, domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
 /// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks, as long as a claim vests, gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
@@ -717,7 +759,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)

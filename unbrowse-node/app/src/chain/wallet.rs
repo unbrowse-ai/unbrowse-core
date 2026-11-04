@@ -47,23 +47,19 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, what withholding fills it to
-    /// (its base price, R6.8; `bond_target` is that same number, kept for clients that read it), its base (join) price,
-    /// how much of it is assigned to routes (R6.24), and any stake on its way out. The network join price is what a new
-    /// wallet would pay to join now.
-    pub bond_filled: f64,
-    pub bond_target: f64,
-    pub bond_assigned: f64,
-    pub bond_base: f64,
-    pub bond_unbonding: f64,
-    pub bond_unbond_epoch: u64,
-    pub bond_join_epoch: u64,
-    /// Whether the wallet has left (R6.14) and not listed since: its whole bond is unbonding and its entries are out of
-    /// the live set.
+    /// The wallet's one entry bond, all in UNB (R6.3, spec §85): `bond` is its stake on every route, own and delegated,
+    /// stake cooling off a route included, from zero, with no price or target; `bond_own` its own part; `bond_cooling`
+    /// the part cooling off routes (R6.24); and `bond_free` its own UNB that has cooled out of the bond and is the
+    /// wallet's to withdraw or stake again.
+    pub bond: f64,
+    pub bond_own: f64,
+    pub bond_cooling: f64,
+    pub bond_free: f64,
+    /// Whether the wallet has left (R6.14) and not listed since: its entries are out of the live set.
     pub bond_left: bool,
-    pub join_price: f64,
-    /// UNB delegated to this wallet, counting in its bond (R6.30); its commission in percent, the next and when it
-    /// applies; and its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
+    /// UNB delegated to this wallet, staked or not: it counts in the bond once staked (R6.30); its commission in
+    /// percent, the next and when it applies; and its mark: the epoch it ends at (in the past once ended) and how many
+    /// it has had (R6.33).
     pub bond_delegated: f64,
     pub commission: f64,
     pub next_commission: f64,
@@ -103,7 +99,6 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
     let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
-    let join_price = s.joinPriceNow().call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
@@ -126,15 +121,11 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: d.usdc_f(acct.balance),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        bond_filled: unb_f(bond.filled),
-        bond_target: unb_f(bond.base),
-        bond_assigned: unb_f(bond.assigned),
-        bond_base: unb_f(bond.base),
-        bond_unbonding: unb_f(bond.unbonding),
-        bond_unbond_epoch: bond.unbondAt,
-        bond_join_epoch: bond.joinedEpoch,
+        bond: unb_f(bond.bond),
+        bond_own: unb_f(bond.own),
+        bond_cooling: unb_f(bond.cooling),
+        bond_free: unb_f(bond.filled.saturating_sub(bond.own)),
         bond_left: bond.left,
-        join_price: unb_f(join_price),
         bond_delegated: unb_f(vault.unb),
         commission: vault.kappa.saturating_to::<u64>() as f64 / 100.0,
         next_commission: vault.nextKappa.saturating_to::<u64>() as f64 / 100.0,
@@ -165,8 +156,8 @@ pub struct MoneyParts {
     /// Earnings vesting, and vested and ready to cash out.
     pub vesting: f64,
     pub vested: f64,
-    /// UNB in the bond.
-    pub bond_filled: f64,
+    /// UNB in the bond: the wallet's stake on routes, own and delegated (spec §85).
+    pub bond: f64,
 }
 
 pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
@@ -191,7 +182,7 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
         keep,
         vesting: d.usdc_f(s.vestingOf(me).call().await.map_err(|e| e.to_string())?),
         vested: d.usdc_f(s.vestedOf(me).call().await.map_err(|e| e.to_string())?),
-        bond_filled: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.filled),
+        bond: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.bond),
     })
 }
 

@@ -24,8 +24,9 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///         released.
 ///
 ///         On release of `x` UNB (R8.9, R8.10, R8.27): the builder's part `⌊β·x⌋` (`BUILDER_SHARE_BPS`, 50%), less 5% of `x`
-///         burned and 5% of `x` to the platform, fills the builder's bond first; what is left over vests `VEST_EPOCHS`
-///         here and is burned if the builder is convicted of fraud for something done before it vests (R8.11). The rest,
+///         burned and 5% of `x` to the platform, is staked on the reported entry's route in the builder's name: its bond,
+///         ordinary route stake that leaves only by unstaking after `claims.unbond` and that a fraud proof against the
+///         builder forfeits with the rest of its bond (R6.8, R8.11, spec §85). The rest,
 ///         `x − ⌊β·x⌋`, goes into the poster's bond and onto the reported entry's route as the poster's ordinary
 ///         route stake (`RouteStakes.bountyOn`), earning and leaving (`unstakeFrom`) like any stake; a fraud proof burns
 ///         none of it (R8.30).
@@ -51,8 +52,8 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///         the ask doesn't hold the withdrawal up; until the stake is withdrawn it still burns it once its own window
 ///         has passed unanswered.
 /// @dev UNAUDITED. No owner, no admin, no reserve, no founder path, no oracle or price feed, no swap. Escrowed UNB leaves
-///      only to a poster (`withdraw`), into bonds through Settlement (`bounty`), to the platform and the burn on release,
-///      to a builder on `collect`, or to the burn on `burnSilent` or a convicted builder's `collect`. It comes back in
+///      only to a poster (`withdraw`), onto routes as stake through Settlement (`bounty`), to the platform and the burn on
+///      release, or to the burn on `burnSilent`. It comes back in
 ///      from a poster's bond only on `reopen`, through Settlement, from the bounty stake still on a failed route.
 contract Bounties is ReentrancyGuard, EIP712 {
     using SafeERC20 for IERC20;
@@ -68,8 +69,6 @@ contract Bounties is ReentrancyGuard, EIP712 {
     uint256 public constant BUILDER_SHARE_BPS = 5_000;
     /// @notice Epochs a poster has after a report to verify or decline it (`bounty.respond_window`, R8.28).
     uint64 public constant RESPOND_WINDOW = 30;
-    /// @notice A builder's part beyond its bond vests this long (`claims.vest`, R8.11), as a claim does.
-    uint64 public constant VEST_EPOCHS = 14;
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     enum State {
@@ -113,30 +112,20 @@ contract Bounties is ReentrancyGuard, EIP712 {
         uint32 n; // its place among the reports on its intent, from 1
     }
 
-    /// @notice A builder's part beyond its bond, vesting.
-    struct Grant {
-        address builder;
-        uint64 at;
-        uint32 frauds;
-        uint256 amount;
-    }
-
     LeanSettlement public immutable settlement;
     IERC20 public immutable unb;
 
     mapping(uint256 => Bounty) private _bounty;
     mapping(uint256 => Report) private _reports;
-    mapping(uint256 => Grant) private _grants;
     uint256 public nextBounty = 1;
     uint256 public nextReport = 1;
-    uint256 public nextGrant = 1;
     /// @notice What a poster signs to verify report `rid` on its stake `id`, opened at epoch `since` (R8.26).
     bytes32 public constant VERIFY_TYPEHASH = keccak256("Verify(uint256 id,uint256 rid,uint64 since)");
     /// @notice UNB open on each intent: the board clients sort by.
     mapping(bytes32 => uint256) public openOn;
     /// @notice Reports made on each intent.
     mapping(bytes32 => uint64) public reportsOn;
-    /// @notice UNB this contract holds for others: every open stake and unvested grant.
+    /// @notice UNB this contract holds for others: every open stake.
     uint256 public held;
     /// @dev Reports on an open stake's intent when its withdrawal was asked: those after it don't hold the withdrawal up.
     mapping(uint256 => uint64) private _askedAt;
@@ -152,16 +141,14 @@ contract Bounties is ReentrancyGuard, EIP712 {
     event Declined(uint256 indexed id, uint256 indexed rid);
     event WithdrawRequested(uint256 indexed id, uint64 exitAt);
     event Withdrawn(uint256 indexed id, address indexed poster, uint256 amount);
-    /// @notice `id` was released by its poster's passed paid call to report `rid`'s entry: `toBond` of the builder's
-    ///         part filled its bond, `vesting` vests as grant `gid`, and `staked` is the poster's stake on `route`.
+    /// @notice `id` was released by its poster's passed paid call to report `rid`'s entry: `toBuilder` is the builder's
+    ///         part, staked on `route` as its bond (R8.10), and `staked` is the poster's bounty stake there (R8.27).
     event Released(
         uint256 indexed id,
         uint256 indexed rid,
         address indexed builder,
         bytes32 route,
-        uint256 toBond,
-        uint256 vesting,
-        uint256 gid,
+        uint256 toBuilder,
         uint256 burned,
         uint256 toPlatform,
         uint256 staked
@@ -169,8 +156,6 @@ contract Bounties is ReentrancyGuard, EIP712 {
     /// @notice `id`'s route failed: `amount` of the poster's bounty stake came off it, open again on the bounty (R8.5).
     event Reopened(uint256 indexed id, Failure why, bytes32 route, uint256 amount);
     event Burned(uint256 indexed id, uint256 indexed rid, uint256 amount);
-    /// @notice Grant `gid` was paid out (`burned` false) or burned for a fraud done before it vested.
-    event Collected(uint256 indexed gid, address indexed builder, uint256 amount, bool burned);
 
     error BadAmount();
     error NotPoster();
@@ -184,7 +169,6 @@ contract Bounties is ReentrancyGuard, EIP712 {
     error NotFailed();
     error Answered();
     error Unanswered();
-    error NoGrant();
     error Failed();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`bounties`).
@@ -396,25 +380,13 @@ contract Bounties is ReentrancyGuard, EIP712 {
         uint256 x = d.amount;
         _close(d);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = split(x);
-        // The builder's part fills its bond first (R8.10), to its base price as it stands now.
-        settlement.track(builder);
-        (uint256 filled, uint256 base,,,,,) = settlement.bondOf(builder);
-        uint256 s = filled + settlement.stakes().delegated(builder);
-        uint256 toBond = base > s ? base - s : 0;
-        if (toBond > toBuilder) toBond = toBuilder;
-        if (toBond != 0) settlement.bounty(builder, toBond, 0, 0);
-        uint256 vesting = toBuilder - toBond;
-        uint256 gid;
-        if (vesting != 0) {
-            gid = nextGrant++;
-            _grants[gid] = Grant(builder, _epoch(), settlement.stakes().frauds(builder), vesting);
-            held += vesting;
-        }
+        // The builder's whole part is staked on the reported route in its name: its bond, ordinary route stake (R8.10).
+        if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
-        if (staked != 0) settlement.bounty(d.poster, staked, 0, route);
+        if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false);
         d.amount = staked;
-        emit Released(id, rid, builder, route, toBond, vesting, gid, burned, toPlatform, staked);
+        emit Released(id, rid, builder, route, toBuilder, burned, toPlatform, staked);
     }
 
     // ─────────────────────────────────────────────────────────────── a failed route (R8.5)
@@ -443,7 +415,7 @@ contract Bounties is ReentrancyGuard, EIP712 {
         if (why == Failure.None) revert NotFailed();
         Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
-        uint256 back = settlement.bounty(d.poster, 0, d.route, 0);
+        uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
         if (back == 0) {
             d.state = State.Withdrawn;
             d.amount = 0;
@@ -472,25 +444,6 @@ contract Bounties is ReentrancyGuard, EIP712 {
         emit Burned(id, rid, amount);
     }
 
-    // ─────────────────────────────────────────────────────────────── vesting (R8.11)
-
-    /// @notice Pays grant `gid` to its builder once it has vested, or burns it when the builder was convicted of a
-    ///         fraud proven before it vested. Anyone may: the UNB never goes to the caller.
-    function collect(uint256 gid) external nonReentrant returns (uint256 amount) {
-        Grant memory g = _grants[gid];
-        amount = g.amount;
-        if (amount == 0) revert NoGrant();
-        uint64 due = g.at + VEST_EPOCHS;
-        if (_epoch() < due) revert TooEarly();
-        delete _grants[gid];
-        held -= amount;
-        RouteStakes stakes = settlement.stakes();
-        bool burned = stakes.frauds(g.builder) > g.frauds && stakes.fraudEpoch(g.builder, g.frauds + 1) < due;
-        if (burned) _burn(amount);
-        else unb.safeTransfer(g.builder, amount);
-        emit Collected(gid, g.builder, amount, burned);
-    }
-
     function _burn(uint256 amount) private {
         if (amount == 0) return;
         try IBurnable(address(unb)).burn(amount) {}
@@ -507,9 +460,5 @@ contract Bounties is ReentrancyGuard, EIP712 {
 
     function reportOf(uint256 rid) external view returns (Report memory) {
         return _reports[rid];
-    }
-
-    function grantOf(uint256 gid) external view returns (Grant memory) {
-        return _grants[gid];
     }
 }

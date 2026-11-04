@@ -169,26 +169,22 @@ fn details(a: *App, c: *ui.Context, m: types.Money, w: types.Wallet) void {
     if (look.secondary(c, "Collect usage now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
 }
 
-/// Advanced: the security hold (the bond), in UNB points.
+/// Advanced: the security hold (the bond), in UNB points: exactly the stake on routes, from zero (spec §85).
 fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
-    const unbond_ready = w.bond_unbonding > 0 and w.epoch >= w.bond_unbond_epoch;
-    const p = look.panel(c, "Security hold", c.print("Join price now {s} UNB points", .{fmt.unbd(fa, w.join_price, 0)}));
+    const p = look.panel(c, "Security hold", "Staked on routes");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    const share: f32 = @floatCast(w.bond_filled / @max(w.bond_target, 1));
-    kit.progress(c, share, .{ .status = if (share >= 1.0) .neutral else .warning });
-    const staked = if (w.bond_assigned > 0) c.print(", {s} of them backing routes", .{fmt.unbd(fa, w.bond_assigned, 0)}) else "";
-    ui.text(c, c.print("{s} of {s} UNB points held{s}.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0), staked }), .{ .size = 13.5, .wrap = true });
-    if (w.bond_unbonding > 0) look.small(c, c.print("{s} UNB points on their way back{s}", .{ fmt.unb(fa, w.bond_unbonding), if (unbond_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.bond_unbond_epoch}) }));
+    const delegated = if (w.bond > w.bond_own) c.print(", {s} of them delegated to you", .{fmt.unbd(fa, w.bond - w.bond_own, 0)}) else "";
+    ui.text(c, c.print("{s} UNB points staked on routes{s}.", .{ fmt.unbd(fa, w.bond, 0), delegated }), .{ .size = 13.5, .wrap = true });
+    if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB points taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
+    if (w.bond_free > 0) look.small(c, c.print("{s} UNB points have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
     bullets(c, &bond_said);
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
-    if (look.secondary(c, "Add to the hold", .{})) openMove(a, .bond, w);
-    if (look.secondary(c, "Release some", .{ .disabled = w.bond_filled <= w.bond_target })) openMove(a, .unbond, w);
-    if (unbond_ready and look.primary(c, "Take back released points", .{ .loading = a.store.isBusy("unbonded") })) a.store.act(.generic, "unbonded", "unbond", "{}");
+    if (w.bond_free > 0 and look.primary(c, "Take back free points", .{ .loading = a.store.isBusy("unbonded") })) a.store.act(.generic, "unbonded", "unbond", "{}");
 }
 
 /// Advanced: withdrawing from the Settlement deposit, which takes two days. The main path never offers it.
@@ -210,11 +206,11 @@ fn withdrawPanel(a: *App, c: *ui.Context, w: types.Wallet) void {
     if (dev and look.ghost(c, "Advance a day (devnet)", .{ .size = .sm })) a.store.act(.generic, "day", "advance_day", "{}");
 }
 
-/// The bond, said plainly (spec §74.3: the bond is the UNB a listing wallet locks behind its identity).
+/// The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity).
 pub const bond_said = [_][]const u8{
-    "Your security hold is UNB points held behind your identity. It is what a proven fraud takes, and the only thing it takes.",
-    "You put nothing in up front. Until the hold is full, up to half of each payout goes into it; after that you're paid in full.",
-    "It comes back 30 days after you stop sharing routes. Its value can change.",
+    "Your security hold is the UNB points you stake on routes, behind your identity. It is what a proven fraud takes, and the only thing it takes.",
+    "You put nothing in up front: it starts at zero. Half of every payout is staked on the routes that earned it, with no target, so this never stops.",
+    "Stake you take off a route cools for 30 days, still in the hold, then comes back to you. Its value can change.",
     "Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.",
 };
 
@@ -614,17 +610,13 @@ fn moveText(m: Move) MoveText {
         .faucet => .{ .title = "Add test funds", .description = "Test mode: the local chain's faucets mint this much test money at this node's address. It is worth nothing and never leaves this computer.", .cmd = "faucet", .button = "Add test funds", .unit = "of each" },
         .deposit => .{ .title = "Move to the deposit", .description = "Moves USDC from this node's address into the Settlement deposit agents pay from. The node does this by itself up to the floor in Settings.", .cmd = "deposit", .button = "Move", .unit = "USDC" },
         .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two days from now. Until then it still backs what your agents used.", .cmd = "request_withdraw", .button = "Ask to withdraw", .unit = "USDC" },
-        .bond => .{ .title = "Add UNB points to the security hold", .description = "One security hold stands behind every route you list and serve. It earns nothing by itself; a full hold stops earnings being put into it.", .cmd = "post_bond", .button = "Add to the hold", .unit = "UNB points" },
-        .unbond => .{ .title = "Release UNB points", .description = "Only points above the hold's base and above what backs routes can leave; they come back after 30 days.", .cmd = "request_unbond", .button = "Release", .unit = "UNB points" },
     };
 }
 
 fn maxOf(m: Move, w: types.Wallet) ?f64 {
     return switch (m) {
         .deposit => w.held, // deposit is USDC
-        .bond => w.unb_held, // the bond is UNB
         .withdraw => w.deposit,
-        .unbond => if (w.bond_filled > w.bond_target) w.bond_filled - w.bond_target else 0,
         .faucet => null,
     };
 }

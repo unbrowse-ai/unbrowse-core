@@ -12,6 +12,18 @@ Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 // The leak program's key the tests' court pins: any constant, since their verifier is SP1's mock shape.
 bytes32 constant LEAK_PROGRAM = keccak256("unbrowse-leak-program, tests");
 
+// The tests' `fraud.juror_stake` (R6.34). The papers leave it OPEN (owner); any amount tests the rule, so this is a test
+// fixture, not a protocol value.
+uint256 constant JUROR_STAKE = 1_000e18;
+
+// The tests' `domain.deposit` and `domain.witness_fee` (R4.15), in USDC's smallest unit. The papers leave both OPEN
+// (owner), so these are test fixtures, not protocol values: any deposit that covers five fees tests the rule.
+uint256 constant DOMAIN_DEPOSIT = 100e6;
+uint256 constant WITNESS_FEE = 1e6;
+
+// The tests' `domain.minority_loss` (spec §87), in basis points of an answer deposit. OPEN (owner): a test fixture.
+uint256 constant MINORITY_LOSS = 2_500;
+
 /// The route stakes for the next contract `deployer` (the calling contract, `address(this)`) creates after them: deploy
 /// Settlement straight after, as the node's `chain::deploy_as` does, and its constructor finds itself named.
 function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
@@ -22,7 +34,7 @@ function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
 // route stakes are still the deployer's next contract but one.
 function stakesWith(address deployer, uint64 epochLength, ISP1Verifier verifier, bytes32 program) returns (RouteStakes) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 1);
-    return new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
+    return new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
 }
 
 /// The route stakes and the domain proofs for the next contract `deployer` creates after them, as the node's
@@ -43,8 +55,8 @@ function booksWith(
     uint64 escrowWait
 ) returns (RouteStakes st, Domains dm) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 2);
-    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
-    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength);
+    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
+    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
 }
 
 /// `xs` in strictly ascending order, duplicates dropped: the route list `RouteStakes.delegate` takes. A route with no

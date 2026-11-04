@@ -826,14 +826,6 @@ async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
     Ok(tx.unwrap_or_default())
 }
 
-async fn post_bond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::post_bond(&node.chain, node.key()?, amount).await).await
-}
-
-async fn request_unbond(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
-}
-
 async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
     done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
 }
@@ -1098,12 +1090,12 @@ async fn unbond(node: St<'_>) -> Result<String, String> {
 #[derive(Serialize)]
 struct LeftNetwork {
     tx: String,
-    /// The epoch the whole bond comes back in.
+    /// The epoch the stake has cooled off its routes by, and the node pays the UNB back.
     back_at: u64,
 }
 
 /// The owner stops listing for good: every route stops being shared and spread, every route stake is taken off, and the
-/// wallet leaves (R6.14), so its whole bond comes back `claims.unbond` epochs later, collected by the node then.
+/// wallet leaves (R6.14): the stake cools `claims.unbond` epochs off its routes, and the node pays it back then.
 async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
     let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
     for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
@@ -2216,20 +2208,20 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///
 ///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
 ///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
-///   unbrowse-node chain deploy          deploys UNB, Settlement and the account delegate to the live chain, signed by
-///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json
-///   unbrowse-node chain deploy --pool <usdc> <unb>
+///   unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
+///                                       deploys UNB, Settlement and the account delegate to the live chain, signed by
+///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The four values
+///                                       are the ones the papers leave OPEN (owner), fixed for the deployment's life:
+///                                       `fraud.juror_stake`, `domain.deposit`, `domain.witness_fee`,
+///                                       `domain.minority_loss`. Each is required; none has a default.
+///   unbrowse-node chain deploy … --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
 ///                                       own USDC, whose seed is never assumed
 fn chain_cli(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
         None => chain_show(),
-        Some("deploy") if args.len() == 1 => chain_deploy(None),
-        Some("deploy") if args.len() == 4 && args[1] == "--pool" => match (args[2].parse::<f64>(), args[3].parse::<f64>()) {
-            (Ok(usdc), Ok(unb)) if usdc > 0.0 && unb > 0.0 => chain_deploy(Some(chain::PoolSeed { usdc, unb })),
-            _ => Err("--pool takes the USDC and the UNB to seed the pool with, each a number above zero".into()),
-        },
+        Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
             let mut s = store::load_settings();
             s.chain = name.into();
@@ -2241,7 +2233,10 @@ fn chain_cli(args: &[String]) -> i32 {
             })
         }
         _ => {
-            eprintln!("usage: unbrowse-node chain [{} | deploy [--pool <usdc> <unb>]]", chain::names().join(" | "));
+            eprintln!(
+                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
+                chain::names().join(" | ")
+            );
             return 2;
         }
     };
@@ -2278,9 +2273,45 @@ fn chain_show() -> Result<(), String> {
     Ok(())
 }
 
+/// `chain deploy`'s flags: the pool's seed, if any, and the four open values, each required (`chain::OpenValues`).
+fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenValues), String> {
+    let num = |flag: &str, v: Option<&String>| -> Result<f64, String> {
+        v.and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("{flag} takes a number above zero"))
+    };
+    let (mut seed, mut juror, mut deposit, mut fee, mut loss) = (None, None, None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--pool" => {
+                let (usdc, unb) = (num(flag, args.get(i + 1))?, num(flag, args.get(i + 2))?);
+                seed = Some(chain::PoolSeed { usdc, unb });
+                i += 3;
+                continue;
+            }
+            "--juror-stake" => juror = Some(num(flag, args.get(i + 1))?),
+            "--domain-deposit" => deposit = Some(num(flag, args.get(i + 1))?),
+            "--witness-fee" => fee = Some(num(flag, args.get(i + 1))?),
+            "--minority-loss" => loss = Some(num(flag, args.get(i + 1))?),
+            other => return Err(format!("`chain deploy` doesn't take {other}")),
+        }
+        i += 2;
+    }
+    let need = |v: Option<f64>, flag: &str, what: &str| v.ok_or_else(|| format!("`chain deploy` needs {flag}: {what}, which the papers leave OPEN (owner) and has no default"));
+    let open = chain::OpenValues {
+        juror_stake: need(juror, "--juror-stake", "fraud.juror_stake, the least own counted stake a juror holds, in UNB")?,
+        domain_deposit: need(deposit, "--domain-deposit", "domain.deposit, an HTTP domain request's deposit, in USDC")?,
+        witness_fee: need(fee, "--witness-fee", "domain.witness_fee, each revealing witness's fee, in USDC")?,
+        minority_loss: need(loss, "--minority-loss", "domain.minority_loss, the share of an answer deposit a witness off the settled answer loses")?,
+    };
+    open.units(6)?;
+    Ok((seed, open))
+}
+
 /// `chain deploy`: the shared contracts on the live chain, signed by the owner's key, then what to copy into the
-/// repository so every node on the network uses them. `seed` is what a stand-in pool is seeded with.
-fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
+/// repository so every node on the network uses them. `seed` is what a stand-in pool is seeded with; `open` the values
+/// the papers leave to the owner.
+fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Result<(), String> {
     let chain::Mode::Live(l) = chain::chosen()? else {
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
@@ -2288,7 +2319,7 @@ fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed))?;
+    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed, open))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
         "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, in block {}",
@@ -2812,7 +2843,7 @@ async fn claim_loop(n: &Arc<Node>) {
         autolist::tick(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
-        // A bond that finished unbonding (after leaving, R6.14) comes back with no word from the owner.
+        // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
         if let Ok(keys) = n.key() {
             match chain::unbond_due(&n.chain, keys).await {
                 Ok(Some(tx)) => eprintln!("bond: the unbonding was due and came back ({tx})"),

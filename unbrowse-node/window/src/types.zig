@@ -136,17 +136,13 @@ pub const Wallet = struct {
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
-    /// The wallet's one entry bond (§33.2), in UNB: posted + withheld, its target, its base (join) price, and any
-    /// stake on its way out. join_price is what a new wallet would pay to join the network now.
-    bond_filled: f64 = 0,
-    bond_target: f64 = 0,
-    /// Of the bond, how much is staked on routes.
-    bond_assigned: f64 = 0,
-    bond_base: f64 = 0,
-    bond_unbonding: f64 = 0,
-    bond_unbond_epoch: f64 = 0,
-    bond_join_epoch: f64 = 0,
-    join_price: f64 = 0,
+    /// The wallet's one entry bond, in UNB (spec §85): exactly its stake on routes, own and delegated, cooling
+    /// included, from zero; its own part; the part cooling off routes; and its own UNB cooled out of the bond and free
+    /// to take back.
+    bond: f64 = 0,
+    bond_own: f64 = 0,
+    bond_cooling: f64 = 0,
+    bond_free: f64 = 0,
     earned: Earned = .{},
     /// Earnings still vesting (locked) and those vested and withdrawable now, in USDC.
     vesting: f64 = 0,
