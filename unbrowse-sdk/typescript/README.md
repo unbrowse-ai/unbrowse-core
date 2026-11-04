@@ -202,6 +202,8 @@ never comes back). The `Browser` also keeps `site`, `goal`, every route it has
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+`browser({ signal })` stops every command of that browser from waiting once the signal aborts.
+
 Each client browses in its own session (`node.session`, drawn fresh unless you pass `{ session }`): its own tab in a
 site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
 site's profile, so a login holds across them.

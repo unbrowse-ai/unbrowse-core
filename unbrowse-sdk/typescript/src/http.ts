@@ -193,9 +193,9 @@ function parse(text: string): unknown {
 
 /** The error a refused request throws: the node's reason, and the code it names or its status stands for. */
 function refusal(res: Response, text: string, parsed: unknown): Error {
-  const said = typeof parsed === "object" && parsed !== null ? (parsed as { error?: unknown; code?: unknown }) : {};
-  const why = typeof said.error === "string" ? said.error : text || res.statusText;
+  const body = typeof parsed === "object" && parsed !== null ? (parsed as { error?: unknown; code?: unknown }) : {};
+  const why = typeof body.error === "string" ? body.error : text || res.statusText;
   // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
-  const code = isClassCode(said.code) ? said.code : codeForStatus(res.status);
+  const code = isClassCode(body.code) ? body.code : codeForStatus(res.status);
   return errorFor(why, res.status, code, parsed === NOT_JSON || parsed === undefined ? text : parsed);
 }

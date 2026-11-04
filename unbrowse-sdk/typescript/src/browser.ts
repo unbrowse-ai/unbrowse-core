@@ -3,7 +3,7 @@ import type { BrowseReply, LearnedRoute } from "./types.js";
 /** What a browser needs of the client it drives the node through: `UnbrowseNode` is one. */
 export type BrowseClient = {
   readonly session: string;
-  browse(args: string[], opts: { site?: string; goal?: string; session?: string; timeoutMs?: number }): Promise<BrowseReply>;
+  browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<BrowseReply>;
 };
 
 /** How `eval` and `askOwner` are given time: the node's own limits, and how much longer the request waits for its answer. */
@@ -23,6 +23,8 @@ export type BrowserOptions = {
   site?: string;
   /** The browsing session, and so the tab, this browser drives. Defaults to the client's (`node.session`). */
   session?: string;
+  /** Stops every command this browser sends from waiting once it aborts (an `askOwner` waits up to half an hour). */
+  signal?: AbortSignal;
 };
 
 export type SnapshotOptions = {
@@ -82,11 +84,13 @@ export class Browser {
   readonly learned: LearnedRoute[] = [];
   /** The last reply's route for the goal, if `open` found one. */
   routeForGoal: LearnedRoute | null = null;
+  private readonly signal: AbortSignal | undefined;
 
   constructor(
     private node: BrowseClient,
     opts: BrowserOptions = {},
   ) {
+    this.signal = opts.signal;
     this.site = opts.site ?? "";
     this.goal = opts.goal ?? "";
     this.session = opts.session ?? node.session;
@@ -98,7 +102,7 @@ export class Browser {
   }
 
   private async runWithTimeout(args: string[], timeoutMs?: number): Promise<BrowseReply> {
-    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs });
+    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, signal: this.signal, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
       if (!this.learned.some((l) => l.routeId === r.routeId)) this.learned.push(r);

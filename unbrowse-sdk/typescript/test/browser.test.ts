@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { Browser, type BrowseClient } from "../src/browser.js";
 import type { BrowseReply, LearnedRoute } from "../src/types.js";
 
-type Sent = { args: string[]; site?: string; goal?: string; session?: string; timeoutMs?: number };
+type Sent = { args: string[]; site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number };
 
 const reply = (over: Partial<BrowseReply> = {}): BrowseReply => ({
   site: "",
@@ -102,7 +102,7 @@ test("a browser drives its own session, else its client's, and keeps to the site
   const b = new Browser(c, { goal: "send a message" });
   assert.equal(b.session, "client-session");
   await b.open("https://chat.example.com/inbox");
-  assert.deepEqual(c.sent[0], { args: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: "client-session", timeoutMs: undefined });
+  assert.deepEqual(c.sent[0], { args: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: "client-session", signal: undefined, timeoutMs: undefined });
   assert.equal(b.site, "chat.example.com");
   await b.snapshot();
   assert.equal(c.sent[1]?.site, "chat.example.com", "the next command names the site the node said");
@@ -149,4 +149,13 @@ test("a long script and an ask of the owner wait longer than the node's own limi
   assert.equal(c.sent[4]?.timeoutMs, 1_830_000, "the node waits at most half an hour");
   await b.askOwner("sign in", { timeoutMs: 90_500 });
   assert.deepEqual([c.sent[5]?.args, c.sent[5]?.timeoutMs], [["ask_owner", "sign in", "--timeout", "91"], 121_000], "milliseconds, as every other timeout here, in whole seconds to the node");
+});
+
+test("a browser's signal goes with every command it sends", async () => {
+  const c = client();
+  const stop = new AbortController();
+  const b = new Browser(c, { signal: stop.signal });
+  await b.click("@e1");
+  await b.askOwner("sign in");
+  assert.deepEqual(c.sent.map((s) => s.signal), [stop.signal, stop.signal]);
 });

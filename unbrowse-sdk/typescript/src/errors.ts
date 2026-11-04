@@ -82,29 +82,29 @@ export class UnprocessableEntityError extends UnbrowseError {}
 export class BrowserMissingError extends UnprocessableEntityError {
   /** The browser as the node saw it: `missing`, `installing` (fetching it now: try again in a minute) or `present`. */
   get browser(): BrowserState {
-    const b = this.said().browser;
+    const b = this.facts().browser;
     return b === "present" || b === "installing" ? b : "missing";
   }
   /** The parts missing: `program` (the browser program, for driving a page) and `chromium` (for any page). */
   get missing(): string[] {
-    const m = this.said().missing;
+    const m = this.facts().missing;
     return Array.isArray(m) ? m.map(String) : [];
   }
   /** How to get it, on the node's machine. */
   get install(): string {
-    const i = this.said().install;
+    const i = this.facts().install;
     return typeof i === "string" ? i : "unbrowse browser install";
   }
   /** Whether the node fetches the browser itself the first time a goal needs it. */
   get fetchesBrowser(): boolean {
-    return this.said().fetch === true;
+    return this.facts().fetch === true;
   }
   /** @deprecated The same as `fetchesBrowser` (legacy.ts). */
   get fetches(): boolean {
     return this.fetchesBrowser;
   }
 
-  private said(): BrowserFacts {
+  private facts(): BrowserFacts {
     return browserFacts(this.body);
   }
 }
