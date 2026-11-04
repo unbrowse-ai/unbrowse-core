@@ -323,7 +323,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let n = node.clone();
     tokio::spawn(async move {
         let outcome = match collect(&site, &me, &nonce).await {
-            Ok(link) => store::write_json(&path(), &unbrowse_files::LINK, &link).map(|_| link),
+            Ok(link) => keep_once_confirmed(n.key().ok(), link).await,
             Err(e) => Err(e),
         };
         {
@@ -506,6 +506,21 @@ async fn collect(site: &str, me: &str, nonce: &str) -> Result<Link, String> {
     Err("the sign-in wasn't finished in 15 minutes; start it again".into())
 }
 
+/// Keeps the link a sign-in page answered with, once the owner confirmed the wallet it names in a dialog the node opens
+/// itself, showing that address. The signature alone can't say the wallet is the owner's: whoever serves the sign-in
+/// page reads the nonce from it, so a site that isn't ours (`UNBROWSE_SITE`, or one that took the page over) can sign
+/// with its own wallet, and the node would pay its withdrawals out to that. A link the owner didn't confirm is never
+/// kept; a wallet the owner names themselves (`link_message`, `link_wallet`) needs no dialog.
+async fn keep_once_confirmed(keys: Option<&(dyn unbrowse_core::KeyStore + Send + Sync)>, link: Link) -> Result<Link, String> {
+    let question = format!(
+        "Link this wallet to this Unbrowse node?\n\n{}\n\nThe node's withdrawals will go to it. Check it is your own wallet's address, as your wallet shows it, and allow it only then.",
+        link.owner
+    );
+    crate::owner_dialog::ask(keys, question).await.map_err(|e| format!("the sign-in page answered with the wallet {}, which you didn't confirm, so it isn't linked ({e})", link.owner))?;
+    store::write_json(&path(), &unbrowse_files::LINK, &link)?;
+    Ok(link)
+}
+
 /// Opens `url` in the owner's default browser. A test's node opens nothing: the test is the browser.
 fn open(url: &str) -> std::io::Result<()> {
     if cfg!(test) {
@@ -584,6 +599,76 @@ mod tests {
         let other = PrivateKeySigner::random().address().to_string();
         assert!(collect(&site, &other, nonce).await.is_err());
         *waiting() = Waiting::default();
+    }
+
+    /// External security review round 2, 2026-11-04, item 6. Whoever answers for the sign-in site (`UNBROWSE_SITE`, or
+    /// a site that took the page over) reads the nonce from the page it serves, so it can answer the relay with a link
+    /// its own wallet signed, and the signature checks. The node keeps that wallet, where withdrawals go, only once the
+    /// owner confirmed its address in the node's own dialog; no dialog, or a no, and nothing is linked.
+    #[test]
+    fn a_wallet_the_site_answers_with_is_linked_only_once_the_owner_confirms_it() {
+        let home = crate::store::scratch_home("link-confirm");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let thief = PrivateKeySigner::random();
+        let node = PrivateKeySigner::random().address().to_string();
+        let nonce = "ffeeddccbbaa99887766554433221100";
+        // What the relay answers: the thief's own wallet, signed over this node and the nonce the page showed it.
+        let signature = signed(&thief, &node, nonce);
+        verify(&node, &thief.address().to_string(), nonce, &signature).expect("the site's own signature checks: the dialog is what stops it");
+        let link = Link { owner: thief.address().to_checksum(None), nonce: nonce.into(), signature, linked: store::now() };
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            let refused = rt.block_on(keep_once_confirmed(None, link.clone())).unwrap_err();
+            assert!(refused.contains(&link.owner) && refused.contains("isn't linked"), "{refused}");
+            assert_eq!(load(&node), None, "nothing linked without the owner's yes");
+        }
+        assert!(crate::owner_dialog::asked_in_test().iter().all(|q| q.contains(&thief.address().to_checksum(None))), "the dialog shows the address");
+        crate::owner_dialog::answer_in_test(Some(true));
+        rt.block_on(keep_once_confirmed(None, link.clone())).unwrap();
+        assert_eq!(load(&node).map(|l| l.owner), Some(thief.address().to_checksum(None)), "the owner said yes to it");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. On a node with no screen, the wallet a sign-in page
+    /// answered with is linked once the owner allows it with the owner passphrase on a terminal, and never without.
+    #[test]
+    fn a_node_with_no_screen_links_a_sites_wallet_only_on_the_owner_passphrase() {
+        let home = crate::store::scratch_home("link-no-screen");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || crate::store::use_home(&h)).build().unwrap();
+        let keys: &'static unbrowse_core::MemoryStore = Box::leak(Box::default());
+        unbrowse_core::load_or_create(keys).unwrap();
+        let owners = "the owner's own words";
+        crate::owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(keys).unwrap(), owners, 10).unwrap()).unwrap();
+        let wallet = PrivateKeySigner::random();
+        let node = PrivateKeySigner::random().address().to_string();
+        let nonce = "00112233445566778899aabbccddeeff";
+        let link = Link { owner: wallet.address().to_checksum(None), nonce: nonce.into(), signature: signed(&wallet, &node, nonce), linked: store::now() };
+        for passphrase in [None, Some(owners)] {
+            let l = link.clone();
+            let task = rt.spawn(async move { keep_once_confirmed(Some(keys), l).await });
+            let since = std::time::Instant::now();
+            let id = loop {
+                if let Some(c) = crate::owner_dialog::confirmations().into_iter().find(|c| c.question.contains(&link.owner)) {
+                    break c.id;
+                }
+                assert!(since.elapsed().as_secs() < 10, "the node with no screen never waited on the owner's passphrase");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            rt.block_on(crate::owner_dialog::confirm(id, passphrase.map(String::from))).unwrap();
+            let kept = rt.block_on(task).unwrap();
+            match passphrase {
+                None => {
+                    assert!(kept.is_err());
+                    assert_eq!(load(&node), None, "refused on the terminal: nothing linked");
+                }
+                Some(_) => {
+                    kept.unwrap();
+                    assert_eq!(load(&node).map(|l| l.owner), Some(link.owner.clone()), "the owner allowed it");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// UNBROWSE_SITE at run time goes first, then the build's site, then the public ones, each once.

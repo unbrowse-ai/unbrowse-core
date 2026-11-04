@@ -123,6 +123,7 @@ required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in sm
 | `WITHDRAW_DELAY` | 2 epochs | a withdrawal waits this long after its last request |
 | `CLAIM_WINDOW` | 1 epoch | a voucher for epoch `e` is claimable in `e` and `e + 1` |
 | `VEST_EPOCHS` | 14 | a claim vests 14 epochs after the epoch it was made in |
+| `MAX_SERVERS` | 16 | the most entries of a line's `holders` the split considers; the rest of the serving share burns |
 | split | 55 / 30 / 5 / 5, remainder | contributor / site escrow / platform / servers / burn |
 | `Bond.ENTRY_SHARE_BPS` | 7,000 (70%) | the serving entry's part of the contributor share; the rest goes to the route's pool (`route_pool.entry_share`, R6.25) |
 | `REPORTER_BPS` | 2,500 (25%) | the reporter's share of a convicted wallet's own forfeited bond, paid to the court (`fraud.reporter_share`, R6.32) |
@@ -219,6 +220,13 @@ ones, the counts the free-failure cap is judged by. A line is `Line { index, ent
 is no single-line `claim`: a second entry point carried its own copy of the claim's code, and the contract has to stay
 inside EIP-170's 24,576 bytes (it is 24,472, and its creation code 48,629 of EIP-3860's 49,152).
 
+`holders` is the payer's array and the leaf covers all of it, so naming more than `MAX_SERVERS` (16) entries is legal;
+the split considers only the first 16 and the serving share they don't take burns, as it does when a line names nobody.
+Without that bound the split's dedup and crediting cost grew with the square of the array, so a payer that signed a line
+naming thousands of servers made its own line unclaimable and every claim of it revert out of gas — leaving the server
+that had released the body, the contributor, the site and the platform unpaid. A claim's work is now bounded by what its
+submitter chose (one line), never by an array the payer wrote.
+
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
 voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. `FailureCap.count` then
@@ -262,7 +270,7 @@ only that contributor may list it again.
 
 The other public getters are `usdc`, `unb`, `epochLength`, `unbondEpochs`, `platform`,
 `pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `domains`, `listings`, `stakes`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
-constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
+constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW`, `VEST_EPOCHS` and `MAX_SERVERS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
 who its caller is beyond acting on the caller's own record: `poolBuy` alone refuses every caller but the contract

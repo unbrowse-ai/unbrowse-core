@@ -188,6 +188,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
+      # program with its own token, and is removed (scripts/agent-user-e2e.sh).
+      - name: Agents' OS user, end to end
+        run: cargo build --locked -p unbrowse-node-app --bin unbrowse-node && sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
 
   # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
   # the machine's browsers the way that system keeps them.
@@ -230,6 +234,17 @@ jobs:
       - name: Find the browsers
         working-directory: unbrowse-node
         run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node browsers
+      # Agents as an OS user of their own, for real: the user is made, reads none of the owner's secrets, runs a
+      # program with its own token, and is removed.
+      - name: Agents' OS user, end to end
+        if: matrix.os == 'Linux'
+        working-directory: unbrowse-node
+        run: sh scripts/agent-user-e2e.sh target/debug/unbrowse-node
+      - name: Agents' OS user, end to end
+        if: matrix.os == 'Windows'
+        working-directory: unbrowse-node
+        shell: powershell
+        run: ./scripts/agent-user-e2e.ps1 target/debug/unbrowse-node.exe
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --locked

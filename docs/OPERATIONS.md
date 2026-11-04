@@ -447,6 +447,9 @@ systemctl --user status unbrowse-node
   another. The window starts a node only when it found none running: a node it found (the service's) is never
   replaced by one of its own when it goes away, so `systemctl --user restart unbrowse-node` brings the service's back.
   Windows before this rule did start one, and it held port 7788 while the service crash-looped.
+- **Agents.** Run them as the OS user `unbrowse-agent`, not as the node's user: `unbrowse-node agent-user install`
+  ([guides/agents-os-user.md](guides/agents-os-user.md)). A same-user agent can read `owner.token` and a file-kept
+  `root.key`.
 - **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
   system keystore (`main.rs`, `root_store`). A node made from seed words keeps them beside it in
   `~/.unbrowse/root.key.seed`, readable by you alone. Back up the recovery phrase (12 seed words, which open the wallet
