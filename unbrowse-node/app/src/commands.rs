@@ -496,7 +496,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "vaultImport",
         sdk_py: "vault_import",
-        run: |node, a| Box::pin(async move { out(vault::import(&node_vault(node)?, &arg::<String>(a, "csv")?, "You")?) }),
+        run: |node, a| Box::pin(async move { out(vault_import(node, arg(a, "csv")?).await?) }),
     },
     // ---- passkeys ----
     OwnerCommand {
