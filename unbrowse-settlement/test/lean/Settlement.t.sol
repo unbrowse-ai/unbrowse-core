@@ -3761,11 +3761,11 @@ contract LeanSettlementTest is Test {
 
     function testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys(bytes32 seed) public {
         address[] memory ws = _enlist(8);
-        // The claimer and the wallet are witnesses themselves, and one witness is an agent key of the wallet's.
+        // The claimer and the wallet are witnesses themselves, and one witness is an agent key of the wallet's, one
+        // that has signed for it (a grant alone links nobody: `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`).
         vm.prank(ws[0]);
         dm.unenlist();
-        vm.prank(siteWallet);
-        s.authorizeAgent(ws[1], 1, 0);
+        _actAsKeyOf(siteWallet, ws[1], 0);
         uint256 id = _request(DOMAIN, siteWallet, ws[2]);
         uint64 b = _seedBlock(id);
         vm.roll(b + 1);
@@ -3779,6 +3779,62 @@ contract LeanSettlementTest is Test {
                 assertTrue(drawn[i] != drawn[j], "one bond, one witness");
             }
         }
+    }
+
+    /// `w` acts as an agent key of `p`'s: `p` grants it (until `expiry`, 0 for none) and a voucher `w` signed for `p` is
+    /// claimed. Only that makes the two one party; a grant alone is `p`'s word.
+    function _actAsKeyOf(address p, address w, uint64 expiry) internal {
+        _deposit(p, usd(1 ether));
+        _authorize(p, w, usd(1 ether), expiry);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(p, w, s.epoch(), usd(1 ether), 0, 0, Merkle.root(leaves));
+        _claimLine(v, _sign(_ownerPk(w), v), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    /// Finding 7a (2026-11-04 review): a claimant that grants agent keys to every honest witness, which needs nothing of
+    /// them, can't keep them out of its own round. A witness is excluded as a key of the requester's or the wallet's only
+    /// if it signed for that party.
+    function test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys() public {
+        address[] memory ws = _enlist(5);
+        for (uint256 i; i < 4; ++i) {
+            _authorize(claimant, ws[i], 1, 0);
+        }
+        _authorize(siteWallet, ws[4], 1, 0);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("granted the honest"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "every honest witness is still drawn");
+        address[5] memory drawn = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            assertTrue(drawn[i] != address(0));
+        }
+    }
+
+    /// Finding 7a: a key that signed for the wallet is the wallet's party while its grant is live, and stops being so once
+    /// the wallet revokes it or it expires: links clear.
+    function test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness() public {
+        address[] memory ws = _enlist(5);
+        _actAsKeyOf(siteWallet, ws[0], 0);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("one is the wallet's key"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "a key that signed for the wallet is never drawn");
+
+        vm.prank(siteWallet);
+        s.revokeAgent(ws[0]);
+        id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("revoked"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "a revoked key is no longer the wallet's");
+
+        // An expiring key: excluded while it lasts, drawn once it has expired.
+        _actAsKeyOf(claimant, ws[1], uint64(block.timestamp + EPOCH));
+        id = _request(DOMAIN_B, siteWallet, claimant);
+        _draw(id, keccak256("expiring"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "a live key that signed for the claimant is out");
+        _warpEpochs(2);
+        id = _request(DOMAIN_B, siteWallet, claimant);
+        _draw(id, keccak256("expired"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "an expired key is no longer the claimant's");
     }
 
     function test_http_tooFewWitnessesEndsTheRequestWithTheDepositBack() public {

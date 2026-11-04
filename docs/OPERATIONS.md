@@ -567,11 +567,25 @@ Read from the live services on 30 October 2026.
      repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
   3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
-- **The `release` environment protects nothing.** The workflow's comments say only runs GitHub lets into `release` can
-  publish or reach the signing key, but the environment has no protection rules and no secrets, and
-  `UNBROWSE_RELEASE_KEY` is a repository secret. Today the only guard is that the publishing jobs skip pull requests.
+- **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
+  scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
+  `release` environment, and the signing job refuses any branch but main. The environment itself still has no
+  protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
+  What the owner does, once, in the repository's settings:
+  1. Environments → `release` → Deployment branches and tags: **Selected branches**, `main` only.
+  2. The same environment → Required reviewers: the owner (and a second maintainer), so no release signs unseen.
+  3. Move `UNBROWSE_RELEASE_KEY`, `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY`, `MACOS_CERTIFICATE`,
+     `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` from Repository secrets to the
+     `release` environment's secrets, then delete the repository copies.
+  4. Branch protection on `main`: pull requests only, CODEOWNERS review for `.github/**`.
 - **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
 - **No update root of the owner's yet.** Until root 2 (§2) is signed offline and committed, the release key, an online
   repository secret, signs every role of the update metadata, as it alone signed the manifest before.
+  The design root 2 is to have (§2, "Rotating the root"): **root** 2-of-3 Ed25519 keys made and kept offline, never in
+  CI, held by different people or places, expiring in 365 days; **targets** one key, online in the `release`
+  environment only, expiring in 365 days and re-signed at every change; **timestamp** one key, online, 7 days, signed
+  daily by `updates.yml`. The release key stops signing any role once root 2 is published: it signs only the legacy
+  `manifest.sig` older nodes read. A stolen targets or timestamp key is revoked by signing root 3 offline; a stolen
+  release key can then no longer move a node that has read root 2.

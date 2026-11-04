@@ -171,6 +171,7 @@ impl KeyStore for FileStore {
 
 /// A secret kept as hex in `path`, or `None` if there is no such file.
 fn read_file(path: &std::path::Path) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+    keep_private(path)?;
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let text = Zeroizing::new(text);
@@ -179,6 +180,62 @@ fn read_file(path: &std::path::Path) -> Result<Option<Zeroizing<Vec<u8>>>, Keyst
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(KeystoreError::Unavailable(format!("{}: {e}", path.display()))),
     }
+}
+
+/// Holds a key file, and the folder it is in, to this user before it is read: a file another user owns is never read
+/// as the root key (someone else could have put it there), and a file or folder others may read is made private
+/// again (0600 and 0700). A file that isn't there yet is fine. Windows keeps a file in the user's profile to that user.
+pub fn keep_private(path: &std::path::Path) -> Result<(), KeystoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let err = |e: std::io::Error| KeystoreError::Unavailable(format!("{}: {e}", path.display()));
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(err(e)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(KeystoreError::Unavailable(format!("{} isn't a plain file (a link or a folder): the node reads no key through it", path.display())));
+        }
+        if let Some(me) = this_user() {
+            if meta.uid() != me {
+                return Err(KeystoreError::Unavailable(format!("{} belongs to another user (uid {}): the node reads no key it didn't write", path.display(), meta.uid())));
+            }
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+        }
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(d) = std::fs::metadata(dir) {
+                if d.mode() & 0o077 != 0 && this_user() == Some(d.uid()) {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The user this process runs as, without a C call: `/proc/self` belongs to it on Linux; where there is no `/proc`
+/// (macOS, the BSDs) a file this process has just made belongs to it.
+#[cfg(unix)]
+fn this_user() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid()).or_else(made_file_owner)
+}
+
+/// The owner of a file this process makes and removes at once, which is the user it runs as.
+#[cfg(unix)]
+fn made_file_owner() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let nonce: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    let path = std::env::temp_dir().join(format!(".unbrowse-whoami-{}-{nonce}", std::process::id()));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+    let uid = file.metadata().ok().map(|m| m.uid());
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+    uid
 }
 
 /// Writes `secret` as hex to `path`, through a temporary file only its owner can read.
@@ -249,6 +306,39 @@ mod tests {
         assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1, 2, 3], "the key is untouched");
         store.set_seed(&[]).unwrap();
         assert!(store.seed().unwrap().is_none() && !dir.join("root.key.seed").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `/proc` (macOS) the node still knows which user it runs as, so the owner check and the folder
+    /// tightening still happen there.
+    #[test]
+    #[cfg(unix)]
+    fn the_user_is_known_without_proc() {
+        let made = made_file_owner().expect("a made file has an owner");
+        if let Ok(m) = std::fs::metadata("/proc/self") {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(made, m.uid());
+        }
+        assert_eq!(this_user(), Some(made));
+    }
+
+    /// A key file others may read, and its folder, are made private before the key is read: 0600 and 0700. A link
+    /// in the key's place is never followed.
+    #[test]
+    #[cfg(unix)]
+    fn a_key_file_others_could_read_is_made_private_before_it_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("unbrowse-filestore-loose-{}", std::process::id()));
+        let store = FileStore::new(dir.join("root.key"), None);
+        store.set(&[9, 9]).unwrap();
+        std::fs::set_permissions(dir.join("root.key"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[9, 9]);
+        assert_eq!(std::fs::metadata(dir.join("root.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let linked = FileStore::new(dir.join("linked.key"), None);
+        std::os::unix::fs::symlink(dir.join("root.key"), dir.join("linked.key")).unwrap();
+        assert!(linked.get().is_err(), "a link in a key's place is refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

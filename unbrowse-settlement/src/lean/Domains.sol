@@ -458,11 +458,12 @@ contract Domains is ReentrancyGuard {
         return unb.balanceOf(w) >= amount && unb.allowance(w, address(this)) >= amount;
     }
 
-    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party.
+    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party. Only a key that has signed
+    ///      for its payer, under a grant not revoked or expired, counts (`LeanSettlement.linked`): a grant needs nothing
+    ///      of the key, so a claimant granting keys to honest witnesses can't keep them out of its round (2026-11-04
+    ///      review, finding 7).
     function _linked(address a, address b) private view returns (bool) {
-        (uint256 c1,,,) = settlement.agentOf(a, b);
-        (uint256 c2,,,) = settlement.agentOf(b, a);
-        return c1 != 0 || c2 != 0;
+        return settlement.linked(a, b) || settlement.linked(b, a);
     }
 
     // ─────────────────────────────────────────────────────────────── requests (R4.15 steps 1 to 4)
@@ -536,8 +537,8 @@ contract Domains is ReentrancyGuard {
     /// @notice Draws a round's witnesses from its seed block's hash (R4.15 step 2). Anyone may, once that block is
     ///         mined. The seed is fixed by the request: whoever draws, and whenever, draws the same witnesses. A wallet
     ///         is drawn from the list as it stood at the request; it must still be enlisted, bonded with room for the
-    ///         stake, and not the requester, the wallet claimed, an agent key of either, or, for a re-check, one of the
-    ///         first witnesses. Too few found in `MAX_PROBES` tries ends the round with its deposit returned. A seed
+    ///         stake, and not the requester, the wallet claimed, a live agent key of either that has signed for it, or,
+    ///         for a re-check, one of the first witnesses. Too few found in `MAX_PROBES` tries ends the round with its deposit returned. A seed
     ///         block whose hash is gone ends it with the deposit burned, so drawing late never re-rolls the seed.
     function draw(uint256 id) external nonReentrant {
         Round storage r = _rounds[id];
