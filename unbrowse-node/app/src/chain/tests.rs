@@ -46,7 +46,7 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
         let agent = agent_signer(keys, 0).unwrap();
         let d = d.clone();
         async move {
-            let line = LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![] };
+            let line = LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![], bounty: U256::ZERO };
             let leaf = line_leaf(&line);
             let v = LeanSettlement::Voucher { payer: payer.address(), agent: agent.address(), epoch, cumulative: d.fee_units(0.25) * U256::from(index + 1), lines: index + 1, passedLines: index + 1, receiptsRoot: leaf };
             let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
@@ -81,10 +81,11 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     assert_eq!((e.contributor, e.site.as_str(), e.what.as_str(), e.fee, e.ended_epoch), (c_addr, "shop.example", "Search items", 0.25, None));
     assert_eq!(h.canary_operator, Some(LeanSettlement::new(d.settlement, &ProviderBuilder::new().connect_http(url())).platform().call().await.unwrap()));
 
-    // The standings from it: the entry is its route's only one, unverified, with no default.
+    // The standings from it: the entry is its route's only one, so it is the default (R5.17: a new route's default
+    // is its earliest live listing), and unverified, below ranking.unverified_uses counted uses.
     let st = standings(d.clone()).await.unwrap();
     let s = st.of(test_entry("route-rep")).unwrap();
-    assert!(s.unverified && !s.default && s.live);
+    assert!(s.unverified && s.default && s.live);
 
     // Delisted, it ends; read again, no line is counted twice.
     delist_entry(&chain, &contributor, test_entry("route-rep"), "Search items").await.unwrap();
@@ -237,7 +238,7 @@ fn the_owners_network_file_is_read_over_the_built_in_one() {
     assert!(f.deployment.is_none(), "absent: no deployment recorded");
     assert_eq!(f.registry_from, Some(7));
 
-    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
+    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash() };
     let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
     store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
     let f = read_network_file(net, &home, shipped).unwrap();
@@ -591,7 +592,7 @@ fn a_short_balance_sends_a_smaller_batch() {
 #[test]
 fn a_batch_counts_each_wallet_it_pays_once() {
     let (a, b) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
-    let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders };
+    let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders, bounty: U256::ZERO };
     let server = Address::repeat_byte(9);
     assert_eq!(earners(&[line(a, vec![]), line(a, vec![])]), 1, "the payer's own lines pay their contributor");
     assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
@@ -928,6 +929,7 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
         at: 0,
         entry: None,
         holders: None,
+        bounty: None,
     };
     store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
     store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
@@ -949,7 +951,7 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
 }
 
 fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
-    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]) }
+    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), bounty: None }
 }
 
 /// A receipt file written while lines carried a trial-credit flag still reads, and makes the line it always made:
@@ -1023,7 +1025,7 @@ fn no_passed_line_past_the_cap() {
 /// a failure past the free-failure cap can be charged (R4.22).
 #[test]
 fn a_voucher_counts_its_lines_and_covers_its_failures() {
-    let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![] };
+    let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![], bounty: U256::ZERO };
     let lines = [l(0, 10, true), l(1, 5, false), l(2, 7, true), l(3, 3, false)];
     let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::repeat_byte(3));
     assert_eq!((v.lines, v.passedLines), (4, 2));
@@ -1360,7 +1362,7 @@ async fn pays_and_claims(decimals: u8) {
         let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), lines: 3, passedLines: 2, receiptsRoot: keccak256(b"receipts") };
         assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
         for holders in [vec![], vec![me], vec![me, agent]] {
-            let l = LeanSettlement::Line { index: U256::from(3), entryId: test_entry("route-a"), amount: d.fee_units(0.5), passed: true, holders };
+            let l = LeanSettlement::Line { index: U256::from(3), entryId: test_entry("route-a"), amount: d.fee_units(0.5), passed: true, holders, bounty: U256::ZERO };
             assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
         }
     }
@@ -1489,7 +1491,7 @@ async fn pays_and_claims(decimals: u8) {
     let now = current_epoch(&chain).await.unwrap();
     let written = |agent: u32, n: usize, amount: f64| {
         let lines: Vec<Receipt> = (0..n)
-            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None })
+            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None, bounty: None })
             .collect();
         store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
     };

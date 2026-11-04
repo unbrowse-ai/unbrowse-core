@@ -211,7 +211,7 @@ abstract contract ListingsBase is Test {
     /// A batch of one passed line of `amount` on `entryId`, under a voucher running on from the epoch's last.
     function _batch(bytes32 entryId, uint256 amount) internal returns (Batch memory b) {
         b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0));
+        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0), 0);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();
@@ -1400,7 +1400,7 @@ contract ListingsFraudTest is ListingsBase {
         s.authorizeAgent(vm.addr(freshAgentPk), 10 ether, 0);
         vm.stopPrank();
         _stake(copier, route, 5 ether);
-        LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0));
+        LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0), 0);
         uint64 e = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
@@ -1510,7 +1510,7 @@ contract ListingsVoteTest is ListingsBase {
 
     function _pay(address p, uint256 pk, bytes32 id, uint256 amount, uint256 index) internal {
         LeanSettlement.Line[] memory l = new LeanSettlement.Line[](1);
-        l[0] = LeanSettlement.Line(index, id, amount, true, new address[](0));
+        l[0] = LeanSettlement.Line(index, id, amount, true, new address[](0), 0);
         uint64 e = s.epoch();
         address a = vm.addr(pk);
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);

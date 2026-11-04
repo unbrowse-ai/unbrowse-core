@@ -1057,7 +1057,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_report",
-        description: "Reports a route this node lists (or an entry id of the wallet's) as the answer to a bounty stake's intent. It posts nothing and nobody judges it: only the stake's poster's own paid call releases the stake.",
+        description: "Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake.",
         input: || args(json!({ "id": bounty_id(), "route": s() }), &["id", "route"]),
         returns: || r("BountyDone"),
         web: Web::Sent,
@@ -1067,7 +1067,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_verify",
-        description: "Releases one of the owner's open bounty stakes on the report the owner names as the answer to its intent, with the owner's own passed paid call to that report's entry, once its builder has claimed the call. Only the poster releases; a declined report never does; calls made before the stake was posted, and anyone else's, never count.",
+        description: "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": "integer", "minimum": 1 } }), &["id", "report"]),
         returns: || r("BountyDone"),
         web: Web::Sent,
@@ -1077,7 +1077,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_decline",
-        description: "Declines a report on one of the owner's open bounty stakes and every report counted before it, or every report counted when `report` is null: one transaction, free, public, and it stops those reports' silence burn.",
+        description: "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
         input: || args(json!({ "id": bounty_id(), "report": { "type": ["integer", "null"] } }), &["id"]),
         returns: || r("BountyDone"),
         web: Web::Sent,
@@ -1087,7 +1087,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_withdraw",
-        description: "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once every report counted against the stake is declined. A release inside the wait still pays.",
+        description: "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays.",
         input: || args(json!({ "id": bounty_id() }), &["id"]),
         returns: || r("BountyDone"),
         web: Web::Sent,

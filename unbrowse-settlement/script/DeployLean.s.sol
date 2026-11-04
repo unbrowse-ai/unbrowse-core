@@ -16,9 +16,9 @@ import {IIdentityRegistry} from "../src/lean/Listings.sol";
 ///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, to a devnet, such as the node app's local Anvil. The
 ///         deployer owns the test tokens' faucets and receives the platform share; Settlement gives it no other power.
 ///
-///   BOUNTIES=true also deploys the bounties (spec §80) just before Settlement, which names them, on the adopted
-///   parameters (builder share 50%, respond window 30 epochs; constants in `Bounties`). Unset, there are none: whether
-///   bounties ship in the first deployment is OPEN (R8.11).
+///   The bounties (spec §80, §84) are deployed just before Settlement, which names them, on the adopted parameters
+///   (builder share 50%, respond window 30 epochs; constants in `Bounties`): they ship in every deployment (owner,
+///   4 November 2026, R8.11).
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
 ///   names its contributor by wallet, as on a devnet with no registry.
@@ -62,11 +62,9 @@ contract DeployLean is Script {
             require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
             verifier = address(new SP1MockVerifier());
         }
-        // The books, the domain proofs and any bounties name the contract the deployer makes after them, which Settlement
+        // The books, the domain proofs and the bounties name the contract the deployer makes after them, which Settlement
         // must be (its constructor checks each).
-        bool bounty = vm.envOr("BOUNTIES", false);
-        LeanSettlement next =
-            LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + (bounty ? 3 : 2)));
+        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 3));
         // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
         // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
         RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
@@ -81,7 +79,7 @@ contract DeployLean is Script {
             vm.envUint("DOMAIN_WITNESS_FEE"),
             vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
         );
-        address bounties = bounty ? address(new Bounties(next, unb)) : address(0);
+        address bounties = address(new Bounties(next, unb));
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, UNBOND_EPOCHS, msg.sender, pool,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains, bounties
@@ -95,6 +93,6 @@ contract DeployLean is Script {
         console.log("Listings:", address(settlement.listings()));
         console.log("RouteStakes:", address(settlement.stakes()));
         console.log("Domains:", address(settlement.domains()));
-        if (bounties != address(0)) console.log("Bounties:", bounties);
+        console.log("Bounties:", bounties);
     }
 }

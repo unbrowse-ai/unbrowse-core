@@ -306,7 +306,7 @@ contract LeanSettlementTest is Test {
     /// Claims one passed line of `amount` on `entryId` under a voucher of `cumulative`, from the test payer/agent.
     function _claimOneLine(bytes32 entryId, uint256 index, uint256 amount, uint256 cumulative) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(index, entryId, amount, true, _noHolders());
+        ls[0] = LeanSettlement.Line(index, entryId, amount, true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), cumulative, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -316,9 +316,9 @@ contract LeanSettlementTest is Test {
     /// line on A, and a passed line on B with no holders.
     function _lines() internal view returns (LeanSettlement.Line[] memory ls) {
         ls = new LeanSettlement.Line[](3);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2));
-        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(5 ether), false, _holders(holder1, holder2));
-        ls[2] = LeanSettlement.Line(2, ENTRY_B, usd(7 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2), 0);
+        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(5 ether), false, _holders(holder1, holder2), 0);
+        ls[2] = LeanSettlement.Line(2, ENTRY_B, usd(7 ether), true, _noHolders(), 0);
     }
 
     /// The leaf, computed here independently of the contract.
@@ -326,7 +326,7 @@ contract LeanSettlementTest is Test {
         return keccak256(
             bytes.concat(
                 keccak256(
-                    abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)))
+                    abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)), l.bounty)
                 )
             )
         );
@@ -461,7 +461,7 @@ contract LeanSettlementTest is Test {
     {
         out.lines = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            out.lines[i] = LeanSettlement.Line(i, entry, each, i < failedFrom, _holders(holder1, holder2));
+            out.lines[i] = LeanSettlement.Line(i, entry, each, i < failedFrom, _holders(holder1, holder2), 0);
         }
         out.leaves = _tree(out.lines);
         uint64 passed = uint64(failedFrom < n ? failedFrom : n);
@@ -613,7 +613,7 @@ contract LeanSettlementTest is Test {
         // The same six failures, then four more passed lines: 6 of 24, and 2500·24/10000 = 6 free.
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](24);
         for (uint256 i; i < 24; ++i) {
-            ls[i] = i < 20 ? x.lines[i] : LeanSettlement.Line(i, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2));
+            ls[i] = i < 20 ? x.lines[i] : LeanSettlement.Line(i, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2), 0);
         }
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _counted(e0, usd(240 ether), 24, 18, Merkle.root(leaves));
@@ -646,7 +646,7 @@ contract LeanSettlementTest is Test {
     function test_freeFailure_noCountsBlockAPassedLine() public {
         _authorize(payer, other, usd(100 ether), 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         uint64 max = type(uint64).max;
         LeanSettlement.Voucher memory v = _counted(e0, usd(1 ether), 0, 7, Merkle.root(leaves)); // more passed than lines
@@ -900,7 +900,7 @@ contract LeanSettlementTest is Test {
         // The next epoch's stream has its own cap.
         _warpEpochs(1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0 + 1, usd(10 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -956,7 +956,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(5 ether), 0);
         _warpEpochs(1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0 + 1, usd(10 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -1205,7 +1205,7 @@ contract LeanSettlementTest is Test {
         address[] memory server = new address[](1);
         server[0] = holder3;
         for (uint256 i; i < n; ++i) {
-            ls[i] = LeanSettlement.Line(i, ENTRY_A, usd(1 ether), true, server);
+            ls[i] = LeanSettlement.Line(i, ENTRY_A, usd(1 ether), true, server, 0);
         }
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), n * usd(1 ether), Merkle.root(leaves));
@@ -1251,7 +1251,7 @@ contract LeanSettlementTest is Test {
     /// One line naming `servers`, of 10 USDC on ENTRY_A, claimed by the test agent.
     function _claimServedBy(address[] memory servers) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, servers);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), true, servers, 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(10 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1313,7 +1313,7 @@ contract LeanSettlementTest is Test {
         mixed[0] = payer;
         mixed[1] = holder3;
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(10 ether), true, mixed);
+        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(10 ether), true, mixed, 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(20 ether), Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1328,7 +1328,7 @@ contract LeanSettlementTest is Test {
         hs[2] = holder3;
         uint256 amount = 1001; // site 300, platform 50, holders' pool 50 -> 16 each (48), contributor 550, burn 53
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs, 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, amount, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
@@ -1359,7 +1359,7 @@ contract LeanSettlementTest is Test {
         ls[0] = x.lines[0];
         ls[1] = x.lines[1];
         ls[2] = x.lines[2];
-        ls[3] = LeanSettlement.Line(3, ENTRY_B, usd(3 ether), true, _noHolders());
+        ls[3] = LeanSettlement.Line(3, ENTRY_B, usd(3 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(25 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -1452,7 +1452,7 @@ contract LeanSettlementTest is Test {
 
     function test_claim_unknownEntry_rejected() public {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, keccak256("nobody"), usd(1 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, keccak256("nobody"), usd(1 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, usd(1 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -2137,8 +2137,8 @@ contract LeanSettlementTest is Test {
     /// One call claiming a 30-USDC line on ENTRY_A and a 10-USDC line on `e2`, both the contributor's.
     function _claimTwoRoutes(bytes32 e2) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](2);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(30 ether), true, _noHolders());
-        ls[1] = LeanSettlement.Line(1, e2, usd(10 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(30 ether), true, _noHolders(), 0);
+        ls[1] = LeanSettlement.Line(1, e2, usd(10 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), usd(40 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -2302,7 +2302,7 @@ contract LeanSettlementTest is Test {
         // every gas limit, either the claim fails or the short bond is withheld into.
         (address w, bytes32 fe) = _freshWallet("starved", 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, fe, usd(10 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, fe, usd(10 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), usd(10 ether), Merkle.root(leaves));
         bytes memory sig = _sign(agentPk, v);
@@ -2556,7 +2556,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(1_000_000 ether), 0);
         b.ls = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            b.ls[i] = LeanSettlement.Line(i, entryId, amount, true, holders);
+            b.ls[i] = LeanSettlement.Line(i, entryId, amount, true, holders, 0);
         }
         bytes32[] memory leaves = _tree(b.ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), n * amount, Merkle.root(leaves));
@@ -2695,7 +2695,7 @@ contract LeanSettlementTest is Test {
         _authorize(payer, agent, usd(1_000_000 ether), 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](n);
         for (uint256 i; i < n; ++i) {
-            ls[i] = LeanSettlement.Line(_poolIx++, entryId, amount, true, _noHolders());
+            ls[i] = LeanSettlement.Line(_poolIx++, entryId, amount, true, _noHolders(), 0);
         }
         bytes32[] memory leaves = _tree(ls);
         uint64 e = s.epoch();
@@ -2795,7 +2795,7 @@ contract LeanSettlementTest is Test {
         internal
     {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders());
+        ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         uint64 e = s.epoch();
         address a = vm.addr(pk);
@@ -3830,7 +3830,7 @@ contract LeanSettlementTest is Test {
         _deposit(p, usd(1 ether));
         _authorize(p, w, usd(1 ether), expiry);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders());
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(p, w, s.epoch(), usd(1 ether), 0, 0, Merkle.root(leaves));
         _claimLine(v, _sign(_ownerPk(w), v), ls[0], Merkle.proof(leaves, 0));

@@ -137,7 +137,7 @@ contract ListingsHandler is Test {
         }
 
         LeanSettlement.Line[] memory lines = new LeanSettlement.Line[](1);
-        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0));
+        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0), 0);
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(lines[0]);
         uint64 e = s.epoch();
