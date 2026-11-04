@@ -4,6 +4,10 @@ Any agent that speaks MCP or HTTP can use the node. It needs a running node and 
 (**Money**, **Add agent**) or with `unbrowse agent new <name>`, and keep the setup it prints
 ([your-first-call.md](../start/your-first-call.md#1-make-an-agent-key)).
 
+**Run the agent as its own OS user, not as you.** An agent running as you can read the owner's token in
+`~/.unbrowse`. `unbrowse-node agent-user install` makes the user `unbrowse-agent` with a key of its own, and
+`unbrowse-node agent-user run -- <agent>` runs the agent as it ([agents-os-user.md](agents-os-user.md)).
+
 | Endpoint | What it is |
 |---|---|
 | `POST http://127.0.0.1:7788/mcp` | MCP over Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call` |

@@ -91,9 +91,15 @@ wallet of their own: the wallet signs one message naming the node (`app/src/link
    `UNBROWSE_SITE` at run time, the one the build named, then `https://unbrowse.ai` and `https://unbrowse.si`
    (`link::sites`).
 2. The page signs, and puts the signature in the site's relay under the nonce, held for 15 minutes, first write wins.
-3. The node polls `GET {site}/relay/<nonce>` every 2 seconds for up to 15 minutes, checks the signature recovers to
-   the owner it names, and keeps the link in `~/.unbrowse/owner.json` (`link::collect`). A link signed for another key
-   (a restored or replaced root key) doesn't load.
+3. The node polls `GET {site}/relay/<nonce>` every 2 seconds for up to 15 minutes and checks the signature recovers to
+   the owner it names (`link::collect`). A link signed for another key (a restored or replaced root key) doesn't load.
+4. The node then shows the wallet's full address in a native dialog of its own and keeps the link in
+   `~/.unbrowse/owner.json` only once the owner allows it (`link::keep_once_confirmed`). Whoever serves the page reads
+   the nonce from it, so a site that isn't ours could sign with its own wallet; the owner's yes is what stops a
+   payout address the owner never chose. With no screen to show the dialog, the node waits on the owner passphrase
+   instead: set it once with `unbrowse-node passphrase`, then run `unbrowse-node confirm` on the machine's terminal,
+   check the address it shows and type the passphrase (SECURITY.md, "The owner's yes"). Linking with your own wallet
+   (`link_message`, `link_wallet`), where you name the address yourself, needs neither.
 
 The node holds a signature, never a key: the wallet stays the owner's. `unlink` forgets the signature; linking again
 links again.

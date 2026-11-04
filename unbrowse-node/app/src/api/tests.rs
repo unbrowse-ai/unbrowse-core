@@ -92,6 +92,29 @@ fn a_node_without_its_browser_says_so() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// External security review round 2, 2026-11-04, item 4 (agents as another OS user). Each start makes every file
+/// directly in the node's folder, and every folder in it, this user's alone, whatever an older node or a copy left
+/// them as: an install from before this, whose vault or key file others may read, is closed at its next start.
+#[test]
+#[cfg(unix)]
+fn a_start_makes_everything_in_the_nodes_folder_this_users_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = store::scratch_home("node-folder-private");
+    std::fs::create_dir_all(home.join("profiles")).unwrap();
+    for f in ["root.key", "vault.sealed.json", "passkeys.json"] {
+        std::fs::write(home.join(f), "x").unwrap();
+        std::fs::set_permissions(home.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::set_permissions(home.join("profiles"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_owner_token("tok").unwrap();
+    let mode = |f: &str| std::fs::metadata(home.join(f)).unwrap().permissions().mode() & 0o777;
+    for f in ["root.key", "vault.sealed.json", "passkeys.json", "owner.token"] {
+        assert_eq!(mode(f), 0o600, "{f}");
+    }
+    assert_eq!(mode("profiles"), 0o700);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The owner's token is readable by this user only, in a folder only this user can open.
 #[test]
 #[cfg(unix)]

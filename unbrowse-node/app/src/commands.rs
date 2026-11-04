@@ -19,9 +19,10 @@ type Owning<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Valu
 pub enum Web {
     /// It sends it as it is.
     Sent,
-    /// Only once the owner says yes to this question in a native dialog: the command hands the page a secret, or
-    /// puts a new key in the node's place.
-    Asked(&'static str),
+    /// It sends it, and the node runs it only once the owner says yes in the node's own dialog (`asks_the_owner`): the
+    /// command hands out a secret, puts a new key in the node's place, or lets an agent spend more. The bridge asks
+    /// nothing itself, so the owner answers once, where nothing sent with the token can answer for them.
+    Asked,
     /// Never: only the owner's own tools (the SDK, `unbrowse-node`) send it.
     Never,
 }
@@ -45,6 +46,14 @@ pub struct OwnerCommand {
 impl OwnerCommand {
     pub async fn run(&self, node: &Arc<Node>, a: &Value) -> Result<Value, OwnerError> {
         (self.run)(node, a).await
+    }
+
+    /// Whether `a` gives every argument this command's input requires: one that doesn't is refused by name before it
+    /// does anything, with no dialog first.
+    pub fn has_its_arguments(&self, a: &Value) -> bool {
+        let input = (self.input)();
+        let parts = input["allOf"].as_array().cloned().unwrap_or_else(|| vec![input.clone()]);
+        parts.iter().filter_map(|p| p["required"].as_array()).flatten().filter_map(Value::as_str).all(|k| a.get(k).is_some_and(|v| !v.is_null()))
     }
 }
 
@@ -102,6 +111,27 @@ fn amount() -> Value {
 
 fn passkey_browser_args() -> Value {
     args(json!({ "site": s(), "cdp": { "type": ["string", "null"] }, "minutes": { "type": ["integer", "null"] } }), &["site"])
+}
+
+/// The owner commands the node runs only on the owner's yes (`owner_dialog`), whoever sent them: the owner's token is
+/// a file this user's other programs can read. They hand out a secret the node can never take back (the recovery
+/// phrase, a vault password, a backup of the node's key), put a new key in the node's place, or let an agent key spend
+/// more. These are the commands whose `web` is `Asked`: the web window's bridge sends them on and asks nothing itself,
+/// so the node's question is the only one. Answers the question for `cmd` with its arguments `a`, or `None` for a
+/// command that needs no such yes.
+pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
+    let said = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("?").chars().take(120).collect::<String>();
+    let number = |k: &str| a.get(k).map(Value::to_string).unwrap_or_else(|| "?".into()).chars().take(40).collect::<String>();
+    let only = "Allow it only if you asked for this yourself just now.";
+    match cmd {
+        "wallet_phrase" => Some(format!("Something on this computer is asking Unbrowse for this node's recovery phrase, which opens its wallet. {only}")),
+        "wallet_export" => Some(format!("Something on this computer is asking Unbrowse for a backup of this node's key, which opens its wallet. {only}")),
+        "vault_reveal" => Some(format!("Something on this computer is asking Unbrowse to show the saved password for {} on {}. {only}", said("account"), said("site"))),
+        "wallet_restore" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. {only}")),
+        "wallet_import" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. {only}")),
+        "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
+        _ => None,
+    }
 }
 
 pub static OWNER_COMMANDS: &[OwnerCommand] = &[
@@ -384,7 +414,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap).",
         input: || args(json!({ "index": { "type": "integer" }, "cap_usdc": num() }), &["index", "cap_usdc"]),
         returns: || r("Agent"),
-        web: Web::Asked("Change what this agent key may spend an epoch?"),
+        web: Web::Asked,
         sdk_ts: "setAgentCap",
         sdk_py: "agent_set_cap",
         run: |node, a| Box::pin(async move { out(agent_set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
@@ -459,7 +489,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "A login's password, in the clear.",
         input: login,
         returns: s,
-        web: Web::Asked("Show this saved password in the window?"),
+        web: Web::Asked,
         sdk_ts: "vaultReveal",
         sdk_py: "vault_reveal",
         run: |node, a| Box::pin(async move { out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?) }),
@@ -565,7 +595,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "The node's recovery phrase, for the owner to write down and keep off this machine. 12 words are seed words: they open this node's wallet, the same address, in any wallet app, and bring the node back. 24 words are an older node's key: they bring back this node only, and its wallet goes into a wallet app through wallet_export.",
         input: none,
         returns: s,
-        web: Web::Asked("Show your recovery phrase in the window?"),
+        web: Web::Asked,
         sdk_ts: "walletPhrase",
         sdk_py: "wallet_phrase",
         run: |node, _| Box::pin(async move { out(wallet_phrase(node)?) }),
@@ -575,7 +605,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Brings back the root key its words make, keeping the key it replaces: 12 seed words, or an older node's 24 words.",
         input: || args(json!({ "words": s() }), &["words"]),
         returns: || r("Restored"),
-        web: Web::Asked("Replace this node's key with the one from these words?"),
+        web: Web::Asked,
         sdk_ts: "walletRestore",
         sdk_py: "wallet_restore",
         run: |node, a| Box::pin(async move { out(wallet_restore(node, arg(a, "words")?)?) }),
@@ -585,7 +615,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
         input: || args(json!({ "passphrase": s() }), &["passphrase"]),
         returns: || r("KeyBackup"),
-        web: Web::Asked("Export an encrypted backup of this node's key?"),
+        web: Web::Asked,
         sdk_ts: "walletExport",
         sdk_py: "wallet_export",
         run: |node, a| Box::pin(async move { out(wallet_export(node, arg(a, "passphrase")?)?) }),
@@ -595,10 +625,31 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for.",
         input: || args(json!({ "backup": s(), "passphrase": s() }), &["backup", "passphrase"]),
         returns: || r("Restored"),
-        web: Web::Asked("Replace this node's key with the one in this backup?"),
+        web: Web::Asked,
         sdk_ts: "walletImport",
         sdk_py: "wallet_import",
         run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
+    },
+    // ---- the owner's yes on a node with no screen ----
+    OwnerCommand {
+        name: "confirmations",
+        description: "The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal.",
+        input: none,
+        returns: || list(json!({ "type": "object", "properties": { "id": s(), "question": s(), "seconds_left": { "type": "integer" } }, "required": ["id", "question", "seconds_left"], "additionalProperties": false })),
+        web: Web::Never,
+        sdk_ts: "confirmations",
+        sdk_py: "confirmations",
+        run: |_, _| Box::pin(async move { out(crate::owner_dialog::confirmations()) }),
+    },
+    OwnerCommand {
+        name: "confirm",
+        description: "Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it.",
+        input: || args(json!({ "id": s(), "passphrase": { "type": ["string", "null"] } }), &["id"]),
+        returns: s,
+        web: Web::Never,
+        sdk_ts: "confirm",
+        sdk_py: "confirm",
+        run: |_, a| Box::pin(async move { out(crate::owner_dialog::confirm(arg(a, "id")?, arg(a, "passphrase")?).await?) }),
     },
     // ---- the chain and the wallet ----
     OwnerCommand {
@@ -1264,28 +1315,42 @@ mod tests {
     }
 
     /// The web window's page reaches the node only through the app's bridge, which sends the commands
-    /// `door_commands.zig` lists, asks the owner first before the ones it lists with a question, and refuses the rest:
-    /// that is each command's `web` here, word for word, so neither can drift from the other. The lists are written
-    /// from agent-api.json (`unbrowse-sdk/codegen/generate.py`), and `door.zig` judges by them, never by its own.
+    /// `door_commands.zig` lists and refuses the rest: that is each command's `web` here, word for word, so neither can
+    /// drift from the other. The lists are written from agent-api.json (`unbrowse-sdk/codegen/generate.py`), and
+    /// `door.zig` judges by them, never by its own.
     #[test]
-    fn the_bridge_sends_and_asks_exactly_what_the_registry_says() {
+    fn the_bridge_sends_exactly_what_the_registry_says() {
         let judge = include_str!("../../window/src/door.zig");
         assert!(judge.contains("@import(\"door_commands.zig\")"), "door.zig judges by the generated lists");
-        assert!(!judge.contains("const sent = [") && !judge.contains("const asked = ["), "door.zig keeps no list of its own");
+        assert!(!judge.contains("const sent = ["), "door.zig keeps no list of its own");
         let door = include_str!("../../window/src/door_commands.zig");
         let mut sent = zig_strings(door, "sent");
         sent.sort();
-        let asked: Vec<(String, String)> = zig_strings(door, "asked").chunks(2).map(|q| (q[0].clone(), q[1].clone())).collect();
-        assert!(sent.len() > 40 && asked.len() >= 3, "door_commands.zig was read: {sent:?} {asked:?}");
-        let mut want_sent: Vec<String> = OWNER_COMMANDS.iter().filter(|c| c.web == Web::Sent).map(|c| c.name.to_string()).collect();
+        assert!(sent.len() > 40, "door_commands.zig was read: {sent:?}");
+        let mut want_sent: Vec<String> = OWNER_COMMANDS.iter().filter(|c| c.web != Web::Never).map(|c| c.name.to_string()).collect();
         want_sent.sort();
         assert_eq!(sent, want_sent, "door_commands.zig's sent list");
-        let mut want_asked: Vec<(String, String)> =
-            OWNER_COMMANDS.iter().filter_map(|c| if let Web::Asked(q) = c.web { Some((c.name.to_string(), q.to_string())) } else { None }).collect();
-        let mut asked = asked;
-        asked.sort();
-        want_asked.sort();
-        assert_eq!(asked, want_asked, "door_commands.zig's asked list and its questions");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: the node's dialog is enough). The web window's
+    /// bridge asks the owner nothing of its own, so the owner answers once, in the node's dialog. Every command the
+    /// bridge used to ask about first is one the node asks about itself, whoever sends it: dropping the bridge's
+    /// question leaves none of them unasked.
+    #[test]
+    fn the_node_alone_asks_the_owner_and_asks_for_everything_the_bridge_did() {
+        let door = include_str!("../../window/src/door_commands.zig");
+        assert!(!door.contains("const asked"), "the bridge keeps no question of its own");
+        let bridge = include_str!("../../window/src/web.zig");
+        assert!(!bridge.contains("nanoui.dialog"), "the bridge opens no dialog");
+        let judge = include_str!("../../window/src/door.zig");
+        assert!(!judge.contains(".ask"), "door.zig has no verdict that asks");
+        let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p" });
+        for c in OWNER_COMMANDS {
+            assert_eq!(asks_the_owner(c.name, &every).is_some(), c.web == Web::Asked, "{}: the node asks the owner exactly for the commands marked Asked", c.name);
+        }
+        for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore"] {
+            assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
+        }
     }
 
     /// Each command's input names the arguments its run reads (`arg(a, "…")` in this file), and only those: the
@@ -1358,6 +1423,7 @@ mod tests {
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
             ("link_start", "opens the owner's browser and waits on the website"),
+            ("confirm", "answers a question the node waits on: a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal"),
             ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
             ("unlink", "tells the website, when telemetry is on"),
             ("call_route", "calls the route's site"),
@@ -1449,6 +1515,8 @@ mod tests {
             note: None,
         });
         agents::create(node.key().unwrap(), "first", 1.0, 30, 7788).unwrap();
+        // The owner says yes to every dialog the node opens for a secret (`asks_the_owner`).
+        crate::owner_dialog::answer_in_test(Some(true));
         let phrase = rt.block_on(owner(&node, "wallet_phrase", json!({}))).ok().unwrap();
         let passphrase = ["a long ", "pass", "phrase"].concat();
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
@@ -1497,6 +1565,7 @@ mod tests {
             ("hands_give_back", json!({ "site": "a.example", "done": false })),
             ("browsers", json!({})),
             ("update_status", json!({})),
+            ("confirmations", json!({})),
         ];
         let t = types();
         for (name, a) in &exercised {
@@ -1542,6 +1611,161 @@ mod tests {
         all.sort();
         assert_eq!(covered, all, "every command is exercised here or named in UNEXERCISED");
         assert!(UNEXERCISED.iter().all(|(n, _)| !exercised.iter().any(|(e, _)| e == n)), "a command is in both lists");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. Another program running as the owner's user can read
+    /// `owner.token`; holding it never hands out the recovery phrase, a vault password or a backup of the node's key.
+    /// Each waits on the owner's yes in a dialog the node opens itself, which nothing sent with the token answers: no
+    /// dialog, or a no, and nothing comes back.
+    #[test]
+    fn the_owners_token_alone_never_hands_out_a_secret() {
+        let home = store::scratch_home("owner-token-alone");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(owner(&node, "vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2-secret" }))).ok().unwrap();
+        let secrets = [
+            ("wallet_phrase", json!({})),
+            ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
+            ("wallet_export", json!({ "passphrase": "a long passphrase" })),
+        ];
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            for (name, a) in &secrets {
+                match rt.block_on(owner(&node, name, a.clone())) {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} handed out {v} with no yes from the owner"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        }
+        let asked = crate::owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 6, "every try asked the owner: {asked:?}");
+        assert!(asked.iter().any(|q| q.contains("me on a.example")), "the dialog names the login: {asked:?}");
+        // The owner's yes, and only it, hands each out.
+        crate::owner_dialog::answer_in_test(Some(true));
+        for (name, a) in &secrets {
+            assert!(rt.block_on(owner(&node, name, a.clone())).is_ok(), "{name} with the owner's yes");
+        }
+        // Commands that hand out nothing the node can't take back ask nothing.
+        assert!(asks_the_owner("vault_list", &json!({})).is_none());
+    }
+
+    /// External security review round 2, 2026-11-04, item 4. Replacing the node's key, from words or a backup, and
+    /// raising what an agent key may spend wait on the owner's yes in the node's own dialog too: the web window's bridge
+    /// asked first for them, and with its question gone the node asks for them whoever sends them. No dialog, or a no,
+    /// and the node's key and the agent's cap stay as they were.
+    #[test]
+    fn the_owners_token_alone_never_replaces_the_key_or_raises_a_cap() {
+        let home = store::scratch_home("owner-token-no-replace");
+        let (rt, node) = scratch_node(&home);
+        agents::create(node.key().unwrap(), "first", 1.0, 30, 7788).unwrap();
+        let before = rt.block_on(owner(&node, "identity", json!({}))).ok().unwrap()["address"].clone();
+        let other = ["legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"].concat();
+        let tries = [("wallet_restore", json!({ "words": other })), ("agent_set_cap", json!({ "index": 0, "cap_usdc": 900.0 }))];
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            for (name, a) in &tries {
+                match rt.block_on(owner(&node, name, a.clone())) {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} ran with no yes from the owner: {v}"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        }
+        let asked = crate::owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 4, "every try asked the owner: {asked:?}");
+        assert!(asked.iter().any(|q| q.contains("agent key 0") && q.contains("900")), "the question says which key and how much: {asked:?}");
+        assert_eq!(rt.block_on(owner(&node, "identity", json!({}))).ok().unwrap()["address"], before, "the key is the one it was");
+        let agents = rt.block_on(owner(&node, "agents_list", json!({}))).ok().unwrap();
+        assert_ne!(agents[0]["cap_usdc"], json!(900.0), "the cap is the one it was: {agents}");
+        // The owner's yes, and only it, lets each through.
+        crate::owner_dialog::answer_in_test(Some(true));
+        for (name, a) in &tries {
+            assert!(rt.block_on(owner(&node, name, a.clone())).is_ok(), "{name} with the owner's yes");
+        }
+        assert_ne!(rt.block_on(owner(&node, "identity", json!({}))).ok().unwrap()["address"], before, "the owner's yes restored the words' key");
+    }
+
+    /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A node
+    /// with no screen waits on the owner passphrase instead of a dialog: typed on the owner's terminal (`confirm`), the
+    /// one the node sealed with its own key allows the command; a wrong one, or none, doesn't. A program that holds the
+    /// token but not the passphrase can't answer, and one that writes a passphrase of its own in the node's place,
+    /// without the node's key to seal it, gets a refusal, never a question it can answer.
+    #[test]
+    fn a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal() {
+        let home = store::scratch_home("owner-no-screen");
+        let (rt, node) = scratch_node(&home);
+        crate::owner_dialog::answer_in_test(None);
+        // No passphrase set: refused at once, saying how to set one.
+        match rt.block_on(owner(&node, "wallet_phrase", json!({}))) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("unbrowse-node passphrase"), "{m}"),
+            _ => panic!("no screen and no passphrase: refused"),
+        }
+        let owners = "the owner's own words";
+        let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
+        crate::owner_dialog::keep_passphrase(&unbrowse_core::owner_pass::Record::new_with(&root, owners, 10).unwrap()).unwrap();
+        // Asked with no screen, the command waits until the owner answers on a terminal.
+        let ask = |rt: &tokio::runtime::Runtime| {
+            let n = node.clone();
+            let task = rt.spawn(async move { owner(&n, "wallet_phrase", json!({})).await.map_err(|e| match e { OwnerError::Failed(m) => m, OwnerError::Unknown => "unknown".into() }) });
+            let since = std::time::Instant::now();
+            let id = loop {
+                if let Some(c) = crate::owner_dialog::confirmations().into_iter().find(|c| c.question.contains("recovery phrase")) {
+                    break c.id;
+                }
+                assert!(since.elapsed().as_secs() < 10, "the node with no screen never waited on the owner's passphrase");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            (task, id)
+        };
+        let confirm = |id: &str, p: Option<&str>| rt.block_on(owner(&node, "confirm", json!({ "id": id, "passphrase": p })));
+        let (task, id) = ask(&rt);
+        match confirm(&id, Some("an agent's guess here")) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("isn't the owner passphrase"), "{m}"),
+            _ => panic!("a wrong passphrase allows nothing"),
+        }
+        assert!(confirm(&id, Some(owners)).is_ok(), "the owner's passphrase allows it");
+        let phrase = rt.block_on(task).unwrap().expect("the phrase, on the owner's yes");
+        assert!(phrase.as_str().is_some_and(|p| p.split_whitespace().count() >= 12), "{phrase}");
+        // None refuses it, and three wrong ones do.
+        let (task, id) = ask(&rt);
+        assert!(confirm(&id, None).is_ok());
+        assert!(rt.block_on(task).unwrap().unwrap_err().contains("said no"));
+        let (task, id) = ask(&rt);
+        for _ in 0..crate::owner_dialog::TRIES_PER_QUESTION {
+            assert!(confirm(&id, Some("still not the words")).is_err());
+        }
+        assert!(rt.block_on(task).unwrap().is_err(), "three wrong passphrases refuse it");
+        assert!(confirm(&id, Some(owners)).is_err(), "and nothing waits under its id any more");
+        // A passphrase another key sealed (an agent's own, written in the node's place) is refused, never asked.
+        let theirs = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&theirs).unwrap();
+        let forged = unbrowse_core::owner_pass::Record::new_with(&unbrowse_core::RootKey::load(&theirs).unwrap(), "the agent's own words", 10).unwrap();
+        crate::owner_dialog::keep_passphrase(&forged).unwrap();
+        match rt.block_on(owner(&node, "wallet_phrase", json!({}))) {
+            Err(OwnerError::Failed(m)) => assert!(m.contains("isn't one this node wrote"), "{m}"),
+            _ => panic!("a passphrase the node didn't seal answers nothing"),
+        }
+        assert!(crate::owner_dialog::confirmations().iter().all(|c| !c.question.contains("recovery phrase")), "and nothing was left waiting");
+    }
+
+    /// Wrong owner passphrases in a row lock every question for a while, the right one included, and the count
+    /// outlives the node: a program guessing can't reset it by restarting the node.
+    #[test]
+    fn wrong_owner_passphrases_in_a_row_lock_the_door() {
+        let home = store::scratch_home("owner-lock");
+        let (_rt, node) = scratch_node(&home);
+        let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
+        let record = unbrowse_core::owner_pass::Record::new_with(&root, "the owner's own words", 10).unwrap();
+        for _ in 1..crate::owner_dialog::TRIES_BEFORE_LOCK {
+            assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
+        }
+        assert_eq!(crate::owner_dialog::check(&record, "the owner's own words"), Ok(true), "the right one before the lock resets the count");
+        for _ in 0..crate::owner_dialog::TRIES_BEFORE_LOCK {
+            assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
+        }
+        let locked = crate::owner_dialog::check(&record, "the owner's own words").unwrap_err();
+        assert!(locked.contains("too many wrong"), "{locked}");
+        assert!(home.join("owner.passphrase.tries").exists(), "the count is on disk");
     }
 
     /// A name the registry doesn't list is unknown, as it always was.
