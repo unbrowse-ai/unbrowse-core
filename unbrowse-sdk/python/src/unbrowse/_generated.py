@@ -318,6 +318,12 @@ class Checked(TypedDict):
     stake: RouteStake
 
 
+class ConfirmationsResultItem(TypedDict):
+    id: str
+    question: str
+    seconds_left: int
+
+
 class Cut(TypedDict):
     at: str
     kept: int
@@ -1533,7 +1539,7 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 
 # ---- the owner's commands ----
 
-# What the web window's page may do with each command: send it, ask the owner first, or never.
+# What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.
 OWNER_WEB: Dict[str, str] = {
     "activity": "sent",
     "add_funds": "sent",
@@ -1562,6 +1568,8 @@ OWNER_WEB: Dict[str, str] = {
     "collect_delegation": "sent",
     "collect_earnings": "sent",
     "collect_pool": "sent",
+    "confirm": "never",
+    "confirmations": "never",
     "delegate": "sent",
     "delegation": "sent",
     "delete_route": "sent",
@@ -1767,6 +1775,14 @@ class OwnerCommands:
     def collect_pool(self, id: str) -> str:
         """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked."""
         return self.command("collect_pool", {"id": id})
+
+    def confirm(self, id: str, passphrase: Optional[str] = None) -> str:
+        """Answers one of the questions confirmations lists: with the owner passphrase (set with `unbrowse-node passphrase`) it is allowed, with none it is refused. A wrong passphrase leaves it waiting, three times at most, and five wrong in a row lock every question for 15 minutes. `unbrowse-node confirm` sends it from the owner's terminal: never put the passphrase where an agent reads it."""
+        return self.command("confirm", _args({"id": id}, passphrase=passphrase))
+
+    def confirmations(self) -> List[ConfirmationsResultItem]:
+        """The questions a node with no screen to show a dialog on waits on the owner's yes for, each with its id and the seconds it has left: what `unbrowse-node confirm` shows on the owner's terminal."""
+        return self.command("confirmations")
 
     def delegate(self, wallet: str, amount: float) -> str:
         """Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission."""

@@ -19,16 +19,9 @@ pub(super) fn write_owner_token(token: &str) -> std::io::Result<()> {
     use std::io::Write;
     let path = store::home().join("owner.token");
     // The node's folder holds this token and, on a node without a keystore, the root key: only this user may list or
-    // read it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Ok(d) = std::fs::metadata(store::home()) {
-            if d.mode() & 0o077 != 0 {
-                std::fs::set_permissions(store::home(), std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-    }
+    // read it, or anything directly in it, whatever an older node or a copy left them as. An agent run as another OS
+    // user (`unbrowse-node agent-user`) reads none of it.
+    crate::agent_user::keep_folder_private(&store::home()).map_err(std::io::Error::other)?;
     let _ = std::fs::remove_file(&path);
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);

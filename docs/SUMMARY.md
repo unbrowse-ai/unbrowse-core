@@ -28,6 +28,7 @@
 ## Guides
 
 * [Connect your agent](guides/connect-your-agent.md)
+* [Agents as their own OS user](guides/agents-os-user.md)
 * [Unbrowse a site](guides/unbrowse-a-site.md)
 * [Learn a route while browsing](guides/learn-a-route.md)
 * [Sessions and passwords](guides/sessions-and-passwords.md)

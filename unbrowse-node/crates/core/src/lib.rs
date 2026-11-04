@@ -6,6 +6,7 @@ pub mod code;
 pub mod derive;
 pub mod identity;
 pub mod keystore;
+pub mod owner_pass;
 pub mod recovery;
 pub mod sealed;
 pub mod seed;
