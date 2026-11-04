@@ -122,6 +122,15 @@ pub trait Fetch {
         None
     }
 
+    /// The jar's copy of a cookie for a step whose recorded source no longer sets it, as a browser would send it to
+    /// `host`: only where the jar's cookies go. A runner that keeps a session for one host answers for that host
+    /// alone, so a step sent to another host never draws the owner's cookie by naming it (`host` is `None` when the
+    /// step builds its host at call time, which is never the jar's). The default answers from [`Fetch::minted`].
+    fn minted_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
+        host?;
+        self.minted(name)
+    }
+
     /// Re-mints the runner's session by running the route's root step (given as the
     /// request the replay is about to make of it) somewhere stronger than plain HTTP,
     /// such as the node's browser: the site's front door sees a real session again,
@@ -151,15 +160,15 @@ impl HttpFetch {
 
     /// Plain HTTP for a call under `egress`, its answers and requests checked as the Chrome-shaped transport's are.
     pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
-        Ok(Self {
-            egress,
-            client: crate::tls::blocking_for(egress)
-                // The client identifies itself (Phase 1 spec §12): sites such as
-                // Wikimedia answer 403 to callers with no user-agent at all.
-                .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        })
+        let mut client = crate::tls::blocking_for(egress)
+            // The client identifies itself (Phase 1 spec §12): sites such as
+            // Wikimedia answer 403 to callers with no user-agent at all.
+            .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(t) = egress.timeout() {
+            client = client.timeout(t);
+        }
+        Ok(Self { egress, client: client.build()? })
     }
 }
 
@@ -191,7 +200,11 @@ impl Fetch for HttpFetch {
         let response_headers: Vec<(String, String)> =
             res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
         let response_mime = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let body = res.text()?;
+        // Someone else's route gets an answer of bounded size; the node's own reads its site's as it comes.
+        let body = match self.egress.answer_max() {
+            Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+            None => res.text()?,
+        };
         Ok(Exchange {
             method: req.method.clone(),
             url: req.url.clone(),
@@ -569,7 +582,7 @@ fn realize(
                         None => v,
                     },
                     None => match &f.loc {
-                        Loc::Cookie(name) => match fetch.minted(name) {
+                        Loc::Cookie(name) => match fetch.minted_cookie(name, step_host(&step.url).as_deref()) {
                             Some(v) => v,
                             None => continue,
                         },
@@ -593,6 +606,15 @@ fn realize(
         out.push((f.loc.clone(), value));
     }
     Ok(out)
+}
+
+/// The host a step's URL template names, lowercased; `None` when the template builds its host at call time.
+pub fn step_host(template: &str) -> Option<String> {
+    let authority = template.split_once("://")?.1.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains(['{', '}']) {
+        return None;
+    }
+    url::Url::parse(&template.replace('{', "%7B").replace('}', "%7D")).ok()?.host_str().map(str::to_ascii_lowercase)
 }
 
 /// What a path segment escapes: everything but the characters an address carries as themselves (RFC 3986's

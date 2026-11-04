@@ -165,7 +165,7 @@ the risk. Enrolling and using need the running node; the rest reads and writes t
 | Command | What it does and prints |
 |---|---|
 | `reports` | Bug reports on or off, and whether telemetry or `UNBROWSE_REPORTS` set it, what a report holds, and how to stop them |
-| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. Reports are off whenever telemetry is |
+| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. With no choice saved, reports are off. Reports are off whenever telemetry is |
 
 ### share
 
