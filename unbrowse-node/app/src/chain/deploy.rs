@@ -125,6 +125,11 @@ pub(super) async fn deploy_as(
     // The leak proof's verifier (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock shape on a devnet
     // asked for one. Made first, so the route stakes are still the key's next contract but one before Settlement.
     let verifier = if leak_mock() {
+        // The mock takes empty proofs, so with it anyone could forfeit any bond. Allow it only on a plain local devnet
+        // (an allowlist, so a network this build doesn't know is refused too), or in this crate's own tests.
+        if chain_id != arc::LOCAL_CHAIN_ID && !cfg!(test) {
+            return Err(format!("the mock leak verifier is only for a local devnet (chain {}); chain {chain_id} refuses it", arc::LOCAL_CHAIN_ID));
+        }
         made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?
     } else {
         made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?
