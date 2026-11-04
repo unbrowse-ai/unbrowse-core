@@ -10,7 +10,7 @@
     {
       "binding": "TELEMETRY_DB",
       "database_name": "unbrowse-telemetry",
-      // Made by `npx wrangler d1 create unbrowse-telemetry`; put its id here before the first deploy.
+      // Made by `npm run wrangler -- d1 create unbrowse-telemetry`; put its id here before the first deploy.
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],

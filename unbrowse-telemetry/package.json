@@ -1,7 +1,7 @@
 {
   "name": "unbrowse-telemetry",
   "private": true,
-  "description": "The telemetry worker: takes nodes' anonymous usage events and keeps them in D1",
+  "description": "The telemetry worker: keeps nodes' anonymous usage events in D1 and relays agents' bug reports to GitHub issues",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {

@@ -1,5 +1,5 @@
 -- Aggregate questions the events answer. Run one with
---   npx wrangler d1 execute unbrowse-telemetry --remote --command "<query>"
+--   npm run wrangler -- d1 execute unbrowse-telemetry --remote --command "<query>"
 
 -- Active installs a day (an install is active on a day it started or called a tool).
 SELECT date(received_hour, 'unixepoch') AS day, COUNT(DISTINCT install_id) AS installs
