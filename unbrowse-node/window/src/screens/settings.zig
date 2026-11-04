@@ -206,7 +206,7 @@ fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
 /// What verifying does, said plainly (spec §74.3: stake is bond put on a route; verify is the product's word).
 pub const verifying_said = [_][]const u8{
     "Your node stakes part of your security hold on the routes your agents pay for, more on the ones they use most. Stake is hold put on a route.",
-    "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.",
+    "Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, checked as a side effect of use as frequent and recent users stake on routes that work.",
     "A route your agents stop using drops out; its stake cools for 30 days before it is free again.",
 };
 
