@@ -1232,7 +1232,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // renews no stake and counts no payer (`stakes.line`).
             if (line.passed && amount != 0 && amount >= feeOf[contributor]) checker = v.payer;
         }
-        uint256 pooled = stakes.line(route, pool, contributor, checker);
+        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId);
         if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).

@@ -723,7 +723,7 @@ contract SettlementHandler is Test {
     }
 
     /// Epochs pass with nobody claiming: prices fall, stake warms up, vesting and unbonding mature. At most five at a
-    /// time, so a run's stake keeps being checked across the gaps (a check holds for 4 epochs) and earns as well as lapses.
+    /// time. Checked stake never lapses (spec §91), so a run's stake keeps earning across the gaps.
     function quiet(uint256 epochs) external {
         vm.warp(block.timestamp + bound(epochs, 1, 5) * EPOCH);
     }

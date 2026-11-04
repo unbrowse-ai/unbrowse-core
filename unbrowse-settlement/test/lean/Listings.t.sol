@@ -578,13 +578,14 @@ contract ListingsTest is ListingsBase {
         ls.correctCredit(original);
         (counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake, "the stake is the copier's, and its check still holds");
-        // Alice's entry serves from now on; the copier no longer checks the route, and its stake lapses.
+        // Alice's entry serves from now on; the copier no longer checks the route, and its stake keeps counting: a
+        // check is not a timer (spec §91).
         vm.warp(block.timestamp + 3 * EPOCH);
         (counted,,,) = s.stakes().routePool(route);
-        assertEq(counted, 0, "the copier's stake lapsed");
+        assertEq(counted, copierStake, "checked once, its stake still counts");
         uint256 before = earned(alice);
         _claimN(id, 1, 10 ether);
-        assertEq(earned(alice) - before, 5.5 ether, "no counted stake: the entry takes all of c");
+        assertEq(earned(alice) - before, 5.5 ether * 7000 / 10_000, "the entry takes 70% of c, the pool the rest");
     }
 
     /// Only Listings credits entries on Settlement.
@@ -1162,7 +1163,7 @@ contract ListingsFraudTest is ListingsBase {
         _close(_pair(ALICE_PK, CONTENT));
         st.unfreeze(route, k, payer);
         assertTrue(st.marked(payer));
-        // The honest route's stake lapsed meanwhile: a check, the warm-up, then earnings.
+        // The honest route's stake is still counted (spec §91), so its pool earnings keep coming.
         _claimN(_id("sha256:honest"), 1, 1 ether);
         _warp(1);
         _claimN(_id("sha256:honest"), 2, 10 ether);
@@ -1240,8 +1241,8 @@ contract ListingsFraudTest is ListingsBase {
         _claimN(_id("sha256:entry-y"), 1, 1 ether); // and then Y
         (, uint64 lastX,,) = st.seenOf(route, payer, _id(CONTENT));
         (, uint64 lastY,,) = st.seenOf(route, payer, _id("sha256:entry-y"));
-        assertEq(lastX, checkedX + 4, "its check through X is kept");
-        assertEq(lastY, s.epoch() + 4, "beside its later check through Y");
+        assertEq(lastX, checkedX, "its check through X is kept");
+        assertEq(lastY, checkedX, "its check through Y, kept per entry as X's is");
         (, uint64 lastOnRoute,,) = st.checkOf(route, payer);
         assertEq(lastOnRoute, s.epoch(), "its last check on the route went through Y");
         _reveal(ALICE_PK, CONTENT, reporter);
@@ -1307,7 +1308,7 @@ contract ListingsFraudTest is ListingsBase {
         assertFalse(counts, "nothing under the listed price counted");
         _courtCheck(id, 1 ether, hers, ALICE_PK, real, bytes4(0));
         (, seen,,) = st.seenOf(dusty, payer, id);
-        assertEq(seen, s.epoch() + 4, "at the listed price: a check");
+        assertEq(seen, s.epoch(), "at the listed price: a check");
         assertEq(court.listedPrice(id, hers, _sig(ALICE_PK, ls.digest(hers)), real), 1 ether);
     }
 
@@ -1367,7 +1368,7 @@ contract ListingsFraudTest is ListingsBase {
         (, uint64 last,,) = st.checkOf(route, copier);
         assertEq(last, e);
         (, uint64 through,,) = st.seenOf(route, copier, _id(CONTENT));
-        assertEq(through, e + 4, "kept for the entry it went through");
+        assertEq(through, e, "kept for the entry it went through");
         _warp(1);
         (, bool counts,) = st.stakeOf(route, copier);
         assertTrue(counts);

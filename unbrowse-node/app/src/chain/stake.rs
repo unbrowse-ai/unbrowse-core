@@ -115,28 +115,26 @@ pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     let id = route_key(route_id)?;
     let v = st.stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
     let c = st.checkOf(id, me).call().await.map_err(|e| e.to_string())?;
-    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
     Ok(RouteStake {
         staked: unb_f(v.staked),
         counts: v.counted,
         earned: d.usdc_f(v.earned),
         last_check: c.lastCheck,
         lapse: c.lapse,
-        checked: checked_through(&p, &st, d.block, id, me, now).await?.iter().map(|e| format!("{e:#x}")).collect(),
+        checked: checked_through(&p, &st, d.block, id, me).await?.iter().map(|e| format!("{e:#x}")).collect(),
         cooling: unb_f(c.cool),
         cool_until: c.coolUntil,
     })
 }
 
-/// The entries `who`'s checks on route `r` went through in the last `CHECK_EVERY` epochs, from its `Checked` events and
-/// the record the stakes keep per entry (R6.31): what a fraud proof could reach its stake there by.
+/// The entries `who`'s checks on route `r` went through, from its `Checked` events and the record the stakes keep per
+/// entry (R6.31, spec §91): what a fraud proof could reach its stake there by.
 pub(super) async fn checked_through<P: Provider>(
     p: &P,
     st: &RouteStakes::RouteStakesInstance<&P>,
     from: u64,
     r: FixedBytes<32>,
     who: Address,
-    now: u64,
 ) -> Result<Vec<FixedBytes<32>>, String> {
     use alloy::sol_types::SolEvent;
     let f = alloy::rpc::types::Filter::new()
@@ -150,20 +148,18 @@ pub(super) async fn checked_through<P: Provider>(
         if out.contains(&ev.entry) {
             continue;
         }
-        // Kept as `epoch + CHECK_EVERY`: past now, the check is within the window.
-        if st.seenOf(r, who, ev.entry).call().await.map_err(|e| e.to_string())?.last > now {
+        // Spec §91: a check counts from its epoch on, with no window, so any recorded check reaches a later fraud.
+        if st.checkedAtOf(r, who, ev.entry).call().await.map_err(|e| e.to_string())? != 0 {
             out.push(ev.entry);
         }
     }
     Ok(out)
 }
 
-/// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
-/// lapse at the next close, or has lapsed, is checked only if its expected pool take over the next window (`expected`,
-/// `autostake::expected_take`) beats the check's price. Otherwise it lapses, and earns nothing until a check pays.
-/// Spec §91: no repeated refresh-check loop. A node only runs an initial check when stake was placed on a route the
-/// wallet has never checked yet (`r.lapse == 0`); ongoing checks come as a side effect of active/passive use by
-/// frequent and recent users who stake on routes that work.
+/// Whether a verifier should check `r` now (R6.27, R6.35, spec §91): one check is all stake needs, since checked stake
+/// counts until it is taken off. A node checks only stake placed on a route the wallet has never checked
+/// (`r.lapse == 0`); after that, ongoing checks come as a side effect of active and passive use by frequent and recent
+/// users who stake on routes that work, and there is no refresh loop.
 pub fn check_due(r: &RouteStake, _epoch: u64, _expected: f64, _price: f64) -> bool {
     r.staked > 0.0 && r.lapse == 0
 }

@@ -104,7 +104,7 @@ contract GrantedKeysTest is ListingsBase {
         vm.prank(someNode);
         court.check(bt.vs[0], bt.sigs[0], bt.lines[0], bt.proofs[0], payer, "", l, lsig, TERMS);
         (uint64 lapse,,,) = st.checkOf(route, payer);
-        assertEq(lapse, s.epoch() + 4, "the wallet's check");
+        assertEq(lapse, s.epoch(), "the wallet's check: stake began counting at this epoch");
         // Naming another staker still takes the payer itself, with that staker's signature.
         Batch memory b2 = _batch(_id(CONTENT), 1 ether);
         vm.prank(someNode);

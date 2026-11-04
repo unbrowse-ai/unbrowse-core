@@ -3017,7 +3017,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         assertEq(address(st.settlement()), address(s));
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.line(ROUTE_A, 1, contributor, payer);
+        st.line(ROUTE_A, 1, contributor, payer, ENTRY_A);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.collect(ROUTE_A, contributor);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
@@ -3060,9 +3060,9 @@ contract LeanSettlementTest is Test {
         assertEq(earned(contributor) - cBefore, usd(0.55 ether), "a check pays the route like any line");
         (uint64 lapse, uint64 last,,) = s.stakes().checkOf(ROUTE_A, v);
         assertEq(last, s.epoch());
-        assertEq(lapse, s.epoch() + 4);
+        assertEq(lapse, s.epoch(), "its check began counting at this epoch");
         (, uint64 through,,) = s.stakes().seenOf(ROUTE_A, v, ENTRY_A);
-        assertEq(through, s.epoch() + 4, "kept for the entry the check went through");
+        assertEq(through, s.epoch(), "kept for the entry the check went through");
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
         assertEq(counted, 8 ether);
@@ -3078,11 +3078,11 @@ contract LeanSettlementTest is Test {
         assertEq(s.vestingOf(v), vOwed, "it vests like any claim");
     }
 
-    /// A verifier that stops checking lapses: its stake leaves the route's total at the close of `check + 3`, earns
-    /// nothing after, and the pool goes to the wallets still checking (R6.27, `UnbVerify.lapsed_earns_nothing`).
-    function test_check_aVerifierThatStopsCheckingLapses() public {
+    /// A verifier's stake keeps counting after its check, however long it goes without another (spec §91): checking is
+    /// not a timer. It stops counting only when it is taken off, and the pool keeps paying it in between.
+    function test_check_aVerifierThatStopsCheckingKeepsCounting() public {
         _withoutWithholding();
-        (address v, uint256 vpk) = _verifier("lapsing", 6 ether);
+        (address v, uint256 vpk) = _verifier("checked", 6 ether);
         _stakeOn(v, ROUTE_A, 6 ether);
         _check(v, vpk, ENTRY_A, usd(1 ether));
         _warpEpochs(3);
@@ -3091,17 +3091,21 @@ contract LeanSettlementTest is Test {
         assertEq(owed, usd(5.5 ether) - usd(5.5 ether) * 7000 / 10_000, "counted in the third epoch after its check");
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ROUTE_A);
-        assertEq(counted, 0, "lapsed");
+        assertEq(counted, 6 ether, "still counting four epochs after its check");
+        _warpEpochs(100);
+        (counted,,,) = s.stakes().routePool(ROUTE_A);
+        assertEq(counted, 6 ether, "and a hundred epochs later: it never lapses");
         uint256 before = earned(contributor);
         _lines(ENTRY_A, 1, usd(10 ether));
-        assertEq(earned(contributor) - before, usd(5.5 ether), "nobody verifying: the entry is paid all of c");
+        assertEq(earned(contributor) - before, usd(5.5 ether) * 7000 / 10_000, "the pool's share still goes to it");
         (,, uint256 still) = s.stakes().stakeOf(ROUTE_A, v);
-        assertEq(still, owed, "earned nothing after it lapsed");
-        // A check brings it back, from that epoch's close.
-        _check(v, vpk, ENTRY_A, usd(1 ether));
-        _warpEpochs(1);
+        assertGt(still, owed, "and the pool keeps paying it");
+        // Taken off, it stops at once.
+        RouteStakes stv = s.stakes();
+        vm.prank(v);
+        stv.unstakeFrom(ROUTE_A, 6 ether);
         (counted,,,) = s.stakes().routePool(ROUTE_A);
-        assertEq(counted, 6 ether);
+        assertEq(counted, 0, "taken off: it stops counting");
     }
 
     /// A check counts only if it pays another identity's entry at least the price its signed listing lists; a
@@ -3154,11 +3158,15 @@ contract LeanSettlementTest is Test {
         assertEq(_held(v, J), 0, "a run one epoch short");
         _keepChecking(v, vpk, 1);
         assertEq(_held(v, J), 5 ether, "counted in every epoch of the last 90");
-        // A lapse: no check for longer than the window. Its stake stops counting and its clock starts again.
+        // No check for a long while: nothing lapses, so the clock keeps crediting the same stake (spec §91).
         _warpEpochs(5);
-        assertEq(_held(v, J), 0, "lapsed");
-        _keepChecking(v, vpk, 3);
-        assertEq(_held(v, J), 0, "a new run, three epochs old");
+        assertEq(_held(v, J), 5 ether, "five epochs without a check change nothing");
+        _warpEpochs(200);
+        assertEq(_held(v, J), 5 ether, "and two hundred more");
+        RouteStakes stj = s.stakes();
+        vm.prank(v);
+        stj.unstakeFrom(ROUTE_A, 2 ether);
+        assertEq(_held(v, J), 3 ether, "taking stake off lowers it at once");
     }
 
     /// Stake added during a run isn't credited until a run starts after it, and stake taken off lowers the
@@ -4099,20 +4107,24 @@ contract LeanSettlementTest is Test {
         assertEq(dm.weight(), 6 * PLEDGE);
     }
 
-    /// Only a wallet whose own stake counts is drawn (R4.15 item 2): stake that lapsed for want of a check (R6.27) since
-    /// it enlisted is passed over, so a request is never answered by witnesses who couldn't commit; checked again and
-    /// enlisted again, it is drawn.
-    function test_http_aWitnessWhoseStakeLapsedIsNotDrawn() public {
+    /// Only a wallet on the witness list is drawn (R4.15 item 2): one that took itself off is passed over, so a request
+    /// is never answered by a witness that couldn't commit, and the request ends with its deposit back; enlisted again,
+    /// five are drawn.
+    function test_http_aWitnessThatUnenlistedIsNotDrawn() public {
         address[] memory ws = _enlist(5);
-        (,,, uint64 until,) = dm.witnessOf(ws[0]);
-        assertEq(until, dm.epoch() + 3, "its stake lapses route_pool.check_every after its check");
-        _warpEpochs(4); // no check for longer than route_pool.check_every
-        assertEq(dm.ownCounted(ws[0], _routesA()), 0, "its stake lapsed");
+        vm.prank(ws[0]);
+        dm.unenlist();
         uint256 id = _request(DOMAIN, siteWallet, claimant);
-        _draw(id, keccak256("lapsed"));
-        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "none drawn: the request ends");
+        _draw(id, keccak256("off the list"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "four left: too few, the request ends");
         assertEq(usdc.balanceOf(claimant), _deposit_(), "with its deposit back");
         assertEq(_witnessesOf(id)[0], address(0));
+        // Enlisted again, it is drawn as any other.
+        vm.prank(ws[0]);
+        dm.enlist(PLEDGE, _routesA());
+        uint256 id2 = _request(DOMAIN, siteWallet, claimant);
+        _draw(id2, keccak256("on the list"));
+        assertEq(uint256(_outcome(id2)), uint256(Domains.State.Drawn), "five drawn");
     }
 
     /// The deposit and the witness fee are USDC amounts the owner sets at deployment (OPEN): a deployment whose five

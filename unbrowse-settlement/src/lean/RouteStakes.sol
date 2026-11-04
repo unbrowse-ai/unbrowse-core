@@ -16,20 +16,20 @@ import {ISP1Verifier} from "./ISP1Verifier.sol";
 ///           (`stakeFor`, R6.8). It takes stake off (`unstakeFrom`), when it cools for `claims.unbond` epochs, still its
 ///           bond, before it leaves the bond (`release`). There is no delegation (spec §89): UNB enters a bond only by
 ///           these paths.
-///         - **Verifiers (R6.27, R6.29).** Stake counts on a route while the wallet keeps checking it: within the last
-///           `route_pool.check_every` epochs, its entry served a claimed passed line there paid by another identity, or
-///           it paid for one of another identity's entry at the price in that entry's signed listing, claimed by a claim
-///           that carried the listing and its terms (the court's `check`, or `Listings.showAndClaim`). A payer can
-///           always claim its own line, so a payee can't keep a verifier out by never claiming its check. `RoutePool`
-///           keeps the lapses exact in O(1).
+///         - **Verifiers (R6.27, R6.29, spec §91).** Stake counts on a route once the wallet has checked it: its entry
+///           served a claimed passed line there paid by another identity, or it paid for one of another identity's entry
+///           at the price in that entry's signed listing, claimed by a claim that carried the listing and its terms (the
+///           court's `check`, or `Listings.showAndClaim`). It counts from the next epoch's close and keeps counting until
+///           taken off, forfeited or its identity moves: no timer, no refresh. A payer can always claim its own line, so a
+///           payee can't keep a verifier out by never claiming its check.
 ///         - **Fraud (R6.16, R6.32).** Fraud proofs are judged by the court this contract makes (`court`, commit and
 ///           reveal, and the accident vote). On a proof the fraudster's whole bond is forfeited, with every claim still
 ///           vesting and its pool earnings. The reporter's share, `fraud.reporter_share` of that whole bond, all of it
 ///           the fraudster's own, goes to the court, which pays it to the first valid commitment or burns it;
 ///           everything else is burned.
-///         - **Backing (R6.31, R6.33, R6.34).** The proof reaches the stake of wallets with a check through the
-///           fraudulent entry in the window before the fraud, whatever entries their later checks went through, as of the
-///           fraud's epoch, cooling included. It freezes that stake, and holds what it had earned on the route, while the
+///         - **Backing (R6.31, R6.33, R6.34, spec §91).** The proof reaches the stake of wallets that checked the route
+///           through the fraudulent entry at or before the fraud's epoch, whatever entries their later checks went
+///           through, as of the fraud's epoch, cooling included. It freezes that stake, and holds what it had earned on the route, while the
 ///           court's vote runs; then, unless the backers are spared, it burns it, at most `fraud.backing_cap` times the
 ///           fraudster's own forfeited bond in all, pro rata, burns the held earnings, and marks each backer whose stake
 ///           it took for `fraud.mark_epochs` from the vote's end. Spared backers get their stake and their held
@@ -54,8 +54,6 @@ contract RouteStakes {
     uint256 internal constant BACKING_CAP = 10;
     /// @notice Distinct payers counted per contributor, as far as the court's juror rule needs (`fraud.juror_payers`).
     uint256 internal constant PAYERS_COUNTED = 10;
-    /// @notice A check keeps stake counting this many epochs (`route_pool.check_every`).
-    uint64 internal constant CHECK_EVERY = RoutePool.CHECK_EVERY;
 
     LeanSettlement public immutable settlement;
     /// @notice Settlement's epoch length: stake counts from the close of the epoch it was added in.
@@ -234,7 +232,7 @@ contract RouteStakes {
     ///         part `p` goes to the route's pool when stake counts there (returning `p`, else zero, and then Settlement
     ///         pays the entry all of the contributor share, R6.25), and it checks the route for the contributor when
     ///         another identity paid. It is the payer's check only through `checkFor` (R6.29).
-    function line(bytes32 route, uint256 p, address contributor, address payer)
+    function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 entry)
         external
         onlySettlement
         returns (uint256 took)
@@ -242,7 +240,7 @@ contract RouteStakes {
         // The leaker's entries on a route a leak proof took down are paid nothing, so the whole claim fails and the
         // payer is charged nothing (R6.36).
         if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
-        took = _book.line(route, p, contributor, payer, epoch());
+        took = _book.line(route, p, contributor, payer, entry, epoch());
         if (took != 0) emit Pooled(route, took);
         if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
             _paidBy[contributor][payer] = true;
@@ -432,28 +430,37 @@ contract RouteStakes {
         return _book.stakeOf(route, wallet, epoch());
     }
 
-    /// @notice `wallet`'s checks on `route`: the epoch its stake there lapses at (zero: never checked), the epoch of its
-    ///         last check, and stake taken off and cooling until `coolUntil`.
+    /// @notice `wallet`'s checks on `route`: the epoch of its first check there (zero: never checked), the epoch of its
+    ///         latest, and stake taken off and cooling until `coolUntil`. `lapse` keeps its name for the deployments and
+    ///         clients before spec §91; it is now the epoch its stake began counting, and stake does not lapse.
     function checkOf(bytes32 route, address wallet)
         external
         view
         returns (uint64 lapse, uint64 lastCheck, uint256 cool, uint64 coolUntil)
     {
         RoutePool.Stake storage s = _book.stakes[route][wallet];
-        lapse = s.lapse;
-        lastCheck = lapse == 0 ? 0 : lapse - CHECK_EVERY;
+        lapse = s.firstCheck == 0 ? 0 : s.firstCheck - 1;
+        lastCheck = s.lastCheck == 0 ? 0 : s.lastCheck - 1;
         return (lapse, lastCheck, s.cool, s.coolUntil);
     }
 
-    /// @notice `wallet`'s checks on `route` through `entry` (R6.31), as `epoch + route_pool.check_every`, zero for none:
-    ///         the first and last of the run of checks its last one ends, and of the run before.
+    /// @notice The epoch of `wallet`'s first check on `route` through `entry`, plus one, zero for never (R6.31, spec §91):
+    ///         what a fraud proof about that entry reads.
+    function checkedAtOf(bytes32 route, address wallet, bytes32 entry) external view returns (uint64) {
+        return _book.checkedAt[route][wallet][entry];
+    }
+
+    /// @notice The epoch of `wallet`'s first check on `route` through `entry` (R6.31, spec §91), which is what a fraud
+    ///         proof about that entry reads, and its latest check on the route. Zero means never checked. `first`, `last`
+    ///         and the two `prev` slots keep the shape clients had before spec §91: `prevFirst` and `prevLast` are zero.
     function seenOf(bytes32 route, address wallet, bytes32 entry)
         external
         view
         returns (uint64 first, uint64 last, uint64 prevFirst, uint64 prevLast)
     {
-        RoutePool.Seen storage c = _book.checks[route][wallet][entry];
-        return (c.first, c.last, c.prevFirst, c.prevLast);
+        (uint64 at,) = _book.checkedOf(route, wallet, entry);
+        uint64 e = at == 0 ? 0 : at - 1;
+        return (e, e, 0, 0);
     }
 
     /// @notice A route's pool: its counted stake, stake still warming, the running sum per unit of stake (scaled by

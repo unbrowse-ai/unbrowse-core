@@ -16,14 +16,14 @@ contract BookHarness {
     /// for both (the payer's through `via`).
     function line(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256 t) {
         _now = e;
-        t = _bk.line(r, p, c, payer, e);
+        t = _bk.line(r, p, c, payer, via, e);
         if (payer != c) _bk.check(r, payer, via, e);
     }
 
     /// A line claimed without the entry's listing, or under its listed price: a check only for the serving contributor.
-    function lineUnpriced(bytes32 r, uint256 p, address c, address payer, bytes32, uint64 e) external returns (uint256) {
+    function lineUnpriced(bytes32 r, uint256 p, address c, address payer, bytes32 via, uint64 e) external returns (uint256) {
         _now = e;
-        return _bk.line(r, p, c, payer, e);
+        return _bk.line(r, p, c, payer, via, e);
     }
 
     function check(bytes32 r, address w, bytes32 via, uint64 e) external {
@@ -76,8 +76,8 @@ contract BookHarness {
     }
 
     function seen(bytes32 r, address w, bytes32 entry) external view returns (uint64, uint64, uint64, uint64) {
-        RoutePool.Seen storage c = _bk.checks[r][w][entry];
-        return (c.last, c.first, c.prevFirst, c.prevLast);
+        (uint64 at, uint64 latest) = _bk.checkedOf(r, w, entry);
+        return (latest == 0 ? 0 : latest - 1, at == 0 ? 0 : at - 1, 0, 0);
     }
 
     function burnUsdc() external view returns (uint256) {
@@ -120,8 +120,9 @@ contract BookHarness {
         return _bk.cooling[w];
     }
 
-    function lapseOf(bytes32 r, address w) external view returns (uint64) {
-        return _bk.stakes[r][w].lapse;
+    function firstCheckOf(bytes32 r, address w) external view returns (uint64) {
+        uint64 at = _bk.stakes[r][w].firstCheck;
+        return at == 0 ? 0 : at - 1;
     }
 }
 
@@ -136,19 +137,18 @@ contract RoutePoolTest is Test {
     uint256 constant K = 1e36;
     uint256 constant N = 4;
     uint256 constant BIG = type(uint128).max;
-    uint64 constant W = 4; // route_pool.check_every
     uint64 constant UNBOND = 30;
 
     address[N] w;
     address constant BUILDER = address(0xB1D);
     address constant PAYER = address(0xFA7);
 
-    // The model: per staker, its stake, the part added or warmed in `mWarmEpoch`, the epoch its stake lapses at, and
-    // what it is owed exactly (scaled by K).
+    // The model: per staker, its stake, the part added or warmed in `mWarmEpoch`, whether it has checked the route
+    // (spec §91: checked stake counts until it is taken off), and what it is owed exactly (scaled by K).
     uint256[N] mAmt;
     uint256[N] mWarm;
     uint64[N] mWarmEpoch;
-    uint64[N] mLapse;
+    bool[N] mChecked;
     uint256[N] mOwedK;
     uint256[N] mTouches;
     uint256[N] taken;
@@ -165,14 +165,14 @@ contract RoutePoolTest is Test {
     // ─────────────────────────────────────────── the model
 
     function _counted(uint256 i, uint64 e) internal view returns (uint256) {
-        if (mLapse[i] <= e) return 0;
+        if (!mChecked[i]) return 0;
         return mAmt[i] - (mWarmEpoch[i] == e ? mWarm[i] : 0);
     }
 
     function _mStake(uint256 i, uint256 x, uint64 e) internal {
         if (mWarmEpoch[i] != e) mWarm[i] = 0;
         mAmt[i] += x;
-        if (mLapse[i] > e) {
+        if (mChecked[i]) {
             mWarm[i] += x;
             mWarmEpoch[i] = e;
         }
@@ -189,16 +189,12 @@ contract RoutePoolTest is Test {
     }
 
     function _mCheck(uint256 i, uint64 e) internal {
-        if (mAmt[i] == 0) return;
-        if (mLapse[i] > e) {
-            if (mLapse[i] != e + W) mTouches[i]++;
-            mLapse[i] = e + W;
-        } else {
-            mWarm[i] = mAmt[i];
-            mWarmEpoch[i] = e;
-            mLapse[i] = e + W;
-            mTouches[i]++;
-        }
+        if (mAmt[i] == 0 || mChecked[i]) return;
+        // Its first check: the stake it holds counts from this epoch's close, and keeps counting (spec §91).
+        mWarm[i] = mAmt[i];
+        mWarmEpoch[i] = e;
+        mChecked[i] = true;
+        mTouches[i]++;
     }
 
     function _mPool(uint256 p, uint64 e) internal returns (bool) {
@@ -288,50 +284,58 @@ contract RoutePoolTest is Test {
 
     // ─────────────────────────────────────────── checks and lapses (R6.27)
 
-    /// Stake counts from the close of the epoch of its first check, and through the epoch before `check + 4`; lapsed, it
-    /// earns nothing more however late it is next touched.
-    function test_aCheckKeepsStakeCountingForFourEpochs() public {
+    /// Stake counts from the close of the epoch of its first check and keeps counting until it is taken off (R6.27,
+    /// spec §91): there is no timer and no refresh to pay for.
+    function test_aCheckMakesStakeCountUntilItIsTakenOff() public {
         b.stake(R, w[0], 10 ether, BIG, 100);
         b.line(R, 1 ether, BUILDER, PAYER, VIA, 100); // no check for w[0]: it neither served nor paid
         (,, uint256 acc0,) = b.routeOf(R, 100);
-        (uint256 counted,,,) = b.routeOf(R, 101);
-        assertEq(counted, 0, "never checked: recorded, earning nothing");
+        (uint256 counted0,,,) = b.routeOf(R, 101);
+        assertEq(counted0, 0, "never checked: recorded, earning nothing");
         assertEq(acc0, 0);
 
         b.line(R, 0, BUILDER, w[0], VIA, 101); // w[0] pays for a passed line on the route: its check
         assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 101), 0, "warming: it counts from this epoch's close");
         for (uint64 e = 102; e <= 104; ++e) {
-            assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, e), 1 ether, "counted through the epoch before 101 + 4");
+            assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, e), 1 ether, "counted from 101's close");
         }
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 105), 0, "lapsed at 105's start");
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 1000), 1 ether, "and still counting 900 epochs later");
         (, bool counts, uint256 earned) = b.stakeOf(R, w[0], 2000);
-        assertFalse(counts);
-        assertEq(earned, 3 ether, "the three claims while it counted, nothing after");
-        (uint64 last,,,) = b.seen(R, w[0], VIA);
-        assertEq(last, 105, "the check through the entry, kept per entry (as epoch + 4)");
-        assertEq(b.lapseOf(R, w[0]), 105);
+        assertTrue(counts, "checked: it never lapses");
+        assertEq(earned, 4 ether, "the four claims while it counted, nothing else");
+        (uint64 last, uint64 first,,) = b.seen(R, w[0], VIA);
+        assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
+        assertEq(last, 101);
+        assertEq(b.firstCheckOf(R, w[0]), 101);
+
+        b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);
+        (, bool stillCounts,) = b.stakeOf(R, w[0], 2000);
+        assertFalse(stillCounts, "taken off: it stops counting");
     }
 
-    /// A check while stake counts extends it; a check after it lapsed warms it again, counting from that epoch's close.
-    function test_aCheckExtendsCountingStakeAndRewarmsLapsedStake() public {
+    /// A recheck keeps counting stake counting; stake staked before the first check counts from that check's epoch
+    /// close, and stake added while counting counts from its own epoch's close (R6.27, spec §91).
+    function test_aRecheckKeepsCountingAndStakeStakedBeforeTheCheckCountsFromItsClose() public {
         b.stake(R, w[0], 1 ether, BIG, 10);
         b.line(R, 0, w[0], PAYER, VIA, 10); // its own entry served another's line: a check
-        b.line(R, 0, w[0], PAYER, VIA, 13); // within the window: extended to 17
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 16), 1 ether, "still counting at 16");
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 17), 0, "lapsed at 17");
-        b.line(R, 0, BUILDER, w[0], VIA, 20); // a check after the lapse warms it
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 20), 0, "warm in the check's epoch");
-        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 21), 1 ether, "counted from its close");
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 10), 0, "warm in the check's epoch");
+        b.line(R, 0, w[0], PAYER, VIA, 13); // a later check changes nothing: it is already counting
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 16), 1 ether, "still counting");
+        b.stake(R, w[0], 1 ether, BIG, 20); // added while counting: counts from 20's close
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 20), 1 ether, "the older stake counts, the new one warms");
+        assertEq(b.line(R, 1 ether, BUILDER, PAYER, VIA, 21), 1 ether, "and both count from its close");
+        (uint256 staked,,) = b.stakeOf(R, w[0], 21);
+        assertEq(staked, 2 ether);
     }
 
-    /// A route nobody touched for a thousand epochs folds at most four buckets at its next claim: a claim never loops
-    /// over the epochs it missed (§73 review). What lapsed earns nothing over the gap, and the claim pays the entry.
+    /// A route nobody touched for a thousand epochs claims in bounded gas, and the stake checked there still counts:
+    /// with no lapse there is no bucket to fold, so the gap's length costs nothing (spec §91).
     function test_aRouteIdleForAThousandEpochsClaimsInBoundedGas() public {
         uint256 g1000 = _idleClaimGas(R, 1000);
         uint256 gMillion = _idleClaimGas(R2, 1_000_000);
         emit log_named_uint("a claim on a route idle 1,000 epochs, gas", g1000);
         emit log_named_uint("a claim on a route idle 1,000,000 epochs, gas", gMillion);
-        assertLt(g1000, 200_000, "four buckets at most");
+        assertLt(g1000, 130_000, "a warm-up fold and a claim, no buckets");
         assertApproxEqAbs(g1000, gMillion, 2_000, "the gap's length costs nothing");
     }
 
@@ -345,15 +349,9 @@ contract RoutePoolTest is Test {
         uint256 g = gasleft();
         uint256 took = b.line(r, 1 ether, BUILDER, PAYER, VIA, 54 + gap);
         used = g - gasleft();
-        assertEq(took, 0, "all of it lapsed: the entry is paid the pool's part");
+        assertEq(took, 1 ether, "checked stake still counts after the gap");
         (uint256 counted,,,) = b.routeOf(r, 54 + gap);
-        assertEq(counted, 0);
-        for (uint256 i; i < N; ++i) {
-            (, bool counts, uint256 earned) = b.stakeOf(r, w[i], 54 + gap);
-            assertFalse(counts);
-            // The claim at 54 paid the three still counting (the first lapsed at 54); nothing after.
-            assertLe(earned, uint256(1 ether) / 3 + 1, "nothing earned over the gap");
-        }
+        assertEq(counted, 4 ether, "all four checked by 54, and none of it lapsed");
     }
 
     /// The payer's own line is a check, whoever submits it: a payee that never claims can't keep a verifier out, since
@@ -415,8 +413,8 @@ contract RoutePoolTest is Test {
 
     bytes32 constant BAD = keccak256("the fraudulent entry");
 
-    /// A proof about entry BAD on R reaches only wallets whose last check on R in the window up to the fraud went
-    /// through BAD, and takes their stake at the fraud, cooling included. Fuzzed: no backer loses more than its stake on
+    /// A proof about entry BAD on R reaches only wallets that checked R through BAD at or before the fraud, and takes
+    /// their stake at the fraud, cooling included. Fuzzed: no backer loses more than its stake on
     /// R plus what it took off and was still cooling; a backer that never checked through BAD loses nothing; and nothing
     /// on other routes is touched (`UnbVerify.backing_forfeit_bounded`, §73.5 item 1).
     function testFuzz_aBackerLosesOnlyWhatItReviewedThroughTheEntry(uint96 a, uint96 off, uint96 other, uint8 since)
@@ -438,9 +436,8 @@ contract RoutePoolTest is Test {
         b.register(R, w[0], fraudAt);
         b.register(R, w[1], fraudAt);
         b.register(R, w[2], fraudAt);
-        bool inWindow = fraudAt < e + W;
         uint256 f0 = b.frozen(R, k, w[0]);
-        assertEq(f0, inWindow ? a : 0, "its stake at the fraud, cooling included, when its check was in the window");
+        assertEq(f0, a, "its stake at the fraud, cooling included: its check was at or before it");
         assertEq(b.frozen(R, k, w[1]), 0, "a check through another entry is not reached");
         assertEq(b.frozen(R, k, w[2]), 0, "a backer that never checked loses nothing");
         (uint256 onOther,,) = b.stakeOf(R2, w[0], fraudAt);
@@ -556,7 +553,7 @@ contract RoutePoolTest is Test {
     // ─────────────────────────────────────────── per-entry check records (R6.31) and held earnings (R6.34)
 
     /// The evasion case: a backer checks BAD, BAD's contributor commits fraud, and the backer's later checks go through
-    /// another entry. The proof still reaches it: its check through BAD was in the window up to the fraud.
+    /// another entry. The proof still reaches it: its check through BAD was at or before the fraud.
     function test_aBackerThatChecksAnotherEntryAfterTheFraudIsStillReached() public {
         b.stake(R, w[0], 5 ether, BIG, 10);
         b.check(R, w[0], BAD, 10); // its check through the entry that will equivocate
@@ -569,29 +566,29 @@ contract RoutePoolTest is Test {
         assertEq(b.frozen(R, k, w[0]), 0, "a check through another entry judges nothing of BAD's proof");
         assertEq(b.reach(R, w[0], k, 14), 5 ether, "but the proof reaches it");
         b.registerK(R, w[0], k, 14);
-        assertEq(b.frozen(R, k, w[0]), 5 ether, "frozen: the check through BAD fell in the window before the fraud");
+        assertEq(b.frozen(R, k, w[0]), 5 ether, "frozen: it checked through BAD before the fraud");
     }
 
-    /// A check through BAD older than the window up to the fraud is not reached, whatever came after.
-    function test_aCheckThroughTheEntryBeforeTheWindowIsNotReached() public {
+    /// Only checks at or before the fraud's epoch reach it: a check through BAD filed after the fraud reaches nothing
+    /// of a proof about an earlier one (spec §91 item 3).
+    function test_aCheckThroughTheEntryAfterTheFraudIsNotReached() public {
         b.stake(R, w[0], 5 ether, BIG, 10);
-        b.check(R, w[0], BAD, 10);
-        b.check(R, w[0], VIA, 13);
-        uint32 k = b.openProof(R, BAD, 14, 21, BIG, 15); // checks in 11..14 are in the window; 10 is not
-        b.registerK(R, w[0], k, 15);
-        assertEq(b.frozen(R, k, w[0]), 0);
+        b.check(R, w[0], VIA, 11); // another entry, before the fraud
+        uint32 k = b.openProof(R, BAD, 14, 21, BIG, 15);
+        b.check(R, w[0], BAD, 15); // BAD, but after the fraud
+        b.registerK(R, w[0], k, 16);
+        assertEq(b.frozen(R, k, w[0]), 0, "it checked through BAD only after the fraud");
     }
 
-    /// Checking BAD again after the fraud doesn't wash out the check before it: the run of checks through BAD that the
-    /// last one ends began by the fraud, or the run before ended in the window. A check through BAD after the proof
-    /// opened is judged by it first.
+    /// Checking BAD again after the fraud doesn't wash out the check before it: the record keeps the epoch of the first
+    /// check through the entry. A check through BAD after the proof opened is judged by it first.
     function test_rechecksThroughTheEntryAfterTheFraudKeepTheCheckBefore() public {
         uint64 F = 20;
         // Rechecked every epoch after the fraud: one run.
         b.stake(R, w[0], 1 ether, BIG, 18);
         b.check(R, w[0], BAD, 19);
         for (uint64 e = 20; e <= 27; ++e) b.check(R, w[0], BAD, e);
-        // Rechecked after the fraud, then again after a gap longer than the window: the run before holds the check.
+        // Rechecked after the fraud, and again after a long gap: the first check through BAD is the one kept.
         b.stake(R, w[1], 2 ether, BIG, 18);
         b.check(R, w[1], BAD, 18);
         b.check(R, w[1], BAD, 21);
@@ -609,9 +606,8 @@ contract RoutePoolTest is Test {
         assertEq(b.frozen(R, k, w[2]), 3 ether);
     }
 
-    /// Fuzzed against a model that keeps every check: a proof never reaches a wallet none of whose checks through the
-    /// entry fell in the window up to the fraud; and it reaches every wallet that had one, while its checks through the
-    /// entry after that one broke off for more than the window at most once (`_reached`'s two runs).
+    /// Fuzzed against a model that keeps every check: a proof reaches a wallet exactly when one of its checks through
+    /// the entry was at or before the fraud's epoch, whatever other entries it checked in between (spec §91 item 3).
     function testFuzz_perEntryRecordsMatchTheModel(uint256 seed) public {
         uint64[] memory at = new uint64[](6);
         uint256 n = bound(seed, 1, 6);
@@ -623,9 +619,8 @@ contract RoutePoolTest is Test {
         uint64 F = uint64(bound(uint256(keccak256(abi.encode(seed, "F"))), 1, e + 3));
         b.stake(R, w[0], 1 ether, BIG, 1);
         bool hit;
-        uint256 lastIn;
         for (uint256 i; i < n; ++i) {
-            if (at[i] <= F && at[i] + W > F) (hit, lastIn) = (true, i);
+            if (at[i] <= F) hit = true;
             b.check(R, w[0], BAD, at[i]);
             if (i % 2 == 1) b.check(R, w[0], VIA, at[i]); // other entries in between change nothing
         }
@@ -633,12 +628,7 @@ contract RoutePoolTest is Test {
         uint32 k = b.openProof(R, BAD, F, now_ + 7, BIG, now_);
         b.registerK(R, w[0], k, now_);
         bool reached = b.frozen(R, k, w[0]) != 0;
-        if (!hit) assertFalse(reached, "never past the window");
-        uint256 breaks;
-        for (uint256 i = lastIn + 1; hit && i < n; ++i) {
-            if (at[i] - at[i - 1] > W) ++breaks;
-        }
-        if (hit && breaks <= 1) assertTrue(reached, "every check in the window, with at most one break after it");
+        assertEq(reached, hit, "reached iff a check through the entry was at or before the fraud");
     }
 
     /// What a frozen backer had earned on the route is held with its stake (§73.5 item 6): paid back when the vote
