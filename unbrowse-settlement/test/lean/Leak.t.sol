@@ -5,7 +5,6 @@ import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {Listings} from "../../src/lean/Listings.sol";
-import {routes2} from "../utils/Stakes.sol";
 import {ListingsBase} from "./Listings.t.sol";
 
 /// Leak proofs (R6.15 (b), R6.36; spec §73.7): a zero-knowledge proof, checked by the pinned verifier, that the body a
@@ -19,7 +18,6 @@ contract LeakTest is ListingsBase {
     RouteStakes st;
     FraudCourt court;
     address reporter = makeAddr("reporter");
-    address backer = makeAddr("alice's backer");
 
     event Leaked(
         bytes32 indexed digest,
@@ -90,23 +88,20 @@ contract LeakTest is ListingsBase {
     }
 
     function _filled(address w) internal view returns (uint256 f) {
-        (,, f,,,) = s.bondOf(w);
+        (, f,,,) = s.bondOf(w);
     }
 
     // ── the penalty: the leaker's bond only (R6.16, R6.31, R6.33)
 
-    /// The leaker loses its whole bond, the UNB delegated to it and its claims still vesting, as for any fraud; the
-    /// reporter's share waits in the court for the earliest commitment revealed. No backer's stake is frozen or
+    /// The leaker loses its whole bond and its claims still vesting, as for any fraud; the reporter's share, a quarter
+    /// of that whole bond, waits in the court for the earliest commitment revealed. No backer's stake is frozen or
     /// burned, and nobody, the leaker included, is marked.
     function test_leak_forfeitsOnlyTheLeakersBondAndPaysTheCommittedReporter() public {
-        uint256 b = 5 ether;
-        unb.faucet(backer, b);
-        vm.startPrank(backer);
-        unb.approve(address(st), b);
-        st.delegate(alice, _agentId(alice), b, routes2(route, HOME));
-        vm.stopPrank();
-        vm.prank(alice);
+        unb.faucet(alice, 3 ether);
+        vm.startPrank(alice);
+        unb.approve(address(s), 3 ether);
         st.stakeOn(route, 3 ether);
+        vm.stopPrank();
         assertGt(s.vestingOf(alice), 0);
         uint256 supply = unb.totalSupply();
         uint256 own = _own(alice);
@@ -117,10 +112,9 @@ contract LeakTest is ListingsBase {
         emit Leaked(DIGEST, _id(CONTENT), domainHash, alice, K, 1, reporter, true);
         _reveal(reporter);
         assertEq(_filled(alice), 0, "her bond is forfeited");
-        assertEq(st.delegated(alice), 0, "and what was delegated to her");
         assertEq(s.vestingOf(alice), 0, "and her claims still vesting");
-        assertEq(unb.balanceOf(address(court)), own / 4, "a quarter of her own bond, held for the reporter");
-        assertEq(supply - unb.totalSupply(), own - own / 4 + b, "the rest of hers and all delegated burned");
+        assertEq(unb.balanceOf(address(court)), own / 4, "a quarter of her whole bond, held for the reporter");
+        assertEq(supply - unb.totalSupply(), own - own / 4, "the rest of it burned");
         // The verifier that checked through her entry keeps its stake, and nobody is marked.
         (uint256 count,) = st.proofsOn(route, _id(CONTENT));
         assertEq(count, 0, "no proof is opened on the route, so there is none to register backers under");

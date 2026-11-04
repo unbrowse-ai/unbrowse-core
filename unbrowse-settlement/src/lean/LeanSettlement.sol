@@ -38,14 +38,14 @@ interface INamesSettlement {
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
 ///         the agent's voucher signature, and is paid from the payer's deposit at once.
-/// @dev A wallet's bond is exactly the UNB it has staked on routes in `stakes`, own and delegated, stake still cooling
+/// @dev A wallet's bond is exactly its own UNB staked on routes in `stakes`, stake still cooling
 ///      included: `S_a = Σ_r σ_{a,r}` (R6.3, R6.24, spec §85). It starts at zero, and there is no bond price, opening
 ///      price, floor, join price, base price or join-rate rule (R6.4 to R6.7, R6.10 and R6.20 retired). It fills only as
 ///      stake (R6.8): the builder's part of a released bounty, staked on the bounty's route (R8.10); half of every claim
 ///      of a wallet that lists, swapped through the pool and staked on the routes the claim's lines came from, pro rata
-///      to what each route's lines paid (R6.9); and top-ups and delegated UNB the wallet stakes on routes it names
-///      (`RouteStakes.stakeOn`, R6.23, R6.30). Each route's pool, the 30% of every claimed line's contributor share that
-///      isn't the serving entry's, is paid to the stake counted there, pro rata (R6.25 to R6.27, `RoutePool`). Stake
+///      to what each route's lines paid (R6.9); and top-ups the wallet stakes on routes it names
+///      (`RouteStakes.stakeOn`, R6.23). There is no delegation (spec §89). Each route's pool, the 30% of every claimed
+///      line's contributor share that isn't the serving entry's, is paid to the stake counted there, pro rata (R6.25 to R6.27, `RoutePool`). Stake
 ///      taken off a route cools for `unbondEpochs` and then leaves the bond: the wallet's own UNB is then free here, to
 ///      withdraw (`unbond`) or stake again (R6.24). A wallet may leave at any time (R6.14): its entries leave the live set
 ///      once its stake is off its routes. The epoch is only a clock.
@@ -131,7 +131,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice What this contract keeps of a wallet's one entry bond (§33.2, R6.1). `filled` is the wallet's own UNB
-    ///         held here: its own part of its stake on routes (`RouteStakes`), and, once stake has cooled off a route,
+    ///         held here: its stake on routes (`RouteStakes`), and, once stake has cooled off a route,
     ///         UNB out of the bond and free to withdraw or stake again (R6.24). The bond itself is the stake (spec §85).
     ///         `joined` says the wallet lists (R6.8: its claims are withheld); `left` says it left (R6.14) and hasn't
     ///         listed since; `tenure` counts its leavings, and an entry listed in an earlier tenure is no longer live.
@@ -158,7 +158,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
     ///      earner's USDC per route its lines came from, withheld from in one swap per earner and staked on those routes
     ///      pro rata (R6.8 (b)), and the burn share, added to the burn buffer once. A route of zero is a claim with no
-    ///      route: a delegator's collected earnings.
+    ///      route.
     struct Owed {
         address[] who;
         bytes32[] route;
@@ -229,7 +229,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         priced at the base fee, which a caller can't set either (R1.7).
     uint256 private constant BATCH_GAS = 250_000;
 
-    /// @notice The reporter's share of a fraudster's own forfeited bond, never of UNB delegated to it (R6.32,
+    /// @notice The reporter's share of a fraudster's forfeited bond, all of it the fraudster's own (R6.32,
     ///         `fraud.reporter_share`).
     uint256 private constant REPORTER_BPS = 2500;
 
@@ -712,8 +712,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice Withdraws `amount` of the caller's own UNB that is out of its bond: stake that has finished cooling off a
     ///         route and been released there (`RouteStakes.release`, R6.24). No second wait: the cooling was the wait.
-    ///         The wallet's own UNB counts as staked before UNB delegated to it, so what is free is what it holds here
-    ///         beyond its stake.
+    ///         What is free is what it holds here beyond its stake.
     function unbond(uint256 amount) external nonReentrant {
         BondState storage b = _bond[msg.sender];
         if (amount == 0 || amount > _free(msg.sender, b.filled)) revert AboveFilled();
@@ -722,7 +721,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Unbonded(msg.sender, amount);
     }
 
-    /// @dev `who`'s own UNB held here and out of its bond: `filled` less its own part of its stake.
+    /// @dev `who`'s own UNB held here and out of its bond: `filled` less its stake.
     function _free(address who, uint256 filled) private view returns (uint256) {
         uint256 on = stakes.assigned(who);
         return filled > on ? filled - on : 0;
@@ -743,24 +742,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Left(msg.sender);
     }
 
-    /// @notice A wallet's bond (R6.3, spec §85): `bond` is `S_a`, its stake on every route, own and delegated, cooling
-    ///         included; `own` is its own part (its own UNB counts as staked first); `filled` is its own UNB held here,
-    ///         `filled − own` of it out of the bond and free to withdraw; `cooling` is the part of `bond` cooling off
+    /// @notice A wallet's bond (R6.3, spec §85): `bond` is `S_a`, its own stake on every route, cooling included;
+    ///         `filled` is its UNB held here, `filled − bond` of it out of the bond and free to withdraw; `cooling` is the part of `bond` cooling off
     ///         routes. `joined` says it lists, so its claims are withheld (R6.8); `left` says it left (R6.14) and hasn't
     ///         listed since.
     function bondOf(address identity)
         external
         view
-        returns (uint256 bond, uint256 own, uint256 filled, uint256 cooling, bool joined, bool left)
+        returns (uint256 bond, uint256 filled, uint256 cooling, bool joined, bool left)
     {
         BondState storage b = _bond[identity];
-        bond = stakes.assigned(identity);
-        filled = b.filled;
-        own = filled < bond ? filled : bond;
-        return (bond, own, filled, stakes.cooling(identity), b.joined, b.left);
+        return (stakes.assigned(identity), b.filled, stakes.cooling(identity), b.joined, b.left);
     }
 
-    /// @notice `identity`'s own UNB held here: its own part of its stake, and what has cooled out of the bond.
+    /// @notice `identity`'s UNB held here: its stake, and what has cooled out of the bond.
     function filledOf(address identity) external view returns (uint256) {
         return _bond[identity].filled;
     }
@@ -838,8 +833,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      through the pool, and the UNB is staked on the routes the claim's lines came from, `o`'s pairs of the earner
     ///      from `first` on, in proportion to what each route's lines paid (R6.8 (b)); it counts from the next epoch close
     ///      like any stake added (R6.27) and comes back only by unstaking (R6.24). The rest vests (§33): paid plus
-    ///      withheld is `c`, and at least `c − ⌊s·c⌋` is paid. A claim with no route (a delegator's collected
-    ///      earnings) has nowhere to stake and vests whole. When no swap can be made the claim vests whole, and
+    ///      withheld is `c`, and at least `c − ⌊s·c⌋` is paid. A claim with no route has nowhere to stake and
+    ///      vests whole. When no swap can be made the claim vests whole, and
     ///      `WithholdSkipped` says why. Summed over a call's lines, this withholds at least what claiming them one by one
     ///      would: the half of a sum is at least the sum of the halves.
     function _withhold(address who, uint256 c, uint256 first, Owed memory o) private {
@@ -995,21 +990,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         withheld and staked back on `route` when the caller lists (R6.8, R6.9), like any claim, and the rest
     ///         vesting over VEST_EPOCHS, where a fraud proof could still take it. Pool earnings are not detail fees: no
     ///         payer record or capacity counts them.
-    ///         A key that is a wallet's address collects the caller's earnings as a delegator to that wallet (R6.30):
-    ///         a claim with no route, which vests whole.
     ///         While the caller is marked (R6.33) its pool earnings are burned instead: they join the burn buffer.
     function collectPool(bytes32 route) external nonReentrant returns (uint256 amount) {
         uint256 burn;
         (amount, burn) = stakes.collect(route, msg.sender);
         burnBuffer += burn;
         Owed memory o = _owed(1);
-        _earn(msg.sender, uint256(route) >> 160 == 0 ? bytes32(0) : route, amount, o);
+        _earn(msg.sender, route, amount, o);
         _withhold(msg.sender, amount, 0, o);
         emit PoolCollected(msg.sender, route, amount);
     }
 
     /// @notice A forfeit (R6.16, R6.31), only from the route stakes, which judge it and say how much of `who`'s own UNB
-    ///         it takes: `amount`, its own part of its stake on routes, cooling and frozen included. With a `reporter`, a
+    ///         it takes: `amount`, its stake on routes, cooling and frozen included. With a `reporter`, a
     ///         fraud proof against `who`: every claim still vesting is forfeited too, and its entries stop being live;
     ///         the reporter is paid `REPORTER_BPS` of the UNB taken (R6.32) and the rest is burned. Without one, `amount`
     ///         of `who`'s stake backed a route proven fraudulent and is burned. Own UNB already out of the bond, cooled

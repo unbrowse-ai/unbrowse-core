@@ -33,7 +33,7 @@ contract SettlementAttacksTest is BountiesBase {
             address w = address(uint160(uint256(keccak256(abi.encode("sybil", i)))));
             vm.prank(L);
             s.creditEntry(keccak256(abi.encode("sybil-entry", i)), w, bytes32(uint256(1)), ROUTE_A);
-            (uint256 bond,,,, bool joined,) = s.bondOf(w);
+            (uint256 bond,,, bool joined,) = s.bondOf(w);
             assertEq(bond, 0, "a fresh identity has no stake");
             assertTrue(joined, "and joined for nothing");
         }

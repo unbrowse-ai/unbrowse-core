@@ -535,7 +535,7 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @notice `w`'s own stake that counts now (R6.27) on `routes`, which must be strictly ascending so none counts
-    ///         twice, summed, and at most its own part of its bond: delegated stake makes no wallet a witness. What
+    ///         twice, summed: never more than its bond, which is all its own stake (R6.24). What
     ///         `enlist` and `commit` read, and the juror's sum with no history (R6.34).
     function ownCounted(address w, bytes32[] calldata routes) public view returns (uint256 held) {
         (held,) = _counted(w, routes);
@@ -556,19 +556,17 @@ contract Domains is ReentrancyGuard {
             (uint64 lapse,,,) = st.checkOf(r, w);
             if (until == 0 || lapse < until) until = lapse;
         }
-        uint256 own = _own(s, w);
-        if (held > own) held = own;
     }
 
-    /// @dev `w`'s own part of its bond: the own UNB it has staked on routes (R6.24).
-    function _own(LeanSettlement s, address w) private view returns (uint256 own) {
-        (, own,,,,) = s.bondOf(w);
+    /// @dev `w`'s bond: the UNB it has staked on routes, all of it its own (R6.24).
+    function _bond(LeanSettlement s, address w) private view returns (uint256 bond) {
+        (bond,,,,) = s.bondOf(w);
     }
 
     /// @dev Whether `w` hasn't left or been marked by a fraud proof. Stake is only read; witnessing never moves it.
     function _eligible(address w) private view returns (bool) {
         LeanSettlement s = settlement;
-        (,,,,, bool left) = s.bondOf(w);
+        (,,,, bool left) = s.bondOf(w);
         return !left && !s.stakes().marked(w);
     }
 
@@ -718,7 +716,7 @@ contract Domains is ReentrancyGuard {
             if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
-            if (!_eligible(w) || _own(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
+            if (!_eligible(w) || _bond(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
         }
