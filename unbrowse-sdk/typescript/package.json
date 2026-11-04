@@ -73,7 +73,7 @@
     "build": "rm -rf dist && tsc -p .",
     "gen": "python3 ../codegen/generate.py",
     "gen:check": "python3 ../codegen/generate.py --check",
-    "test": "npm run build && rm -rf build && tsc -p tsconfig.test.json && node --test --test-timeout=10000 build/test/*.test.js",
+    "test": "npm run gen:check && npm run build && rm -rf build && tsc -p tsconfig.test.json && node --test --test-timeout=10000 build/test/*.test.js",
     "postinstall": "node dist/cli.js postinstall || true",
     "prepublishOnly": "npm test"
   },
