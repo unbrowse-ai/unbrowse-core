@@ -37,18 +37,12 @@ pub const Owner = struct {
     /// `owner_reply` under `id`: a command can take minutes (a call that heals
     /// by walking the site again), and the main thread must not wait on it.
     /// Only the page the app loaded is answered, and only with the commands
-    /// it sends and its walks' pictures (door.zig); a command that hands it a
-    /// secret waits on the owner's yes in a native dialog the page can't press.
+    /// it sends and its walks' pictures (door.zig). A command that hands out a
+    /// secret waits on the owner's yes in the node's own dialog, which the
+    /// page can't press; the bridge asks nothing of its own.
     pub fn request(self: *Owner, call: *nanoui.Call, id: u32, method: []const u8, path: []const u8, body: []const u8) !void {
         if (!door.isOurs(self.origin, pageUrl(call.window))) return error.NotTheOwnerDoor;
-        switch (door.judge(method, path)) {
-            .refuse => return error.NotTheOwnerDoor,
-            .send => {},
-            .ask => |question| {
-                const answer = nanoui.dialog.message(.{ .title = question, .kind = .warning, .buttons = &.{ "Cancel", "Allow" } });
-                if (answer.button != 1) return error.RefusedByOwner;
-            },
-        }
+        if (door.judge(method, path) == .refuse) return error.NotTheOwnerDoor;
         const post = std.mem.eql(u8, method, "POST");
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
