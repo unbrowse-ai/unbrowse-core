@@ -280,10 +280,47 @@ fn said_forms(value: &str) -> Vec<String> {
     forms
 }
 
-/// `text` from `site`'s browser, with every password the node filled there from the vault said as its login's name,
-/// whether the page says it as itself or as an address carries it.
+/// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
+/// is filled there: a page can show a login's password itself (a demo site's hint, an account page), and nothing the
+/// browser says back shows one to the agent, filled or not (QA check 5). Kept in memory only.
+static KNOWN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+/// A vault value shorter than this is too common a string to hide everywhere a page says it.
+const KNOWN_SHORTEST: usize = 4;
+
+/// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled.
+pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) {
+    let logins: Vec<_> = crate::vault::list()
+        .into_iter()
+        .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
+        .filter(|r| r.fits(site))
+        .filter(|r| !KNOWN.locked().iter().any(|(s, _, name)| s == site && *name == r.name()))
+        .collect();
+    if logins.is_empty() {
+        return;
+    }
+    let Ok(keep) = crate::vault_keep(Ok(keys)) else { return };
+    for r in logins {
+        if let Ok(password) = crate::vault::secret_for(&keep, keys, &r) {
+            know(site, &password, &r.name());
+        }
+    }
+}
+
+/// Notes that `secret` is `site`'s vault login `name`, for [`unsaid`] to hide.
+fn know(site: &str, secret: &str, name: &str) {
+    if secret.chars().count() < KNOWN_SHORTEST {
+        return;
+    }
+    let mut known = KNOWN.locked();
+    known.retain(|(s, _, n)| !(s == site && n == name));
+    known.push((site.to_string(), secret.to_string(), name.to_string()));
+}
+
+/// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
+/// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
 fn unsaid(site: &str, text: String) -> String {
-    FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
+    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)));
+    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
 }
 
 /// A page's address as the place a secret was typed: without its fragment, which the page or a link can change
@@ -404,6 +441,34 @@ static LEARNED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 /// How many (site, session, route) notes are kept, the oldest going first.
 const LEARNED_KEPT: usize = 1024;
 
+/// When each session's commands started on each site, (site, session, time): a learned route is the session's whose
+/// step was running when the route's call went out (`acting_at`). One browser serves a site's sessions and keeps one
+/// log, so the learner can't tell their requests apart itself.
+static ACTED: Mutex<Vec<(String, String, f64)>> = Mutex::new(Vec::new());
+
+/// Notes that `session` started a command on `site` at `t`.
+pub fn note_acted(site: &str, session: &str, t: f64) {
+    let mut acted = ACTED.locked();
+    acted.push((site.to_string(), session.to_string(), t));
+    let n = acted.len();
+    if n > LEARNED_KEPT {
+        acted.drain(..n - LEARNED_KEPT);
+    }
+}
+
+/// The session whose command on `site` was the latest to start at or before `t`: the one whose step sent a call made
+/// then. None when no session's command had started on the site by then.
+pub fn acting_at(site: &str, t: f64) -> Option<String> {
+    ACTED.locked().iter().filter(|(s, _, at)| s == site && *at <= t).max_by(|a, b| a.2.total_cmp(&b.2)).map(|(_, w, _)| w.clone())
+}
+
+/// Notes a route learned on `site` from a call sent at `sent`, for the session whose step sent it; `asking`'s, the
+/// session whose command ran the learn, when no session had acted on the site by then.
+pub fn credit_learned(site: &str, asking: &str, id: &str, sent: f64) {
+    let by = acting_at(site, sent).unwrap_or_else(|| asking.to_string());
+    note_learned(site, &by, id);
+}
+
 /// Notes a route `session`'s browsing of `site` learned (or found already known).
 pub fn note_learned(site: &str, session: &str, id: &str) {
     let mut learned = LEARNED.locked();
@@ -493,6 +558,7 @@ pub fn forget_learned(site: &str, session: &str) {
     LEARNED.locked().retain(|(s, w, _)| !(s == site && w == session));
     if !TABS.locked().iter().any(|h| h.site == site) {
         LEARNED.locked().retain(|(s, ..)| s != site);
+        ACTED.locked().retain(|(s, ..)| s != site);
         TYPED.locked().retain(|(s, _)| s != site);
     }
 }
@@ -1546,6 +1612,38 @@ mod tests {
         assert_eq!(super::site_for(&args(&["get", "url"]), None, "7:mcp:two").unwrap().0, "two.example");
         assert!(super::site_for(&args(&["get", "url"]), None, "7:mcp:three").is_err(), "a session that browsed nothing opens a page first");
         assert_eq!(super::last_site("7:mcp:one").as_deref(), Some("one.example"));
+    }
+
+    /// A page that shows a vault password before the node filled it (the QA login page's hint) still never shows it
+    /// to the agent: the reply says the login's name (QA check 5).
+    #[test]
+    fn a_vault_password_a_page_shows_before_any_fill_is_hidden() {
+        super::know("hint.example", "SuperSecretPassword!", "vault:hint.example:tomsmith");
+        assert_eq!(
+            super::unsaid("hint.example", "Enter tomsmith for the username and SuperSecretPassword! for the password.".into()),
+            "Enter tomsmith for the username and vault:hint.example:tomsmith for the password."
+        );
+        assert_eq!(super::unsaid("other.example", "SuperSecretPassword!".into()), "SuperSecretPassword!", "only on the login's own site");
+        super::know("short.example", "abc", "vault:short.example:me");
+        assert_eq!(super::unsaid("short.example", "abc".into()), "abc", "too short to hide everywhere a page says it");
+    }
+
+    /// Two agents on one site share its browser and its log. A route is named to the session whose step sent its
+    /// call, not to the one whose later command ran the learn (QA check 10: a "sign in" one session drove was named
+    /// in another's reply to `close`).
+    #[test]
+    fn a_learned_route_goes_to_the_session_whose_step_sent_it() {
+        let site = "shared.example";
+        super::note_acted(site, "10:default", 100.0); // opens the login page, signs in
+        super::note_acted(site, "10:qa-b", 200.0); // opens another page, then closes its tab
+        super::credit_learned(site, "10:qa-b", "sign-in", 150.0);
+        assert_eq!(super::learned(site, "10:default"), ["sign-in"], "the sign-in call went out during the default session's step");
+        assert!(super::learned(site, "10:qa-b").is_empty(), "qa-b's close ran the learn but sent nothing");
+        super::credit_learned(site, "10:qa-b", "dropdown", 210.0);
+        assert_eq!(super::learned(site, "10:qa-b"), ["dropdown"]);
+        assert_eq!(super::acting_at(site, 50.0), None, "nobody had acted on the site yet");
+        super::credit_learned(site, "10:qa-c", "early", 50.0);
+        assert_eq!(super::learned(site, "10:qa-c"), ["early"], "with no session acting yet, the asking session's");
     }
 
     /// A browse reply names the routes its own session's browsing learned, never another session's on the same site;

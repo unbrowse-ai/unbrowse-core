@@ -1364,18 +1364,19 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
 /// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
 /// the next one, or closed the browser), the flow ends: a page that was only read is learned from the call that
 /// answered with the page's own inputs, or that answers the goal the agent gave for it, and typing that left by no recorded call is noted. What the node already
-/// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command.
-pub fn learn_auto(site: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<Route> {
+/// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command. With the
+/// route comes the time the call it was learned from went out, so the node can tell whose step set it off.
+pub fn learn_auto(site: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<(Route, f64)> {
     learn_with(site, until, who, eye, false)
 }
 
 /// Learns what the command just done sent, for the command's own reply: it waits its turn behind a learn already
 /// running (a few seconds at most) instead of leaving it to the next one.
-pub fn learn_now(site: &str, who: &str, eye: Sink) -> Option<Route> {
+pub fn learn_now(site: &str, who: &str, eye: Sink) -> Option<(Route, f64)> {
     learn_with(site, None, who, eye, true)
 }
 
-fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<Route> {
+fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
     static RUNNING: Mutex<()> = Mutex::new(());
     let since = std::time::Instant::now();
     let _one = loop {
@@ -1464,7 +1465,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
             } else {
                 ended(&marks);
             }
-            kept
+            kept.map(|r| (r, at))
         }
         Ok(Outcome::Unsent(why)) if until.is_some() => {
             store::log_activity(&Activity {
