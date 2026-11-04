@@ -147,4 +147,6 @@ test("a long script and an ask of the owner wait longer than the node's own limi
   assert.deepEqual([c.sent[3]?.args, c.sent[3]?.timeoutMs], [["ask_owner", "pass the check", "--timeout", "600"], 630_000]);
   await b.askOwner("enter the code", { timeoutS: 99_999 });
   assert.equal(c.sent[4]?.timeoutMs, 1_830_000, "the node waits at most half an hour");
+  await b.askOwner("sign in", { timeoutMs: 90_500 });
+  assert.deepEqual([c.sent[5]?.args, c.sent[5]?.timeoutMs], [["ask_owner", "sign in", "--timeout", "91"], 121_000], "milliseconds, as every other timeout here, in whole seconds to the node");
 });

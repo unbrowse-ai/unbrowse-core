@@ -68,6 +68,10 @@ function answer(req: http.IncomingMessage, body: any): [number, unknown] {
       return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
     case "POST /v1/do": {
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
+      if (Array.isArray(body.pages)) {
+        const pages = body.pages.map((p: { url: string }, i: number) => ({ url: p.url, how: "called", ms: 10 * (i + 1), ok: true, route_id: "coin-price", data: { n: i } }));
+        return [200, { how: "pages", ms: 40, count: { called: pages.length }, pages, fields: { "coin-price": [{ path: "price", kind: "number" }] }, pending: [] }];
+      }
       const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
       if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
@@ -171,7 +175,7 @@ test("reads the token and address from the environment", async () => {
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
     const who = await new UnbrowseNode().whoami();
-    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", fetchesBrowser: false, browserFetch: false });
     assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
   } finally {
     delete process.env.UNBROWSE_NODE;
@@ -311,7 +315,7 @@ test("Unbrowse is UnbrowseNode under the familiar name, and the default export",
 
 test("no token fails before reaching the node", async () => {
   const before = seen.length;
-  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized" && /UNBROWSE_AGENT_TOKEN/.test(e.message));
+  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized" && e.status === 0 && /UNBROWSE_AGENT_TOKEN/.test(e.message));
   assert.equal(seen.length, before);
 });
 
@@ -340,7 +344,7 @@ test("logins are references only", async () => {
 });
 
 test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
-  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", fetchesBrowser: false, browserFetch: false });
   assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
   const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
   assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });
@@ -514,4 +518,49 @@ test("every primitive the node has is reachable from the SDK", async () => {
       assert.ok(seen.slice(before).some((r) => r.method === p.method && new URL(r.url, "http://x").pathname === want), `${m}() reaches ${p.method} ${want}`);
     }
   }
+});
+
+test("doPages asks for each page as the node takes it, in this client's session, and reads every answer", async () => {
+  const n = node();
+  const r = await n.doPages("get a coin's price", ["https://coins.example/btc", { url: "https://coins.example/eth", goal: "get eth's price", inputs: { days: 7 } }, { url: "https://coins.example/sol", goal: "" }], { fields: ["price"], browser: "if_present" });
+  assert.deepEqual(last().body, {
+    goal: "get a coin's price",
+    pages: [{ url: "https://coins.example/btc" }, { url: "https://coins.example/eth", goal: "get eth's price", inputs: { days: "7" } }, { url: "https://coins.example/sol" }],
+    inputs: {},
+    session: n.session,
+    browser: "if_present",
+    fields: ["price"],
+  });
+  assert.deepEqual(r.pages.map((p) => [p.url, p.routeId, p.data]), [
+    ["https://coins.example/btc", "coin-price", { n: 0 }],
+    ["https://coins.example/eth", "coin-price", { n: 1 }],
+    ["https://coins.example/sol", "coin-price", { n: 2 }],
+  ]);
+  assert.deepEqual(r.fields, { "coin-price": [{ path: "price", kind: "number" }] });
+});
+
+test("setting baseUrl points every request at the new address, not only mcpServer's", async () => {
+  const n = new UnbrowseNode({ token: TOKEN, baseUrl: "http://127.0.0.1:9" });
+  n.baseUrl = base + "/";
+  assert.equal(n.baseUrl, base);
+  assert.equal((await n.whoami()).node, "lewis-mac", "the request went to the new address");
+  assert.equal(n.mcpServer().url, `${base}/mcp`);
+});
+
+test("every method takes a signal, and an aborted one stops it before an answer", async () => {
+  const stop = new AbortController();
+  stop.abort(new Error("the caller gave up"));
+  const n = node();
+  for (const call of [() => n.search("x", stop), () => n.whoami(stop), () => n.logins(stop), () => n.cards(stop), () => n.capabilities(stop), () => n.verifyCandidates(stop), () => n.verify("0x01", "0x02", 1, stop)]) {
+    await assert.rejects(call(), /the caller gave up/);
+  }
+});
+
+test("candidates is verifyCandidates under its earlier name: the same request", async () => {
+  const n = node();
+  await n.verifyCandidates().catch(() => {});
+  const first = last();
+  await n.candidates().catch(() => {});
+  assert.deepEqual([last().method, last().url], [first.method, first.url]);
+  assert.match(first.url, /verify/);
 });

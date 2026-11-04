@@ -191,7 +191,7 @@ headless; a window appears in the Unbrowse app only when a check needs a person.
 | `wait(ms \| target \| { text \| url \| load \| fn, timeoutMs? })` | `wait` |
 | `back()`, `forward()`, `reload()`, `eval(js)` | same names |
 | `screenshot({ path?, full?, annotate? })` | saved on the node's machine; `output` says where |
-| `askOwner(why, { timeoutS? })` | `ask_owner`: the owner does it on the page in the Unbrowse app (sign in, a code, a check); waits until they give it back and `owner` says `done`, `declined` or `no_answer` |
+| `askOwner(why, { timeoutMs? })` (`timeoutS`, in seconds, still works and is deprecated) | `ask_owner`: the owner does it on the page in the Unbrowse app (sign in, a code, a check); waits until they give it back and `owner` says `done`, `declined` or `no_answer` |
 | `run(...args)` | any command the node's browser takes, word by word |
 | `close()` | close the site's browser |
 
@@ -299,8 +299,9 @@ that calls no model API.
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
-`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
+The node is also an MCP server (Streamable HTTP) with every agent primitive as a tool, as `TOOLS` (`unbrowse/tools`)
+lists them. `mcpServer()` returns the config agent frameworks take; it needs the address and token now, so it doesn't
+start a node (`autoStart`):
 
 ```ts
 node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
@@ -332,7 +333,8 @@ events.on("call", (c) => console.log(c.phase, c.route));
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
 `~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `ownerToken()` when you need it, not once
-at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
+at startup, or pass `token: () => ownerToken()` and the client reads it for each request, its live events too. A
+page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
 `baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
 
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
@@ -341,7 +343,10 @@ Records come back in the node's own snake case (`map_while_browsing`), so a reco
 Every command the node answers has its method, generated from the node's `agent-api.json` (`OwnerCommands`, which
 `UnbrowseOwner` extends), with its arguments in order, required ones first; its records are typed as the node sends
 them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
-`passkeyEnrol` also take the object forms shown.
+`passkeyEnrol` take one object, as shown; their arguments in order still work and are deprecated
+([`src/legacy.ts`](src/legacy.ts) lists what goes with the next major). `command(name, args)` is typed by the node's
+own list for a name on it. `setMaxFetch` reads the settings and sends them back changed: the node keeps settings
+whole, so a change made elsewhere in between is overwritten.
 
 Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
 amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
@@ -396,22 +401,24 @@ try {
 | Class | `code` | `status` | Why |
 |---|---|---|---|
 | `BadRequestError` | `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
-| `AuthenticationError` | `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `AuthenticationError` | `unauthorized` | 401, or 0 | A key that's unknown, revoked or expired; status 0: no token to send, or `ownerToken()` couldn't read the token file |
 | `PaymentRequiredError` | `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
 | `PermissionDeniedError` | `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
 | `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
 | `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
-| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser: "never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetches` say what and how |
+| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser: "never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetchesBrowser` say what and how |
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
 
-A few codes have no class of their own and come as a plain `UnbrowseError`: `bad_gateway` (502: a proxy in front of the
-node couldn't reach it), `bad_response` (the node answered with something that isn't JSON), `unsupported` (status 0:
-the node is from before what was asked, so nothing was sent) and `http_<status>` for any other status. Status 0 always
-means no answer came from the node: it wasn't reached, or the client refused before sending (`checkBountyAmount`'s
-`BadRequestError` among them).
+A few codes have no class of their own and come as a plain `UnbrowseError` (`ErrorCode` lists every code):
+`bad_gateway` (502: a proxy in front of the node couldn't reach it), `bad_response` (the node answered with something
+the client can't read: not JSON, or not the shape asked for), `unsupported` (the node is from before what was asked:
+status 0 when nothing was sent, the answer's status when an older node already ran it), `start_failed` (status 0: the
+node on this machine couldn't be started or asked for a token) and `http_<status>` for any other status. Status 0 means
+no answer came from the node: it wasn't reached, or the client refused before sending (no token, `checkBountyAmount`,
+an unknown tool name for `selectTools`). An error made from another one carries it as `cause` (the failed fetch).
 
 ## HTTP
 
@@ -427,10 +434,14 @@ bodies use the API's snake case; results come back camel-cased. A token bound ov
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
+| `doPages(goal, pages, { inputs?, fields? })` | `POST /v1/do` (`goal`, `pages`, `inputs`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `verifyCandidates()`, `verify(route, entry, amount)` | `GET /v1/verify`, `POST /v1/verify` (answered in the node's snake case, `wire.Candidates` and `wire.Verified`) |
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
+
+Every method takes `{ signal }` last, to stop waiting.
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Fixed in this version
@@ -439,7 +450,17 @@ bodies use the API's snake case; results come back camel-cased. A token bound ov
   resolved `undefined` and failed later as a `TypeError`.
 - `ownerToken()` throws when `owner.token` is there but can't be read, where it answered `undefined` as if the node had
   never run.
-- A token sent over plain `http` to another machine is warned of (see [HTTP](#http)).
+- A token sent over plain `http` to another machine is warned of (see [HTTP](#http)), however the client got it.
+- An empty answer is `bad_response` too, where it resolved `undefined`; the node answers every request with JSON.
+- No token is refused with status 0 (still `AuthenticationError`, code `unauthorized`), where it said 401 though
+  nothing was sent; a node program that can't give a token is `start_failed`, where it was an `AuthenticationError`.
+- A code the node names is never read as one of Object's own (`constructor`), which built the wrong error or threw.
+- `UNBROWSE_NODE` or `UNBROWSE_HOME` set but empty reads as unset everywhere, where the client read an empty
+  `UNBROWSE_NODE` as the page's origin and `Unbrowse.start` waited out its timeout on it.
+- Setting `node.baseUrl` moves every request, where it moved only `mcpServer()`.
+- An `autoStart` client starts the node again after `close()`, where it went on talking to the stopped one.
+- The owner's event stream backs off when the line drops at once, stops waiting the moment it is closed, and reports
+  a failure (once while it repeats) when no `onError` is given, where it retried silently.
 
 ## Develop
 

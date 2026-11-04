@@ -5,32 +5,54 @@ import { codeForStatus, errorFor, isClassCode } from "./errors.js";
 
 /** The port the node listens on when nothing says otherwise. */
 export const DEFAULT_PORT = 7788;
+/**
+ * Where a client sends when neither `baseUrl` nor `UNBROWSE_NODE` says. It can't read the node's settings (a page has
+ * no files), so a node on another `api_port` is reached with `nodeAddress()` from `unbrowse/local`, or `UNBROWSE_NODE`.
+ */
 export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
 /** How long one request waits by default: `do` may walk a page, and a call may heal by walking it again. */
 export const DEFAULT_TIMEOUT_MS = 330_000;
 
+/**
+ * An environment variable, where there is an environment (Node.js, Bun, Deno; not a page). Set but empty reads as
+ * unset, the one rule every module here follows: the page's own origin is only ever asked for as `baseUrl: ""`.
+ */
 export function env(name: string): string | undefined {
-  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name] || undefined;
 }
 
 /** Where a client sends, and with what. */
 export type Transport = {
   baseUrl: string;
-  /** Sent as a Bearer token. Absent: sent without one (a proxy in front of the node adds it). */
-  token?: string;
+  /**
+   * Sent as a Bearer token: a string, or a function read for each request (the owner's token, which the node writes
+   * anew every start). Absent: sent without one (a proxy in front of the node adds it).
+   */
+  token?: TokenSource;
   timeoutMs: number;
   fetch: typeof globalThis.fetch;
 };
 
 /** What a client is given to reach the node: each part defaults from the environment, then from this package. */
-export type TransportOptions = { baseUrl?: string; token?: string; timeoutMs?: number; fetch?: typeof globalThis.fetch };
+export type TransportOptions = { baseUrl?: string; token?: TokenSource; timeoutMs?: number; fetch?: typeof globalThis.fetch };
+
+/** A token, or where to read it when a request goes out. */
+export type TokenSource = string | (() => string | undefined);
+
+/** The token a request carries now. */
+export function tokenOf(t: Transport): string | undefined {
+  return typeof t.token === "function" ? t.token() : t.token;
+}
 
 export function trimBase(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-/** A client's transport: its options, else `UNBROWSE_NODE` and the token in `tokenEnv`, else the defaults. */
+/**
+ * A client's transport: its options, else `UNBROWSE_NODE` and the token in `tokenEnv`, else the defaults. Every
+ * transport is made here, so every token is checked for where it goes.
+ */
 export function transportFor(opts: TransportOptions, tokenEnv: string): Transport {
   const t: Transport = {
     baseUrl: trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE),
@@ -42,6 +64,13 @@ export function transportFor(opts: TransportOptions, tokenEnv: string): Transpor
   return t;
 }
 
+/** The transport pointed at another address (and token, when one is given), checked as `transportFor` checks one. */
+export function retarget(t: Transport, baseUrl: string, token?: TokenSource): Transport {
+  const next: Transport = { ...t, baseUrl: trimBase(baseUrl), token: token ?? t.token };
+  warnIfCleartext(next);
+  return next;
+}
+
 const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/i;
 const warned = new Set<string>();
 
@@ -50,7 +79,7 @@ const warned = new Set<string>();
  * works (a node on the local network), so it is said once per host as a process warning, never refused.
  */
 function warnIfCleartext(t: Transport): void {
-  if (!t.token || !t.baseUrl) return;
+  if (!tokenOf(t) || !t.baseUrl) return;
   let url: URL;
   try {
     url = new URL(t.baseUrl);
@@ -67,14 +96,17 @@ export type SendOptions = { body?: unknown; signal?: AbortSignal; accept?: strin
 
 /**
  * One request to the node, answering its JSON. `timeoutMs` 0 waits as long as the caller's signal lets it (a stream of
- * events). An answer with no body is `undefined`; one that isn't JSON fails, as `bad_response`.
+ * events). The node answers every request it takes with JSON, so an answer that isn't (an empty one, a proxy's page)
+ * fails, as `bad_response`.
  */
 export async function send<T = unknown>(t: Transport, method: "GET" | "POST", path: string, opts: SendOptions = {}): Promise<T> {
   const res = await exchange(t, method, path, opts);
   const text = await res.text();
   const parsed = parse(text);
   if (!res.ok) throw refusal(res, text, parsed);
-  if (parsed === NOT_JSON) throw errorFor(`the node answered something that isn't JSON: ${text.slice(0, 200)}`, res.status, "bad_response", text);
+  if (parsed === NOT_JSON || parsed === undefined) {
+    throw errorFor(`the node answered something that isn't JSON: ${text.slice(0, 200) || "nothing"}`, res.status, "bad_response", text);
+  }
   return parsed as T;
 }
 
@@ -100,14 +132,15 @@ async function exchange(t: Transport, method: "GET" | "POST", path: string, opts
   } catch (e) {
     if (opts.signal?.aborted) throw e;
     if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    throw errorFor(`couldn't reach the node at ${t.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable", undefined, { cause: e });
   }
 }
 
 /** The token, and what the body is and what the answer may be, when there are such. */
 function headersFor(t: Transport, opts: SendOptions): Record<string, string> {
   const h: Record<string, string> = {};
-  if (t.token) h.authorization = `Bearer ${t.token}`;
+  const token = tokenOf(t);
+  if (token) h.authorization = `Bearer ${token}`;
   if (opts.body !== undefined) h["content-type"] = "application/json";
   if (opts.accept) h.accept = opts.accept;
   return h;

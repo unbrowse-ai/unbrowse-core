@@ -11,11 +11,15 @@ const RETRY_LONGEST_MS = 10_000;
 /**
  * The node's live events over `GET /owner/events` (server-sent events), on one connection that comes back by itself
  * when the node restarts. Each (re)connect fires `open`: refetch what you show then, since events sent while the line
- * was down are gone.
+ * was down are gone. A failure to connect goes to `onError`; without one it is reported (as a listener's failure is),
+ * once until the stream connects again. A node that restarted holds a new owner token: give the owner client
+ * `token: () => ownerToken()` and each reconnect reads the current one.
  */
 export class EventStream {
   private listeners = new Map<string, Set<Listener>>();
-  private stop = new AbortController();
+  private aborter = new AbortController();
+  /** The last failure reported without an `onError`, so a stream retrying the same failure says it once. */
+  private lastReported: string | null = null;
 
   constructor(
     private transport: Transport,
@@ -36,12 +40,12 @@ export class EventStream {
 
   /** Close the connection for good. */
   close(): void {
-    this.stop.abort();
+    this.aborter.abort();
     this.listeners.clear();
   }
 
   get closed(): boolean {
-    return this.stop.signal.aborted;
+    return this.aborter.signal.aborted;
   }
 
   private emit(name: string, payload: unknown) {
@@ -58,34 +62,61 @@ export class EventStream {
     let wait = RETRY_FIRST_MS;
     while (!this.closed) {
       try {
-        const res = await sendRaw(this.transport, "GET", "/owner/events", { accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
-        if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
-        wait = RETRY_FIRST_MS;
+        const res = await sendRaw(this.transport, "GET", "/owner/events", { accept: "text/event-stream", signal: this.aborter.signal, timeoutMs: 0 });
+        if (!res.body) throw errorFor("the node's event stream had no body", res.status, "bad_response");
+        this.lastReported = null;
         this.emit("open", null);
-        await this.read(res.body);
+        // The wait starts over only once the line carried an event: one that opens and drops at once still backs off.
+        if (await this.read(res.body)) wait = RETRY_FIRST_MS;
       } catch (e) {
         if (this.closed) return;
-        this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
+        this.failed(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable", undefined, { cause: e }));
       }
       if (this.closed) return;
-      await new Promise((r) => setTimeout(r, wait));
+      await this.pause(wait);
       wait = Math.min(wait * 2, RETRY_LONGEST_MS);
     }
   }
 
-  private async read(body: ReadableStream<Uint8Array>) {
+  private failed(e: UnbrowseError) {
+    if (this.onError) return this.onError(e);
+    const said = `${e.code}: ${e.message}`;
+    if (said === this.lastReported) return;
+    this.lastReported = said;
+    report(e);
+  }
+
+  /** Waits `ms` before the next try, or less when the stream is closed meanwhile, so nothing holds the process open. */
+  private pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.aborter.signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.aborter.signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  /** Reads the stream's events until it ends: whether it carried any. */
+  private async read(body: ReadableStream<Uint8Array>): Promise<boolean> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let carried = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) return;
+        if (done) return carried;
         buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
         let end: number;
         while ((end = buf.indexOf("\n\n")) >= 0) {
           const event = parseEvent(buf.slice(0, end));
-          if (event) this.emit(event.name, event.payload);
+          if (event) {
+            carried = true;
+            this.emit(event.name, event.payload);
+          }
           buf = buf.slice(end + 2);
         }
       }

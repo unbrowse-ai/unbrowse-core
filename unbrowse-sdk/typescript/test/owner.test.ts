@@ -3,7 +3,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError, BadRequestError, BOUNTY_UNIT, checkBountyAmount } from "../src/index.js";
@@ -256,10 +256,10 @@ test("passkeys and updates read as the node keeps them", async () => {
   assert.equal((await o.updateStatus()).latest, "13.2.0");
 });
 
-// Every command the client sends by name is one the node's owner door answers: the client follows the node's commands
-// (`OWNER_COMMANDS` in unbrowse-node/app/src/commands.rs), read from the node's agent-api.json when this package sits in
-// its repository.
-test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
+// Every command the client sends by name is one the node's owner door answers: the client follows the node's commands,
+// read from the node's agent-api.json in this repository (the tests run in it: client.test.ts and adapters.test.ts read
+// the same file).
+test("every command the client sends is one the node answers", () => {
   const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
   const answered = new Set(api.owner.map((c) => c.command));
   assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
@@ -272,7 +272,7 @@ test("every command the client sends is one the node answers", { skip: !existsSy
 });
 
 // The other way round: every command the node answers has the method its entry names, and that method reaches it.
-test("every command the node answers has its method", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, async () => {
+test("every command the node answers has its method", async () => {
   const api: { owner: OwnerEntry[] } = JSON.parse(readFileSync(nodeApi(), "utf8"));
   const o = owner() as unknown as Record<string, () => Promise<unknown>>;
   for (const c of api.owner) {
@@ -459,4 +459,36 @@ test("a bounty stake that isn't whole thousands of UNB is refused before anythin
   }
   assert.equal(seen.length, sent, "nothing reached the node");
   checkBountyAmount(20_000);
+});
+
+test("a token read for each request carries on after the node writes a new one", async () => {
+  let current = "stale";
+  const o = new UnbrowseOwner({ token: () => current, baseUrl: base });
+  await assert.rejects(o.nodeInfo(), (e: unknown) => e instanceof UnbrowseError && e.code === "unauthorized");
+  current = TOKEN;
+  assert.equal((await o.nodeInfo()).name, "lewis-mac");
+  assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test("command is typed by the node's own list, and takes any other name as unknown", async () => {
+  const o = owner();
+  const info: NodeInfo = await o.command("node_info");
+  assert.equal(info.api_port, 7788);
+  const many = await o.command("activity", { limit: 2 });
+  assert.equal(many[0]?.what, "limit 2");
+  assert.equal(await o.command<number>("claim_now"), 2);
+});
+
+test("an agent key's cap is required, under its name or the one from before USDC", async () => {
+  const o = owner();
+  await o.createAgent("claude", 5, 30);
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 }, "the older positional form still works");
+  // @ts-expect-error a key with no cap: the node needs one, so the types refuse it
+  await o.createAgent({ name: "claude", days: 30 }).catch(() => {});
+  await o.vaultAdd("example.com", "me", "stored", "pw");
+  assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "stored", password: "pw" });
+  await o.setPricing(0.02, false, 0.01, 0.1);
+  assert.deepEqual(last().body, { fee: 0.02, auto: false, floor: 0.01, ceiling: 0.1 });
+  await o.passkeyEnrol("github.com", "http://127.0.0.1:9222", 3);
+  assert.deepEqual(last().body, { site: "github.com", cdp: "http://127.0.0.1:9222", minutes: 3 });
 });

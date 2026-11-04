@@ -91,3 +91,11 @@ test("an answer as text is the text itself, else its JSON", () => {
   assert.equal(asText({ a: 1 }), '{"a":1}');
   assert.equal(asText(undefined), "null");
 });
+
+test("a tool asking do to keep off the browser is refused, unsent, by a node from before the option", async () => {
+  const { node, sent } = client((s) => (s.url.endsWith("/v1/whoami") ? Response.json({ agent: "a", address: "0x1", node: "old" }) : Response.json({ how: "called" })));
+  const answer = (await runTool(node, TOOLS.do, { goal: "search HN stories", browser: "never" })) as { code?: string; error?: string };
+  assert.equal(answer.code, "unsupported");
+  assert.match(answer.error ?? "", /from before do's browser option/);
+  assert.deepEqual(sent.map((s) => new URL(s.url).pathname), ["/v1/whoami"], "nothing went to do");
+});

@@ -89,7 +89,10 @@ export type CallResult<T = Json> = {
   /** The site may now hold something this call wrote. The node never sends a failed write twice. */
   possibleCommit: boolean;
   retry: Retry | null;
-  /** The call ran on another node. */
+  /**
+   * @deprecated Always false: every call runs on this node, a network route's too (fetched and run here; `do` says so
+   * with `how: "network"`). Kept for code written when calls could run elsewhere (legacy.ts).
+   */
   remote: boolean;
   /**
    * Which of the answer's fields `data` holds (`returned`), and every other one by its path (`more`): pass the paths
@@ -294,7 +297,7 @@ export type Report = {
   goal?: string;
   /** The page you gave; only its scheme, host and path are kept. */
   url?: string;
-  /** The tool whose answer was wrong, e.g. `unbrowse_do`. */
+  /** The tool whose answer was wrong, with or without its `unbrowse_`: `unbrowse_do`, or `do`. */
   tool?: string;
   /** The node's error, if there was one. */
   error?: string;
@@ -365,6 +368,8 @@ export type Whoami = {
   /** Whether the node has its browser. Absent from a node from before the browser was optional. */
   browser?: BrowserState;
   /** Whether the node fetches its browser itself the first time a goal needs it. Absent from an older node. */
+  fetchesBrowser?: boolean;
+  /** @deprecated The same as `fetchesBrowser` (legacy.ts). */
   browserFetch?: boolean;
 };
 

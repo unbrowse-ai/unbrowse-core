@@ -1,15 +1,18 @@
-// What every framework adapter shares: which tools to give, and running one against the node. Each adapter
-// (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type.
+// `unbrowse/tools`: what every framework adapter shares, which tools to give and running one against the node. Each
+// adapter (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) only wraps these in its framework's tool type; the
+// tools themselves (TOOLS) are generated into tools.ts.
 import { UnbrowseNode, type UnbrowseNodeOptions } from "../client.js";
-import { BrowserMissingError, UnbrowseError } from "../errors.js";
-import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs } from "../generated.js";
+import { BrowserMissingError, UnbrowseError, errorFor } from "../errors.js";
+import { inputStrings } from "../convert.js";
+import type { AgentPrimitives, PrimitiveArgs } from "../generated.js";
 import { TOOLS, type ToolName, type ToolSpec } from "./tools.js";
 
 export { TOOLS, type ToolName, type ToolSpec, type InputSchema } from "./tools.js";
 
 /**
- * The tools an adapter gives when `include` is left out. `browse` (driving the node's browser by hand) and `report`
- * come only when `include` names them.
+ * The tools an adapter gives when `include` is left out. The rest come only when `include` names them: `browse`
+ * (driving the node's browser by hand), `judge` (saying a route's answer was right or wrong, which `do`'s description
+ * asks of a model that has it), `report`, `verify_candidates` and `verify`.
  */
 export const DEFAULT_TOOLS: readonly ToolName[] = ["do", "search", "call", "logins", "whoami"];
 
@@ -35,12 +38,12 @@ export function selectTools(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
   return names.map((n) => {
     const short = (n.startsWith("unbrowse_") ? n.slice("unbrowse_".length) : n) as ToolName;
     const spec = TOOLS[short];
-    if (!spec) throw new Error(`no Unbrowse tool ${n}: there are ${Object.keys(TOOLS).join(", ")}`);
+    if (!spec) throw errorFor(`no Unbrowse tool ${n}: there are ${Object.keys(TOOLS).join(", ")}`, 0, "bad_request");
     return spec;
   });
 }
 
-/** @deprecated The same as `selectTools`, under its earlier name. */
+/** @deprecated The same as `selectTools`, under its earlier name (legacy.ts). */
 export const chosen = selectTools;
 
 /** What runs one tool against the node: its input in, the answer the model reads out. */
@@ -65,13 +68,13 @@ export function buildToolSet<T>(node: UnbrowseNode | UnbrowseNodeOptions | undef
 // answer, which this client raises as BrowserMissingError) and says how to get the browser (`install`); an older node
 // says it only in its words, which the pattern catches.
 const NO_BROWSER = /has no browser|downloading its browser/i;
-const STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
+const WORKS_WITHOUT_BROWSER = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
 
 function browserHint(e: UnbrowseError): string {
   const said = (e.body ?? {}) as { browser?: unknown; install?: unknown };
-  if (said.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${STILL}.`;
-  if (typeof said.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; the owner gets the browser with \`${said.install}\` on the node's machine.`;
-  return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.`;
+  if (said.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${WORKS_WITHOUT_BROWSER}.`;
+  if (typeof said.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${WORKS_WITHOUT_BROWSER}; the owner gets the browser with \`${said.install}\` on the node's machine.`;
+  return `This node has no browser, so it can't walk a page it hasn't learned. ${WORKS_WITHOUT_BROWSER}; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.`;
 }
 
 /** A thrown error as the tool's answer, so the model reads what went wrong instead of the run crashing. */
@@ -88,28 +91,33 @@ export function toolError(e: unknown): ToolError {
 const isStringMap = (s: Record<string, unknown> | undefined) =>
   s?.type === "object" && (s.additionalProperties as { type?: string } | undefined)?.type === "string";
 
+/** The model's arguments as the node takes them: nulls (non-strict mode's "left out") dropped, input maps as strings. */
+function argsOf(spec: ToolSpec, input: unknown): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
+    if (v === null || v === undefined) continue;
+    const stringMap = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object";
+    args[k] = stringMap ? inputStrings(v as Record<string, string | number | boolean>) : v;
+  }
+  return args;
+}
+
 /**
  * Runs one tool against the node and answers what the MCP server would: the node's own JSON, in its snake case, or
  * `{ error, code }` when the call fails. It never throws for a failed call.
  */
 export async function runTool(node: UnbrowseNode, spec: ToolSpec, input: unknown): Promise<unknown> {
   try {
-    const args: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries((input ?? {}) as Record<string, unknown>)) {
-      // A model in non-strict mode may send null for an argument it leaves out.
-      if (v === null || v === undefined) continue;
-      args[k] = isStringMap(spec.inputSchema.properties[k]) && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).map(([n, x]) => [n, String(x)])) : v;
-    }
+    const args = argsOf(spec, input);
     // As the MCP server answers a call missing an argument it needs.
     const missing = spec.inputSchema.required.find((k) => args[k] === undefined || args[k] === "");
     if (missing) return { error: `${spec.name} needs ${missing}`, code: "bad_request" } satisfies ToolError;
     // Every page this client opens is in its own session, as the MCP server keeps each client's: a session the model
     // names is one of this client's.
-    if ("session" in spec.inputSchema.properties) args.session = args.session ? `${node.session}:${args.session}` : node.session;
+    if ("session" in spec.inputSchema.properties) args.session = node.sessionFor(typeof args.session === "string" ? args.session : undefined);
     // The arguments are the model's, checked against the tool's schema above: the node checks them again.
     const tool = spec.name as keyof AgentPrimitives;
-    const req = primitiveRequest(tool, args as PrimitiveArgs<typeof tool>);
-    return await node.request(req.method, req.path, req.body);
+    return await node.primitive(tool, args as PrimitiveArgs<typeof tool>);
   } catch (e) {
     return toolError(e);
   }

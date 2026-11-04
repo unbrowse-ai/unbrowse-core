@@ -19,10 +19,11 @@ import {
   errorFor,
   isClassCode,
   noAgentToken,
+  type ErrorCode,
 } from "../src/errors.js";
 
 test("each code is its own class, named for itself, and every one an UnbrowseError", () => {
-  const classes: [string, typeof UnbrowseError][] = [
+  const classes: [ErrorCode, typeof UnbrowseError][] = [
     ["bad_request", BadRequestError],
     ["unauthorized", AuthenticationError],
     ["payment_required", PaymentRequiredError],
@@ -46,13 +47,15 @@ test("each code is its own class, named for itself, and every one an UnbrowseErr
 });
 
 test("a code with no class is a plain UnbrowseError", () => {
-  for (const code of ["bad_gateway", "bad_response", "unsupported", "http_418"]) {
+  for (const code of ["bad_gateway", "bad_response", "unsupported", "start_failed", "http_418"] as const) {
     const e = errorFor("why", 0, code);
     assert.equal(Object.getPrototypeOf(e), UnbrowseError.prototype, code);
     assert.equal(e.name, "UnbrowseError");
     assert.equal(isClassCode(code), false);
   }
   assert.equal(isClassCode(undefined), false);
+  // Codes come from the node's answers: Object's own names are never read as classes.
+  for (const code of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.equal(isClassCode(code), false, code);
   assert.equal(isClassCode(404), false);
 });
 
@@ -69,7 +72,8 @@ test("a BrowserMissingError reads what the node said of its browser", () => {
   assert.equal(e.browser, "installing");
   assert.deepEqual(e.missing, ["chromium", "2"]);
   assert.equal(e.install, "unbrowse browser install --now");
-  assert.equal(e.fetches, true);
+  assert.equal(e.fetchesBrowser, true);
+  assert.equal(e.fetches, true, "the earlier name reads the same");
 });
 
 test("a BrowserMissingError with little or nothing said reads as missing, with the usual way to get it", () => {
@@ -78,14 +82,21 @@ test("a BrowserMissingError with little or nothing said reads as missing, with t
     assert.equal(e.browser, "missing", JSON.stringify(body));
     assert.deepEqual(e.missing, []);
     assert.equal(e.install, "unbrowse browser install");
-    assert.equal(e.fetches, false);
+    assert.equal(e.fetchesBrowser, false);
   }
   assert.equal(new BrowserMissingError("", 422, "browser_missing", { browser: "present" }).browser, "present");
 });
 
-test("no agent token is refused as unauthorized, saying where a token comes from", () => {
+test("no agent token is refused as unauthorized with status 0, since nothing was sent, saying where a token comes from", () => {
   const e = noAgentToken();
   assert.ok(e instanceof AuthenticationError);
-  assert.deepEqual([e.status, e.code], [401, "unauthorized"]);
+  assert.deepEqual([e.status, e.code], [0, "unauthorized"]);
   assert.match(e.message, /UNBROWSE_AGENT_TOKEN.*New agent key/);
+});
+
+test("an error keeps what it stands for as its cause", () => {
+  const why = new Error("ECONNREFUSED");
+  const e = errorFor("couldn't reach the node", 0, "unreachable", undefined, { cause: why });
+  assert.equal(e.cause, why);
+  assert.equal(errorFor("x", 0, "unreachable").cause, undefined);
 });

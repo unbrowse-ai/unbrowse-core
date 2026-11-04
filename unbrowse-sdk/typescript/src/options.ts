@@ -41,4 +41,4 @@ export type StartOptions = Omit<UnbrowseNodeOptions, "autoStart"> & {
 };
 
 /** What a client needs of the node it found or started: its address, a token for it, and the process it started. @internal */
-export type FoundNode = { baseUrl: string; token?: string; started: Started | null };
+export type FoundNode = { baseUrl: string; token: string; started: Started | null };

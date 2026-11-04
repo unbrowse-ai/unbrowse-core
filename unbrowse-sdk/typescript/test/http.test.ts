@@ -2,7 +2,7 @@
 // answer reads, and how each way a request fails is named.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_NODE, DEFAULT_TIMEOUT_MS, send, sendRaw, transportFor, type Transport } from "../src/http.js";
+import { DEFAULT_NODE, DEFAULT_TIMEOUT_MS, env, retarget, send, sendRaw, tokenOf, transportFor, type Transport } from "../src/http.js";
 import { BrowserMissingError, NodeConnectionError, NodeTimeoutError, NotFoundError, UnbrowseError } from "../src/errors.js";
 
 type Sent = { url: string; init: RequestInit };
@@ -48,8 +48,10 @@ test("without a body or a token, neither is sent", async () => {
   assert.equal(sent[0]?.init.body, undefined);
 });
 
-test("an answer with no body is undefined; one that isn't JSON fails as bad_response", async () => {
-  assert.equal(await send(fake(() => new Response("", { status: 200 })).t, "POST", "/owner/hands_stop"), undefined);
+test("an answer that isn't JSON fails as bad_response, an empty one too", async () => {
+  const empty = await failure(send(fake(() => new Response("", { status: 200 })).t, "POST", "/owner/hands_stop"));
+  assert.deepEqual([empty.code, empty.status, empty.message], ["bad_response", 200, "the node answered something that isn't JSON: nothing"]);
+  assert.equal(await send(fake(() => json(200, null)).t, "POST", "/owner/hands_stop"), null, "JSON null is an answer");
   const e = await failure(send(fake(() => new Response("<html>a proxy's page</html>", { status: 200 })).t, "GET", "/v1/whoami"));
   assert.equal(e.code, "bad_response");
   assert.equal(e.status, 200);
@@ -85,6 +87,7 @@ test("nothing at the address is unreachable, and no answer in time is a timeout"
   assert.ok(down instanceof NodeConnectionError && !(down instanceof NodeTimeoutError));
   assert.deepEqual([down.code, down.status], ["unreachable", 0]);
   assert.match(down.message, /couldn't reach the node at http:\/\/127\.0\.0\.1:7788.*fetch failed/);
+  assert.ok(down.cause instanceof TypeError, "the failed fetch is the error's cause");
   const page = await failure(send(fake(() => Promise.reject(new TypeError("fetch failed")), { baseUrl: "" }).t, "GET", "/owner/x"));
   assert.match(page.message, /this page's origin/);
 
@@ -155,6 +158,49 @@ test("a token bound for another machine over plain http is warned of once per ho
       process.off("warning", listen);
       assert.equal(warnings.length, 1, warnings.join("\n"));
       assert.match(warnings[0] ?? "", /10\.1\.2\.3:7788 over http/);
+      done();
+    });
+  });
+});
+
+test("an environment variable set but empty reads as unset", () => {
+  const was = process.env.UNBROWSE_NODE;
+  try {
+    process.env.UNBROWSE_NODE = "";
+    assert.equal(env("UNBROWSE_NODE"), undefined);
+    assert.equal(transportFor({}, "X").baseUrl, DEFAULT_NODE, "an empty UNBROWSE_NODE isn't the page's origin");
+    assert.equal(transportFor({ baseUrl: "" }, "X").baseUrl, "", "only baseUrl: \"\" asks for the page's origin");
+  } finally {
+    if (was === undefined) delete process.env.UNBROWSE_NODE;
+    else process.env.UNBROWSE_NODE = was;
+  }
+});
+
+test("a token can be read for each request, and retargeting keeps it unless given another", async () => {
+  let current = "first";
+  const { t, sent } = fake(() => json(200, {}), { token: () => current });
+  await send(t, "GET", "/owner/node_info");
+  current = "second";
+  await send(t, "GET", "/owner/node_info");
+  assert.deepEqual(sent.map((s) => headersOf(s).authorization), ["Bearer first", "Bearer second"]);
+  const moved = retarget(t, "http://127.0.0.1:7801/");
+  assert.deepEqual([moved.baseUrl, tokenOf(moved)], ["http://127.0.0.1:7801", "second"]);
+  assert.equal(tokenOf(retarget(t, "http://127.0.0.1:7801", "own")), "own");
+});
+
+test("retargeting a token to another machine over http warns as a new transport does", () => {
+  const warnings: string[] = [];
+  const listen = (w: Error & { code?: string }) => {
+    if (w.code === "UNBROWSE_CLEARTEXT_TOKEN") warnings.push(w.message);
+  };
+  process.on("warning", listen);
+  return new Promise<void>((done) => {
+    const local = transportFor({ baseUrl: "http://127.0.0.1:7788" }, "X");
+    retarget(local, "http://10.7.7.7:7788", "found-token");
+    setImmediate(() => {
+      process.off("warning", listen);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0] ?? "", /10\.7\.7\.7/);
       done();
     });
   });

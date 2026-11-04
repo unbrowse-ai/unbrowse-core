@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appBundle, binDir, exe, nodeProgram, platformPackage } from "../src/programs.js";
+import { appBundle, binDir, exe, nodeProgram, platformPackage, programFor } from "../src/programs.js";
 
 const saved = { UNBROWSE_APP: process.env.UNBROWSE_APP, UNBROWSE_BIN: process.env.UNBROWSE_BIN };
 
@@ -73,3 +73,43 @@ test("the node program is the one named when it is there, else the one in the pr
   assert.equal(nodeProgram(), undefined, "no program anywhere");
 });
 
+test("start and the node's own commands go to the node; the rest to unb", () => {
+  assert.deepEqual(programFor(["start"]), { program: "unbrowse-node", args: [] });
+  assert.deepEqual(programFor(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
+  // Bounties are the owner's, signed by the node's key: `unbrowse bounty post "index facebook" 2000`.
+  assert.deepEqual(programFor(["bounty", "post", "index facebook", "2000"]), { program: "unbrowse-node", args: ["bounty", "post", "index facebook", "2000"] });
+  // Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
+  assert.deepEqual(programFor(["vault", "import", "export.csv"]), { program: "unbrowse-node", args: ["vault", "import", "export.csv"] });
+  assert.deepEqual(programFor(["session", "import", "github.com", "--from", "cookies.txt"]), {
+    program: "unbrowse-node",
+    args: ["session", "import", "github.com", "--from", "cookies.txt"],
+  });
+  assert.deepEqual(programFor(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
+  // The browser add-on is the node's to fetch and keep.
+  assert.deepEqual(programFor(["browser", "install"]), { program: "unbrowse-node", args: ["browser", "install"] });
+  assert.deepEqual(programFor(["browser", "remove", "--chromium"]), { program: "unbrowse-node", args: ["browser", "remove", "--chromium"] });
+  assert.deepEqual(programFor(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
+  assert.deepEqual(programFor(["share", "used"]), { program: "unbrowse-node", args: ["share", "used"] });
+  assert.deepEqual(programFor(["sign-in"]), { program: "unbrowse-node", args: ["sign-in"] });
+  // Which chain the node runs on, and deploying the shared contracts to it, are the node's.
+  assert.deepEqual(programFor(["chain", "arc-testnet"]), { program: "unbrowse-node", args: ["chain", "arc-testnet"] });
+  assert.deepEqual(programFor(["chain", "deploy"]), { program: "unbrowse-node", args: ["chain", "deploy"] });
+  assert.deepEqual(programFor(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
+  assert.deepEqual(programFor(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
+  assert.deepEqual(programFor(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
+  assert.deepEqual(programFor(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
+  assert.deepEqual(programFor(["reports", "off"]), { program: "unbrowse-node", args: ["reports", "off"] });
+  // The commands the node tells its owner to run.
+  assert.deepEqual(programFor(["update"]), { program: "unbrowse-node", args: ["update"] });
+  assert.deepEqual(programFor(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
+  assert.deepEqual(programFor(["restart"]), { program: "unbrowse-node", args: ["restart"] });
+  // The most the node pays to fetch one route is the owner's setting, shown or set on the node.
+  assert.deepEqual(programFor(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
+  assert.deepEqual(programFor(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });
+  assert.deepEqual(programFor(["domain", "prove-http", "shop.example"]), { program: "unbrowse-node", args: ["domain", "prove-http", "shop.example"] });
+  assert.deepEqual(programFor([]), { program: "unb", args: [] }, "no command: unb says what it takes");
+  assert.deepEqual(programFor(["do", "search", "--url", "https://x.test"]), {
+    program: "unb",
+    args: ["do", "search", "--url", "https://x.test"],
+  });
+});

@@ -5,6 +5,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { nodeAddress, nodeHome, nodePort, ownerToken } from "../src/local.js";
+import { AuthenticationError } from "../src/errors.js";
 
 const saved = { UNBROWSE_HOME: process.env.UNBROWSE_HOME, UNBROWSE_PORT: process.env.UNBROWSE_PORT, UNBROWSE_NODE: process.env.UNBROWSE_NODE };
 
@@ -22,6 +23,8 @@ test("the home is UNBROWSE_HOME, else ~/.unbrowse", () => {
   assert.equal(nodeHome(), "/srv/unbrowse");
   delete process.env.UNBROWSE_HOME;
   assert.equal(nodeHome(), join(homedir(), ".unbrowse"));
+  process.env.UNBROWSE_HOME = "";
+  assert.equal(nodeHome(), join(homedir(), ".unbrowse"), "set but empty is unset");
 });
 
 test("local reads the token and port where the node keeps them", () => {
@@ -47,7 +50,10 @@ test("a token file that is there but can't be read says so, rather than reading 
   const home = freshHome();
   writeFileSync(join(home, "owner.token"), "abc123\n");
   chmodSync(join(home, "owner.token"), 0o000);
-  assert.throws(() => ownerToken(home), /can't read the owner's token at .*owner\.token/);
+  assert.throws(
+    () => ownerToken(home),
+    (e: unknown) => e instanceof AuthenticationError && e.status === 0 && /can't read the owner's token at .*owner\.token/.test(e.message) && (e.cause as { code?: string }).code === "EACCES",
+  );
 });
 
 test("settings that don't read give the port the node itself listens on then", () => {

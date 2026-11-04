@@ -1,6 +1,6 @@
 import type { BrowseReply, LearnedRoute } from "./types.js";
 
-/** What a browser needs of the client it drives the node through (`UnbrowseNode` is one). */
+/** What a browser needs of the client it drives the node through: `UnbrowseNode` is one. */
 export type BrowseClient = {
   readonly session: string;
   browse(args: string[], opts: { site?: string; goal?: string; session?: string; timeoutMs?: number }): Promise<BrowseReply>;
@@ -11,7 +11,6 @@ const EVAL_TIMEOUT_GRACE_MS = 60_000;
 const ASK_OWNER_DEFAULT_S = 300;
 const ASK_OWNER_LONGEST_S = 1800;
 const ASK_OWNER_GRACE_S = 30;
-const MS_PER_S = 1000;
 
 export type BrowserOptions = {
   /** What you're doing, e.g. "post a listing": the node names the routes it learns from this browsing after it. */
@@ -91,10 +90,10 @@ export class Browser {
 
   /** Any command the node's browser takes, word by word: `run("get", "attr", "@e2", "href")`. */
   async run(...args: string[]): Promise<BrowseReply> {
-    return this.runWaiting(args);
+    return this.runWithTimeout(args);
   }
 
-  private async runWaiting(args: string[], timeoutMs?: number): Promise<BrowseReply> {
+  private async runWithTimeout(args: string[], timeoutMs?: number): Promise<BrowseReply> {
     const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
@@ -201,10 +200,10 @@ export class Browser {
    * `name` narrows a role by its accessible name; `exact` matches case and the whole text.
    */
   find(what: FindOptions): Promise<BrowseReply>;
-  /** The same, in order: `find("label", "Email", "fill", "me@example.com")`. @deprecated Pass one `FindOptions`. */
+  /** The same, in order: `find("label", "Email", "fill", "me@example.com")`. @deprecated Pass one `FindOptions` (legacy.ts). */
   find(by: FindBy, value: string, action: FindAction, actionValue?: string, opts?: { name?: string; exact?: boolean }): Promise<BrowseReply>;
-  find(what: FindOptions | FindBy, value?: string, action?: FindAction, actionValue?: string, opts: { name?: string; exact?: boolean } = {}): Promise<BrowseReply> {
-    const f: FindOptions = typeof what === "object" ? what : { by: what, value: value as string, action: action as FindAction, actionValue, ...opts };
+  find(...given: [FindOptions] | [FindBy, string, FindAction, string?, { name?: string; exact?: boolean }?]): Promise<BrowseReply> {
+    const f: FindOptions = given.length === 1 ? given[0] : { by: given[0], value: given[1], action: given[2], actionValue: given[3], ...given[4] };
     const args = ["find", f.by, f.value, f.action];
     if (f.actionValue !== undefined) args.push(f.actionValue);
     if (f.name !== undefined) args.push("--name", f.name);
@@ -243,7 +242,7 @@ export class Browser {
    */
   eval(js: string, opts: { timeoutMs?: number } = {}): Promise<BrowseReply> {
     if (opts.timeoutMs === undefined) return this.run("eval", js);
-    return this.runWaiting(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + EVAL_TIMEOUT_GRACE_MS);
+    return this.runWithTimeout(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + EVAL_TIMEOUT_GRACE_MS);
   }
 
   /** A screenshot, saved on the node's machine; the reply's `output` says where. */
@@ -258,14 +257,15 @@ export class Browser {
   /**
    * Ask the owner to do something on this page only a person can: sign in when the vault has no login, enter a code,
    * pass a check. The page shows in the Unbrowse app, where the owner clicks and types on it; this waits until they
-   * give it back (5 minutes, or `timeoutS` up to 1800) and the reply's `owner` says how it went. What they type never
+   * give it back (5 minutes, or `timeoutMs` up to 30) and the reply's `owner` says how it went. What they type never
    * reaches you; the session they earn stays in the site's profile, so your next step is signed in.
    */
-  askOwner(why: string, opts: { timeoutS?: number } = {}): Promise<BrowseReply> {
+  askOwner(why: string, opts: { timeoutMs?: number; /** @deprecated The same wait in seconds: use `timeoutMs` (legacy.ts). */ timeoutS?: number } = {}): Promise<BrowseReply> {
+    const seconds = opts.timeoutMs !== undefined ? Math.ceil(opts.timeoutMs / 1000) : opts.timeoutS;
     const args = ["ask_owner", why];
-    if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
+    if (seconds !== undefined) args.push("--timeout", String(seconds));
     // The node answers once the owner does: the request waits a little longer than the ask.
-    return this.runWaiting(args, (Math.min(opts.timeoutS ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * MS_PER_S);
+    return this.runWithTimeout(args, (Math.min(seconds ?? ASK_OWNER_DEFAULT_S, ASK_OWNER_LONGEST_S) + ASK_OWNER_GRACE_S) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

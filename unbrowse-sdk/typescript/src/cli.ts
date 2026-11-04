@@ -10,7 +10,7 @@
 //   unbrowse browser install|status|remove|fetch on|off   the browser add-on: get it, see it, take it away, or let the node fetch it
 //   unbrowse update [channel …]     check for a newer release now; the node restarts into it once idle
 //   unbrowse restart                restart the running node, into the newest release here
-//   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake|bounty …   the node's own commands
+//   unbrowse <node command> …       the node's own commands (NODE_COMMANDS in programs.ts; `unbrowse help` lists them)
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -20,13 +20,9 @@ import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { appBundle, binDir, exe, platformPackage, skillDir } from "./programs.js";
+import { NODE_COMMANDS, appBundle, binDir, exe, platformPackage, programFor, skillDir } from "./programs.js";
 
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
-const NODE_COMMANDS = new Set([
-  "agent", "auto-stake", "browser", "chain", "bounty", "domain", "earnings", "max-fetch", "money", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
-  "vault", "wallet",
-]);
 
 /** What to say when the programs aren't here. */
 function missing(what: string): string {
@@ -34,13 +30,6 @@ function missing(what: string): string {
     `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
     "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN."
   );
-}
-
-/** Which program a command goes to, and with what. */
-export function route(args: string[]): { program: string; args: string[] } {
-  if (args[0] === "start") return { program: "unbrowse-node", args: args.slice(1) };
-  if (NODE_COMMANDS.has(args[0])) return { program: "unbrowse-node", args };
-  return { program: "unb", args };
 }
 
 function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): string {
@@ -107,8 +96,8 @@ function main(args: string[]): number {
         "usage: unbrowse app | unbrowse start | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
-          "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
-          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]\n" +
+          "       unbrowse skill [dir] | unbrowse where | unbrowse <node command> … (unbrowse-node's own: `unbrowse <command> --help`)\n" +
+          `       node commands: ${[...NODE_COMMANDS].sort().join(", ")}\n` +
           "       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off\n" +
           "The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the\n" +
           "node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now.",
@@ -132,13 +121,22 @@ function main(args: string[]): number {
       }
       return 0;
     default: {
-      const { program, args: rest } = route(args);
+      const { program, args: rest } = programFor(args);
       return run(program, rest);
     }
   }
 }
 
-// Run as the command (npm links it, so the path is followed), not when imported.
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** The script this process runs, its links followed (npm links the command); `undefined` when there is none to follow. */
+function runningScript(): string | undefined {
+  try {
+    return process.argv[1] ? realpathSync(process.argv[1]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Run as the command, not when imported.
+if (runningScript() === fileURLToPath(import.meta.url)) {
   process.exit(main(process.argv.slice(2)));
 }

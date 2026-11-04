@@ -1,22 +1,43 @@
 import { errorFor, type UnbrowseError } from "./errors.js";
 import { EventStream } from "./events.js";
-import { OwnerCommands, type BountyDone } from "./generated.js";
-import { send, sendRaw, transportFor, type Transport } from "./http.js";
+import { OwnerCommands, type BountyDone, type OwnerArgs, type OwnerCommandTypes, type OwnerResult } from "./generated.js";
+import { send, sendRaw, transportFor, type TokenSource, type Transport } from "./http.js";
 import type { NewAgent, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 export type UnbrowseOwnerOptions = {
   /**
    * The owner's token. The node writes a fresh one to `~/.unbrowse/owner.token` (mode 0600) every start; read it with
-   * `ownerToken()` from `unbrowse/local`. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a proxy in front
-   * of the node adds it (a page served beside the node: pass `baseUrl: ""`).
+   * `ownerToken()` from `unbrowse/local`, or pass `() => ownerToken()` to read it for each request, so the client
+   * (and its live events) carries on after the node restarts. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a
+   * proxy in front of the node adds it (a page served beside the node: pass `baseUrl: ""`).
    */
-  token?: string;
+  token?: TokenSource;
   /** The node's address. Defaults to `UNBROWSE_NODE`, then http://127.0.0.1:7788. `""` sends to the page's own origin. */
   baseUrl?: string;
   /** Per-request timeout. Defaults to 330 s: a call the owner runs may heal by walking the site again. */
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 };
+
+/** A new agent key: its name, how many days it lives, and its cap, the most it spends an epoch, in USDC. */
+export type NewAgentKey = {
+  name: string;
+  days: number;
+  /** @deprecated Ignored and not sent: no call waits for the owner. */
+  approvalUsd?: number;
+} & (
+  | { capUsdc: number }
+  | {
+      /** @deprecated The same cap, named before fees were USDC: use `capUsdc` (legacy.ts). */
+      capUnb: number;
+    }
+);
+
+/** A login to save: `derived` makes its password from the root key and needs none; `stored` keeps the one given. */
+export type VaultLoginInput = { site: string; account: string; kind: "derived" | "stored"; password?: string };
+
+/** The node's one fee for all its routes, in USDC, and the band demand may move it in when `auto`. */
+export type PricingInput = { fee: number; auto: boolean; floor: number; ceiling: number };
 
 /** `bounty.minimum`: a bounty stake is a whole number of this many UNB (spec §80, `Bounties.UNIT`). */
 export const BOUNTY_UNIT = 1000;
@@ -51,7 +72,12 @@ export class UnbrowseOwner extends OwnerCommands {
     this.baseUrl = this.transport.baseUrl;
   }
 
-  /** Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. */
+  /**
+   * Any owner command by name, with its arguments as the node takes them: `command("activity", { limit: 50 })`. A
+   * command the node lists is typed by its own arguments and answer; any other name answers `unknown` (or the `T` given).
+   */
+  command<C extends keyof OwnerCommandTypes>(cmd: C, args?: OwnerArgs<C>, opts?: { signal?: AbortSignal }): Promise<OwnerResult<C>>;
+  command<T = unknown>(cmd: string, args?: Record<string, unknown>, opts?: { signal?: AbortSignal }): Promise<T>;
   command<T = unknown>(cmd: string, args: Record<string, unknown> = {}, opts: { signal?: AbortSignal } = {}): Promise<T> {
     return send<T>(this.transport, "POST", `/owner/${encodeURIComponent(cmd)}`, { body: args, signal: opts.signal });
   }
@@ -74,7 +100,9 @@ export class UnbrowseOwner extends OwnerCommands {
 
   /**
    * Set the most the node pays, in USDC, to fetch one route another contributor lists (a sum, zero or more; 0 uses
-   * only free routes and the node's own). Agents spend up to it on their own; nothing asks the owner.
+   * only free routes and the node's own). Agents spend up to it on their own; nothing asks the owner. The node keeps
+   * settings whole, so this reads them and sends them back with the maximum changed: a change made elsewhere between
+   * the two is overwritten.
    */
   async setMaxFetch(usdc: number): Promise<Settings> {
     const settings = await this.settings();
@@ -96,40 +124,31 @@ export class UnbrowseOwner extends OwnerCommands {
    * Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. What the key
    * may spend an epoch is its cap, in USDC; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
    */
-  createAgent(key: {
-    name: string;
-    /** The most the key spends an epoch, in USDC. */
-    capUsdc?: number;
-    /** @deprecated The same cap, named before fees were USDC: use `capUsdc`. */
-    capUnb?: number;
-    days: number;
-    /** @deprecated Ignored and not sent: no call waits for the owner. */ approvalUsd?: number;
-  }): Promise<NewAgent>;
+  createAgent(key: NewAgentKey): Promise<NewAgent>;
+  /** @deprecated Pass one `NewAgentKey`: `createAgent({ name, capUsdc, days })` (legacy.ts). */
   createAgent(name: string, capUsdc: number, days: number): Promise<NewAgent>;
-  createAgent(key: string | { name: string; capUsdc?: number; capUnb?: number; days: number }, capUsdc?: number, days?: number): Promise<NewAgent> {
-    const [name, cap, d] = typeof key === "string" ? [key, capUsdc as number, days as number] : [key.name, (key.capUsdc ?? key.capUnb) as number, key.days];
+  createAgent(...args: [NewAgentKey] | [string, number, number]): Promise<NewAgent> {
+    const key: NewAgentKey = args.length === 1 ? args[0] : { name: args[0], capUsdc: args[1], days: args[2] };
+    const cap = "capUsdc" in key ? key.capUsdc : key.capUnb;
     // The cap goes under its old name too (`cap_unb`), the one a node before 13.7.0 reads (legacy.ts).
-    return super.createAgent(name, cap, d, cap);
+    return super.createAgent(key.name, cap, key.days, cap);
   }
 
   /** Save a login. `derived` makes its password from the root key and needs none; `stored` keeps the one given. */
-  vaultAdd(login: { site: string; account: string; kind: "derived" | "stored"; password?: string }): Promise<VaultLogin>;
+  vaultAdd(login: VaultLoginInput): Promise<VaultLogin>;
+  /** @deprecated Pass one `VaultLoginInput`: `vaultAdd({ site, account, kind, password? })` (legacy.ts). */
   vaultAdd(site: string, account: string, kind: "derived" | "stored", password?: string | null): Promise<VaultLogin>;
-  vaultAdd(
-    login: string | { site: string; account: string; kind: "derived" | "stored"; password?: string },
-    account?: string,
-    kind?: "derived" | "stored",
-    password?: string | null,
-  ): Promise<VaultLogin> {
-    if (typeof login === "string") return super.vaultAdd(login, account as string, kind as "derived" | "stored", password);
+  vaultAdd(...args: [VaultLoginInput] | [string, string, "derived" | "stored", (string | null)?]): Promise<VaultLogin> {
+    const login: VaultLoginInput = args.length === 1 ? args[0] : { site: args[0], account: args[1], kind: args[2], password: args[3] ?? undefined };
     return super.vaultAdd(login.site, login.account, login.kind, login.password ?? null);
   }
 
   /** The node's one fee for all its routes, in USDC, and whether demand may move it between `floor` and `ceiling`. */
-  setPricing(pricing: { fee: number; auto: boolean; floor: number; ceiling: number }): Promise<Pricing>;
+  setPricing(pricing: PricingInput): Promise<Pricing>;
+  /** @deprecated Pass one `PricingInput`: `setPricing({ fee, auto, floor, ceiling })` (legacy.ts). */
   setPricing(fee: number, auto: boolean, floor: number, ceiling: number): Promise<Pricing>;
-  setPricing(pricing: number | { fee: number; auto: boolean; floor: number; ceiling: number }, auto?: boolean, floor?: number, ceiling?: number): Promise<Pricing> {
-    const p = typeof pricing === "number" ? { fee: pricing, auto: auto as boolean, floor: floor as number, ceiling: ceiling as number } : pricing;
+  setPricing(...args: [PricingInput] | [number, boolean, number, number]): Promise<Pricing> {
+    const p: PricingInput = args.length === 1 ? args[0] : { fee: args[0], auto: args[1], floor: args[2], ceiling: args[3] };
     return super.setPricing(p.fee, p.auto, p.floor, p.ceiling);
   }
 
@@ -139,10 +158,11 @@ export class UnbrowseOwner extends OwnerCommands {
    * the rest.
    */
   passkeyEnrol(site: string, opts?: { cdp?: string; minutes?: number }): Promise<PasskeyArmed>;
+  /** @deprecated Pass `{ cdp?, minutes? }`: `passkeyEnrol(site, { minutes })` (legacy.ts). */
   passkeyEnrol(site: string, cdp?: string | null, minutes?: number | null): Promise<PasskeyArmed>;
   passkeyEnrol(site: string, opts?: string | null | { cdp?: string; minutes?: number }, minutes?: number | null): Promise<PasskeyArmed> {
-    if (opts !== null && typeof opts === "object") return super.passkeyEnrol(site, opts.cdp ?? null, opts.minutes ?? null);
-    return super.passkeyEnrol(site, opts ?? null, minutes ?? null);
+    const o = opts !== null && typeof opts === "object" ? opts : { cdp: opts ?? undefined, minutes: minutes ?? undefined };
+    return super.passkeyEnrol(site, o.cdp ?? null, o.minutes ?? null);
   }
 
   /**

@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { errorFor, noAgentToken } from "./errors.js";
 import { env, trimBase } from "./http.js";
-import { nodeHome, nodePort } from "./local.js";
+import { nodeAddress, nodeHome, nodePort } from "./local.js";
 import type { FoundNode, Started, StartOptions } from "./options.js";
 import { nodeProgram, platformPackage } from "./programs.js";
 
@@ -32,7 +32,7 @@ async function isUp(base: string, f: typeof fetch): Promise<boolean> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The last lines a node this started wrote, for an error that says why it didn't come up. */
-function tail(child: ChildProcess): () => string {
+function captureTail(child: ChildProcess): () => string {
   const lines: string[] = [];
   const keep = (b: Buffer) => {
     lines.push(...b.toString("utf8").split("\n").filter((l) => l.trim()));
@@ -59,16 +59,16 @@ async function agentToken(program: string, nodeEnv: NodeJS.ProcessEnv, deadline:
     if (code === 0 && token) return token;
     // 3: no agent key yet; the node makes its first once its key is open.
     if (code !== 3 || Date.now() > deadline) {
-      throw errorFor(`couldn't get an agent token from the node: ${err.trim() || `unbrowse-node agent token exited ${code}`}`, 401, "unauthorized");
+      throw errorFor(`couldn't get an agent token from the node: ${err.trim() || `unbrowse-node agent token exited ${code}`}`, 0, "start_failed");
     }
     await sleep(500);
   }
 }
 
 /** Starts `program` with no window and answers how to stop it. */
-function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | "inherit"): { said: () => string; exited: () => boolean; started: Started } {
+function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | "inherit"): { lastOutput: () => string; exited: () => boolean; started: Started } {
   const child = spawn(program, [], { env: nodeEnv, stdio: output === "inherit" ? "inherit" : ["ignore", "pipe", "pipe"] });
-  const said = tail(child);
+  const lastOutput = captureTail(child);
   let exited = false;
   child.on("exit", () => (exited = true));
   child.on("error", () => (exited = true));
@@ -89,23 +89,23 @@ function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | 
     await gone;
     clearTimeout(late);
   };
-  return { said, exited: () => exited, started: { stop } };
+  return { lastOutput, exited: () => exited, started: { stop } };
 }
 
-/** Where the node a client talks to is, and how a node started there runs. */
-type Endpoint = { baseUrl: string; home: string; nodeEnv: NodeJS.ProcessEnv; program: string | undefined; deadline: number };
+/** How to reach the node a client talks to, and how to start one there: its address, program, environment and deadline. */
+type StartPlan = { baseUrl: string; home: string; nodeEnv: NodeJS.ProcessEnv; program: string | undefined; deadline: number };
 
 /**
- * The address: `baseUrl`, else 127.0.0.1 on the port named or the home's when either is named here, else
- * `UNBROWSE_NODE`, else the environment home's port. A node started there gets the home and port as its environment.
+ * The address: `baseUrl`, else 127.0.0.1 on the port named or the home's when either is named here, else the node's
+ * address on this machine (`nodeAddress`: `UNBROWSE_NODE`, else the home's port). A node started there gets the home
+ * and port as its environment. An empty `home` is no home named.
  */
-export function resolveEndpoint(opts: StartOptions): Endpoint {
-  const home = opts.home ?? nodeHome();
-  const port = opts.port ?? nodePort(home);
-  const local = `http://127.0.0.1:${port}`;
-  const named = Boolean(opts.home || opts.port);
+export function planStart(opts: StartOptions): StartPlan {
+  const givenHome = opts.home || undefined;
+  const home = givenHome ?? nodeHome();
+  const named = givenHome !== undefined || Boolean(opts.port);
   return {
-    baseUrl: trimBase(opts.baseUrl ?? (named ? local : env("UNBROWSE_NODE") ?? local)),
+    baseUrl: trimBase(opts.baseUrl ?? (named ? `http://127.0.0.1:${opts.port ?? nodePort(home)}` : nodeAddress(home))),
     home,
     nodeEnv: { ...process.env, UNBROWSE_HOME: home, ...(opts.port && { UNBROWSE_PORT: String(opts.port) }), ...opts.env },
     program: nodeProgram(opts.program),
@@ -114,7 +114,7 @@ export function resolveEndpoint(opts: StartOptions): Endpoint {
 }
 
 /** Starts the node at the endpoint unless one answers there already, and waits until it does: the process it started, if any. */
-async function ensureRunning(at: Endpoint, f: typeof fetch, output: "ignore" | "inherit"): Promise<Started | null> {
+async function ensureRunning(at: StartPlan, f: typeof fetch, output: "ignore" | "inherit"): Promise<Started | null> {
   if (await isUp(at.baseUrl, f)) return null;
   if (!at.program) {
     throw errorFor(
@@ -123,24 +123,24 @@ async function ensureRunning(at: Endpoint, f: typeof fetch, output: "ignore" | "
       "unreachable",
     );
   }
-  const l = launch(at.program, at.nodeEnv, output);
+  const launched = launch(at.program, at.nodeEnv, output);
   while (!(await isUp(at.baseUrl, f))) {
-    if (l.exited() || Date.now() > at.deadline) {
-      await l.started.stop();
-      const why = l.said();
+    if (launched.exited() || Date.now() > at.deadline) {
+      await launched.started.stop();
+      const why = launched.lastOutput();
       throw errorFor(`the node at ${at.program} didn't come up at ${at.baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
     }
     await sleep(250);
   }
-  return l.started;
+  return launched.started;
 }
 
 /**
  * The token for the node: the one given, else `UNBROWSE_AGENT_TOKEN` for a node this neither started nor was given the
  * home of (a token in the environment may be another node's), else the node's own, asked of its program.
  */
-async function resolveToken(opts: StartOptions, at: Endpoint, started: Started | null): Promise<string> {
-  const own = started !== null || opts.home !== undefined;
+async function resolveToken(opts: StartOptions, at: StartPlan, started: Started | null): Promise<string> {
+  const own = started !== null || Boolean(opts.home);
   const token = opts.token ?? (own ? undefined : env("UNBROWSE_AGENT_TOKEN"));
   if (token) return token;
   if (!at.program) throw noAgentToken();
@@ -152,7 +152,7 @@ async function resolveToken(opts: StartOptions, at: Endpoint, started: Started |
  * stop when this started it. @internal
  */
 export async function findOrStartNode(opts: StartOptions = {}): Promise<FoundNode> {
-  const at = resolveEndpoint(opts);
+  const at = planStart(opts);
   const started = await ensureRunning(at, opts.fetch ?? globalThis.fetch.bind(globalThis), opts.output ?? "ignore");
   try {
     return { baseUrl: at.baseUrl, token: await resolveToken(opts, at, started), started };

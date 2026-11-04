@@ -1,27 +1,39 @@
+import type { BrowserState } from "./types.js";
+
+/** Every `code` an `UnbrowseError` carries: one per class below, then the ones a plain `UnbrowseError` carries. */
+export type ErrorCode =
+  | "bad_request"
+  | "unauthorized"
+  | "payment_required"
+  | "forbidden"
+  | "not_found"
+  | "conflict"
+  | "unprocessable"
+  | "browser_missing"
+  | "unavailable"
+  | "unreachable"
+  | "timeout"
+  | "bad_gateway"
+  | "bad_response"
+  | "unsupported"
+  | "start_failed"
+  | `http_${number}`;
+
 /**
- * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`:
- *
- * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed. Also status 0
- *   when this client refuses an argument before sending anything (`checkBountyAmount`)
- * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum
- * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
- * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
- * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
- * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
- * - `browser_missing` (422, named by the node): the goal needs the node's browser and the node has none (or the call
- *   said `browser: "never"`); `BrowserMissingError` says what's missing and how to get it
- * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
- * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
- *
- * And, as a plain `UnbrowseError` with no class of its own:
+ * Why a request failed: `code` names it (each class below says what its code means), `status` is the HTTP status the
+ * node answered, and `body` what it said. The node answers `{ "error": "<why>" }`, so `code` is read from the status
+ * unless the node names one (`browser_missing`). A few codes have no class of their own:
  *
  * - `bad_gateway` (502): something between this client and the node (a proxy) couldn't reach it
- * - `bad_response` (the answer's status): the node answered with something that isn't JSON
- * - `unsupported` (status 0): the node is from before what was asked, so this client refused to send it
+ * - `bad_response` (the answer's status): the node answered with something this client can't read: not JSON, or not
+ *   the shape asked for
+ * - `unsupported`: the node is from before what was asked. Status 0 when this client refused to send it; the answer's
+ *   status when an older node had already run the request and answered in its older shape
+ * - `start_failed` (status 0): the node on this machine couldn't be started or asked for a token
  * - `http_<status>`: any other status the node answers with
  *
- * Status 0 always means no answer came from the node: it wasn't reached, or this client refused before sending.
+ * Status 0 means no answer came from the node: it wasn't reached, or this client refused before sending (no token,
+ * an argument `checkBountyAmount` refuses, a tool name `selectTools` doesn't know).
  */
 export class UnbrowseError extends Error {
   constructor(
@@ -29,8 +41,10 @@ export class UnbrowseError extends Error {
     readonly status: number,
     readonly code: string,
     readonly body?: unknown,
+    /** `cause`: the error this one stands for (the failed fetch, the file that didn't read). */
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     // Each subclass is named for itself: `AuthenticationError`, `NotFoundError`, ...
     this.name = new.target.name;
   }
@@ -41,9 +55,9 @@ export class UnbrowseError extends Error {
  * through: `catch (e) { if (e instanceof AuthenticationError) ... }`. `code` and `status` are the same as before.
  */
 
-/** 400: a call the node couldn't run with these inputs; an owner command that failed. */
+/** 400: a call the node couldn't run with these inputs; an owner command that failed. Status 0: an argument this client refused. */
 export class BadRequestError extends UnbrowseError {}
-/** 401: no token, or a key that is unknown, revoked or expired; on `/owner`, not the token the running node holds. */
+/** 401: a key that is unknown, revoked or expired; on `/owner`, not the token the running node holds. Status 0: no token to send. */
 export class AuthenticationError extends UnbrowseError {}
 /** 402: a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum. */
 export class PaymentRequiredError extends UnbrowseError {}
@@ -64,7 +78,7 @@ export class UnprocessableEntityError extends UnbrowseError {}
  */
 export class BrowserMissingError extends UnprocessableEntityError {
   /** The browser as the node saw it: `missing`, `installing` (fetching it now: try again in a minute) or `present`. */
-  get browser(): "present" | "missing" | "installing" {
+  get browser(): BrowserState {
     const b = this.said().browser;
     return b === "present" || b === "installing" ? b : "missing";
   }
@@ -79,8 +93,12 @@ export class BrowserMissingError extends UnprocessableEntityError {
     return typeof i === "string" ? i : "unbrowse browser install";
   }
   /** Whether the node fetches the browser itself the first time a goal needs it. */
-  get fetches(): boolean {
+  get fetchesBrowser(): boolean {
     return this.said().fetch === true;
+  }
+  /** @deprecated The same as `fetchesBrowser` (legacy.ts). */
+  get fetches(): boolean {
+    return this.fetchesBrowser;
   }
 
   /** What the node said about its browser, in its answer's own fields. */
@@ -95,7 +113,7 @@ export class NodeConnectionError extends UnbrowseError {}
 /** Status 0: the node didn't answer in time. Also a `NodeConnectionError`. */
 export class NodeTimeoutError extends NodeConnectionError {}
 
-const CLASSES: Record<string, typeof UnbrowseError> = {
+const CLASSES = {
   bad_request: BadRequestError,
   unauthorized: AuthenticationError,
   payment_required: PaymentRequiredError,
@@ -107,19 +125,25 @@ const CLASSES: Record<string, typeof UnbrowseError> = {
   unavailable: NodeUnavailableError,
   unreachable: NodeConnectionError,
   timeout: NodeTimeoutError,
-};
+} satisfies Partial<Record<ErrorCode, typeof UnbrowseError>>;
+
+type ClassCode = keyof typeof CLASSES;
 
 /** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
-export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
-  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
+export function errorFor(message: string, status: number, code: ErrorCode, body?: unknown, options?: { cause?: unknown }): UnbrowseError {
+  const Cls: typeof UnbrowseError = isClassCode(code) ? CLASSES[code] : UnbrowseError;
+  return new Cls(message, status, code, body, options);
 }
 
-/** Whether `code` is one a class stands for, so a code the node names in its answer can say more than the status. */
-export function isClassCode(code: unknown): code is string {
-  return typeof code === "string" && code in CLASSES;
+/**
+ * Whether `code` is one a class stands for, so a code the node names in its answer can say more than the status. Own
+ * keys only: a code the node sends is never read as one of Object's (`constructor`, `toString`).
+ */
+export function isClassCode(code: unknown): code is ClassCode {
+  return typeof code === "string" && Object.hasOwn(CLASSES, code);
 }
 
-const STATUS_CODES: Record<number, string> = {
+const STATUS_CODES: Record<number, ErrorCode> = {
   400: "bad_request",
   401: "unauthorized",
   402: "payment_required",
@@ -132,11 +156,11 @@ const STATUS_CODES: Record<number, string> = {
 };
 
 /** The code an HTTP status stands for: `http_<status>` for one with no name here. */
-export function codeForStatus(status: number): string {
-  return STATUS_CODES[status] ?? `http_${status}`;
+export function codeForStatus(status: number): ErrorCode {
+  return Object.hasOwn(STATUS_CODES, status) ? (STATUS_CODES[status] as ErrorCode) : `http_${status}`;
 }
 
-/** The refusal when no agent token is set, before anything is sent. */
+/** The refusal when no agent token is set: status 0, since nothing is sent; an `AuthenticationError` by its code. */
 export function noAgentToken(): UnbrowseError {
-  return errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized");
+  return errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 0, "unauthorized");
 }

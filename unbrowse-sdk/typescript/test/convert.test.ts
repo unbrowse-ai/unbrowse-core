@@ -3,7 +3,7 @@
 // node's, missing what it didn't send yet.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { given, inputStrings, toBrowseReply, toCall, toDoResult, toFailure, toPagesResult, toRoute, toWhoami } from "../src/convert.js";
+import { fieldsArg, omitEmpty, reportTool, inputStrings, toBrowseReply, toCallResult, toDoResult, toFailure, toPagesResult, toRoute, toWhoami } from "../src/convert.js";
 import type * as W from "../src/generated.js";
 import type { PrimitiveResult } from "../src/generated.js";
 import { paidUsdc } from "../src/legacy.js";
@@ -33,16 +33,17 @@ test("another node's route keeps its lister's words apart from the keys its own 
 
 test("a call reads as the client's CallResult", () => {
   const expected: CallResult = { ok: true, ms: 212, data: { hits: [] }, truncated: null, error: null, paidUsdc: 0.02, paidUnb: 0.02, possibleCommit: false, retry: "as_is", remote: false, fields: null };
-  assert.deepEqual(toCall(CALL), expected);
-  const fields = toCall({ ...CALL, fields: { returned: ["a"], more: [{ path: "b", kind: "text" }, { path: "c", kind: "long text", example: "x…" }], more_total: 2, whole: false } });
+  assert.deepEqual(toCallResult(CALL), expected);
+  const fields = toCallResult({ ...CALL, fields: { returned: ["a"], more: [{ path: "b", kind: "text" }, { path: "c", kind: "long text", example: "x…" }], more_total: 2, whole: false } });
   assert.deepEqual(fields.fields, { returned: ["a"], more: [{ path: "b", kind: "text" }, { path: "c", kind: "long text", example: "x…" }], moreTotal: 2, whole: false });
 });
 
 test("an older node's call reads with what it lacks filled in", () => {
-  const r = toCall(older<W.CallResult>({ ok: "yes", data: undefined, paid_unb: 0.5, truncated: { cuts: [{ at: "/x", unit: "bytes" }] } }));
-  assert.deepEqual([r.ok, r.ms, r.data, r.error, r.retry, r.possibleCommit], [false, 0, null, null, null, false]);
+  const r = toCallResult(older<W.CallResult>({ ok: "yes", data: undefined, paid_unb: 0.5 }));
+  assert.deepEqual([r.ok, r.ms, r.data, r.error, r.retry, r.possibleCommit, r.truncated, r.fields], [false, 0, null, null, null, false, null, null]);
   assert.deepEqual([r.paidUsdc, r.paidUnb], [0.5, 0.5], "paid_unb alone is the amount, in USDC");
-  assert.deepEqual(r.truncated, { keptBytes: 0, totalBytes: 0, cuts: [{ at: "/x", kept: 0, total: 0, unit: "items" }], whole: null, note: "" });
+  const cut = toCallResult({ ...CALL, truncated: { kept_bytes: 10, total_bytes: 99, cuts: [{ at: "/items", kept: 2, total: 9, unit: "items" }], whole: null, note: "cut" } });
+  assert.deepEqual(cut.truncated, { keptBytes: 10, totalBytes: 99, cuts: [{ at: "/items", kept: 2, total: 9, unit: "items" }], whole: null, note: "cut" });
 });
 
 test("what a call paid is paid_usdc, else the paid_unb an older node sends instead", () => {
@@ -80,8 +81,9 @@ test("do's answer reads by how it went, each with what came beside it", () => {
 });
 
 test("one url is never answered as several pages, nor several as one", () => {
-  assert.throws(() => toDoResult(older<DoWire>({ how: "pages", pages: [] })), (e: unknown) => e instanceof UnbrowseError && e.code === "unsupported");
-  assert.throws(() => toPagesResult(older<DoWire>({ how: "called", route: LOCAL, result: CALL })), (e: unknown) => e instanceof UnbrowseError && e.code === "unsupported" && /from before do's pages/.test(e.message));
+  // Both come after the node answered, so neither carries the status 0 of a request never sent.
+  assert.throws(() => toDoResult(older<DoWire>({ how: "pages", pages: [] })), (e: unknown) => e instanceof UnbrowseError && e.code === "bad_response" && e.status === 200);
+  assert.throws(() => toPagesResult(older<DoWire>({ how: "called", route: LOCAL, result: CALL })), (e: unknown) => e instanceof UnbrowseError && e.code === "unsupported" && e.status === 200 && /from before do's pages/.test(e.message));
 });
 
 test("several pages read each as its own answer, with the fields their routes can add", () => {
@@ -106,7 +108,7 @@ test("several pages read each as its own answer, with the fields their routes ca
 });
 
 test("whoami and a browse reply read what the node sent, and an older node's without what it didn't", () => {
-  assert.deepEqual(toWhoami({ agent: "a", address: "0x1", node: "n", browser: "present", browser_fetch: true }), { agent: "a", address: "0x1", node: "n", browser: "present", browserFetch: true });
+  assert.deepEqual(toWhoami({ agent: "a", address: "0x1", node: "n", browser: "present", browser_fetch: true }), { agent: "a", address: "0x1", node: "n", browser: "present", fetchesBrowser: true, browserFetch: true });
   assert.deepEqual(toWhoami(older<PrimitiveResult<"unbrowse_whoami">>({ agent: "a", address: "0x1", node: "n" })), { agent: "a", address: "0x1", node: "n" });
   const b = toBrowseReply(older<PrimitiveResult<"unbrowse_browse">>({ site: "x.example", output: "ok", owner: "elsewhere", next: ["snapshot", 3], needs_owner: true }));
   assert.deepEqual(b, { site: "x.example", output: "ok", learned: [], routeForGoal: null, note: null, owner: null, url: null, needsOwner: true, next: ["snapshot"] });
@@ -116,5 +118,13 @@ test("a route failure, inputs and an empty optional text read as the node takes 
   assert.equal(toFailure(undefined), null);
   assert.deepEqual(toFailure({ route_id: "r1", error: "the site answered 500" }), { routeId: "r1", error: "the site answered 500" });
   assert.deepEqual(inputStrings({ q: "rust", page: 2, all: false }), { q: "rust", page: "2", all: "false" });
-  assert.deepEqual([given(""), given(undefined), given("x")], [undefined, undefined, "x"]);
+  assert.deepEqual([omitEmpty(""), omitEmpty(undefined), omitEmpty("x")], [undefined, undefined, "x"]);
+  assert.deepEqual([fieldsArg(undefined), fieldsArg([]), fieldsArg(["a"])], [undefined, undefined, ["a"]]);
+});
+
+test("a report names its tool as the node takes it, with or without unbrowse_", () => {
+  assert.equal(reportTool("do"), "unbrowse_do");
+  assert.equal(reportTool("unbrowse_call"), "unbrowse_call");
+  assert.equal(reportTool(undefined), undefined);
+  assert.equal(reportTool("scrape"), "scrape", "a name this client doesn't know is the node's to take or refuse");
 });

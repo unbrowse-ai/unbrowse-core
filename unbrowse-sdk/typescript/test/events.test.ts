@@ -1,7 +1,7 @@
 // The owner's live events on their own: how one server-sent event reads, and an EventStream over a fetch that hands it
 // streams to write to, so a test can cut, end and refuse them. owner.test.ts runs the same stream against the fake
 // node's owner door.
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { EventStream, parseEvent } from "../src/events.js";
 import { UnbrowseError } from "../src/errors.js";
@@ -26,9 +26,13 @@ test("a block with no data is no event: a comment, a keep-alive, a name alone", 
 /** A fetch that answers each connection with a stream the test writes to, or with the answer `refuse` gives. */
 function server(refuse?: (n: number) => Response | undefined) {
   const lines: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const signals: (AbortSignal | undefined)[] = [];
+  const at: number[] = [];
   let connections = 0;
   const fetch = async (_url: string | URL | Request, init: RequestInit = {}) => {
     const n = connections++;
+    signals.push(init.signal ?? undefined);
+    at.push(Date.now());
     const refused = refuse?.(n);
     if (refused) return refused;
     const body = new ReadableStream<Uint8Array>({ start: (c) => void lines.push(c) });
@@ -42,6 +46,8 @@ function server(refuse?: (n: number) => Response | undefined) {
     get connections() {
       return connections;
     },
+    signals,
+    at,
     write: (n: number, text: string) => lines[n]?.enqueue(encoder.encode(text)),
     end: (n: number) => lines[n]?.close(),
   };
@@ -88,19 +94,82 @@ test("a stream the node ends comes back by itself, and fires open again", async 
   stream.close();
 });
 
-test("a refusal and a stream with no body are reported, and the stream keeps trying until it is closed", async () => {
-  const s = server((n) => (n === 0 ? new Response(JSON.stringify({ error: "the owner's token only" }), { status: 401 }) : n === 1 ? new Response(null, { status: 200 }) : undefined));
-  const errors: UnbrowseError[] = [];
-  const stream = new EventStream(s.transport, (e) => errors.push(e));
-  let opened = 0;
-  stream.on("open", () => opened++);
-  await until(() => opened === 1, 5000);
-  assert.deepEqual(errors.map((e) => [e.code, e.message]), [
-    ["unauthorized", "the owner's token only"],
-    ["unreachable", "the node's event stream had no body"],
-  ]);
-  stream.close();
-  const after = s.connections;
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(s.connections, after, "a closed stream doesn't reconnect");
-});
+/** Lets the stream's promises run: what it does between two ticks of the mocked clock. */
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+};
+
+/** Runs `body` with the clock mocked, so the waits between tries are ticked through, never slept. */
+async function onMockClock(body: () => Promise<void>) {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await body();
+  } finally {
+    mock.timers.reset();
+  }
+}
+
+test("a refusal and a stream with no body are reported, and the stream keeps trying until it is closed", () =>
+  onMockClock(async () => {
+    const s = server((n) => (n === 0 ? new Response(JSON.stringify({ error: "the owner's token only" }), { status: 401 }) : n === 1 ? new Response(null, { status: 200 }) : undefined));
+    const errors: UnbrowseError[] = [];
+    const stream = new EventStream(s.transport, (e) => errors.push(e));
+    let opened = 0;
+    stream.on("open", () => opened++);
+    await settle();
+    mock.timers.tick(500);
+    await settle();
+    mock.timers.tick(1000);
+    await settle();
+    assert.equal(opened, 1);
+    assert.deepEqual(errors.map((e) => [e.code, e.message]), [
+      ["unauthorized", "the owner's token only"],
+      ["bad_response", "the node's event stream had no body"],
+    ]);
+    stream.close();
+    assert.equal(s.signals[s.signals.length - 1]?.aborted, true, "closing aborts the open connection");
+    const after = s.connections;
+    mock.timers.tick(60_000);
+    await settle();
+    assert.equal(s.connections, after, "a closed stream doesn't reconnect, however long");
+  }));
+
+test("a stream that opens and drops at once backs off, rather than retrying every half second", () =>
+  onMockClock(async () => {
+    const s = server((n) => (n < 3 ? new Response("", { status: 200 }) : undefined));
+    const stream = new EventStream(s.transport, () => {});
+    const triesAfter = async (ms: number) => {
+      mock.timers.tick(ms);
+      await settle();
+      return s.connections;
+    };
+    await settle();
+    assert.equal(s.connections, 1);
+    assert.deepEqual([await triesAfter(499), await triesAfter(1)], [1, 2], "the first wait is half a second");
+    assert.deepEqual([await triesAfter(999), await triesAfter(1)], [2, 3], "the next twice that, since nothing came");
+    assert.deepEqual([await triesAfter(1999), await triesAfter(1)], [3, 4]);
+    stream.close();
+  }));
+
+test("without onError, a failure is reported once while it repeats, not at every retry", () =>
+  onMockClock(async () => {
+    const s = server((n) => (n < 3 ? new Response(JSON.stringify({ error: "the owner's token only" }), { status: 401 }) : undefined));
+    const reported: unknown[] = [];
+    const logged = console.error;
+    console.error = (e: unknown) => void reported.push(e);
+    try {
+      const stream = new EventStream(s.transport);
+      let opened = false;
+      stream.on("open", () => (opened = true));
+      for (const ms of [0, 500, 1000, 2000]) {
+        mock.timers.tick(ms);
+        await settle();
+      }
+      assert.equal(opened, true);
+      stream.close();
+    } finally {
+      console.error = logged;
+    }
+    assert.equal(reported.length, 1, "three refusals in a row, said once");
+    assert.ok(reported[0] instanceof UnbrowseError && reported[0].code === "unauthorized");
+  }));

@@ -7,7 +7,9 @@
 
 import type * as W from "./generated.js";
 
-export type Identity = W.Identity;
+// Records the node sends as they are, under their own names, with nothing to add to the wire type's own docs.
+export type { Identity, ShareRoute, ShareStatus, NodeInfo, KeptRouteInput, RouteChain, AgentSpend, Passkeys, BoardRow, Hands } from "./generated.js";
+
 /** The owner's wallet, linked to this node by signing in with Privy on the website, and a sign-in being waited on. */
 export type OwnerLink = W.OwnerLink;
 /** A sign-in started: the page the node opened in the owner's browser, and whether it could open it. */
@@ -34,9 +36,6 @@ export type ShareMode = W.ShareMode;
 export type ShareBlocked = W.ShareBlocked;
 /** Where one route stands for sharing, and why it waits if it does. */
 export type ShareStanding = W.ShareStanding;
-export type ShareRoute = W.ShareRoute;
-export type ShareStatus = W.ShareStatus;
-export type NodeInfo = W.NodeInfo;
 /** A site the node has walked. */
 export type Site = W.Site;
 /** A site's kept session: how many cookies, and when they were last refreshed. */
@@ -48,7 +47,6 @@ export type Session = W.Session;
  */
 export type Settings = W.Settings;
 
-export type KeptRouteInput = W.KeptRouteInput;
 /**
  * A route as the node keeps it: its steps, its record of calls, and its listing on the network (the fee is the node's
  * one fee, `wallet().fee`). `yours`: learned from the owner's own browsing, so theirs alone and never listed;
@@ -57,7 +55,6 @@ export type KeptRouteInput = W.KeptRouteInput;
 export type KeptRoute = W.KeptRoute;
 /** The listing a route made from another contributor's body came from. */
 export type FetchedFrom = W.FetchedFrom;
-export type RouteChain = W.RouteChain;
 
 /** What a route the owner called answered, in the node's words. */
 export type OwnerCallResult = W.OwnerCallResult;
@@ -72,7 +69,6 @@ export type Activity = W.Activity;
 export type Agent = W.Agent;
 /** A new agent key, and its setup: shown once, carries the agent's token. */
 export type NewAgent = W.NewAgent;
-export type AgentSpend = W.AgentSpend;
 
 /**
  * A login in the vault. The password stays in the Keychain; `vaultReveal` is the one way to read it. `code` says the
@@ -108,7 +104,6 @@ export type EarningsLine = W.EarningsLine;
 
 /** A passkey the node keeps for a site. Its credential and key never leave the vault. */
 export type Passkey = W.Passkey;
-export type Passkeys = W.Passkeys;
 /** An enrolment armed: the next passkey `site` makes in that browser before `until` (ms) is kept. */
 export type PasskeyArmed = W.PasskeyArmed;
 /** The node's own updates: the version running, the newest out, and one unpacked and waiting for a quiet moment. */
@@ -127,7 +122,6 @@ export type Wallet = W.Wallet;
 export type Split = W.Split;
 /** How the node's fee moves: by hand, or with demand once an epoch between `floor` and `ceiling` (USDC). */
 export type Pricing = W.Pricing;
-export type BoardRow = W.BoardRow;
 /** A route listed on the chain, with its live entries in the order the node tries them: the default first. */
 export type RouteEntries = W.RouteEntries;
 /** One entry's standing in its route: `unverified` under the evidence floor, `unavailable` when no node served it lately. */
@@ -137,7 +131,6 @@ export type EntryStanding = W.EntryStanding;
 export type HandsBrowser = W.HandsBrowser;
 /** An agent asking for the owner on a site's page (`ask_owner`), until `expires_at`. */
 export type HandsAsk = W.HandsAsk;
-export type Hands = W.Hands;
 /** The page being watched: its address, its picture's walk (`frame(walk)`), its viewport in CSS pixels. */
 export type HandsPage = W.HandsPage;
 /** What the owner does on the picture. `x` and `y` are fractions of the picture from its top left. */

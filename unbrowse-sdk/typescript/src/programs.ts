@@ -10,6 +10,19 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
+/** The commands `unbrowse` hands to `unbrowse-node`, the node's own; every other one goes to `unb`. */
+export const NODE_COMMANDS: ReadonlySet<string> = new Set([
+  "agent", "auto-stake", "bounty", "browser", "chain", "domain", "earnings", "max-fetch", "money", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
+  "vault", "wallet",
+]);
+
+/** Which program a command goes to, and with what: `start` runs the node itself, a node command the node, else `unb`. */
+export function programFor(args: string[]): { program: string; args: string[] } {
+  if (args[0] === "start") return { program: "unbrowse-node", args: args.slice(1) };
+  if (args[0] !== undefined && NODE_COMMANDS.has(args[0])) return { program: "unbrowse-node", args };
+  return { program: "unb", args };
+}
+
 /** A program's file name here: Windows' end in .exe. */
 export function exe(program: string, platform = process.platform): string {
   return platform === "win32" ? `${program}.exe` : program;
