@@ -45,7 +45,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     },
     "verify": {
         "name": "unbrowse_verify",
-        "description": "Stake amount UNB points of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, which keeps the stake earning from the route's pool for 4 days, and checks it again before it lapses while the pool repays it. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
+        "description": "Stake amount UNB points of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
         "input_schema": {"type": "object", "properties": {"route": {"type": "string", "description": "The route's key, from unbrowse_verify_candidates."}, "entry": {"type": "string", "description": "The entry to check through: one of the route's entries listed there."}, "amount": {"type": "number", "description": "UNB points to have staked on the route; 0 takes it off."}}, "required": ["route", "entry", "amount"]},
     },
     "whoami": {
