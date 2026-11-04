@@ -5604,7 +5604,6 @@
         "$ref": "#/types/Agent"
       },
       "web": "asked",
-      "ask": "Change what this agent key may spend an epoch?",
       "sdk": {
         "ts": "setAgentCap",
         "py": "agent_set_cap"
@@ -7840,7 +7839,6 @@
         "type": "string"
       },
       "web": "asked",
-      "ask": "Show this saved password in the window?",
       "sdk": {
         "ts": "vaultReveal",
         "py": "vault_reveal"
@@ -7966,7 +7964,6 @@
         "$ref": "#/types/KeyBackup"
       },
       "web": "asked",
-      "ask": "Export an encrypted backup of this node's key?",
       "sdk": {
         "ts": "walletExport",
         "py": "wallet_export"
@@ -8011,7 +8008,6 @@
         "$ref": "#/types/Restored"
       },
       "web": "asked",
-      "ask": "Replace this node's key with the one in this backup?",
       "sdk": {
         "ts": "walletImport",
         "py": "wallet_import"
@@ -8029,7 +8025,6 @@
         "type": "string"
       },
       "web": "asked",
-      "ask": "Show your recovery phrase in the window?",
       "sdk": {
         "ts": "walletPhrase",
         "py": "wallet_phrase"
@@ -8070,7 +8065,6 @@
         "$ref": "#/types/Restored"
       },
       "web": "asked",
-      "ask": "Replace this node's key with the one from these words?",
       "sdk": {
         "ts": "walletRestore",
         "py": "wallet_restore"

@@ -489,15 +489,11 @@ pub(crate) fn manifest() -> Value {
         }).collect::<Vec<_>>(),
         "owner": owner.iter().map(|c| {
             let mut entry = json!({ "command": c.name, "description": c.description, "input": (c.input)(), "returns": (c.returns)() });
-            let (web, ask) = match c.web {
-                crate::commands::Web::Sent => ("sent", None),
-                crate::commands::Web::Asked(q) => ("asked", Some(q)),
-                crate::commands::Web::Never => ("never", None),
-            };
-            entry["web"] = json!(web);
-            if let Some(q) = ask {
-                entry["ask"] = json!(q);
-            }
+            entry["web"] = json!(match c.web {
+                crate::commands::Web::Sent => "sent",
+                crate::commands::Web::Asked => "asked",
+                crate::commands::Web::Never => "never",
+            });
             entry["sdk"] = json!({ "ts": c.sdk_ts, "py": c.sdk_py });
             entry
         }).collect::<Vec<_>>()
