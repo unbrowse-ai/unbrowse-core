@@ -138,11 +138,9 @@ pub const Wallet = struct {
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
-    /// The wallet's one entry bond, in UNB (spec §85): exactly its stake on routes, own and delegated, cooling
-    /// included, from zero; its own part; the part cooling off routes; and its own UNB cooled out of the bond and free
-    /// to take back.
+    /// The wallet's one entry bond, in UNB (spec §85): exactly its own stake on routes, cooling included, from zero;
+    /// the part cooling off routes; and its UNB cooled out of the bond and free to take back.
     bond: f64 = 0,
-    bond_own: f64 = 0,
     bond_cooling: f64 = 0,
     bond_free: f64 = 0,
     earned: Earned = .{},
@@ -283,7 +281,7 @@ pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, 
 /// into the bond, still to collect from a pool or a vault, and held with stake a fraud proof froze.
 pub const EarningsLine = struct { earned: f64 = 0, vesting: f64 = 0, withdrawable: f64 = 0, withdrawn: f64 = 0, to_bond: f64 = 0, uncollected: f64 = 0, held: f64 = 0 };
 /// What the wallet earned, by where it came from, and its own vesting and withdrawable totals.
-pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine = .{}, verifying: EarningsLine = .{}, delegating: EarningsLine = .{}, vesting: f64 = 0, withdrawable: f64 = 0 };
+pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine = .{}, verifying: EarningsLine = .{}, vesting: f64 = 0, withdrawable: f64 = 0 };
 /// One key the owner's wallet granted, on this node or another.
 pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
 /// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that

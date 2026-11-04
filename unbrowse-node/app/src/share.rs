@@ -1977,16 +1977,15 @@ mod tests {
     }
 
     /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and verifies y's
-    /// route, and delegates to v, which verifies y's route too; p's agent pays both routes. Then x's earnings read:
+    /// route, and v verifies y's route too, with twice x's stake; p's agent pays both routes. Then x's earnings read:
     /// from its routes, 55% of every line on its entry (nobody stakes there, so no pool takes part of it); from
-    /// verifying, what it collected from y's route pool; from delegating, what its delegation to v paid after v's
-    /// commission. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
+    /// verifying, what it collected from y's route pool, its stake's share of it. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
     /// the wallet's own totals. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
     /// minutes (UNBROWSE_HOLD_SECS) afterwards with that folder as its home's stand-in (`owner.token`, `settings.json`), so a window can look.
     /// `cargo test -p unbrowse-node-app earnings_show -- --ignored --nocapture`
     #[test]
     #[ignore = "needs Anvil"]
-    fn earnings_show_routes_verifying_and_delegating_apart() {
+    fn earnings_show_routes_and_verifying_apart() {
         let _one = crate::testchain::one_at_a_time_blocking();
         let scratch = std::env::temp_dir().join(format!("unbrowse-earnings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -2013,7 +2012,7 @@ mod tests {
         let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
         let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
         let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
-        // x and v stake on y's route, a top-up that is their bond, and check it with a paid line of their own; v keeps a 20% commission.
+        // x and v stake on y's route, a top-up that is their bond, and check it with a paid line of their own.
         let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
         for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
             let l = listing_y.clone();
@@ -2026,12 +2025,8 @@ mod tests {
                 chain::check_lines(&n.chain, keys, agent.index, epoch, ey, &l).await.unwrap().expect("a check");
             });
         }
-        v.on(|n| async move { chain::set_commission(&n.chain, n.keys.as_ref(), 20.0).await.unwrap() });
-        let v_addr = format!("{:#x}", v.me());
-        let va = v_addr.clone();
-        x.on(move |n| async move { chain::delegate(&n.chain, n.keys.as_ref(), &va, 50_000.0).await.unwrap() });
-        // Delegated UNB earns only once v stakes it on a route (R6.30): v stakes it on y's route, with no top-up, since
-        // the delegated UNB covers it. It counts from the next epoch close, which the day below passes.
+        // v stakes 50,000 more of its own on y's route, a second top-up. It counts from the next epoch close, which the day
+        // below passes.
         v.on(move |n| async move { chain::stake_route(&n.chain, n.keys.as_ref(), &format!("{ry:#x}"), 50_000.0).await.unwrap() });
         x.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
 
@@ -2049,10 +2044,7 @@ mod tests {
             chain::claim(&n.chain, keys, agent_p.index, epoch, chain::ClaimWhen::Now).await.unwrap().expect("claimed");
         });
         let rk = format!("{ry:#x}");
-        let r2 = rk.clone();
-        v.on(move |n| async move { chain::collect_pool(&n.chain, n.keys.as_ref(), &r2).await.unwrap() });
-        let va = v_addr.clone();
-        let _ = (rk, va);
+        v.on(move |n| async move { chain::collect_pool(&n.chain, n.keys.as_ref(), &rk).await.unwrap() });
         let (before, txs, earned) = x.on(move |n| async move {
             let keys = n.keys.as_ref();
             let me = chain::owner_address(keys).unwrap();
@@ -2060,19 +2052,17 @@ mod tests {
             let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
             (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
         });
-        assert!(before.verifying.uncollected > 0.0 && before.delegating.uncollected > 0.0, "to collect: {before:?}");
-        assert_eq!(before.verifying.earned + before.delegating.earned, 0.0, "nothing collected yet");
-        assert_eq!(txs.len(), 2, "one tap collects the route's pool and the delegation");
-        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12 && (earned.delegating.earned - before.delegating.uncollected).abs() < 1e-12, "what was to collect is what was collected");
-        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake;
-        // v's bond is its 50,000 own and the 50,000 delegated it staked, so its delegators take half of v's part (R6.30),
-        // its new commission waiting the unbonding delay. y lists, so half of each claim of its is withheld and staked on
+        assert!(before.verifying.uncollected > 0.0, "to collect: {before:?}");
+        assert_eq!(before.verifying.earned, 0.0, "nothing collected yet");
+        assert_eq!(txs.len(), 1, "one tap collects the route's pool");
+        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12, "what was to collect is what was collected");
+        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's 50,000 and v's 100,000 of stake,
+        // all of it each wallet's own (spec §89). y lists, so half of each claim of its is withheld and staked on
         // its route (R6.9): those few thousandths of a UNB count beside the 150,000 too, which is why the split is within
         // a millionth, not exact.
         let pool = 4.0 * 0.0055 * 0.3;
         let near = |got: f64, want: f64| (got - want).abs() <= want * 1e-6 && got <= want;
         assert!(near(earned.verifying.earned, pool / 3.0), "verifying {}", earned.verifying.earned);
-        assert!(near(earned.delegating.earned, pool * 2.0 / 3.0 * 50_000.0 / 100_000.0), "delegating {}", earned.delegating.earned);
         println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
 
         // From its routes: 55% of each line, in whole units, with no pool on its route.
@@ -2081,14 +2071,13 @@ mod tests {
         let want = x.on(move |n| async move { n.chain.deployed().unwrap().usdc_f(each * alloy::primitives::U256::from(lines_x)) });
         assert!((earned.routes.earned - want).abs() < 1e-12, "routes {} want {want}", earned.routes.earned);
         assert!(earned.verifying.earned > 0.0, "x collected y's pool");
-        assert!(earned.delegating.earned > 0.0, "x's delegation to v paid");
         assert_eq!(earned.serving.earned, 0.0, "x served nothing");
-        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying), ("delegating", &earned.delegating)] {
+        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying)] {
             let parts = l.vesting + l.withdrawable + l.withdrawn + l.to_bond;
             assert!((parts - l.earned).abs() < 1e-12, "{name}: {parts} of {}", l.earned);
             assert_eq!(l.uncollected, 0.0, "{name}: all collected");
         }
-        let roles = [&earned.routes, &earned.serving, &earned.verifying, &earned.delegating];
+        let roles = [&earned.routes, &earned.serving, &earned.verifying];
         let vesting: f64 = roles.iter().map(|l| l.vesting).sum();
         assert!((vesting - earned.vesting).abs() < 1e-12, "the roles' vesting {vesting} is the wallet's {}", earned.vesting);
         let withdrawable: f64 = roles.iter().map(|l| l.withdrawable).sum();

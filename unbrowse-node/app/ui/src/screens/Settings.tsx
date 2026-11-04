@@ -171,7 +171,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
  *  your own routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said
  *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
  *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only UNB it holds
- *  unstaked, its own and delegated to it. */
+ *  unstaked. */
 function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const w = useLive<WalletData>("wallet", undefined, 30000);
   const act = useAction();

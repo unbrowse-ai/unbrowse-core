@@ -1,6 +1,6 @@
 //! Money (Money.tsx): one balance in dollars with Add funds, each agent's
 //! daily limit, earnings with Cash out, and an Advanced fold for the
-//! deposit, the security hold, delegation, the price and the addresses.
+//! deposit, the security hold, the price and the addresses.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -117,7 +117,6 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     earnings(a, c);
     price(a, c, w);
-    delegation(c);
     withdrawPanel(a, c, w);
     identity(a, c, if (w.chain_id > 0) c.print("Chain {d}, block {s}", .{ w.chain_id, fmt.count(fa, w.block) }) else "", w.settlement);
 }
@@ -128,7 +127,7 @@ fn advancedFold(a: *App, c: *ui.Context) void {
     const r = ui.div(c).row().wFull().gap(8).itemsCenter();
     defer r.end();
     if (look.ghost(c, if (a.money_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.money_advanced = !a.money_advanced;
-    look.small(c, "Where the balance sits, the deposit, the security hold, your price, delegation and paying from your account");
+    look.small(c, "Where the balance sits, the deposit, the security hold, your price and paying from your account");
 }
 
 /// Earnings in plain words: available to cash out, on hold, and the security hold in UNB points.
@@ -177,8 +176,7 @@ fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    const delegated = if (w.bond > w.bond_own) c.print(", {s} of them delegated to you", .{fmt.unbd(fa, w.bond - w.bond_own, 0)}) else "";
-    ui.text(c, c.print("{s} UNB points staked on routes{s}.", .{ fmt.unbd(fa, w.bond, 0), delegated }), .{ .size = 13.5, .wrap = true });
+    ui.text(c, c.print("{s} UNB points staked on routes.", .{fmt.unbd(fa, w.bond, 0)}), .{ .size = 13.5, .wrap = true });
     if (w.bond_cooling > 0) look.small(c, c.print("{s} UNB points taken off routes and cooling, still part of the hold.", .{fmt.unb(fa, w.bond_cooling)}));
     if (w.bond_free > 0) look.small(c, c.print("{s} UNB points have cooled out of the hold and are yours to take back.", .{fmt.unb(fa, w.bond_free)}));
     bullets(c, &bond_said);
@@ -214,14 +212,6 @@ pub const bond_said = [_][]const u8{
     "Wrong data, downtime or a broken route never cost your hold. They cost you picks and ratings.",
 };
 
-/// Delegating, explained: UNB lent to a verifier counts in its bond and shares its route fees.
-pub const delegation_said = [_][]const u8{
-    "Delegate UNB points to a verifier and they count in that verifier's security hold, so it can stake more on the routes it checks.",
-    "You share its route fees after its commission, the cut it keeps of its delegators' part. A change of commission waits 30 days.",
-    "You share its risk too: a fraud proof that takes its stake takes delegated points with it, in proportion.",
-    "Taking them back waits 30 days. Holding UNB points alone earns nothing.",
-};
-
 /// Lines of plain explanation, one a bullet.
 pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
     const col = ui.div(c).column().wFull().gap(4);
@@ -234,7 +224,6 @@ const Source = struct { label: []const u8, said: []const u8, always: bool, colle
 const sources = [_]Source{
     .{ .label = "From your routes", .said = "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", .always = true, .collects = false },
     .{ .label = "From verifying", .said = "Your share of the routes' pools your stake checks, by stake", .always = true, .collects = true },
-    .{ .label = "From delegating", .said = "What your delegations earned, after each verifier's commission", .always = false, .collects = true },
     .{ .label = "From serving", .said = "Your share of the 5% for serving a route's recipe", .always = false, .collects = false },
 };
 
@@ -248,15 +237,15 @@ const earn_cols = [_]look.Col{
     .{ .name = "Held", .w = 72, .end = true },
 };
 
-pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB points. Verifying and delegating earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
+pub const earnings_note = "In USDC. Every payout is on hold for 14 days before you can cash it out, so a fraud proof can still reach a recent one. Until your security hold is full, up to half goes into it as UNB points. Verifying earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
 
-/// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and delegating, each apart, with
+/// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and serving, each apart, with
 /// what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect (`earnings`).
 fn earnings(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const e = a.store.get(.earnings) orelse types.Earnings{};
-    const lines = [_]types.EarningsLine{ e.routes, e.verifying, e.delegating, e.serving };
-    const to_collect = e.verifying.uncollected + e.delegating.uncollected;
+    const lines = [_]types.EarningsLine{ e.routes, e.verifying, e.serving };
+    const to_collect = e.verifying.uncollected;
     const t = look.tableHead(c, "Earnings by where they came from", c.print("{s} USDC available, {s} on hold", .{ fmt.usdcd(fa, e.withdrawable, 4), fmt.usdcd(fa, e.vesting, 4) }), &earn_cols);
     defer t.end();
     for (sources, lines, 0..) |src, l, i| {
@@ -284,17 +273,6 @@ fn earnings(a: *App, c: *ui.Context) void {
     defer r.end();
     if (look.secondary(c, if (to_collect > 0) c.print("Collect {s} USDC", .{fmt.usdcd(fa, to_collect, 4)}) else "Collect", .{ .disabled = to_collect <= 0, .loading = a.store.isBusy("collect") })) a.store.act(.generic, "collect", "collect_earnings", "{}");
     if (look.primary(c, "Cash out", .{ .disabled = e.withdrawable <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
-}
-
-/// Delegating to a verifier, explained where the wallet shows the bond.
-fn delegation(c: *ui.Context) void {
-    const p = look.panel(c, "Delegate UNB points to a verifier", "");
-    defer p.end();
-    look.panelBody(c);
-    const b = look.pad(c);
-    defer b.end();
-    bullets(c, &delegation_said);
-    look.small(c, "Delegate with the SDK's delegate(wallet, amount), or in the web window's Money, under Advanced.");
 }
 
 /// Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step.

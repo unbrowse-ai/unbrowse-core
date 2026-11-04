@@ -278,8 +278,6 @@ pub fn types() -> Map<String, Value> {
         ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "last_check": int(), "lapse": int(), "cooling": num() }))),
         ("RouteStake", all(json!({ "staked": num(), "counts": yes(), "earned": num(), "last_check": int(), "lapse": int(), "checked": list(s()), "cooling": num(), "cool_until": int() }))),
         ("Checked", all(json!({ "route": s(), "entry": s(), "claim": s_null(), "stake": r("RouteStake") }))),
-        ("Delegation", all(json!({ "wallet": s(), "shares": s(), "unb": num(), "earned": num(), "exit": num(), "exit_epoch": int(), "vault_unb": num(),
-            "commission": num(), "next_commission": num(), "commission_from": int(), "marked_until": int(), "marks": int() }))),
         ("ProofListing", all(json!({ "routeId": s(), "site": s(), "contentId": s(), "agentId": s(), "version": int(), "supersedes": s(), "terms": s() }))),
         ("ProofListings", all(json!({ "a": r("ProofListing"), "sig_a": s(), "b": r("ProofListing"), "sig_b": s() }))),
         ("FraudCommitted", all(json!({ "tx": s(), "pair": s() }))),
@@ -349,7 +347,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "Earnings",
-            all(json!({ "routes": r("EarningsLine"), "serving": r("EarningsLine"), "verifying": r("EarningsLine"), "delegating": r("EarningsLine"), "vesting": num(), "withdrawable": num() })),
+            all(json!({ "routes": r("EarningsLine"), "serving": r("EarningsLine"), "verifying": r("EarningsLine"), "vesting": num(), "withdrawable": num() })),
         ),
         (
             "WalletGrant",
@@ -388,8 +386,8 @@ pub fn types() -> Map<String, Value> {
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
-                "withdraw_epoch": int(), "bond": num(), "bond_own": num(), "bond_cooling": num(), "bond_free": num(), "bond_left": yes(),
-                "bond_delegated": num(), "commission": num(), "next_commission": num(), "commission_from": int(), "marked_until": int(), "marks": int(),
+                "withdraw_epoch": int(), "bond": num(), "bond_cooling": num(), "bond_free": num(), "bond_left": yes(),
+                "marked_until": int(), "marks": int(),
                 // Each day as [day, USDC earned].
                 "earned": all(json!({ "entries": num(), "holding": num(), "pool": num(), "lines": int(), "by_day": list(list(num())) })),
                 "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
