@@ -37,7 +37,7 @@ contract LeakLine is Script {
         }
 
         LeanSettlement.Line[] memory lines = new LeanSettlement.Line[](1);
-        lines[0] = LeanSettlement.Line(index, entry, amount, true, new address[](0));
+        lines[0] = LeanSettlement.Line(index, entry, amount, true, new address[](0), 0);
         uint64 e = s.epoch();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
         vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, s.lineLeaf(lines[0]));

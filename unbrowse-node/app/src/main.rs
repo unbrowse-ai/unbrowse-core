@@ -2323,8 +2323,15 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed, open))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
-        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, in block {}",
-        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.block
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, bounties {}, in block {}",
+        l.net.name,
+        d.settlement,
+        d.usdc,
+        d.usdc_decimals,
+        d.unb,
+        d.pool,
+        d.bounties.map(|b| format!("{b:#x}")).unwrap_or_else(|| "none".into()),
+        d.block
     );
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);

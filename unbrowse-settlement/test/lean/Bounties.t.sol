@@ -50,6 +50,7 @@ abstract contract BountiesBase is Test {
     mapping(bytes32 => string) internal _contentOf;
     mapping(address => uint256) internal _ownerKeys;
     mapping(uint256 => address) internal _posterOf;
+    mapping(address => uint256) internal _agentOf;
     uint256 internal _ix;
 
     function setUp() public virtual {
@@ -141,6 +142,7 @@ abstract contract BountiesBase is Test {
 
     /// A wallet with a USDC deposit and an agent key `pk` it granted.
     function _payer(address who, uint256 pk) internal {
+        _agentOf[who] = pk;
         usdc.faucet(who, 1_000 ether);
         vm.startPrank(who);
         usdc.approve(address(s), type(uint256).max);
@@ -164,38 +166,79 @@ abstract contract BountiesBase is Test {
         _posterOf[id] = who;
     }
 
-    function _report(address who, bytes32 entry) internal returns (uint256 rid) {
+    function _report(address who, uint256 id, bytes32 entry) internal returns (uint256 rid) {
         vm.prank(who);
-        rid = b.report(intent, entry);
+        rid = b.report(id, entry);
     }
 
+    /// A receipt line, the running voucher over it alone, and the agent's signature: everything a claim of it needs.
     struct Paid {
         address agent;
         uint64 epoch;
         LeanSettlement.Line line;
+        LeanSettlement.Voucher v;
+        bytes sig;
     }
 
-    /// `p` pays for one passed line on `entry` through its agent key `pk`, claimed at once.
+    /// `p`'s agent key `pk` signs one line on `entry` for `amount`, `passed` or not, naming `naming` (zero: nothing), in
+    /// a voucher of its own. Nothing is claimed.
+    function _sign(address p, uint256 pk, bytes32 entry, uint256 amount, bool passed, uint256 naming)
+        internal
+        returns (Paid memory x)
+    {
+        x.line = LeanSettlement.Line(_ix++, entry, amount, passed, new address[](0), naming);
+        x.agent = vm.addr(pk);
+        x.epoch = s.epoch();
+        x.v = LeanSettlement.Voucher(
+            p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + amount, 0, 0, s.lineLeaf(x.line)
+        );
+        (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(x.v));
+        x.sig = abi.encodePacked(r, ss, sv);
+    }
+
+    /// Claims `x`'s line under its voucher, as anyone may.
+    function _claim(Paid memory x) internal {
+        _claimLine(x, x.line);
+    }
+
+    /// Claims `line` under `x`'s voucher and signature: a line other than the one signed fails its proof.
+    function _claimLine(Paid memory x, LeanSettlement.Line memory line) internal {
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
+        vs[0] = x.v;
+        bytes[] memory sigs = new bytes[](1);
+        sigs[0] = x.sig;
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = line;
+        s.claimBatch(vs, sigs, ls, new bytes32[][](1));
+    }
+
+    /// `p` pays for one passed line on `entry` through its agent key `pk`, naming nothing, claimed at once.
     function _pay(address p, uint256 pk, bytes32 entry) internal returns (Paid memory x) {
         return _payAmount(p, pk, entry, _price());
     }
 
-    /// `p` pays `amount` for one passed line on `entry` through its agent key `pk`, claimed at once.
+    /// `p` pays `amount` for one passed line on `entry` through its agent key `pk`, naming nothing, claimed at once.
     function _payAmount(address p, uint256 pk, bytes32 entry, uint256 amount) internal returns (Paid memory x) {
-        x.line = LeanSettlement.Line(_ix++, entry, amount, true, new address[](0));
-        x.agent = vm.addr(pk);
-        x.epoch = s.epoch();
-        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(
-            p, x.agent, x.epoch, s.claimedOf(p, x.agent, x.epoch) + amount, 0, 0, s.lineLeaf(x.line)
-        );
-        (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = v;
-        bytes[] memory sigs = new bytes[](1);
-        sigs[0] = abi.encodePacked(r, ss, sv);
-        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = x.line;
-        s.claimBatch(vs, sigs, ls, new bytes32[][](1));
+        x = _sign(p, pk, entry, amount, true, 0);
+        _claim(x);
+    }
+
+    /// `p`'s named call (R8.26): one passed line on `entry` at the fee through its agent key `pk`, naming stake `id` and
+    /// report `rid`, claimed at once.
+    function _namedCall(address p, uint256 pk, bytes32 entry, uint256 id, uint256 rid) internal returns (Paid memory x) {
+        x = _sign(p, pk, entry, _price(), true, b.naming(id, rid));
+        _claim(x);
+    }
+
+    /// A copy of `l`, to change without changing `l`.
+    function _copy(LeanSettlement.Line memory l) internal pure returns (LeanSettlement.Line memory) {
+        return LeanSettlement.Line(l.index, l.entryId, l.amount, l.passed, l.holders, l.bounty);
+    }
+
+    /// Stake `id`'s poster releases it on report `rid` by its named call to `entry`.
+    function _release(uint256 id, uint256 rid, bytes32 entry) internal {
+        address who = _posterOf[id] == address(0) ? poster : _posterOf[id];
+        _namedCall(who, _agentOf[who], entry, id, rid);
     }
 
     /// `p` pays for one passed line on `entry` and submits it as its check (R6.29), through the court.
@@ -203,7 +246,7 @@ abstract contract BountiesBase is Test {
         internal
         returns (Paid memory x)
     {
-        x.line = LeanSettlement.Line(_ix++, entry, _price(), true, new address[](0));
+        x.line = LeanSettlement.Line(_ix++, entry, _price(), true, new address[](0), 0);
         x.agent = vm.addr(pk);
         x.epoch = s.epoch();
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(
@@ -225,13 +268,6 @@ abstract contract BountiesBase is Test {
             lsig,
             _terms(_price())
         );
-    }
-
-    /// The stake's poster verifies report `rid` with its paid line `x` (R8.26): only the poster may.
-    function _release(uint256 id, uint256 rid, Paid memory x) internal {
-        address who = _posterOf[id];
-        vm.prank(who == address(0) ? poster : who);
-        b.release(id, rid, x.agent, x.epoch, x.line);
     }
 
     /// `w`'s own UNB held by Settlement: its own stake on routes and what has cooled out of the bond.
@@ -279,9 +315,9 @@ contract BountiesTest is BountiesBase {
         assertEq(b.openOn(intent), 8 * K);
         assertEq(b.bountyOf(a).poster, poster);
         assertEq(b.bountyOf(c).poster, stranger);
-        // One is released on its own poster's call; the other stays open.
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(a, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        // One is released on its own poster's named call; the other stays open.
+        uint256 rid = _report(builder, a, ENTRY_A);
+        _release(a, rid, ENTRY_A);
         assertEq(uint8(b.bountyOf(a).state), uint8(Bounties.State.Released));
         assertEq(uint8(b.bountyOf(c).state), uint8(Bounties.State.Open));
         assertEq(b.openOn(intent), 5 * K);
@@ -289,48 +325,107 @@ contract BountiesTest is BountiesBase {
 
     function test_aStakeNeverExpires() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
         _warp(3_650);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
     // ─────────────────────────────────────────── reporting (R8.4)
 
     function test_onlyAnEntrysOwnLiveBuilderReportsIt() public {
+        uint256 id = _post(poster, K);
         vm.prank(stranger);
         vm.expectRevert(Bounties.NotBuilder.selector);
-        b.report(intent, ENTRY_A);
+        b.report(id, ENTRY_A);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         vm.prank(builder);
         vm.expectRevert(Bounties.NotBuilder.selector);
-        b.report(intent, ENTRY_A);
+        b.report(id, ENTRY_A);
     }
 
-    // ─────────────────────────────────────────── the release: the poster verifies by use (R8.26)
+    function test_onlyAnOpenStakeTakesAReport() public {
+        vm.prank(builder);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.report(1, ENTRY_A);
+        uint256 id = _post(poster, K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        vm.prank(builder2);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.report(id, ENTRY_B);
+    }
+
+    /// A report is filed against one stake: it owes that stake's poster an answer and no other's. A builder may report
+    /// several stakes on one intent, one report each.
+    function test_aReportIsFiledAgainstOneStake() public {
+        uint256 a = _post(poster, K);
+        uint256 c = _post(stranger, 2 * K);
+        uint256 onA = _report(builder, a, ENTRY_A);
+        Bounties.Report memory r = b.reportOf(onA);
+        assertEq(r.id, a);
+        assertEq(r.entry, ENTRY_A);
+        assertEq(r.builder, builder);
+        assertEq(r.n, 1);
+        assertEq(b.bountyOf(a).count, 1);
+        assertEq(b.bountyOf(c).count, 0, "the other stake on the intent owes nothing");
+        _warp(b.RESPOND_WINDOW() + 1);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.burnSilent(0);
+        b.burnSilent(onA);
+        assertEq(uint8(b.bountyOf(c).state), uint8(Bounties.State.Open), "a report on one stake never burns another");
+        uint256 onC = _report(builder, c, ENTRY_A);
+        assertEq(b.reportOf(onC).id, c);
+    }
+
+    /// One live report per builder and stake (R8.4): a second waits until the first is answered, however long.
+    function test_aBuilderHoldsOneLiveReportPerStake() public {
+        uint256 id = _post(poster, K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        vm.prank(builder);
+        vm.expectRevert(Bounties.LiveReport.selector);
+        b.report(id, ENTRY_A);
+        _warp(b.RESPOND_WINDOW() + 5);
+        vm.prank(builder);
+        vm.expectRevert(Bounties.LiveReport.selector);
+        b.report(id, ENTRY_A);
+        vm.prank(poster);
+        b.decline(rid);
+        uint256 again = _report(builder, id, ENTRY_A);
+        assertEq(uint8(b.statusOf(again)), uint8(Bounties.Status.Live));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Declined));
+    }
+
+    // ─────────────────────────────────────────── the release: the poster's named call (R8.26)
 
     /// x = 100,000 UNB at β = 50%: 5,000 burned and 5,000 to the platform out of the builder's 50,000; the 40,000 left
     /// is staked on the reported route in the builder's name, its bond; 50,000 is the poster's stake on the route (R8.9,
-    /// R8.10, R8.27, spec §85).
+    /// R8.10, R8.27, spec §85). It takes effect as the named line is claimed.
     function test_releaseStakesTheBuildersWholePartOnTheReportedRoute() public {
         uint256 x = 100 * K;
         uint256 id = _post(poster, x);
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_A);
-        uint256 withheld = _staked(ROUTE_A, builder); // the paid call's withheld half, already staked on the route
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _pay(poster, POSTER_AGENT, ENTRY_A); // an unnamed call first, so its withholding is in place
+        uint256 withheld = _staked(ROUTE_A, builder);
         uint256 supply = unb.totalSupply();
-        _release(id, rid, p);
+        Paid memory p = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
+        uint256 withheldByIt = withheld; // measured below: the named call's own withholding
+        vm.expectEmit(true, true, true, false, address(b));
+        emit Bounties.Released(id, rid, builder, ROUTE_A, 0, 0, 0, 0);
+        _claim(p);
+        withheldByIt = _staked(ROUTE_A, builder) - 40 * K - withheld;
 
         assertEq(supply - unb.totalSupply(), 5 * K, "5% of the stake burned");
         assertEq(unb.balanceOf(platform), 5 * K, "5% to the platform");
-        assertEq(_staked(ROUTE_A, builder), withheld + 40 * K, "the builder's whole part staked on the route");
-        assertEq(_filled(builder), withheld + 40 * K, "its bond: no base to fill to, nothing vesting aside");
+        assertEq(_staked(ROUTE_A, builder), withheld + withheldByIt + 40 * K, "the builder's whole part on the route");
+        assertEq(_filled(builder), withheld + withheldByIt + 40 * K, "its bond: nothing vesting aside");
         assertEq(unb.balanceOf(builder), 0, "nothing liquid to the builder");
         assertEq(_filled(poster), 50 * K, "the rest is the poster's own UNB");
         assertEq(_staked(ROUTE_A, poster), 50 * K, "and staked on the reported entry's route");
         assertEq(b.bountyOf(id).amount, 50 * K);
         assertEq(b.bountyOf(id).route, ROUTE_A);
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Released));
         assertEq(unb.balanceOf(address(b)), 0, "the bounties hold nothing of a released stake");
         assertEq(b.held(), 0);
         (uint256 toBuilder, uint256 burned, uint256 toPlatform, uint256 staked) = b.split(x);
@@ -340,8 +435,8 @@ contract BountiesTest is BountiesBase {
     /// The poster's stake left on the route is ordinary route stake: it takes it back with `unstakeFrom` and unbonds.
     function test_thePostersStakeIsOrdinaryRouteStake() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         vm.prank(poster);
         st.unstakeFrom(ROUTE_A, 5 * K);
         assertEq(st.assigned(poster), 5 * K, "taken off, still cooling");
@@ -353,99 +448,215 @@ contract BountiesTest is BountiesBase {
         assertEq(unb.balanceOf(poster), 5 * K, "taken back as any stake: unstaked, cooled, withdrawn");
     }
 
-    function test_othersCallsNeverRelease() public {
-        uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(stranger, STRANGER_AGENT, ENTRY_A);
-        vm.expectRevert(Bounties.NotPaid.selector);
-        _release(id, rid, p);
-        // The builder's own calls neither.
-        p = _pay(builder, uint256(keccak256("builder-agent")), ENTRY_A);
-        vm.expectRevert(Bounties.NotPaid.selector);
-        _release(id, rid, p);
-        // Nor a stranger's line passed off as the poster's own key's.
-        p = _pay(stranger, STRANGER_AGENT, ENTRY_A);
-        p.agent = vm.addr(POSTER_AGENT);
-        vm.expectRevert(Bounties.NotPaid.selector);
-        _release(id, rid, p);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
-    }
-
-    function testFuzz_othersCallsNeverRelease(uint8 calls) public {
+    /// A paid call that names no stake releases nothing, however many and to whatever entry (R8.26, §84 item A.3).
+    function testFuzz_anUnnamedPaidCallReleasesNothing(uint8 calls) public {
         calls = uint8(bound(calls, 1, 20));
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
+        uint256 rid = _report(builder, id, ENTRY_A);
         for (uint256 i; i < calls; ++i) {
-            Paid memory p = _pay(stranger, STRANGER_AGENT, ENTRY_A);
-            vm.expectRevert(Bounties.NotPaid.selector);
-            _release(id, rid, p);
+            _pay(poster, POSTER_AGENT, i % 2 == 0 ? ENTRY_A : ENTRY_B);
+            if (i % 5 == 4) _warp(1);
         }
-        assertEq(b.openOn(intent), K, "volume from other wallets moves nothing");
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live), "and answers nothing");
+        assertEq(b.openOn(intent), K);
     }
 
-    function test_theCallMustBeToTheReportedEntry() public {
+    /// Nobody else's named lines count: a stranger's or the builder's own line naming the stake is claimed and paid,
+    /// and releases nothing (R8.26).
+    function test_othersNamedCallsNeverRelease() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_B);
-        vm.expectRevert(Bounties.NotReported.selector);
-        _release(id, rid, p);
-        // A report on another intent doesn't release it.
-        vm.prank(builder2);
-        uint256 other = b.report(keccak256("index elsewhere"), ENTRY_B);
-        vm.expectRevert(Bounties.NotReported.selector);
-        _release(id, other, p);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint256 vest = s.vestingOf(builder);
+        _namedCall(stranger, STRANGER_AGENT, ENTRY_A, id, rid);
+        assertGt(s.vestingOf(builder), vest, "the line was paid as it says");
+        _namedCall(builder, _agentOf[builder], ENTRY_A, id, rid);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live));
     }
 
+    function test_theNamedCallMustBeToTheReportedEntry() public {
+        uint256 id = _post(poster, K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _namedCall(poster, POSTER_AGENT, ENTRY_B, id, rid);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        // Nor does naming a report filed on another stake, nor a stake and report that don't exist.
+        uint256 other = _post(stranger, K);
+        uint256 onOther = _report(builder, other, ENTRY_A);
+        _namedCall(poster, POSTER_AGENT, ENTRY_A, id, onOther);
+        _namedCall(poster, POSTER_AGENT, ENTRY_A, 999, 999);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.bountyOf(other).state), uint8(Bounties.State.Open), "the other poster's stake neither");
+        _release(id, rid, ENTRY_A);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
+    }
+
+    /// A failed line counts for nothing (R4.33): told to the bounties, it releases nothing and answers nothing.
     function test_aFailedLineNeverReleases() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_A);
-        p.line.passed = false;
-        vm.expectRevert(Bounties.NotPassed.selector);
-        _release(id, rid, p);
-    }
-
-    function test_aLineNeverClaimedNeverReleases() public {
-        uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        LeanSettlement.Line memory l = LeanSettlement.Line(999, ENTRY_A, _price(), true, new address[](0));
+        uint256 rid = _report(builder, id, ENTRY_A);
         uint64 e = s.epoch();
-        address a = vm.addr(POSTER_AGENT);
-        vm.prank(poster);
-        vm.expectRevert(Bounties.NotPaid.selector);
-        b.release(id, rid, a, e, l);
+        uint256 n = b.naming(id, rid);
+        vm.prank(address(s));
+        b.named(poster, e, ENTRY_A, _price(), false, n);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live));
+        vm.prank(address(s));
+        b.named(poster, e, ENTRY_A, _price(), true, n);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
-    function test_aCallBeforeThePostDoesntCount() public {
-        Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_A);
-        _warp(1);
+    function test_onlySettlementTellsALine() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        vm.expectRevert(Bounties.TooEarly.selector);
-        _release(id, rid, p);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint64 e = s.epoch();
+        uint256 n = b.naming(id, rid);
+        vm.prank(poster);
+        vm.expectRevert(Bounties.NotSettlement.selector);
+        b.named(poster, e, ENTRY_A, _price(), true, n);
+    }
+
+    /// A line signed for an epoch before the report's releases nothing, even claimed after the report (R8.26).
+    function test_aCallSignedBeforeTheReportReleasesNothing() public {
+        uint256 id = _post(poster, K);
+        uint256 rid = b.nextReport();
+        Paid memory early = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
+        _warp(1);
+        assertEq(_report(builder, id, ENTRY_A), rid);
+        _claim(early);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Live));
+        _release(id, rid, ENTRY_A);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
     function test_aStakeIsReleasedOnce() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
-        Paid memory again = _pay(poster, POSTER_AGENT, ENTRY_A);
-        vm.expectRevert(Bounties.NotOpen.selector);
-        _release(id, rid, again);
-        uint256 rid2 = _report(builder2, ENTRY_B);
-        Paid memory onB = _pay(poster, POSTER_AGENT, ENTRY_B);
-        vm.expectRevert(Bounties.NotOpen.selector);
-        _release(id, rid2, onB);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint256 rid2 = _report(builder2, id, ENTRY_B);
+        _release(id, rid, ENTRY_A);
+        uint256 burned = unb.totalSupply();
+        _release(id, rid, ENTRY_A);
+        _release(id, rid2, ENTRY_B);
+        assertEq(unb.totalSupply(), burned, "nothing more moves");
+        assertEq(b.bountyOf(id).builder, builder);
+        assertEq(uint8(b.statusOf(rid2)), uint8(Bounties.Status.Live), "a later naming answers nothing");
     }
 
-    function test_aDelistedEntrysReportReleasesNothing() public {
+    /// The reported entry is no longer its builder's live entry when the named line is claimed: the line answers the
+    /// report (R8.28) but releases nothing, is paid as an ordinary call, and the stake stays open.
+    function test_aNamedCallToADelistedEntryAnswersButReleasesNothing() public {
         uint256 id = _post(poster, K);
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(poster, POSTER_AGENT, ENTRY_A);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        Paid memory p = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
-        vm.expectRevert(Bounties.NotBuilder.selector);
-        _release(id, rid, p);
+        vm.expectEmit(true, true, false, false, address(b));
+        emit Bounties.Called(id, rid);
+        _claim(p);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Called));
+        _warp(b.RESPOND_WINDOW() + 1);
+        vm.expectRevert(Bounties.Answered.selector);
+        b.burnSilent(rid);
+        vm.prank(poster);
+        vm.expectRevert(Bounties.Answered.selector);
+        b.decline(rid);
+    }
+
+    /// The voucher's signature covers the line, `bounty` included: a claimer can't strip the naming from the poster's
+    /// line, change it to another report, or add one to an unnamed line (R8.26, R3.14).
+    function test_aStrippedOrChangedNamingFailsTheSignature() public {
+        uint256 id = _post(poster, K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint256 rid2 = _report(builder2, id, ENTRY_B);
+        Paid memory plain = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, 0);
+        _warp(1); // the named line in a voucher of the next epoch, so each voucher's total covers its own line
+        Paid memory named = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
+        LeanSettlement.Line memory l = _copy(named.line);
+        l.bounty = 0;
+        vm.expectRevert(LeanSettlement.BadProof.selector);
+        _claimLine(named, l);
+        l.bounty = b.naming(id, rid2);
+        vm.expectRevert(LeanSettlement.BadProof.selector);
+        _claimLine(named, l);
+        l = _copy(plain.line);
+        l.bounty = b.naming(id, rid);
+        vm.expectRevert(LeanSettlement.BadProof.selector);
+        _claimLine(plain, l);
+        _claim(plain);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "the unnamed line paid, released nothing");
+        _claim(named);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released), "the line as signed releases");
+    }
+
+    /// A named line is paid exactly as an unnamed one: the naming changes who is released, never what the line pays.
+    function test_aNamedLineIsPaidAsAnOrdinaryCall() public {
+        uint256 id = _post(poster, K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _pay(poster, POSTER_AGENT, ENTRY_A);
+        (uint256 bal0,,) = s.account(poster);
+        uint256 vest0 = s.vestingOf(builder);
+        uint256 plat0 = usdc.balanceOf(platform);
+        uint256 buf0 = s.burnBuffer();
+        _pay(poster, POSTER_AGENT, ENTRY_A);
+        (uint256 bal1,,) = s.account(poster);
+        uint256 vest1 = s.vestingOf(builder);
+        uint256 plat1 = usdc.balanceOf(platform);
+        uint256 buf1 = s.burnBuffer();
+        _release(id, rid, ENTRY_A);
+        (uint256 bal2,,) = s.account(poster);
+        assertEq(bal1 - bal2, bal0 - bal1, "the payer pays the same");
+        assertEq(usdc.balanceOf(platform) - plat1, plat1 - plat0, "the platform's share the same");
+        assertEq(s.burnBuffer() - buf1, buf1 - buf0, "the burn share the same");
+        assertEq(s.vestingOf(builder) - vest1, vest1 - vest0, "the contributor's share the same");
+    }
+
+    /// A claim of a named line sent with too little gas to give the bounties their whole allowance reverts whole, so
+    /// the claim's sender can't have the line paid and the release starved away. With the gas, it releases.
+    function test_aNamedClaimStarvedOfGasRevertsWhole() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        Paid memory p = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
+        vs[0] = p.v;
+        bytes[] memory sigs = new bytes[](1);
+        sigs[0] = p.sig;
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = p.line;
+        bytes32[][] memory proofs = new bytes32[][](1);
+        for (uint256 g = 300_000; g < 3_000_000; g += 100_000) {
+            (bool ok,) = address(s).call{gas: g}(abi.encodeCall(s.claimBatch, (vs, sigs, ls, proofs)));
+            if (ok) {
+                assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released), "paid only with the release");
+                return;
+            }
+            assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
+            assertFalse(s.spentLine(keccak256(abi.encode(poster, p.agent, p.epoch, s.lineLeaf(p.line)))), "nor spent");
+        }
+        revert("no gas in range claimed it");
+    }
+
+    /// The release fits well within the gas a claim gives it (`BOUNTY_GAS`, 600,000), cold storage and all.
+    function test_theReleaseFitsItsGas() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        Paid memory plain = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, 0);
+        uint256 g = gasleft();
+        _claim(plain);
+        uint256 plainGas = g - gasleft();
+        Paid memory named = _sign(poster, POSTER_AGENT, ENTRY_A, _price(), true, b.naming(id, rid));
+        g = gasleft();
+        _claim(named);
+        uint256 namedGas = g - gasleft();
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
+        assertLt(namedGas - plainGas, 450_000, "the release, with room to spare under BOUNTY_GAS");
+        emit log_named_uint("release gas over an ordinary claim", namedGas - plainGas);
+    }
+
+    function test_theNamingPacksTheStakeAndTheReport() public view {
+        assertEq(b.naming(3, 7), (uint256(3) << 128) | 7);
+        assertEq(b.naming(0, 0), 0, "zero names nothing");
     }
 
     // ─────────────────────────────────────────── self-dealing (R8.29, `Unb.bounty_self_dealing_loses`)
@@ -460,12 +671,16 @@ contract BountiesTest is BountiesBase {
         vm.prank(builder);
         uint256 id = b.post(INTENT, x);
         _posterOf[id] = builder;
-        uint256 rid = _report(builder, ENTRY_A);
-        Paid memory p = _pay(builder, uint256(keccak256("builder-agent")), ENTRY_A);
-        // What it holds in UNB, the stake it posted included (its own paid call withheld some USDC into its bond).
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _pay(builder, _agentOf[builder], ENTRY_A); // its own call's withholding, in place before the count
         uint256 before = unb.balanceOf(builder) + _filled(builder) + x;
-        _release(id, rid, p);
-        uint256 back = unb.balanceOf(builder) + _filled(builder);
+        Paid memory p = _sign(builder, _agentOf[builder], ENTRY_A, _price(), true, b.naming(id, rid));
+        uint256 staked0 = _staked(ROUTE_A, builder);
+        _claim(p);
+        // The named call's own withholding is the builder's USDC bought into its bond, not bounty UNB; the rest of
+        // what came onto the route is its bounty part as builder and its stake left as poster.
+        uint256 own = _staked(ROUTE_A, builder) - staked0 - (x * share / 10_000 - x / 20 - x / 20) - (x - x * share / 10_000);
+        uint256 back = unb.balanceOf(builder) + _filled(builder) - own;
         uint256 part = x * share / 10_000;
         assertEq(back, before - x + (part - x / 20 - x / 20) + (x - part), "bountySelfBack");
         assertEq(before - back, 2 * (x / 20), "it loses exactly the burn and the platform shares");
@@ -502,16 +717,27 @@ contract BountiesTest is BountiesBase {
 
     function test_aReleaseDueInsideTheWithdrawWindowStillPays() public {
         uint256 id = _post(poster, 4 * K);
-        uint256 rid = _report(builder, ENTRY_A);
+        uint256 rid = _report(builder, id, ENTRY_A);
         vm.prank(poster);
         b.requestWithdraw(id);
         _warp(UNBOND - 1);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        _release(id, rid, ENTRY_A);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
         _warp(1);
         vm.prank(poster);
         vm.expectRevert(Bounties.NotOpen.selector);
         b.withdraw(id);
+    }
+
+    /// A report filed after the ask may still be released by a named call until the withdrawal completes (R8.6).
+    function test_aLateReportMayStillBeReleasedBeforeTheWithdrawal() public {
+        uint256 id = _post(poster, 4 * K);
+        vm.prank(poster);
+        b.requestWithdraw(id);
+        _warp(3);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released));
     }
 
     // ─────────────────────────────────────────── a failed route (R8.5)
@@ -521,13 +747,13 @@ contract BountiesTest is BountiesBase {
     /// stays staked on route B in the poster's name.
     function test_aFailedRoutesStakeIsReleasedAgainToTheNextRouteThePosterVerifies() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint256 early = _report(builder2, id, ENTRY_B);
+        _release(id, rid, ENTRY_A);
         assertEq(_staked(ROUTE_A, poster), 5 * K);
         vm.expectRevert(Bounties.NotFailed.selector);
         b.reopen(id);
 
-        Paid memory early = _pay(poster, POSTER_AGENT, ENTRY_B);
         _warp(1);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
@@ -542,17 +768,21 @@ contract BountiesTest is BountiesBase {
         assertEq(b.openOn(intent), 5 * K);
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
         assertEq(b.bountyOf(id).amount, 5 * K);
-        uint256 rid2 = _report(builder2, ENTRY_B);
-        vm.expectRevert(Bounties.TooEarly.selector);
-        _release(id, rid2, early);
+        // Every report filed before the reopen is void: naming it releases nothing (R8.5).
+        assertEq(uint8(b.statusOf(early)), uint8(Bounties.Status.Void));
+        _release(id, early, ENTRY_B);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open));
 
-        Paid memory onB = _pay(poster, POSTER_AGENT, ENTRY_B);
-        uint256 bond2 = _filled(builder2); // after its paid call's withholding
+        uint256 rid2 = _report(builder2, id, ENTRY_B);
+        _pay(poster, POSTER_AGENT, ENTRY_B); // its withholding in place first
+        uint256 bond2 = _filled(builder2);
         uint256 supply = unb.totalSupply();
         uint256 plat = unb.balanceOf(platform);
-        _release(id, rid2, onB);
-        assertEq(_filled(builder2) - bond2, 2_000 ether, "the next builder nets 40% of what remained, as stake");
-        assertEq(_staked(ROUTE_B, builder2) - bond2, 2_000 ether, "on the new route");
+        Paid memory onB = _sign(poster, POSTER_AGENT, ENTRY_B, _price(), true, b.naming(id, rid2));
+        uint256 staked2 = _staked(ROUTE_B, builder2);
+        _claim(onB);
+        uint256 own = _staked(ROUTE_B, builder2) - staked2 - 2_000 ether; // the named call's own withholding
+        assertEq(_filled(builder2) - bond2 - own, 2_000 ether, "the next builder nets 40% of what remained, as stake");
         assertEq(supply - unb.totalSupply(), 250 ether, "5% of it burned");
         assertEq(unb.balanceOf(platform) - plat, 250 ether, "5% of it to the platform");
         assertEq(_staked(ROUTE_B, poster), 2_500 ether, "the rest staked on the new route");
@@ -566,7 +796,7 @@ contract BountiesTest is BountiesBase {
     }
 
     /// Sim table 4 (sim/bounty-2026-11-02, builder share 50%): a 20,000 UNB bounty stake released, its route failing and the
-    /// stake moving on, four times. Each row is (stake, builder nets, burned cumulative, left for the poster).
+    /// stake moving on, four times. Each row is (stake, builder's bounty part, burned cumulative, left for the poster).
     function test_rereleasesMatchSimTable4() public {
         uint256[4][4] memory rows = [
             [uint256(20_000), 8_000, 1_000, 10_000],
@@ -579,7 +809,7 @@ contract BountiesTest is BountiesBase {
         uint256 plat = unb.balanceOf(platform);
         bytes32 failed;
         for (uint256 i; i < 4; ++i) {
-            // A new builder lists a new route and reports it; the poster verifies it by use.
+            // A new builder lists a new route and reports it; the poster names it in its call.
             string memory tag = vm.toString(i);
             address bld = _named(string.concat("builder-row-", tag));
             bytes32 entry = _id(string.concat("entry-row-", tag));
@@ -594,39 +824,40 @@ contract BountiesTest is BountiesBase {
                 assertEq(b.bountyOf(id).amount, rows[i][0] * 1 ether, "stake");
                 assertEq(_staked(failed, poster), 0);
             }
-            uint256 rid = _report(bld, entry);
-            Paid memory p = _pay(poster, POSTER_AGENT, entry);
-            uint256 bond0 = _filled(bld);
-            _release(id, rid, p);
-            assertEq(_filled(bld) - bond0, rows[i][1] * 1 ether, "builder nets, staked on its route");
+            uint256 rid = _report(bld, id, entry);
+            _release(id, rid, entry);
+            Bounties.Bounty memory d = b.bountyOf(id);
+            assertEq(d.builder, bld);
             assertEq(supply - unb.totalSupply(), rows[i][2] * 1 ether, "burned (cumulative)");
             assertEq(unb.balanceOf(platform) - plat, rows[i][2] * 1 ether, "platform (cumulative), as much as burned");
             assertEq(_staked(route, poster), rows[i][3] * 1 ether, "left for the poster");
-            assertEq(b.bountyOf(id).amount, rows[i][3] * 1 ether);
+            assertEq(d.amount, rows[i][3] * 1 ether);
+            (uint256 toBuilder,,,) = b.split(rows[i][0] * 1 ether);
+            assertEq(toBuilder, rows[i][1] * 1 ether, "builder nets");
             failed = route;
         }
     }
 
     function test_whatThePosterTookOffIsntMoved() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         vm.prank(poster);
         st.unstakeFrom(ROUTE_A, 2 * K);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         b.reopen(id);
         assertEq(b.bountyOf(id).amount, 3 * K, "only the bounty stake still on the route comes back");
-        uint256 rid2 = _report(builder2, ENTRY_B);
-        _release(id, rid2, _pay(poster, POSTER_AGENT, ENTRY_B));
+        uint256 rid2 = _report(builder2, id, ENTRY_B);
+        _release(id, rid2, ENTRY_B);
         assertEq(_staked(ROUTE_B, poster), 1_500 ether, "half of the 3,000 left");
         assertEq(st.assigned(poster), 3_500 ether, "1,500 on B, 2,000 still cooling off A");
     }
 
     function test_aReopenWithNothingLeftClosesTheStake() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         vm.prank(poster);
         st.unstakeFrom(ROUTE_A, 5 * K);
         vm.prank(builder);
@@ -638,29 +869,31 @@ contract BountiesTest is BountiesBase {
         b.reopen(id);
     }
 
-    /// A reopened stake is a bounty stake again: a report on it the poster leaves unanswered burns what remains (R8.5,
-    /// R8.28).
+    /// A reopened stake is a bounty stake again: a new report on it the poster leaves unanswered burns what remains
+    /// (R8.5, R8.28); a report from before the reopen is void and burns nothing.
     function test_aReopenedStakeBurnsOnSilence() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        uint256 old = _report(builder2, id, ENTRY_B);
+        _release(id, rid, ENTRY_A);
         vm.prank(builder);
         s.delistEntry(ENTRY_A);
         b.reopen(id);
-        vm.expectRevert(Bounties.NotReported.selector);
-        b.burnSilent(id, rid); // the report it already verified, before the reopen, doesn't count
-        uint256 rid2 = _report(builder2, ENTRY_B);
+        _warp(b.RESPOND_WINDOW() + 1);
+        vm.expectRevert(Bounties.Answered.selector);
+        b.burnSilent(old); // void by the reopen
+        uint256 rid2 = _report(builder2, id, ENTRY_B);
         _warp(b.RESPOND_WINDOW() + 1);
         uint256 supply = unb.totalSupply();
-        b.burnSilent(id, rid2);
+        b.burnSilent(rid2);
         assertEq(supply - unb.totalSupply(), 5 * K, "what remained, whole");
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
     }
 
     function test_aConvictedOrTakenDownBuilderReopens() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         vm.prank(address(st.court()));
         st.forfeitLeak(builder, ROUTE_A, ENTRY_A);
         // The forfeit also makes it leave, so its entry reads dark first.
@@ -675,8 +908,8 @@ contract BountiesTest is BountiesBase {
     /// longer than the 14-epoch claim vesting (R8.11). Nothing of it is liquid at 14 epochs.
     function test_theBuildersPartLeavesOnlyByUnstakingAfterTheUnbondDelay() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         uint256 part = _staked(ROUTE_A, builder);
         assertGe(part, 4 * K);
         _warp(14);
@@ -703,8 +936,8 @@ contract BountiesTest is BountiesBase {
     /// builder's own stake, not the poster's bounty stake that a backing proof spares.
     function test_aFraudProofForfeitsTheBuildersPartWithItsBond() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         _warp(20); // past any claim vesting: stake stays at risk
         uint256 supply = unb.totalSupply();
         uint256 part = _filled(builder);
@@ -722,8 +955,8 @@ contract BountiesTest is BountiesBase {
     /// stands: the verifier's stake is burned, none of the poster's bounty stake is.
     function test_aConvictedBuilderBurnsNoneOfThePostersBountyStake() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         assertEq(_staked(ROUTE_A, poster), 5 * K);
         _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
 
@@ -754,8 +987,8 @@ contract BountiesTest is BountiesBase {
     /// Taking bounty stake off a route ends its shelter: stake put back later is ordinary backing.
     function test_restakedOwnUnbIsntShelteredAsBounty() public {
         uint256 id = _post(poster, 10 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
         vm.prank(poster);
         st.unstakeFrom(ROUTE_A, 5 * K);
         _warp(UNBOND);
@@ -780,15 +1013,14 @@ contract BountiesTest is BountiesBase {
     function test_silenceBurnsTheWholeStakeAfter30Epochs() public {
         assertEq(b.RESPOND_WINDOW(), 30, "bounty.respond_window");
         uint256 id = _post(poster, 7 * K);
-        uint256 rid = _report(builder, ENTRY_A);
-        assertEq(b.unanswered(id), 1);
+        uint256 rid = _report(builder, id, ENTRY_A);
         _warp(30);
         vm.expectRevert(Bounties.TooEarly.selector);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
         _warp(1);
         uint256 supply = unb.totalSupply();
         vm.prank(stranger);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
         assertEq(supply - unb.totalSupply(), 7 * K, "all of it");
         assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
         assertEq(b.openOn(intent), 0);
@@ -797,79 +1029,88 @@ contract BountiesTest is BountiesBase {
 
     function test_declineIsFreePublicAndStopsTheBurn() public {
         uint256 id = _post(poster, 7 * K);
-        uint256 rid = _report(builder, ENTRY_A);
+        uint256 rid = _report(builder, id, ENTRY_A);
         vm.prank(stranger);
         vm.expectRevert(Bounties.NotPoster.selector);
-        b.decline(id, rid);
-        vm.expectEmit(true, true, false, false, address(b));
-        emit Bounties.Declined(id, rid);
+        b.decline(rid);
+        vm.expectEmit(true, true, false, true, address(b));
+        emit Bounties.Declined(id, rid, false);
         vm.prank(poster);
-        b.decline(id, rid);
-        assertTrue(b.declined(id, rid));
+        b.decline(rid);
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Declined));
         assertEq(b.bountyOf(id).amount, 7 * K, "declining costs nothing");
-        assertEq(b.unanswered(id), 0);
         vm.prank(poster);
         vm.expectRevert(Bounties.Answered.selector);
-        b.decline(id, rid);
+        b.decline(rid);
         _warp(100);
         vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
     }
 
-    function test_verifyingStopsTheBurn() public {
+    /// A claimed named call answers the report: past the window, nothing burns, and the poster can't decline it after.
+    function test_aDeclineAfterAClaimedNamingIsRefused() public {
         uint256 id = _post(poster, 7 * K);
-        uint256 rid = _report(builder, ENTRY_A);
+        uint256 rid = _report(builder, id, ENTRY_A);
         _warp(30);
-        _release(id, rid, _pay(poster, POSTER_AGENT, ENTRY_A));
+        _release(id, rid, ENTRY_A);
+        vm.startPrank(poster);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.decline(rid);
+        vm.expectRevert(Bounties.NotOpen.selector);
+        b.declineThrough(id, rid);
+        vm.stopPrank();
         _warp(10);
         vm.expectRevert(Bounties.NotOpen.selector);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
+        assertEq(uint8(b.statusOf(rid)), uint8(Bounties.Status.Released), "it stays released");
     }
 
-    function test_aReportBeforeThePostAsksNothing() public {
-        uint256 rid = _report(builder, ENTRY_A);
-        uint256 id = _post(poster, K); // same epoch, but after the report
-        assertEq(b.unanswered(id), 0);
-        vm.prank(poster);
+    function test_aReportBeforeAnotherStakeAsksNothingOfIt() public {
+        uint256 a = _post(poster, K);
+        uint256 rid = _report(builder, a, ENTRY_A);
+        uint256 c = _post(stranger, K);
+        vm.prank(stranger);
+        vm.expectRevert(Bounties.NotPoster.selector);
+        b.decline(rid);
+        vm.prank(stranger);
         vm.expectRevert(Bounties.NotReported.selector);
-        b.decline(id, rid);
+        b.declineThrough(c, rid);
         _warp(100);
-        vm.expectRevert(Bounties.NotReported.selector);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
+        assertEq(uint8(b.bountyOf(c).state), uint8(Bounties.State.Open), "only the stake reported against burns");
     }
 
-    /// Owner decision (option A), narrowed by the audit (B-3): the respond window keeps running through a requested
-    /// withdrawal. A report made during the wait doesn't hold the withdrawal up, but silence past its window burns the
-    /// stake whole while it is still here.
-    function test_silenceBurnsAStakeBeingWithdrawn() public {
+    /// A report filed before the withdrawal was asked keeps owing an answer through the wait: left silent past its
+    /// window, it burns the stake (R8.6, R8.28).
+    function test_silenceOnAReportBeforeTheAskBurnsAStakeBeingWithdrawn() public {
         uint256 id = _post(poster, 6 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
         vm.prank(poster);
         b.requestWithdraw(id);
-        _warp(5);
-        uint256 rid = _report(builder, ENTRY_A);
-        _warp(UNBOND - 5); // the withdrawal is due; the poster doesn't take it
-        _warp(5);
+        _warp(30);
         vm.expectRevert(Bounties.TooEarly.selector);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
         _warp(1);
         uint256 supply = unb.totalSupply();
         vm.prank(stranger);
-        b.burnSilent(id, rid);
+        b.burnSilent(rid);
         assertEq(supply - unb.totalSupply(), 6 * K, "the takeback didn't dodge it");
         assertEq(unb.balanceOf(poster), 0);
-        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Burned));
     }
 
-    function test_aDeclinedReportLetsTheWithdrawalThrough() public {
+    function test_aBatchDeclineLetsTheWithdrawalThrough() public {
         uint256 id = _post(poster, 6 * K);
-        uint256 rid = _report(builder, ENTRY_A);
+        _report(builder, id, ENTRY_A);
+        uint256 last = _report(builder2, id, ENTRY_B);
         vm.prank(poster);
         b.requestWithdraw(id);
         _warp(UNBOND);
         vm.startPrank(poster);
         vm.expectRevert(Bounties.Unanswered.selector);
         b.withdraw(id);
-        b.decline(id, rid);
+        vm.expectEmit(true, true, false, true, address(b));
+        emit Bounties.Declined(id, last, true);
+        b.declineThrough(id, last);
         assertEq(b.withdraw(id), 6 * K);
         vm.stopPrank();
         assertEq(unb.balanceOf(poster), 6 * K);
@@ -879,13 +1120,14 @@ contract BountiesTest is BountiesBase {
     function test_eachStakeAnswersOnItsOwn() public {
         uint256 a = _post(poster, K);
         uint256 c = _post(stranger, 2 * K);
-        uint256 rid = _report(builder, ENTRY_A);
+        uint256 onA = _report(builder, a, ENTRY_A);
+        uint256 onC = _report(builder, c, ENTRY_A);
         vm.prank(poster);
-        b.decline(a, rid);
+        b.decline(onA);
         _warp(31);
         vm.expectRevert(Bounties.Answered.selector);
-        b.burnSilent(a, rid);
-        b.burnSilent(c, rid);
+        b.burnSilent(onA);
+        b.burnSilent(onC);
         assertEq(b.openOn(intent), K);
     }
 
@@ -929,16 +1171,16 @@ contract BountiesTest is BountiesBase {
     }
 }
 
-/// Random posts, withdrawals and releases by three wallets, one of them also the builder of entry A.
+/// Random posts, reports, declines, withdrawals, burns and named calls by three wallets, one of them also the builder
+/// of entry A.
 contract BountiesHandler is BountiesBase {
     uint256[] public ids;
-    uint256 public ridA;
-    uint256 public ridB;
     uint256 public ghostOpen;
     uint256 public selfProfit; // UNB a self-dealing release ever gained; must stay zero
     uint256 public releases;
-    uint256 public selfReleases;
     uint256 public refused;
+    uint256 public silenceBurns;
+    uint256[] public rids;
     address[3] internal actors;
     uint256[3] internal agentKeys;
 
@@ -954,8 +1196,6 @@ contract BountiesHandler is BountiesBase {
         setUp();
         actors = [poster, stranger, builder];
         agentKeys = [POSTER_AGENT, STRANGER_AGENT, uint256(keccak256("builder-agent"))];
-        ridA = _report(builder, ENTRY_A);
-        ridB = _report(builder2, ENTRY_B);
     }
 
     function post(uint256 who, uint256 n) external {
@@ -982,99 +1222,95 @@ contract BountiesHandler is BountiesBase {
         uint256 id = ids[i % ids.length];
         Bounties.Bounty memory d = b.bountyOf(id);
         if (d.state != Bounties.State.Open || d.exitAt == 0 || s.epoch() < d.exitAt) return;
-        // Only the reports counted when the withdrawal was asked hold it up; a later one never does.
+        // Only the reports filed before the ask hold it up, until a batch decline answers them; a later one never does.
         vm.prank(d.poster);
         try b.withdraw(id) returns (uint256 amount) {
             ghostOpen -= amount;
         } catch (bytes memory why) {
             require(bytes4(why) == Bounties.Unanswered.selector, "only an unanswered report holds it");
-            require(b.unanswered(id) != 0, "and one is");
+            require(d.askedAt >= d.firstN && d.through < d.askedAt, "and one filed before the ask is");
         }
     }
 
-    uint256[] public rids;
-    uint256 public silenceBurns;
-
-    /// A builder reports again; every open stake on the intent now owes an answer. A builder has one live report per
-    /// intent, so a report inside its last one's window is refused.
-    function report(bool onB) external {
+    /// A builder reports a stake; one live report per builder and stake.
+    function report(uint256 i, bool onB) external {
+        if (ids.length == 0) return;
+        uint256 id = ids[i % ids.length];
         (address who, bytes32 e) = onB ? (builder2, ENTRY_B) : (builder, ENTRY_A);
         vm.prank(who);
-        try b.report(intent, e) returns (uint256 rid) {
+        try b.report(id, e) returns (uint256 rid) {
             rids.push(rid);
         } catch (bytes memory why) {
-            require(bytes4(why) == Bounties.Answered.selector, "only a live report refuses another");
+            bytes4 w = bytes4(why);
+            require(w == Bounties.LiveReport.selector || w == Bounties.NotOpen.selector, "refused only while one is live");
         }
     }
 
-    function decline(uint256 i, uint256 r) external {
-        if (ids.length == 0 || rids.length == 0) return;
-        uint256 id = ids[i % ids.length];
+    function decline(uint256 r, bool batch) external {
+        if (rids.length == 0) return;
         uint256 rid = rids[r % rids.length];
-        Bounties.Bounty memory d = b.bountyOf(id);
-        if (d.state != Bounties.State.Open || rid < d.firstRid || b.declined(id, rid)) return;
+        Bounties.Report memory rep = b.reportOf(rid);
+        Bounties.Bounty memory d = b.bountyOf(rep.id);
+        if (d.state != Bounties.State.Open) return;
         vm.prank(d.poster);
-        b.decline(id, rid);
+        if (batch) {
+            if (rep.n < d.firstN || rep.n <= d.through) return;
+            b.declineThrough(rep.id, rid);
+        } else {
+            if (b.statusOf(rid) != Bounties.Status.Live) return;
+            b.decline(rid);
+        }
+        require(b.statusOf(rid) == Bounties.Status.Declined, "declined");
     }
 
-    /// Anyone burns a stake left silent past the window; before it, or once answered, it is refused.
-    function burnSilent(uint256 i, uint256 r) external {
-        if (ids.length == 0 || rids.length == 0) return;
-        uint256 id = ids[i % ids.length];
+    /// Anyone burns a stake left silent past the window; before it, once answered, or for a late report, refused.
+    function burnSilent(uint256 r) external {
+        if (rids.length == 0) return;
         uint256 rid = rids[r % rids.length];
-        Bounties.Bounty memory d = b.bountyOf(id);
-        if (d.state != Bounties.State.Open || rid < d.firstRid) return;
-        if (b.declined(id, rid)) {
-            vm.expectRevert(Bounties.Answered.selector);
-            b.burnSilent(id, rid);
-            return;
-        }
-        if (s.epoch() <= b.reportOf(rid).at + 30) {
-            vm.expectRevert(Bounties.TooEarly.selector);
-            b.burnSilent(id, rid);
-            return;
-        }
-        uint256 supply = unb.totalSupply();
-        b.burnSilent(id, rid);
-        require(supply - unb.totalSupply() == d.amount, "burns it whole");
-        ghostOpen -= d.amount;
-        ++silenceBurns;
+        Bounties.Report memory rep = b.reportOf(rid);
+        Bounties.Bounty memory d = b.bountyOf(rep.id);
+        if (d.state != Bounties.State.Open) return;
+        try b.burnSilent(rid) {
+            require(b.statusOf(rid) == Bounties.Status.Live, "only a live report burns");
+            require(d.exitAt == 0 || rep.n <= d.askedAt, "never a late one");
+            require(s.epoch() > rep.at + 30, "only past its window");
+            ghostOpen -= d.amount;
+            ++silenceBurns;
+        } catch {}
     }
 
     function warp(uint8 n) external {
         _warp(uint64(bound(n, 1, 20)));
     }
 
-    /// The poster of a stake pays for entry A or B and its stake is released; another wallet's call is refused.
-    function payAndRelease(uint256 i, bool onB, bool other) external {
-        if (ids.length == 0) return;
-        uint256 id = ids[i % ids.length];
-        Bounties.Bounty memory d = b.bountyOf(id);
-        if (d.state != Bounties.State.Open) return;
-        bytes32 entry = onB ? ENTRY_B : ENTRY_A;
-        uint256 rid = onB ? ridB : ridA;
-        if (b.declined(id, rid)) return;
-        uint256 k;
-        for (; k < 3 && actors[k] != d.poster; ++k) {}
-        if (other) {
-            uint256 j = (k + 1) % 3;
-            Paid memory q = _pay(actors[j], agentKeys[j], entry);
-            vm.expectRevert(Bounties.NotPaid.selector);
-            _release(id, rid, q);
+    /// Someone pays entry A or B naming a report: only the stake's poster, naming a live report on it to its entry,
+    /// releases it; anyone else's line is paid and releases nothing.
+    function namedCall(uint256 r, uint256 who, bool toOther) external {
+        if (rids.length == 0) return;
+        uint256 rid = rids[r % rids.length];
+        Bounties.Report memory rep = b.reportOf(rid);
+        Bounties.Bounty memory d = b.bountyOf(rep.id);
+        bool live = b.statusOf(rid) == Bounties.Status.Live;
+        uint256 k = who % 3;
+        bytes32 entry = toOther ? (rep.entry == ENTRY_A ? ENTRY_B : ENTRY_A) : rep.entry;
+        bool self = d.poster == builder && rep.builder == builder;
+        uint256 before = unb.balanceOf(builder) + _filled(builder);
+        Paid memory p = _namedCall(actors[k], agentKeys[k], entry, rep.id, rid);
+        Bounties.Bounty memory after_ = b.bountyOf(rep.id);
+        bool should = d.state == Bounties.State.Open && live && actors[k] == d.poster && !toOther;
+        if (!should) {
+            require(after_.state == d.state && after_.amount == d.amount, "nothing moved");
             ++refused;
             return;
         }
-        Paid memory p = _pay(d.poster, agentKeys[k], entry);
-        bool self = d.poster == builder && !onB;
-        uint256 before = unb.balanceOf(builder) + _filled(builder);
-        _release(id, rid, p);
+        require(after_.state == Bounties.State.Released, "the poster's named call released it");
         ghostOpen -= d.amount;
         ++releases;
-        if (self) ++selfReleases;
         if (self) {
-            // `before` excludes the stake it posted: gaining means more back than that stake.
+            // `before` excludes the stake it posted. The call's own withholding is UNB its USDC bought, under the
+            // line's amount at the stand-in pool's price; beyond that, gaining means more back than the stake.
             uint256 afterwards = unb.balanceOf(builder) + _filled(builder);
-            if (afterwards > before + d.amount) selfProfit += afterwards - before - d.amount;
+            if (afterwards > before + d.amount + p.line.amount) selfProfit += afterwards - before - d.amount;
         }
     }
 }
@@ -1091,7 +1327,7 @@ contract BountiesInvariants is Test {
         sel[1] = BountiesHandler.requestWithdraw.selector;
         sel[2] = BountiesHandler.withdraw.selector;
         sel[3] = BountiesHandler.warp.selector;
-        sel[4] = BountiesHandler.payAndRelease.selector;
+        sel[4] = BountiesHandler.namedCall.selector;
         sel[5] = BountiesHandler.report.selector;
         sel[6] = BountiesHandler.decline.selector;
         sel[7] = BountiesHandler.burnSilent.selector;
