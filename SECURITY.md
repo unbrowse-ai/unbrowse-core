@@ -50,18 +50,21 @@ stdin).
 ### Website passkeys
 
 **On by default**, off when the owner says (`unbrowse-node passkey off` or `UNBROWSE_PASSKEYS=0`), and never on a
-site the owner names (`passkey never <site>`). When the node fills a vault login on a site, it attaches a virtual
-authenticator to that site's pages for ten minutes, and a passkey the site offers to make then is kept
-(`app/src/passkey.rs`). The node never navigates to a site's settings to make one. So **any site the node signs in to
-may get a passkey registered on the owner's account**, and from then on whoever controls the node can sign in as the
-owner there without the password or a second factor. A Google (Gmail) account is the highest-value one: it resets
-most others. Every enrolment is an activity line (the site and when, no secret), and `passkey list` says whether each
-passkey was enrolled `auto` or `manual`. To undo one, `passkey remove <id>` on the node and delete it on the site's
+site the owner names (`passkey never <site>`). When the owner signs in on a page by hand (they take the page over with
+`ask_owner` and give it back), the node attaches a virtual authenticator to that site's pages for ten minutes, and a
+passkey the site offers to make then is kept (`app/src/passkey.rs`). The node never navigates to a site's settings to
+make one. A vault login an *agent* fills arms nothing (`passkey::SignIn::Agent`): a passkey signs in as the owner with
+no password and no second factor, so one an agent could make would be a credential stronger than the agent's own key —
+and every key on the node as strong as the weakest of them. So **a site gets a passkey registered on the owner's
+account only when the owner signed in there themselves, or ran `passkey enrol <site>`**; an agent can neither make one
+nor quietly cause one. The owner's Vault screen carries the same waiver: an enrolment is their act. Every enrolment is
+an activity line (the site and when, no secret), and `passkey list` says whether each passkey was enrolled `auto` or
+`manual`. To undo one, `passkey remove <id>` on the node and delete it on the site's
 own passkeys page; the site accepts it until then. A credential is sealed in `passkeys.json` with XChaCha20-Poly1305 under a
 key derived from the root key and bound to its entry (`crates/core/src/sealed.rs`); it is never written in the
 clear, logged, shown to an agent or sent to a peer. It goes only to the virtual authenticator the node attaches to
 the browser's pages, and Chrome signs only for a page on the passkey's own site. A credential a site makes when no
-enrolment is waiting (no sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
+enrolment is waiting (no owner sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
 activity line. No agent script runs on a site the vault holds a passkey for, or while the owner enrols one
 (`passkey::holds_scripts`): a script in the page could have the authenticator, which needs no one present, sign a
 challenge of its own and carry the assertion off the node. A passkey is used only when the site's own page asks for
@@ -70,9 +73,7 @@ after it is kept, and the authenticator never comes to a site's browser while a 
 A passkey the owner imports from a password manager's export (`passkey import`) is sealed the same
 way; the export holds its private key in the clear until the owner deletes it. Turning passkeys off, or saying never to a site, takes the authenticator off that site's pages at once.
 Automatic enrolment arms only the node's own browser; a browser it doesn't run (`--cdp`) gets passkeys only by the
-owner's command. **Open:** any agent with a key can sign the node in to a site with a vault login and so have it
-enrolled, then browse it, and the node signs in for it with no prompt to the owner: a passkey is as strong as the
-node's weakest agent key. The credential is wiped from the node's own structures after use, but the DevTools
+owner's command. **Open:** the credential is wiped from the node's own structures after use, but the DevTools
 messages that carry it to the browser are not.
 
 ### The owner's yes
