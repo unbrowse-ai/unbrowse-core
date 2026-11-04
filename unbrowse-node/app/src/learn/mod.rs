@@ -13,7 +13,6 @@ use std::sync::Mutex;
 use serde::Serialize;
 use unbrowse_learn::trace::Trace;
 
-
 mod walking;
 mod inputs;
 mod keeping;
