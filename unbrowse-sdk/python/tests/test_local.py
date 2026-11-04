@@ -13,7 +13,9 @@ from unittest import mock
 
 from support import environment
 
-from unbrowse import BadRequestError, UnbrowseError, UnbrowseNode, UnbrowseOwner, errors, programs, start
+import unbrowse.programs as programs
+import unbrowse.start as start
+from unbrowse import BadRequestError, UnbrowseError, UnbrowseNode, UnbrowseOwner, errors
 from unbrowse._http import node_url
 from unbrowse.local import DEFAULT_PORT, loopback, node_address, node_home, node_port
 

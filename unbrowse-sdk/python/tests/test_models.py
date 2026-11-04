@@ -7,24 +7,39 @@ import warnings
 
 import support  # noqa: F401 - puts this tree's src on the path
 
-from unbrowse import (
-    AnswerField,
-    AnswerFields,
-    BrowseReply,
-    CallResult,
-    Card,
-    DoResult,
-    JudgeResult,
-    PagesResult,
-    Reputation,
-    ReportResult,
-    Route,
-    RouteFailure,
-    Whoami,
-)
+from unbrowse import models
+from unbrowse._deprecated import deprecated
+from unbrowse.models._read import flag_of, number_of, text_of
+from unbrowse.models.account import Card, Whoami
+from unbrowse.models.call import AnswerField, AnswerFields, CallResult
+from unbrowse.models.do import DoResult, PagesResult, RouteFailure
+from unbrowse.models.replies import BrowseReply, JudgeResult, ReportResult
+from unbrowse.models.route import Reputation, Route
 
 CALL = {"ok": True, "ms": 12, "data": {"x": 1}, "error": None, "paid_usdc": 0.02, "possible_commit": False, "retry": "as_is"}
 ROUTE = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+
+
+class Reading(unittest.TestCase):
+    def test_a_field_reads_only_as_its_own_type(self):
+        d = {"s": "x", "n": 2, "f": 1.5, "b": True, "none": None}
+        self.assertEqual([text_of(d, k) for k in ("s", "n", "missing")], ["x", None, None])
+        self.assertEqual([flag_of(d, k) for k in ("b", "n", "none")], [True, None, None])
+        self.assertEqual([number_of(d, k) for k in ("n", "f", "b", "s")], [2.0, 1.5, None, None], "a bool is never a number")
+
+    def test_every_model_is_importable_from_the_package_as_before(self):
+        for name in models.__all__:
+            self.assertTrue(hasattr(models, name), name)
+
+    def test_a_deprecated_name_says_what_to_use_at_the_callers_line(self):
+        def old_api():
+            deprecated("old_api()", "call new_api()")
+
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            old_api()
+        self.assertEqual([(w.category, str(w.message)) for w in said], [(DeprecationWarning, "old_api() is deprecated: call new_api()")])
+        self.assertEqual(said[0].filename, __file__)
 
 
 class Routes(unittest.TestCase):

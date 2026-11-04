@@ -11,7 +11,9 @@ from pathlib import Path
 
 from support import SRC
 
-from unbrowse.cli import route
+from unittest import mock
+
+from unbrowse.cli import CliError, main, make_runnable, route
 
 
 def unbrowse(*args, bin_dir=None):
@@ -22,6 +24,22 @@ def unbrowse(*args, bin_dir=None):
 
 
 class Cli(unittest.TestCase):
+    def test_a_program_that_cant_be_made_runnable_is_said_as_the_installs_fault(self):
+        with tempfile.TemporaryDirectory() as d:
+            program = Path(d, "unb")
+            program.write_text("")
+            program.chmod(0o644)
+            with mock.patch.object(Path, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+                with self.assertRaisesRegex(CliError, "reinstall unbrowse"):
+                    make_runnable(Path(d), ["unb"])
+            make_runnable(Path(d), ["unb", "not-there"])
+            self.assertTrue(os.access(program, os.X_OK), "given its mode; a program that isn't there is left")
+
+    def test_a_failure_is_one_line_on_stderr_and_its_exit_code(self):
+        with mock.patch("unbrowse.cli.install_skill", side_effect=CliError("this package carries no skill")), mock.patch("sys.stderr") as err:
+            self.assertEqual(main(["skill"]), 1)
+        self.assertIn("unbrowse: this package carries no skill", "".join(c.args[0] for c in err.write.call_args_list))
+
     def test_start_and_the_nodes_commands_go_to_the_node_the_rest_to_unb(self):
         self.assertEqual(route(["start"]), ("unbrowse-node", []))
         self.assertEqual(route(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))

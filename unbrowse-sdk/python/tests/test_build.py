@@ -2,7 +2,6 @@
 for, and one without them is the client alone, for any Python 3. Run without hatchling: the hook's base class is
 stood in for, so only the hook's own rule is checked."""
 
-import importlib.util
 import sys
 import tempfile
 import types
@@ -16,22 +15,20 @@ HOOK = SRC.parent / "hatch_build.py"
 
 
 def load_hook():
-    """hatch_build.CustomBuildHook, over a stand-in for hatchling's BuildHookInterface."""
+    """hatch_build.CustomBuildHook, imported over a stand-in for hatchling's BuildHookInterface."""
 
     class BuildHookInterface:
         def __init__(self, root, target_name):
             self.root = root
             self.target_name = target_name
 
-    modules = {}
-    for name in ("hatchling", "hatchling.builders", "hatchling.builders.hooks", "hatchling.builders.hooks.plugin", "hatchling.builders.hooks.plugin.interface"):
-        modules[name] = types.ModuleType(name)
+    modules = {name: types.ModuleType(name) for name in ("hatchling", "hatchling.builders", "hatchling.builders.hooks", "hatchling.builders.hooks.plugin", "hatchling.builders.hooks.plugin.interface")}
     modules["hatchling.builders.hooks.plugin.interface"].BuildHookInterface = BuildHookInterface
-    with mock.patch.dict(sys.modules, modules):
-        spec = importlib.util.spec_from_file_location("hatch_build", HOOK)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    return module.CustomBuildHook
+    with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "path", [str(HOOK.parent), *sys.path]):
+        sys.modules.pop("hatch_build", None)
+        import hatch_build
+
+        return hatch_build.CustomBuildHook
 
 
 class BuildHook(unittest.TestCase):

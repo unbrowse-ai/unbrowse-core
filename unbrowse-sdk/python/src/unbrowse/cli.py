@@ -77,15 +77,15 @@ def install_skill(to: Optional[str] = None) -> Path:
 
 
 def make_runnable(d: Path, programs: Iterable[str]) -> None:
-    """A wheel may be unpacked without the programs' mode. A program whose mode can't be changed is said, and left:
-    running it then fails with the reason."""
+    """A wheel may be unpacked without the programs' mode, so each is given it. One whose mode can't be given couldn't
+    run either: that's said, as the install's fault, rather than the run failing later with a bare permission error."""
     for p in programs:
         f = d / exe(p)
         try:
             if f.exists() and not os.access(f, os.X_OK):
                 f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         except OSError as e:
-            print(f"unbrowse: can't make {f} runnable ({e.strerror})", file=sys.stderr)
+            raise CliError(f"{f} isn't runnable and can't be made so ({e.strerror}): reinstall unbrowse, or set UNBROWSE_BIN") from None
 
 
 def _open_bundle(app: Path) -> int:

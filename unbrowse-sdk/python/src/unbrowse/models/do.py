@@ -104,15 +104,15 @@ class NetworkEntry:
     reputation: Optional[Reputation] = None
 
     @classmethod
-    def of(cls, e: Mapping[str, Any]) -> "NetworkEntry":
-        listed = e.get("listed_as") or {}
+    def of(cls, d: Mapping[str, Any]) -> "NetworkEntry":
+        listed = d.get("listed_as") or {}
         return cls(
-            id=str(e.get("id", "")),
-            contributor=e.get("contributor") or "",
-            fee=float(e.get("fee") or 0),
+            id=str(d.get("id", "")),
+            contributor=d.get("contributor") or "",
+            fee=float(d.get("fee") or 0),
             listed_site=listed.get("site") or "",
             listed_what=listed.get("what") or "",
-            reputation=Reputation.of(e.get("reputation")),
+            reputation=Reputation.of(d.get("reputation")),
         )
 
 
