@@ -1,0 +1,15 @@
+{
+  // The JSDoc types in src/ are checked, with no build step: `npm run lint` runs tsc on them and emits nothing.
+  "compilerOptions": {
+    "checkJs": true,
+    "allowJs": true,
+    "noEmit": true,
+    "strict": true,
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "lib": ["es2023", "dom", "dom.iterable"],
+    "types": []
+  },
+  "include": ["src/**/*.js"]
+}

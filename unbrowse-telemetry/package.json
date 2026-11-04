@@ -5,9 +5,10 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=20.3"
+    "node": ">=22.13"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "lint": "npx --yes eslint@10.14.0 . && npx --yes -p typescript@5.9.3 tsc -p jsconfig.json"
   }
 }
