@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, List, Mapping, Optional, Union
 
 from .. import _generated as wire
-from ._read import flag_of, number_of, text_of
+from ._read import count_of, flag_of, number_of, record_of, records_of, text_of
 
 
 @dataclass
@@ -30,12 +30,11 @@ class RouteInput:
 
     @classmethod
     def of(cls, d: Union[wire.RouteInput, Mapping[str, Any]]) -> "RouteInput":
-        kind = d.get("kind")
         return cls(
-            name=d.get("name", ""),
-            default=d.get("default"),
+            name=text_of(d, "name") or "",
+            default=text_of(d, "default"),
             secret=d.get("secret") is True,
-            kind=kind if isinstance(kind, str) and kind else "text",
+            kind=text_of(d, "kind") or "text",
         )
 
 
@@ -54,18 +53,19 @@ class Reputation:
     version: int = 0
 
     @classmethod
-    def of(cls, d: Optional[wire.Reputation]) -> Optional["Reputation"]:
-        if not d:
+    def of(cls, d: Optional[Mapping[str, Any]]) -> Optional["Reputation"]:
+        if not isinstance(d, dict) or not d:
             return None
         return cls(
             default=d.get("default") is True,
             # An entry is unverified until the node says otherwise: a node that doesn't say counts it as unverified.
             unverified=d.get("unverified") is not False,
-            counted_uses=int(d.get("counted_uses") or 0),
-            pass_rate=float(d.get("pass_rate") or 0),
+            counted_uses=count_of(d, "counted_uses"),
+            pass_rate=number_of(d, "pass_rate") or 0.0,
             unavailable=d.get("unavailable") is True,
-            version=int(d.get("version") or 0),
+            version=count_of(d, "version"),
         )
+
 
 @dataclass
 class Route:
@@ -106,8 +106,7 @@ class Route:
         # A wire.Route: the union of a local route's record and a network route's, whose fields a type checker can't
         # read one by one, so each is checked here as it's read: a field of another type than the manifest's reads as
         # left out. A network route leaves ``site`` and ``what`` empty (its lister's words are ``listed_as``).
-        listed = d.get("listed_as")
-        listed = listed if isinstance(listed, dict) else {}
+        listed = record_of(d, "listed_as")
         return cls(
             id=str(d.get("id", "")),
             site=text_of(d, "site") or "",
@@ -118,7 +117,7 @@ class Route:
             write=flag_of(d, "write"),
             listed=flag_of(d, "listed"),
             yours=flag_of(d, "yours"),
-            inputs=[RouteInput.of(i) for i in d.get("inputs") or [] if isinstance(i, dict)],
+            inputs=[RouteInput.of(i) for i in records_of(d, "inputs")],
             contributor=text_of(d, "contributor"),
             fee=number_of(d, "fee"),
             over_max=text_of(d, "over_max"),

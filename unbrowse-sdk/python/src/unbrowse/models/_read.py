@@ -1,8 +1,12 @@
-"""Reading one field of a wire record as the type the manifest gives it: anything else reads as left out."""
+"""Reading one field of a wire record as the type the manifest gives it. Every model's ``of`` reads through these, so a
+field missing, renamed or of another type reads as left out (None, or the field's empty value), never as a wrong type
+in a typed field, and never as a raw Python error."""
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, List, Mapping, Optional, TypeVar
+
+T = TypeVar("T")
 
 
 def text_of(d: Mapping[str, Any], key: str) -> Optional[str]:
@@ -21,3 +25,36 @@ def number_of(d: Mapping[str, Any], key: str) -> Optional[float]:
     """``d[key]`` as a float when it's a number (never a bool); None when it's missing or anything else."""
     v = d.get(key)
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def count_of(d: Mapping[str, Any], key: str) -> int:
+    """``d[key]`` as a whole number when it's a number; 0 when it's missing or anything else."""
+    v = number_of(d, key)
+    return int(v) if v is not None else 0
+
+
+def record_of(d: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    """``d[key]`` when it's a record; an empty one when it's missing or anything else."""
+    v = d.get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def records_of(d: Mapping[str, Any], key: str) -> List[Mapping[str, Any]]:
+    """The records in the list ``d[key]``, passing over anything in it that isn't one."""
+    v = d.get(key)
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def texts_of(d: Mapping[str, Any], key: str) -> List[str]:
+    """The strings in the list ``d[key]``, passing over anything in it that isn't one."""
+    v = d.get(key)
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def choice_of(d: Mapping[str, Any], key: str, choices: Collection[T]) -> Optional[T]:
+    """``d[key]`` when it's one of ``choices``; None when it's missing or anything else."""
+    v = d.get(key)
+    for c in choices:
+        if v == c:
+            return c
+    return None

@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Literal, Mapping, Optional, Union
+from typing import Any, List, Mapping, Optional, Union, get_args
 
 from .. import _generated as wire
 from .._deprecated import deprecated
-from ._read import number_of, text_of
+from ._read import choice_of, count_of, number_of, records_of, text_of, texts_of
 
-
-Retry = Literal["as_is", "check_first", "never"]
+Retry = wire.Retry
 """What the caller may do with a call that did not pass.
 
 - ``as_is``: nothing that changes the site was sent; run it again as it was.
 - ``check_first``: the site may hold the write; look at the site before running it again.
 - ``never``: the write landed, or whether it landed is yours to settle; do not send it again.
 """
+
+_RETRIES = get_args(Retry)
 
 
 @dataclass
@@ -31,7 +32,7 @@ class Cut:
 
     @classmethod
     def of(cls, d: Mapping[str, Any]) -> "Cut":
-        return cls(at=str(d.get("at") or ""), kept=int(d.get("kept") or 0), total=int(d.get("total") or 0), unit="chars" if d.get("unit") == "chars" else "items")
+        return cls(at=text_of(d, "at") or "", kept=count_of(d, "kept"), total=count_of(d, "total"), unit="chars" if d.get("unit") == "chars" else "items")
 
 
 @dataclass
@@ -44,12 +45,12 @@ class AnswerField:
 
     @classmethod
     def of(cls, d: Union[wire.AnswerField, Mapping[str, Any]]) -> "AnswerField":
-        return cls(path=str(d.get("path", "")), kind=str(d.get("kind", "")), example=text_of(d, "example"))
+        return cls(path=text_of(d, "path") or "", kind=text_of(d, "kind") or "", example=text_of(d, "example"))
 
     @classmethod
     def all_of(cls, fields: Any) -> List["AnswerField"]:
         """Each field record in a list the node answered, passing over anything that isn't one."""
-        return [cls.of(f) for f in fields or [] if isinstance(f, dict)]
+        return [cls.of(f) for f in fields if isinstance(f, dict)] if isinstance(fields, list) else []
 
 
 @dataclass
@@ -66,7 +67,7 @@ class AnswerFields:
     def of(cls, d: Any) -> Optional["AnswerFields"]:
         if not isinstance(d, dict):
             return None
-        return cls(returned=[str(x) for x in d.get("returned") or []], more=AnswerField.all_of(d.get("more")), more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+        return cls(returned=texts_of(d, "returned"), more=AnswerField.all_of(d.get("more")), more_total=count_of(d, "more_total"), whole=d.get("whole") is True)
 
 
 @dataclass
@@ -85,9 +86,9 @@ class Truncated:
         if not isinstance(d, dict):
             return None
         return cls(
-            kept_bytes=int(d.get("kept_bytes") or 0),
-            total_bytes=int(d.get("total_bytes") or 0),
-            cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
+            kept_bytes=count_of(d, "kept_bytes"),
+            total_bytes=count_of(d, "total_bytes"),
+            cuts=[Cut.of(c) for c in records_of(d, "cuts")],
             whole=text_of(d, "whole"),
             note=text_of(d, "note") or "",
         )
@@ -108,7 +109,11 @@ class CallResult:
     possible_commit: bool
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]
+    """None from a node from before retry, or one that answers a value this client doesn't know."""
     remote: bool = False
+    """Always False: every call runs on this node, a network route's body fetched and run here (``DoResult.how ==
+    "network"`` and the result's ``network`` say a network route answered). Kept as a field so code that reads or
+    passes it still runs."""
     truncated: Optional[Truncated] = None
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
     fields: Optional[AnswerFields] = None
@@ -127,15 +132,12 @@ class CallResult:
         paid = number_of(d, "paid_usdc") if "paid_usdc" in d else number_of(d, "paid_unb")
         return cls(
             ok=d.get("ok") is True,
-            ms=d.get("ms") or 0,
+            ms=count_of(d, "ms"),
             data=d.get("data"),
             error=text_of(d, "error"),
             paid_usdc=paid,
             possible_commit=d.get("possible_commit") is True,
-            retry=d.get("retry"),
-            # Every call runs on this node: a network route's body is fetched and run here (``network.ran_on``), so
-            # the node sends no ``remote`` on a call.
-            remote=False,
+            retry=choice_of(d, "retry", _RETRIES),
             truncated=Truncated.of(d.get("truncated")),
             fields=AnswerFields.of(d.get("fields")),
         )

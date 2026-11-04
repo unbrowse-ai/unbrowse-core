@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Any, Literal, Mapping, Optional, Union, get_args
 
 from .. import _generated as wire
+from ._read import choice_of, flag_of, text_of
 
-
-BrowserState = Literal["present", "missing", "installing"]
+BrowserState = wire.BrowserState
 """Whether the node has its browser, as the node says: ``present``, ``missing`` or ``installing`` (fetching it now)."""
+
+_BROWSER_STATES = get_args(BrowserState)
 
 
 @dataclass
@@ -27,15 +29,13 @@ class Whoami:
     """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
 
     @classmethod
-    def of(cls, d: wire.Whoami) -> "Whoami":
-        fetch = d.get("browser_fetch")
-        browser = d.get("browser")
+    def of(cls, d: Union[wire.Whoami, Mapping[str, Any]]) -> "Whoami":
         return cls(
-            agent=d.get("agent", ""),
-            address=d.get("address", ""),
-            node=d.get("node", ""),
-            browser=browser if browser in ("present", "missing", "installing") else None,
-            browser_fetch=fetch if isinstance(fetch, bool) else None,
+            agent=text_of(d, "agent") or "",
+            address=text_of(d, "address") or "",
+            node=text_of(d, "node") or "",
+            browser=choice_of(d, "browser", _BROWSER_STATES),
+            browser_fetch=flag_of(d, "browser_fetch"),
         )
 
 
@@ -43,7 +43,7 @@ class Whoami:
 class Capabilities:
     """What the node can do now (``capabilities()``)."""
 
-    browser: Literal["present", "missing", "installing", "unknown"]
+    browser: Union[BrowserState, Literal["unknown"]]
     """``present``, ``missing``, ``installing``, or ``unknown`` for a node from before the browser was optional (which
     always had one beside it)."""
     fetches_browser: bool
@@ -63,8 +63,8 @@ class Login:
     """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
 
     @classmethod
-    def of(cls, d: wire.Login) -> "Login":
-        return cls(ref=d.get("ref", ""), site=d.get("site", ""), code=d.get("code"))
+    def of(cls, d: Union[wire.Login, Mapping[str, Any]]) -> "Login":
+        return cls(ref=text_of(d, "ref") or "", site=text_of(d, "site") or "", code=text_of(d, "code"))
 
 
 @dataclass
@@ -92,5 +92,5 @@ class Card:
     """``vault:card:<label>:name``"""
 
     @classmethod
-    def of(cls, d: wire.Card) -> "Card":
-        return cls(**{k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})
+    def of(cls, d: Union[wire.Card, Mapping[str, Any]]) -> "Card":
+        return cls(**{k: text_of(d, k) or "" for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})

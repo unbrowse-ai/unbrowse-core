@@ -13,7 +13,8 @@ from unbrowse.models._read import flag_of, number_of, text_of
 from unbrowse.models.account import Card, Whoami
 from unbrowse.models.call import AnswerField, AnswerFields, CallResult
 from unbrowse.models.do import DoResult, PagesResult, RouteFailure
-from unbrowse.models.replies import BrowseReply, JudgeResult, ReportResult
+from unbrowse.models.browse import BrowseReply
+from unbrowse.models.feedback import JudgeResult, ReportResult
 from unbrowse.models.route import Reputation, Route
 
 CALL = {"ok": True, "ms": 12, "data": {"x": 1}, "error": None, "paid_usdc": 0.02, "possible_commit": False, "retry": "as_is"}
