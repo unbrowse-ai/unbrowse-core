@@ -1,3 +1,6 @@
+"""One site's browser on the node, driven by hand (``UnbrowseNode.browser()``): each method is one of the browser's
+commands, sent word by word through ``UnbrowseNode.browse``."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Union
@@ -6,6 +9,14 @@ from .models import BrowseReply, LearnedRoute
 
 if TYPE_CHECKING:
     from .client import UnbrowseNode
+
+# The request waits this much longer than what it asks the browser to wait for, so the node's answer arrives first.
+_REPLY_GRACE_S = 60
+_ASK_OWNER_GRACE_S = 30
+# How long ``ask_owner`` waits for the owner when it isn't told, and the most the node waits.
+_ASK_OWNER_DEFAULT_S = 300
+_ASK_OWNER_MAX_S = 1800
+_MS_PER_S = 1000
 
 
 class Browser:
@@ -49,10 +60,13 @@ class Browser:
         if reply.site:
             self.site = reply.site
         for r in reply.learned:
-            if not any(l.route_id == r.route_id for l in self.learned):
+            if not any(known.route_id == r.route_id for known in self.learned):
                 self.learned.append(r)
-        if reply.route_for_goal or (args and args[0] == "open"):
+        if reply.route_for_goal:
             self.route_for_goal = reply.route_for_goal
+        elif args and args[0] == "open":
+            # A new page without a route for the goal: the last page's route no longer holds.
+            self.route_for_goal = None
         return reply
 
     def open(self, url: str, goal: Optional[str] = None) -> BrowseReply:
@@ -215,7 +229,7 @@ class Browser:
         longer, up to 300000."""
         if timeout_ms is None:
             return self.run("eval", js)
-        return self._run(["eval", "--timeout", str(timeout_ms), js], timeout=timeout_ms / 1000 + 60)
+        return self._run(["eval", "--timeout", str(timeout_ms), js], timeout=timeout_ms / _MS_PER_S + _REPLY_GRACE_S)
 
     def screenshot(self, path: Optional[str] = None, full: bool = False, annotate: bool = False) -> BrowseReply:
         """A screenshot, saved on the node's machine; the reply's ``output`` says where."""
@@ -241,7 +255,7 @@ class Browser:
         if timeout_s is not None:
             args += ["--timeout", str(timeout_s)]
         # The node answers once the owner does: the request waits a little longer than the ask.
-        return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
+        return self._run(args, timeout=min(timeout_s or _ASK_OWNER_DEFAULT_S, _ASK_OWNER_MAX_S) + _ASK_OWNER_GRACE_S)
 
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""

@@ -17,7 +17,7 @@ except ImportError as e:  # pragma: no cover - the message is the point
     raise ImportError("unbrowse.adapters.openai_agents needs openai-agents: pip install 'unbrowse[openai-agents]'") from e
 
 from ..client import UnbrowseNode
-from ._core import DEFAULT_TOOLS, as_text, chosen, node_of, run_tool
+from . import DEFAULT_TOOLS, as_text, make_tools, run_tool
 
 __all__ = ["unbrowse_tools", "DEFAULT_TOOLS"]
 
@@ -46,5 +46,4 @@ def unbrowse_tools(node: Optional[UnbrowseNode] = None, include: Optional[Iterab
     ``node`` defaults to ``Unbrowse()``, which reads UNBROWSE_NODE and UNBROWSE_AGENT_TOKEN. ``include`` names the
     tools to give, with or without ``unbrowse_`` (default ``DEFAULT_TOOLS``: do, search, call, logins, whoami); add
     ``"browse"`` for pages that need clicks or typing: ``include=[*DEFAULT_TOOLS, "browse"]``."""
-    client = node_of(node)
-    return [_tool(client, spec) for spec in chosen(include)]
+    return make_tools(_tool, node, include)

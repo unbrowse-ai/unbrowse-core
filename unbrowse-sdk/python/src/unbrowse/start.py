@@ -6,33 +6,43 @@ from __future__ import annotations
 
 import atexit
 import os
-import subprocess
+import subprocess  # nosec B404 - starting the package's own node program is this module's job
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, Mapping, Optional, Tuple, Union
+from typing import IO, Deque, Dict, Literal, Mapping, NamedTuple, Optional, Union
 
-from .cli import bin_dir, exe
-from .client import error_for
-from .local import node_home, node_port
+from ._http import node_url
+from .errors import error_for, no_token
+from .local import loopback, node_home, node_port
+from .programs import node_program
 
+Output = Literal["ignore", "inherit"]
+"""Where a started node's output goes: kept for an error that needs it (``ignore``), or to this process's own."""
 
-def node_program(program: Union[str, Path, None] = None) -> Optional[Path]:
-    """The ``unbrowse-node`` program on this machine: ``program``, else ``UNBROWSE_BIN``'s, else this package's."""
-    d = bin_dir()
-    for p in (Path(program) if program else None, d / exe("unbrowse-node") if d else None):
-        if p is not None and p.exists():
-            return p
-    return None
+# How long one readiness probe waits, how often the node is asked whether it's up, and whether it has an agent key yet.
+_PROBE_TIMEOUT = 2
+_READY_POLL = 0.25
+_TOKEN_POLL = 0.5
+# ``unbrowse-node agent token`` reads a file and answers: one that takes longer than this is stuck.
+_TOKEN_TIMEOUT = 30
+# How long a node asked to stop has before it's killed.
+_STOP_GRACE = 10
+# ``unbrowse-node agent token``'s exit code while the node has made no agent key yet.
+_NO_KEY_YET = 3
+# How many of its last lines a node that failed to come up shows, of the ones kept.
+_KEPT_LINES = 20
+_SHOWN_LINES = 8
 
 
 def _answers(base_url: str) -> bool:
     """Whether anything answers HTTP at ``base_url``."""
     try:
-        with urllib.request.urlopen(f"{base_url}/v1/node/proof?challenge={'00' * 32}", timeout=2):
+        # The address went through node_url, which takes http(s) only.
+        with urllib.request.urlopen(f"{base_url}/v1/node/proof?challenge={'00' * 32}", timeout=_PROBE_TIMEOUT):  # nosec B310
             return True
     except urllib.error.HTTPError:
         return True
@@ -43,17 +53,21 @@ def _answers(base_url: str) -> bool:
 class Started:
     """A node this started, which ``stop`` ends."""
 
-    def __init__(self, proc: subprocess.Popen, said: Deque[str]):
+    def __init__(self, proc: "subprocess.Popen[bytes]", output: Deque[str]):
         self._proc = proc
-        self._said = said
+        self._output = output
         atexit.register(self._at_exit)
 
     @property
     def exited(self) -> bool:
         return self._proc.poll() is not None
 
-    def said(self) -> str:
-        return "\n".join(list(self._said)[-8:])
+    def recent_output(self) -> str:
+        """The last lines the node wrote (none when its output went to this process's own)."""
+        return "\n".join(list(self._output)[-_SHOWN_LINES:])
+
+    said = recent_output
+    """The name ``recent_output`` had before."""
 
     def _at_exit(self) -> None:
         # A script that ends without close() doesn't leave the node it started running.
@@ -65,7 +79,7 @@ class Started:
         if not self.exited:
             self._proc.terminate()
             try:
-                self._proc.wait(timeout=10)
+                self._proc.wait(timeout=_STOP_GRACE)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
@@ -73,38 +87,104 @@ class Started:
             self._proc.stdout.close()
 
 
-def _launch(program: Path, env: Mapping[str, str], output: str) -> Started:
-    said: Deque[str] = deque(maxlen=20)
+def _pump_output(stream: IO[bytes], into: Deque[str]) -> None:
+    """Keeps the node's last lines of output, so a node that fails to come up can say why."""
+    for line in iter(stream.readline, b""):
+        text = line.decode("utf-8", "replace").strip()
+        if text:
+            into.append(text)
+
+
+def _launch(program: Path, env: Mapping[str, str], output: Output) -> Started:
+    """Starts the node, which runs until it's stopped: nothing here times it out."""
+    kept: Deque[str] = deque(maxlen=_KEPT_LINES)
     if output == "inherit":
-        proc = subprocess.Popen([str(program)], env=dict(env), stdin=subprocess.DEVNULL)
-        return Started(proc, said)
-    proc = subprocess.Popen([str(program)], env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-    def keep() -> None:
-        assert proc.stdout is not None
-        for line in iter(proc.stdout.readline, b""):
-            text = line.decode("utf-8", "replace").strip()
-            if text:
-                said.append(text)
-
-    threading.Thread(target=keep, daemon=True).start()
-    return Started(proc, said)
+        proc = subprocess.Popen([str(program)], env=dict(env), stdin=subprocess.DEVNULL)  # nosec B603 - the package's own node program
+        return Started(proc, kept)
+    proc = subprocess.Popen([str(program)], env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # nosec B603
+    if proc.stdout is not None:
+        threading.Thread(target=_pump_output, args=(proc.stdout, kept), daemon=True).start()
+    return Started(proc, kept)
 
 
 def _agent_token(program: Path, env: Mapping[str, str], deadline: float) -> str:
     """Runs ``unbrowse-node agent token`` until the node has made its first agent key, and answers its token."""
     while True:
-        r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True)
+        try:
+            r = subprocess.run([str(program), "agent", "token"], env=dict(env), capture_output=True, text=True, timeout=_TOKEN_TIMEOUT)  # nosec B603
+        except subprocess.TimeoutExpired:
+            raise error_for(f"couldn't get an agent token from the node: unbrowse-node agent token didn't answer within {_TOKEN_TIMEOUT} s", 401, "unauthorized") from None
         token = r.stdout.strip()
         if r.returncode == 0 and token:
             return token
-        # 3: no agent key yet; the node makes its first once its key is open.
-        if r.returncode != 3 or time.monotonic() > deadline:
-            raise error_for(f"couldn't get an agent token from the node: {r.stderr.strip() or f'unbrowse-node agent token exited {r.returncode}'}", 401, "unauthorized")
-        time.sleep(0.5)
+        # The node makes its first agent key once its key is open.
+        if r.returncode != _NO_KEY_YET or time.monotonic() > deadline:
+            why = r.stderr.strip() or f"unbrowse-node agent token exited {r.returncode}"
+            raise error_for(f"couldn't get an agent token from the node: {why}", 401, "unauthorized")
+        time.sleep(_TOKEN_POLL)
 
 
-def bring(
+class Brought(NamedTuple):
+    """The node a client talks to (``ensure_node``): its address, a token for it, and the process to stop when this
+    started it. Unpacks as ``url, token, started``."""
+
+    url: str
+    token: str
+    started: Optional[Started]
+
+
+def _node_url(home: Union[str, Path, None], port: Optional[int], base_url: Optional[str], node_dir: Path) -> str:
+    # A home or port named here means that node, whatever UNBROWSE_NODE says.
+    if base_url:
+        return node_url(base_url)
+    named = None if home or port else os.environ.get("UNBROWSE_NODE")
+    return node_url(named or loopback(port or node_port(node_dir)))
+
+
+def _node_env(node_dir: Path, port: Optional[int], env: Optional[Mapping[str, Optional[str]]]) -> Dict[str, str]:
+    """This process's environment for the node, with its home and port, and ``env`` on top (None takes a name out)."""
+    out: Dict[str, str] = {**os.environ, "UNBROWSE_HOME": str(node_dir), **({"UNBROWSE_PORT": str(port)} if port else {})}
+    for k, v in (env or {}).items():
+        if v is None:
+            out.pop(k, None)
+        else:
+            out[k] = v
+    return out
+
+
+def _start_and_wait(url: str, found: Optional[Path], node_env: Mapping[str, str], output: Output, deadline: float) -> Started:
+    """Starts the node and waits until it answers at ``url``; a node that exits or doesn't answer in time is stopped and
+    said, with its last lines."""
+    if found is None:
+        raise error_for(
+            f"no node answers at {url}, and there's no unbrowse-node here to start: install Unbrowse (pip install unbrowse on a "
+            "supported machine, or npm install -g unbrowse), or set UNBROWSE_BIN to the folder that holds unbrowse-node",
+            0,
+            "unreachable",
+        )
+    started = _launch(found, node_env, output)
+    while not _answers(url):
+        if started.exited or time.monotonic() > deadline:
+            started.stop()
+            why = started.recent_output()
+            raise error_for(f"the node at {found} didn't come up at {url}" + (f":\n{why}" if why else ""), 0, "unreachable")
+        time.sleep(_READY_POLL)
+    return started
+
+
+def _token_for(token: Optional[str], own: bool, found: Optional[Path], node_env: Mapping[str, str], deadline: float) -> str:
+    """The token to use: the one given, else the environment's for a node this didn't start or name, else one read from
+    the node program."""
+    # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
+    tok = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
+    if tok:
+        return tok
+    if found is None:
+        raise no_token()
+    return _agent_token(found, node_env, deadline)
+
+
+def ensure_node(
     home: Union[str, Path, None] = None,
     port: Optional[int] = None,
     program: Union[str, Path, None] = None,
@@ -112,50 +192,26 @@ def bring(
     base_url: Optional[str] = None,
     ready_timeout: float = 60.0,
     env: Optional[Mapping[str, Optional[str]]] = None,
-    output: str = "ignore",
-) -> Tuple[str, Optional[str], Optional[Started]]:
+    output: Output = "ignore",
+) -> Brought:
     """Finds the node a client talks to, starting one when none answers: its address, a token for it, and the process
-    to stop when this started it."""
+    to stop when this started it. The options are ``Unbrowse.start``'s."""
     node_dir = Path(home) if home else node_home()
-    p = port or node_port(node_dir)
-    url = (base_url or (f"http://127.0.0.1:{p}" if home or port else os.environ.get("UNBROWSE_NODE") or f"http://127.0.0.1:{p}")).rstrip("/")
+    url = _node_url(home, port, base_url, node_dir)
     deadline = time.monotonic() + ready_timeout
     found = node_program(program)
-    node_env: Dict[str, str] = {**os.environ, "UNBROWSE_HOME": str(node_dir), **({"UNBROWSE_PORT": str(port)} if port else {})}
-    for k, v in (env or {}).items():
-        if v is None:
-            node_env.pop(k, None)
-        else:
-            node_env[k] = v
-    started: Optional[Started] = None
-    if not _answers(url):
-        if found is None:
-            raise error_for(
-                f"no node answers at {url}, and there's no unbrowse-node here to start: install Unbrowse (pip install unbrowse on a "
-                "supported machine, or npm install -g unbrowse), or set UNBROWSE_BIN to the folder that holds unbrowse-node",
-                0,
-                "unreachable",
-            )
-        started = _launch(found, node_env, output)
-        while not _answers(url):
-            if started.exited or time.monotonic() > deadline:
-                started.stop()
-                why = started.said()
-                raise error_for(f"the node at {found} didn't come up at {url}" + (f":\n{why}" if why else ""), 0, "unreachable")
-            time.sleep(0.25)
-    # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
-    own = started is not None or home is not None
-    tok: Optional[str] = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
-    if not tok and found is not None:
-        try:
-            tok = _agent_token(found, node_env, deadline)
-        except Exception:
-            if started is not None:
-                started.stop()
-            raise
-    if not tok:
-        raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)", 401, "unauthorized")
-    return url, tok, started
+    node_env = _node_env(node_dir, port, env)
+    started = None if _answers(url) else _start_and_wait(url, found, node_env, output, deadline)
+    try:
+        tok = _token_for(token, started is not None or home is not None, found, node_env, deadline)
+    except Exception:
+        if started is not None:
+            started.stop()
+        raise
+    return Brought(url, tok, started)
 
 
-__all__ = ["bring", "node_program", "Started"]
+bring = ensure_node
+"""The name ``ensure_node`` had before."""
+
+__all__ = ["ensure_node", "bring", "Brought", "node_program", "Started"]

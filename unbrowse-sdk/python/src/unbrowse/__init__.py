@@ -4,9 +4,10 @@ the node's records as they cross the wire, generated from its agent-api.json."""
 
 from . import _generated as wire
 from ._generated import OwnerCommands
+from ._http import DEFAULT_NODE
 from .browser import Browser
-from .client import (
-    DEFAULT_NODE,
+from .client import BrowserMode, UnbrowseNode
+from .errors import (
     AuthenticationError,
     BadRequestError,
     BrowserMissingError,
@@ -18,14 +19,13 @@ from .client import (
     PaymentRequiredError,
     PermissionDeniedError,
     UnbrowseError,
-    UnbrowseNode,
     UnprocessableEntityError,
 )
+from .models import AnswerField, AnswerFields, BrowseReply, BrowserState, CallResult, Capabilities, Card, Cut, DoResult, JudgeResult, LearnedRoute, Login, NetworkEntry, NetworkOffers, NetworkSkipped, OfferedEntry, PageAnswer, PagesResult, PaymentRefused, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Truncated, Whoami, WrongPage
+from .owner import BOUNTY_UNIT, UnbrowseOwner, check_bounty_amount
 
 # The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
 Unbrowse = UnbrowseNode
-from .models import AnswerField, AnswerFields, BrowseReply, CallResult, Capabilities, Card, Cut, DoResult, JudgeResult, LearnedRoute, Login, NetworkEntry, NetworkOffers, NetworkSkipped, OfferedEntry, PageAnswer, PagesResult, PaymentRefused, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Truncated, Whoami, WrongPage
-from .owner import BOUNTY_UNIT, UnbrowseOwner, check_bounty_amount
 
 __version__ = "0.1.0"
 
@@ -50,6 +50,8 @@ __all__ = [
     "NodeConnectionError",
     "NodeTimeoutError",
     "Browser",
+    "BrowserMode",
+    "BrowserState",
     "DEFAULT_NODE",
     "Route",
     "RouteInput",

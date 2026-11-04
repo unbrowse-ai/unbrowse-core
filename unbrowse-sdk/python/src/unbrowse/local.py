@@ -1,5 +1,5 @@
-"""Where the node on this machine keeps what its owner reads: its directory, the owner's token and its port. The same
-as the TypeScript package's ``unbrowse/local``."""
+"""Where the node on this machine keeps what its owner reads: its directory, the owner's token and its port, and the
+address it answers at. The same as the TypeScript package's ``unbrowse/local``."""
 
 from __future__ import annotations
 
@@ -7,6 +7,16 @@ import json
 import os
 from pathlib import Path
 from typing import Optional, Union
+
+DEFAULT_PORT = 7788
+"""The port a node answers on when neither ``UNBROWSE_PORT`` nor its settings name another."""
+
+_LAST_PORT = 65535
+
+
+def loopback(port: int = DEFAULT_PORT) -> str:
+    """The address of a node on this machine at ``port``."""
+    return f"http://127.0.0.1:{port}"
 
 
 def node_home() -> Path:
@@ -23,18 +33,24 @@ def owner_token(home: Union[str, Path, None] = None) -> Optional[str]:
         return None
 
 
+def _is_port(value: object) -> bool:
+    # A bool is an int to Python, never a port.
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= _LAST_PORT
+
+
 def node_port(home: Union[str, Path, None] = None) -> int:
-    """The node's port: ``UNBROWSE_PORT``, else ``api_port`` in its settings, else 7788."""
+    """The node's port: ``UNBROWSE_PORT``, else ``api_port`` in its settings, else 7788. A value that isn't a port
+    (not a number, 0, past 65535) is passed over for the next."""
     named = os.environ.get("UNBROWSE_PORT", "")
-    if named.isdigit() and 0 < int(named) < 65536:
+    if named.isdigit() and _is_port(int(named)):
         return int(named)
     try:
         port = json.loads((Path(home or node_home()) / "settings.json").read_text()).get("api_port")
     except (OSError, ValueError, AttributeError):
-        return 7788
-    return port if isinstance(port, int) and not isinstance(port, bool) and port > 0 else 7788
+        return DEFAULT_PORT
+    return port if _is_port(port) else DEFAULT_PORT
 
 
 def node_address(home: Union[str, Path, None] = None) -> str:
     """The node's address on this machine: ``UNBROWSE_NODE``, else 127.0.0.1 on its port."""
-    return os.environ.get("UNBROWSE_NODE") or f"http://127.0.0.1:{node_port(home)}"
+    return os.environ.get("UNBROWSE_NODE") or loopback(node_port(home))

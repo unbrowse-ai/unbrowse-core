@@ -73,7 +73,9 @@ print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 
 `UnbrowseNode(token=None, base_url=None, timeout=330)`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `base_url` to
 `UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
-minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
+minute). `base_url` must be an `http://` or `https://` address: anything else (`file:`, a bare `host:port`) raises
+`ValueError` when the client is made. The client is synchronous; in async code, wrap calls in `asyncio.to_thread`. An
+`auto_start` client used from several threads at once starts one node.
 
 ## Say what you want
 
@@ -292,7 +294,9 @@ for name, payload in owner.events():  # ("open", None) first; ends when the node
 ```
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
-`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it.
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it. With no
+token, requests go unsigned, for a proxy in front of the node that signs them; when the node refuses one, the
+`AuthenticationError` says where the token is.
 
 There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
 password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
@@ -350,6 +354,10 @@ except NodeConnectionError:
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `base_url` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |
 
+A plain `UnbrowseError` carries the rest: `unsupported` (status 0) when the node is too old for what was asked (`do`'s
+`browser="never"`, `do_pages`), and `http_<status>` for a status the table doesn't name. A failure found before any
+request uses the status the node would have answered (no token: 401) or 0.
+
 ## HTTP
 
 Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`.
@@ -365,6 +373,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcp_server()` | `POST /mcp` |
+| `primitive(tool, args)` | any agent primitive by its MCP tool's name, answering the node's own JSON (the adapters' way in) |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop

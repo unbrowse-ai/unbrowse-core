@@ -3,27 +3,33 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.parse
-import warnings
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 
 from . import _generated as wire
 from ._generated import OwnerCommands
-from .client import DEFAULT_NODE, _send, error_for
-
-# A call the owner runs may heal by walking the site again: it can take minutes.
-DEFAULT_TIMEOUT = 330.0
+from ._deprecated import deprecated
+from ._http import DEFAULT_NODE, DEFAULT_TIMEOUT, node_url, send
+from .errors import AuthenticationError, error_for
 
 # ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
 BOUNTY_UNIT = 1000
 
 
+def _is_bounty_amount(amount: object) -> bool:
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return False
+    if not math.isfinite(amount) or amount <= 0 or amount != int(amount):
+        return False
+    return int(amount) % BOUNTY_UNIT == 0
+
+
 def check_bounty_amount(amount: float) -> None:
     """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
-    the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
-    ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
+    the stake the bounties take. ``bounty_post`` checks it before anything is sent, so the error has status 0."""
+    if not _is_bounty_amount(amount):
         raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
 
 
@@ -38,14 +44,14 @@ class UnbrowseOwner(OwnerCommands):
 
     ``token`` defaults to ``UNBROWSE_OWNER_TOKEN``: the node writes a fresh one to ``~/.unbrowse/owner.token`` every
     start, which ``unbrowse.local.owner_token()`` reads. With none, requests go unsigned, for a proxy in front of the
-    node that signs them. ``base_url`` defaults to ``UNBROWSE_NODE``, then http://127.0.0.1:7788; ``timeout``
+    node that signs them; a node that refuses one raises ``AuthenticationError`` saying where the token is. ``base_url`` defaults to ``UNBROWSE_NODE``, then http://127.0.0.1:7788; ``timeout``
     (seconds) to 330.
 
     The owner's token can do anything on the node, the vault included. Keep it on this machine.
     """
 
     def __init__(self, token: Optional[str] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
-        self.base_url = (base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE).rstrip("/")
+        self.base_url = node_url(base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE)
         self._token = token or os.environ.get("UNBROWSE_OWNER_TOKEN")
         self.timeout = timeout
 
@@ -53,35 +59,52 @@ class UnbrowseOwner(OwnerCommands):
         # Never the token.
         return f"UnbrowseOwner(base_url={self.base_url!r})"
 
+    def _send(self, method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
+        try:
+            return send(self.base_url, self._token, method, path, body, timeout, raw=raw)
+        except AuthenticationError as e:
+            if self._token:
+                raise
+            # Unsigned, and no proxy signed it: say where the token is rather than only that the node refused.
+            raise error_for(
+                f"{e.message}: no owner token was sent. Pass token=, set UNBROWSE_OWNER_TOKEN, or read the node's with unbrowse.local.owner_token()",
+                e.status,
+                e.code,
+                e.body,
+            ) from None
+
     def command(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:
         """Any owner command by the node's name for it, with its arguments as the node takes them:
         ``command("activity", {"limit": 50})``."""
-        return _send(self.base_url, self._token, "POST", f"/owner/{urllib.parse.quote(name, safe='')}", args or {}, self.timeout)
+        return self._send("POST", f"/owner/{urllib.parse.quote(name, safe='')}", args or {}, self.timeout)
 
     def address(self) -> str:
         """This node's own address alone: where to send it gas (``identity``)."""
         return self.identity()["address"]
 
-    def agent_create(self, name: str, cap_usdc: Optional[float] = None, days: Optional[int] = None, cap_unb: Optional[float] = None) -> wire.NewAgent:  # type: ignore[override]
-        """Make an agent key: ``cap_usdc`` is the most it spends a day, in USDC, and ``days`` how long it lasts. Its setup
-        is answered once. ``cap_unb`` is the same cap under its old name, deprecated."""
+    def agent_create(self, name: str, cap_usdc: Optional[float] = None, days: Optional[int] = None, cap_unb: Optional[float] = None) -> wire.NewAgent:
+        """Make an agent key: ``cap_usdc`` is the most it spends a day, in USDC, and ``days`` how long it lasts; both are
+        needed. Its setup is answered once. ``cap_unb`` is the same cap under its old name, deprecated: the signature
+        takes ``cap_usdc`` as optional only so that code passing ``cap_unb`` instead still runs."""
         if cap_unb is not None:
-            warnings.warn("agent_create(cap_unb=...) is deprecated: pass cap_usdc (the amount is USDC)", DeprecationWarning, stacklevel=2)
+            deprecated("agent_create(cap_unb=...)", "pass cap_usdc (the amount is USDC)")
         cap = cap_usdc if cap_usdc is not None else cap_unb
-        if cap is None or days is None:
-            raise TypeError("agent_create needs name, cap_usdc and days")
+        lacking: List[str] = [n for n, v in (("cap_usdc", cap), ("days", days)) if v is None]
+        if lacking:
+            raise TypeError(f"agent_create() missing required argument{'s' if len(lacking) > 1 else ''}: {' and '.join(lacking)}")
         # The cap goes under its old name too, the one a node from before the rename reads; the amount is USDC either way.
-        return self.command("agent_create", {"name": name, "cap_usdc": cap, "cap_unb": cap, "days": days})
+        return cast(wire.NewAgent, self.command("agent_create", {"name": name, "cap_usdc": cap, "cap_unb": cap, "days": days}))
 
     def set_max_fetch(self, usdc: float) -> wire.Settings:
         """Set the most the node pays, in USDC, to fetch one route another contributor lists (0 uses only free routes and
         the node's own). Agents spend up to it on their own; nothing asks the owner."""
-        settings: Dict[str, Any] = dict(self.settings())
-        settings["max_fetch_usdc"] = usdc
-        return self.save_settings(settings)  # type: ignore[arg-type]
+        # The settings as the node answers them are the settings it takes back, with the one field changed.
+        settings = cast(wire.SaveSettingsSettings, {**self.settings(), "max_fetch_usdc": usdc})
+        return self.save_settings(settings)
 
     def set_auto_stake(self, unb: Optional[float]) -> wire.Settings:
-        """Earn from routes I use (spec §74, §76.1 item 3): ``unb`` is the budget, the most UNB of the bond the node stakes
+        """Earn from routes I use (spec §74, §76.1 item 3): ``unb`` is the budget in UNB, the bond's own unit (fees, caps
+        and the per-fetch maximum are USDC; stakes are UNB), the most UNB of the bond the node stakes
         on the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
         budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
         entry the agents checked through can take it and mark the wallet (``backing()`` lists what it backs, and says so)."""
@@ -99,9 +122,9 @@ class UnbrowseOwner(OwnerCommands):
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
-        res = _send(self.base_url, self._token, "GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
+        res = self._send("GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
         with res:
-            return res.read()
+            return bytes(res.read())
 
     def events(self) -> Iterator[Tuple[str, Any]]:
         """The node's live events over ``GET /owner/events``, as ``(name, payload)`` pairs, the payload parsed as JSON.
@@ -110,10 +133,10 @@ class UnbrowseOwner(OwnerCommands):
         again then, and refetch what you show, since events sent while the line was down are gone. Close the
         generator to hang up."""
         # No timeout: the line stays open for as long as the node sends.
-        res = _send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
+        res = self._send("GET", "/owner/events", None, None, raw=True)
         with res:
             yield "open", None
-            name, data = "message", []
+            name, data = "message", cast(List[str], [])
             for raw in res:
                 line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:

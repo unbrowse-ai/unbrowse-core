@@ -14,21 +14,28 @@ fetches now: no install downloads it.
   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 import stat
-import subprocess
+import subprocess  # nosec B404 - the command's job is running the package's own programs
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-HERE = Path(__file__).resolve().parent
+from .programs import WINDOWS, app_bundle, bin_dir, exe, missing, skill_dir
+
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
     "agent", "auto-stake", "browser", "chain", "bounty", "domain", "earnings", "max-fetch", "money", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
     "vault", "wallet",
 }
-WINDOWS = sys.platform == "win32"
+
+# macOS's own launcher, by its full path: a program named `open` earlier on PATH isn't it.
+OPEN = "/usr/bin/open"
+# `open` hands the app to Launch Services and returns at once; a launcher that hangs is a broken machine.
+OPEN_TIMEOUT = 30
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
@@ -40,47 +47,12 @@ The node runs without a browser: search, call and whoami need none. Learning a p
 node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now."""
 
 
-def exe(program: str) -> str:
-    """A program's file name here: Windows' end in .exe."""
-    return program + ".exe" if WINDOWS else program
+class CliError(Exception):
+    """A failure the command reports in one line on stderr, exiting with ``status``."""
 
-
-def app_bundle() -> Optional[Path]:
-    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one this package carries, else one installed in
-    Applications. `None` when there is none."""
-    env = os.environ.get("UNBROWSE_APP")
-    if not env and sys.platform != "darwin":
-        return None
-    places = [Path(env)] if env else [HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"]
-    return next((a for a in places if (a / "Contents" / "MacOS" / "unbrowse-window").exists()), None)
-
-
-def bin_dir() -> Optional[Path]:
-    """Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (this package's, else an installed one),
-    else this package's `bin`. `None` when none has them, and the programs are then looked up on PATH."""
-    env = os.environ.get("UNBROWSE_BIN")
-    if env:
-        return Path(env)
-    app = app_bundle()
-    dirs = [app / "Contents" / "MacOS"] if app else []
-    return next((d for d in [*dirs, HERE / "bin"] if (d / exe("unbrowse-node")).exists()), None)
-
-
-def missing(what: str) -> str:
-    """What to say when the programs aren't here."""
-    return (
-        f"{what} comes in the wheel for this machine, and this one is the client alone. Install unbrowse on a "
-        "supported machine (macOS, Linux or Windows as released), or set UNBROWSE_BIN."
-    )
-
-
-def skill_dir() -> Optional[Path]:
-    """The skill the package carries, else the one in the repository this runs from."""
-    repo = [HERE.parents[3] / "skills" / "unbrowse"] if len(HERE.parents) > 3 else []
-    for d in [HERE / "skill", *repo]:
-        if (d / "SKILL.md").exists():
-            return d
-    return None
+    def __init__(self, message: str, status: int = 1):
+        super().__init__(message)
+        self.status = status
 
 
 def route(args: List[str]) -> Tuple[str, List[str]]:
@@ -93,9 +65,10 @@ def route(args: List[str]) -> Tuple[str, List[str]]:
 
 
 def install_skill(to: Optional[str] = None) -> Path:
+    """Puts the agent skill in ``to`` (default ``~/.claude/skills/unbrowse``), replacing what was there."""
     source = skill_dir()
     if source is None:
-        raise SystemExit("unbrowse: this package carries no skill")
+        raise CliError("this package carries no skill")
     dest = Path(to) if to else Path.home() / ".claude" / "skills" / "unbrowse"
     # Replaced whole: a file an earlier skill of this name left would read as part of this one.
     shutil.rmtree(dest, ignore_errors=True)
@@ -103,61 +76,73 @@ def install_skill(to: Optional[str] = None) -> Path:
     return dest
 
 
-def make_runnable(d: Path, programs) -> None:
-    """A wheel may be unpacked without the programs' mode."""
+def make_runnable(d: Path, programs: Iterable[str]) -> None:
+    """A wheel may be unpacked without the programs' mode. A program whose mode can't be changed is said, and left:
+    running it then fails with the reason."""
     for p in programs:
         f = d / exe(p)
         try:
             if f.exists() and not os.access(f, os.X_OK):
                 f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"unbrowse: can't make {f} runnable ({e.strerror})", file=sys.stderr)
+
+
+def _open_bundle(app: Path) -> int:
+    make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
+    try:
+        # The app the package found, by its own path, through macOS's own launcher.
+        return subprocess.call([OPEN, str(app)], timeout=OPEN_TIMEOUT)  # nosec B603
+    except subprocess.TimeoutExpired:
+        raise CliError(f"opening {app} didn't return within {OPEN_TIMEOUT} s") from None
+    except OSError as e:
+        raise CliError(f"can't open {app} ({e.strerror})") from None
+
+
+def _open_window(d: Optional[Path]) -> int:
+    window = d / exe("unbrowse-window") if d else None
+    if d is None or window is None or not window.exists():
+        raise CliError(f"there's no Unbrowse app here. {missing('The window')}")
+    make_runnable(d, (*PROGRAMS, "unbrowse-window"))
+    # On its own: the window outlives this command, as an app opened from a launcher would, so nothing waits for it.
+    try:
+        subprocess.Popen([str(window)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_detached())  # nosec B603 - the package's own window
+    except OSError as e:
+        raise CliError(f"can't open {window} ({e.strerror})") from None
+    return 0
+
+
+def _detached() -> Dict[str, Any]:
+    # Popen's options for a process that outlives this one: its own session, or on Windows its own process group.
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
 
 
 def open_app() -> int:
     """Opens the window, which starts the node itself when none is running."""
     app = app_bundle()
-    if app is not None:
-        make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
-        try:
-            return subprocess.call(["open", str(app)])
-        except OSError as e:
-            print(f"unbrowse: can't open {app} ({e.strerror})", file=sys.stderr)
-            return 1
-    d = bin_dir()
-    window = d / exe("unbrowse-window") if d else None
-    if window is None or not window.exists():
-        print(f"unbrowse: there's no Unbrowse app here. {missing('The window')}", file=sys.stderr)
-        return 1
-    make_runnable(d, (*PROGRAMS, "unbrowse-window"))
-    # On its own: the window outlives this command, as an app opened from a launcher would.
-    flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
-    try:
-        subprocess.Popen([str(window)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
-    except OSError as e:
-        print(f"unbrowse: can't open {window} ({e.strerror})", file=sys.stderr)
-        return 1
-    return 0
+    return _open_bundle(app) if app is not None else _open_window(bin_dir())
 
 
 def run(program: str, args: List[str]) -> int:
+    """Runs one of the package's programs with ``args`` in place of this command, and answers its exit code."""
     d = bin_dir()
     path = str(d / exe(program)) if d else (shutil.which(program) or program)
     if d:
         make_runnable(d, PROGRAMS)
     try:
-        # Windows has no exec: the program runs as a child, and its exit code is this one's.
+        # Windows has no exec: the program runs as a child for as long as it runs (the node runs until stopped, so
+        # nothing times it out), and its exit code is this one's.
         if WINDOWS:
-            return subprocess.call([path, *args])
-        os.execv(path, [path, *args])
+            return subprocess.call([path, *args])  # nosec B603 - the package's own program, with the user's own words
+        os.execv(path, [path, *args])  # nosec B606 - exec of the package's own program, with the user's own words
     except OSError as e:
-        print(f"unbrowse: can't run {program} ({e.strerror}). {missing(program)}", file=sys.stderr)
-        return 127
+        raise CliError(f"can't run {program} ({e.strerror}). {missing(program)}", 127) from None
     return 0  # not reached: execv replaced this process
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
+def _dispatch(args: List[str]) -> int:
     if not args or args[0] in ("help", "--help", "-h"):
         print(USAGE)
         return 0
@@ -172,6 +157,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     program, rest = route(args)
     return run(program, rest)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """The ``unbrowse`` command: what ``argv`` (default the process's own) asks for, answering the exit code. A failure
+    is said in one line on stderr."""
+    try:
+        return _dispatch(list(sys.argv[1:] if argv is None else argv))
+    except CliError as e:
+        print(f"unbrowse: {e}", file=sys.stderr)
+        return e.status
+
+
+__all__ = ["main", "route", "install_skill", "open_app", "run", "CliError"]
 
 
 if __name__ == "__main__":
