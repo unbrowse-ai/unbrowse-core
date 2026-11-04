@@ -214,7 +214,7 @@ impl BrowserMint {
     /// Executes one request in the browser: the site's page is open (for
     /// same-origin context and its cookies), then a `fetch` with the request's
     /// method, headers and body runs in it. Works for POSTs, which a plain
-    /// navigation can't carry. The response comes back as an [`Exchange`], and
+    /// navigation can't carry. The response comes back as an [`Exchange`](crate::trace::Exchange), and
     /// every cookie the browser picked up joins the jar.
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());

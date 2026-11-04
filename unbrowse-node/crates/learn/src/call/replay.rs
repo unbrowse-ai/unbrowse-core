@@ -842,7 +842,9 @@ mod tests {
         assert!(!shape_matches(&recorded, &serde_json::json!({ "crates": [{ "name": "number" }] })));
     }
 
-    fn traces() -> Vec<crate::trace::Trace> {
+    /// Two walks of one shop: its page, then an API call carrying a different minted cookie each time; the second
+    /// walk opens on its page too only when `page_twice` says so.
+    pub(super) fn walks(page_twice: bool) -> Vec<crate::trace::Trace> {
         let page = Exchange {
             method: "GET".into(),
             url: "https://shop.example/app".parse().unwrap(),
@@ -869,8 +871,12 @@ mod tests {
         };
         vec![
             crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
-            crate::trace::Trace { exchanges: vec![page, api("px_bbb_222222")], inputs: vec![] },
+            crate::trace::Trace { exchanges: if page_twice { vec![page, api("px_bbb_222222")] } else { vec![api("px_bbb_222222")] }, inputs: vec![] },
         ]
+    }
+
+    fn traces() -> Vec<crate::trace::Trace> {
+        walks(true)
     }
 
     /// Answers from canned responses and hands out a browser-minted session cookie,
@@ -923,34 +929,7 @@ mod reseed_tests {
     use std::cell::Cell;
 
     fn traces() -> Vec<crate::trace::Trace> {
-        let page = Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
-            request_headers: vec![],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
-            main_frame: None,
-        };
-        let api = |pxhd: &str| Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/api/p/list".parse().unwrap(),
-            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
-            request_body: None,
-            status: 200,
-            response_headers: vec![],
-            response_body: Some(r#"{"items":[]}"#.into()),
-            response_mime: "application/json".into(),
-            resource_type: None,
-            main_frame: None,
-        };
-        vec![
-            crate::trace::Trace { exchanges: vec![page, api("px_aaa_111111")], inputs: vec![] },
-            crate::trace::Trace { exchanges: vec![api("px_bbb_222222")], inputs: vec![] },
-        ]
+        super::tests::walks(false)
     }
 
     /// The first plain run is blocked; the runner re-mints its session from the root,
