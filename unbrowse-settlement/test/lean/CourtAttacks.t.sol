@@ -83,7 +83,7 @@ contract CourtAttacksTest is ListingsBase {
         vm.prank(reporter);
         court.reveal(a, sa, b, sb);
         assertEq(st.frauds(address(w)), 1, "convicted");
-        (,, uint256 f,,,) = s.bondOf(address(w));
+        (, uint256 f,,,) = s.bondOf(address(w));
         assertEq(f, 0, "bond forfeited");
     }
 

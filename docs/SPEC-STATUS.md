@@ -19,8 +19,8 @@ so. The counts below are counted from the rows of the two parts.
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
 | §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
-| §6–§11 (163 rules) | 74 | 11 | 1 | 10 | 65 | 2 |
-| **All 326** | **142** | **51** | **15** | **31** | **85** | **2** |
+| §6–§11 (163 rules) | 73 | 11 | 1 | 10 | 66 | 2 |
+| **All 326** | **141** | **51** | **15** | **31** | **86** | **2** |
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
@@ -39,7 +39,7 @@ bounties (`DeployLean`, `chain deploy`, the devnet).
 
 The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
 client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
-on by default, with `bounty auto off` to stop it. Since §84 a release is the node naming the owner's next paid call to the
+off by default since the external security review round 3, 2026-11-04 (R8.35 departs: `bounty auto on` starts it), and a release or decline waits on the owner's yes. Since §84 a release is the node naming the owner's next paid call to the
 reported entry once the agent says yes; the node then claims that line itself.
 
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
@@ -50,10 +50,16 @@ relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against t
 the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
 changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
 
+Spec §92 item D9 (core, 5 November 2026) closed a dodge in R6.9 without changing a status: a claim whose withholding
+swap failed, for example because a batch of claims was too big for the pool's 1% impact limit, used to be paid in full.
+Now the withheld half waits in Settlement as USDC for the claim's routes, is swapped and staked by the wallet's
+`stakeHeld` at most 0.5% of the pool a swap, and is forfeited by a fraud proof. It is never paid out. The 50% share is
+unchanged.
+
 The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
 poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
 cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
-R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first),
+R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first; delegation itself was retired by spec §89 on 4 November 2026),
 R6.16 (commitments bind the evidence; granted keys judged at the commitment), R2.18 (credit final after 7 epochs) and
 R4.14 (an HTTP binding's inception is its bind time). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
 the papers by a separate run; R2.18's finality is a spec change still to be written.

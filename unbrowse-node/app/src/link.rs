@@ -131,6 +131,55 @@ pub struct Link {
     pub nonce: String,
     pub signature: String,
     pub linked: u64,
+    /// The node's seal over the link (`seal`), made when the owner confirmed it: a link file another program wrote,
+    /// which the owner never confirmed, has none, and its wallet gets no withdrawal until the owner confirms it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
+}
+
+/// What a link's seal is over: the node, the wallet and the wallet's signature.
+fn sealed_words(node: &str, l: &Link) -> String {
+    format!("unbrowse owner link v1 {} {} {} {}", node.to_lowercase(), l.owner.to_lowercase(), l.nonce, l.signature)
+}
+
+const SEAL_LABEL: &str = "owner-link";
+
+/// `l`, sealed by the node whose root key is in `keys`: the owner confirmed it.
+pub fn seal(keys: &dyn unbrowse_core::KeyStore, mut l: Link) -> Result<Link, String> {
+    let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
+    let node = unbrowse_core::identity::load_or_create(keys).map_err(|e| e.to_string())?.address.to_checksum();
+    l.seal = Some(unbrowse_core::owner_pass::seal_text(&root, SEAL_LABEL, &sealed_words(&node, &l)));
+    Ok(l)
+}
+
+/// Whether the node whose root key is in `keys` sealed `l`.
+pub fn is_sealed(keys: &dyn unbrowse_core::KeyStore, l: &Link) -> bool {
+    let (Ok(root), Ok(id)) = (unbrowse_core::RootKey::load(keys), unbrowse_core::identity::load_or_create(keys)) else {
+        return false;
+    };
+    l.seal.as_deref().is_some_and(|mac| unbrowse_core::owner_pass::sealed_text(&root, SEAL_LABEL, &sealed_words(&id.address.to_checksum(), l), mac))
+}
+
+/// The wallet withdrawals go to: the linked one, once the owner confirmed it. A link the node didn't seal (its file was
+/// written by something other than the node, or before links were sealed) is the wallet's signature alone, which
+/// whoever holds that wallet can make: the owner is asked, showing the address, and only a yes seals it and pays out
+/// there. A no withdraws nothing. No link: `None`, and the node keeps what it withdraws.
+pub async fn payout(node: St<'_>) -> Result<Option<Address>, String> {
+    let Some(l) = signed_in(node) else {
+        return Ok(None);
+    };
+    let wallet: Address = l.owner.parse().map_err(|_| format!("the linked wallet {} isn't an address", l.owner))?;
+    let keys = node.key()?;
+    if is_sealed(keys, &l) {
+        return Ok(Some(wallet));
+    }
+    let question = format!(
+        "Send this Unbrowse node's withdrawals to this wallet?\n\n{}\n\nThe node has no record of you confirming it: its link was written by something other than the node, or before the node kept such a record. Check it is your own wallet's address, as your wallet shows it, and allow it only then.",
+        l.owner
+    );
+    crate::owner_dialog::ask(Some(keys), question).await.map_err(|e| format!("the linked wallet {} isn't one you confirmed, so nothing was withdrawn ({e})", l.owner))?;
+    store::write_json(&path(), &unbrowse_files::LINK, &seal(keys, l)?)?;
+    Ok(Some(wallet))
 }
 
 /// What the owner's wallet signs. Addresses are lowercase, so the page, the node and the site's check write the same
@@ -429,7 +478,8 @@ pub fn link_wallet(node: St, owner: &str, nonce: &str, signature: &str) -> Resul
         return Err("that isn't the sign-in this node started: ask for the message again (`link_message`) and sign that".into());
     }
     verify(&me, &owner.to_checksum(None), nonce, signature)?;
-    let link = Link { owner: owner.to_checksum(None), nonce: nonce.into(), signature: signature.into(), linked: store::now() };
+    // `owner()` ran this only on the owner's yes to this wallet (`commands::asks_the_owner`), so the node seals it.
+    let link = seal(node.key()?, Link { owner: owner.to_checksum(None), nonce: nonce.into(), signature: signature.into(), linked: store::now(), seal: None })?;
     store::write_json(&path(), &unbrowse_files::LINK, &link)?;
     waiting().wallet = None;
     linked(node, &link);
@@ -499,7 +549,7 @@ async fn collect(site: &str, me: &str, nonce: &str) -> Result<Link, String> {
         if let Some(r) = got.ok().filter(|r| r.status().is_success()) {
             let s: Signed = r.json().await.map_err(|e| format!("the site's answer: {e}"))?;
             verify(me, &s.owner, nonce, &s.signature)?;
-            return Ok(Link { owner: address(&s.owner)?.to_checksum(None), nonce: nonce.into(), signature: s.signature, linked: store::now() });
+            return Ok(Link { owner: address(&s.owner)?.to_checksum(None), nonce: nonce.into(), signature: s.signature, linked: store::now(), seal: None });
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -517,6 +567,10 @@ async fn keep_once_confirmed(keys: Option<&(dyn unbrowse_core::KeyStore + Send +
         link.owner
     );
     crate::owner_dialog::ask(keys, question).await.map_err(|e| format!("the sign-in page answered with the wallet {}, which you didn't confirm, so it isn't linked ({e})", link.owner))?;
+    let link = match keys {
+        Some(k) => seal(k, link)?,
+        None => link,
+    };
     store::write_json(&path(), &unbrowse_files::LINK, &link)?;
     Ok(link)
 }
@@ -615,7 +669,7 @@ mod tests {
         // What the relay answers: the thief's own wallet, signed over this node and the nonce the page showed it.
         let signature = signed(&thief, &node, nonce);
         verify(&node, &thief.address().to_string(), nonce, &signature).expect("the site's own signature checks: the dialog is what stops it");
-        let link = Link { owner: thief.address().to_checksum(None), nonce: nonce.into(), signature, linked: store::now() };
+        let link = Link { owner: thief.address().to_checksum(None), nonce: nonce.into(), signature, linked: store::now(), seal: None };
         for answer in [None, Some(false)] {
             crate::owner_dialog::answer_in_test(answer);
             let refused = rt.block_on(keep_once_confirmed(None, link.clone())).unwrap_err();
@@ -643,7 +697,7 @@ mod tests {
         let wallet = PrivateKeySigner::random();
         let node = PrivateKeySigner::random().address().to_string();
         let nonce = "00112233445566778899aabbccddeeff";
-        let link = Link { owner: wallet.address().to_checksum(None), nonce: nonce.into(), signature: signed(&wallet, &node, nonce), linked: store::now() };
+        let link = Link { owner: wallet.address().to_checksum(None), nonce: nonce.into(), signature: signed(&wallet, &node, nonce), linked: store::now(), seal: None };
         for passphrase in [None, Some(owners)] {
             let l = link.clone();
             let task = rt.spawn(async move { keep_once_confirmed(Some(keys), l).await });
@@ -668,6 +722,40 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// External security review round 3, 2026-11-04. A program running as the owner can write the link file itself,
+    /// naming a wallet of its own with that wallet's own signature, which checks out. The node pays a withdrawal only to
+    /// a wallet it sealed as the owner's when the owner confirmed it: a link it didn't seal waits on the owner's yes,
+    /// showing the address, and a no withdraws nothing. Once allowed it is sealed and asks no more; a seal moved onto
+    /// another wallet's link opens nothing.
+    #[test]
+    fn a_link_file_the_node_did_not_write_takes_no_withdrawal_until_the_owner_confirms_it() {
+        let home = store::scratch_home("link-sealed");
+        let node = crate::testchain::node("link-sealed");
+        let me = crate::identity(&node).unwrap().address;
+        let thief = PrivateKeySigner::random();
+        let forged = Link { owner: thief.address().to_checksum(None), nonce: "n-1".into(), signature: signed(&thief, &me, "n-1"), linked: store::now(), seal: None };
+        store::write_json(&path(), &unbrowse_files::LINK, &forged).unwrap();
+        assert!(signed_in(&node).is_some(), "the wallet's own signature checks out: only the node's seal tells it apart");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for answer in [None, Some(false)] {
+            crate::owner_dialog::answer_in_test(answer);
+            assert!(rt.block_on(payout(&node)).is_err(), "no yes, no withdrawal to {}", forged.owner);
+        }
+        assert!(crate::owner_dialog::asked_in_test().iter().all(|q| q.contains(&forged.owner)), "the question shows the wallet");
+        crate::owner_dialog::answer_in_test(Some(true));
+        assert_eq!(rt.block_on(payout(&node)).unwrap(), Some(thief.address()), "the owner's yes");
+        crate::owner_dialog::answer_in_test(None);
+        assert_eq!(rt.block_on(payout(&node)).unwrap(), Some(thief.address()), "sealed once allowed");
+        assert_eq!(crate::owner_dialog::asked_in_test().len(), 3, "and not asked again");
+        // The seal names its wallet: on another wallet's link it opens nothing.
+        let other = PrivateKeySigner::random();
+        let moved = Link { owner: other.address().to_checksum(None), signature: signed(&other, &me, "n-1"), ..load(&me).unwrap() };
+        assert!(moved.seal.is_some());
+        store::write_json(&path(), &unbrowse_files::LINK, &moved).unwrap();
+        assert!(rt.block_on(payout(&node)).is_err(), "a moved seal");
         let _ = std::fs::remove_dir_all(home);
     }
 

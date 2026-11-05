@@ -3,16 +3,16 @@
 //! - **from your routes**: the contributor share of the lines that paid this wallet's entries, less what each route's
 //!   pool took of it (R6.25), and a skill's author share (R4.9);
 //! - **from serving**: the serving share of lines that named this node as a server (R4.3);
-//! - **from verifying**: what its stake earned from route pools (R6.26), collected and still to collect;
-//! - **from delegating**: what its delegations earned after each verifier's commission (R6.30).
+//! - **from verifying**: what its stake earned from route pools (R6.26), collected and still to collect.
 //!
-//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the bond is short)
-//! covers every role a claim paid it in. A claim's take is split between roles by what each role was owed in that
-//! transaction, read from its own `Claimed` and `Pooled` events with the contract's arithmetic, and a pool collection is
-//! all verifying, or all delegating when the "route" it collects is a wallet's vault. A vesting tranche is withdrawable
-//! once `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes
-//! everything vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the
-//! wallet's `vestingOf` and `vestedOf`.
+//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the wallet lists,
+//! whether the withheld half was swapped then or waits as USDC) covers every role a claim paid it in. A claim's take is
+//! split between roles by what each role was owed in that transaction, read from its own `Claimed` and `Pooled` events
+//! with the contract's arithmetic, and a pool collection is all verifying. A vesting tranche is withdrawable once
+//! `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes everything
+//! vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the wallet's
+//! `vestingOf` and `vestedOf`. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
+//! earning, so it isn't read here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,9 +35,10 @@ pub struct Line {
     pub withdrawable: f64,
     /// Already withdrawn to the wallet.
     pub withdrawn: f64,
-    /// Withheld into the bond as UNB while the bond was short (R6.8): not USDC to withdraw.
+    /// Withheld into the bond (R6.8, R6.9): staked as UNB, or USDC waiting to be when the claim couldn't swap it. Not
+    /// USDC to withdraw.
     pub to_bond: f64,
-    /// Earned on the chain and not yet collected (a route pool's or a vault's): collecting it vests it.
+    /// Earned on the chain and not yet collected (a route pool's): collecting it vests it.
     pub uncollected: f64,
     /// Held with stake a fraud proof froze, until its vote ends (§73.5 item 6): paid back if the vote spares it,
     /// burned if not.
@@ -49,7 +50,6 @@ pub struct Earnings {
     pub routes: Line,
     pub serving: Line,
     pub verifying: Line,
-    pub delegating: Line,
     /// The wallet's own totals as Settlement keeps them, which the roles' vesting and withdrawable add up to.
     pub vesting: f64,
     pub withdrawable: f64,
@@ -66,13 +66,6 @@ enum Role {
     Routes,
     Serving,
     Verifying,
-    Delegating,
-}
-
-/// A vault's key as a pool collection names it: a wallet's address, left-padded (`collect_delegation`). Route keys are
-/// hashes, so one with twelve zero bytes in front is a wallet.
-fn is_vault(route: FixedBytes<32>) -> bool {
-    route.0[..12].iter().all(|b| *b == 0)
 }
 
 /// The contributor's take of one claimed line, as `_claim` computes it: a skill's author share, or the contributor
@@ -152,12 +145,11 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
         }
     }
 
-    // Pool collections: verifying, or delegating for a vault.
+    // Pool collections: verifying.
     let mut collected: HashMap<FixedBytes<32>, Role> = HashMap::new();
     for l in chain::logs(&p, mine(LeanSettlement::PoolCollected::SIGNATURE_HASH), from, None).await? {
-        let Ok(ev) = LeanSettlement::PoolCollected::decode_log(&l.inner) else { continue };
         if let Some(t) = l.transaction_hash {
-            collected.insert(t, if is_vault(ev.route) { Role::Delegating } else { Role::Verifying });
+            collected.insert(t, Role::Verifying);
         }
     }
 
@@ -207,7 +199,6 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
                 Role::Routes => &mut out.routes,
                 Role::Serving => &mut out.serving,
                 Role::Verifying => &mut out.verifying,
-                Role::Delegating => &mut out.delegating,
             };
             // A role's share of the take, applied to each tranche and to what was withheld, as a fraction of units.
             let share = |x: U256| d.usdc_f(x * part / take);
@@ -223,7 +214,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
         }
     }
 
-    // Still to collect, and held: from each route this wallet staked on, and each wallet it delegated to.
+    // Still to collect, and held: from each route this wallet staked on.
     for r in chain::staked_routes(&p, stakes, from, me).await? {
         let v = st.stakeOf(r, me).call().await.map_err(e)?;
         out.verifying.uncollected += d.usdc_f(v.earned);
@@ -233,21 +224,12 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
             out.verifying.held += d.usdc_f(f.held);
         }
     }
-    let df = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Delegated::SIGNATURE_HASH).topic1(me.into_word());
-    let mut seen = std::collections::HashSet::new();
-    for l in chain::logs(&p, df, from, None).await? {
-        let Ok(ev) = RouteStakes::Delegated::decode_log(&l.inner) else { continue };
-        if seen.insert(ev.wallet) {
-            out.delegating.uncollected += d.usdc_f(st.positionOf(ev.wallet, me).call().await.map_err(e)?.earned);
-        }
-    }
     out.vesting = d.usdc_f(s.vestingOf(me).call().await.map_err(e)?);
     out.withdrawable = d.usdc_f(s.vestedOf(me).call().await.map_err(e)?);
     Ok(out)
 }
 
-/// `collect_earnings`: collects everything still to collect, from each route this wallet's stake earned on and each
-/// wallet it delegated to, as one tap does in the window. Each collection vests like a claim. Answers the transactions.
+/// `collect_earnings`: collects everything still to collect, from each route this wallet's stake earned on, as one tap does in the window. Each collection vests like a claim. Answers the transactions.
 pub async fn collect_all(chain: &Chain, keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<Vec<String>, String> {
     let d = chain.deployed()?;
     let me = chain::owner_address(keys)?;
@@ -258,14 +240,6 @@ pub async fn collect_all(chain: &Chain, keys: &(dyn unbrowse_core::KeyStore + Sy
     for r in chain::staked_routes(&p, stakes, d.block, me).await? {
         if !st.stakeOf(r, me).call().await.map_err(|e| e.to_string())?.earned.is_zero() {
             txs.push(chain::collect_pool(chain, keys, &format!("{r:#x}")).await?);
-        }
-    }
-    let df = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Delegated::SIGNATURE_HASH).topic1(me.into_word());
-    let mut seen = std::collections::HashSet::new();
-    for l in chain::logs(&p, df, d.block, None).await? {
-        let Ok(ev) = RouteStakes::Delegated::decode_log(&l.inner) else { continue };
-        if seen.insert(ev.wallet) && !st.positionOf(ev.wallet, me).call().await.map_err(|e| e.to_string())?.earned.is_zero() {
-            txs.push(chain::collect_delegation(chain, keys, &format!("{:#x}", ev.wallet)).await?);
         }
     }
     Ok(txs)
@@ -292,11 +266,5 @@ mod tests {
         assert_eq!(tranche(10, 14, 24, &[]), 1);
         assert_eq!(tranche(10, 14, 30, &[20]), 1, "a withdrawal before it matured didn't take it");
         assert_eq!(tranche(10, 14, 30, &[24]), 2);
-    }
-
-    #[test]
-    fn a_vault_is_a_padded_wallet() {
-        assert!(is_vault(Address::repeat_byte(7).into_word()));
-        assert!(!is_vault(alloy::primitives::keccak256(b"unbrowse/entry/r")));
     }
 }

@@ -53,15 +53,7 @@ contract DeployLean is Script {
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, msg.sender);
-        // The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
-        // `unbrowse-leak-prover vkey`. A local devnet named neither gets SP1's mock shape, which takes only empty proofs;
-        // any other chain must name both.
-        address verifier = vm.envOr("LEAK_VERIFIER", address(0));
-        bytes32 program = vm.envOr("LEAK_PROGRAM", bytes32(0));
-        if (verifier == address(0)) {
-            require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
-            verifier = address(new SP1MockVerifier());
-        }
+        (address verifier, bytes32 program) = leakVerifier();
         // The books, the domain proofs and the bounties name the contract the deployer makes after them, which Settlement
         // must be (its constructor checks each).
         LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 3));
@@ -94,5 +86,21 @@ contract DeployLean is Script {
         console.log("RouteStakes:", address(settlement.stakes()));
         console.log("Domains:", address(settlement.domains()));
         console.log("Bounties:", bounties);
+    }
+
+    /// The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
+    /// `unbrowse-leak-prover vkey`. A local devnet named neither gets SP1's mock shape, which takes only empty proofs;
+    /// any other chain must name both, and never the mock, since with it anyone could forfeit any bond (audit H2, #178).
+    function leakVerifier() internal returns (address verifier, bytes32 program) {
+        verifier = vm.envOr("LEAK_VERIFIER", address(0));
+        program = vm.envOr("LEAK_PROGRAM", bytes32(0));
+        if (verifier == address(0)) {
+            require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
+            verifier = address(new SP1MockVerifier());
+        } else if (block.chainid != 31337) {
+            require(verifier.code.length != 0, "LEAK_VERIFIER has no code");
+            require(verifier.codehash != keccak256(type(SP1MockVerifier).runtimeCode), "LEAK_VERIFIER is the mock");
+            require(program != bytes32(0), "name LEAK_PROGRAM");
+        }
     }
 }

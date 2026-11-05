@@ -77,10 +77,10 @@ contract GrantedKeysTest is ListingsBase {
         Listings.Listing memory b = _listing(alice, "sha256:another-body");
         vm.prank(alice);
         s.revokeAgent(node);
-        (, uint256 before,,,,) = s.bondOf(alice);
+        (uint256 before,,,,) = s.bondOf(alice);
         assertGt(before, 0);
         court.reveal(a, _sig(NODE_PK, ls.digest(a)), b, _sig(NODE_PK, ls.digest(b)));
-        (,, uint256 filled,,, bool left) = s.bondOf(alice);
+        (, uint256 filled,,, bool left) = s.bondOf(alice);
         assertEq(filled, 0, "the wallet's bond is forfeited");
         assertTrue(left);
     }
@@ -104,7 +104,7 @@ contract GrantedKeysTest is ListingsBase {
         vm.prank(someNode);
         court.check(bt.vs[0], bt.sigs[0], bt.lines[0], bt.proofs[0], payer, "", l, lsig, TERMS);
         (uint64 lapse,,,) = st.checkOf(route, payer);
-        assertEq(lapse, s.epoch() + 4, "the wallet's check");
+        assertEq(lapse, s.epoch(), "the wallet's check: stake began counting at this epoch");
         // Naming another staker still takes the payer itself, with that staker's signature.
         Batch memory b2 = _batch(_id(CONTENT), 1 ether);
         vm.prank(someNode);
@@ -145,7 +145,7 @@ contract GrantedKeysTest is ListingsBase {
         unb.approve(address(s), type(uint256).max);
         st.stakeOn(route, 5 ether);
         vm.stopPrank();
-        (, uint256 bond,,,,) = s.bondOf(alice);
+        (uint256 bond,,,,) = s.bondOf(alice);
         bytes memory body = bytes(SKILL_BODY);
         bytes32 key = court.skillOf(sha256(body));
         vm.prank(reporter);
@@ -168,7 +168,7 @@ contract GrantedKeysTest is ListingsBase {
         court.revealSkill(x.listing, stranger, body, 1);
         vm.prank(reporter);
         court.revealSkill(x.listing, x.sig, body, 1);
-        (,, uint256 filled,,,) = s.bondOf(alice);
+        (, uint256 filled,,,) = s.bondOf(alice);
         assertEq(filled, 0, "the author's bond is forfeited");
         assertTrue(st.takenDown(keccak256(abi.encode(alice, route))), "her entries on the route are taken down");
         (uint256 staked,,) = st.stakeOf(route, payer);
@@ -198,7 +198,7 @@ contract GrantedKeysTest is ListingsBase {
         Listings.Shown memory x = _postBy(NODE_PK, cid, "");
         _claimWith(_one(x), _id(cid), 10 ether);
         court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
-        (,, uint256 filled,,,) = s.bondOf(alice);
+        (, uint256 filled,,,) = s.bondOf(alice);
         assertEq(filled, 0, "the wallet's bond is forfeited");
         assertTrue(st.takenDown(keccak256(abi.encode(alice, ls.routeKeyOf("a1b2c3")))));
     }

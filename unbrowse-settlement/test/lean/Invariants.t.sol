@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
-import {booksFor, ascending} from "../utils/Stakes.sol";
+import {booksFor} from "../utils/Stakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {UNB} from "../../src/lean/UNB.sol";
@@ -100,15 +100,10 @@ contract SettlementHandler is Test {
     uint256 public collections;
     bool public overAssigned;
     /// A verifier with no entry (R6.27, R6.29): a bond, a deposit and a key of its own, checking routes by paying for
-    /// lines and claiming them itself. Delegators (R6.30) delegate to any wallet, take it out and withdraw it.
+    /// lines and claiming them itself.
     address public verifier = makeAddr("inv-verifier");
     uint256 constant VERIFIER_PK = 0xBEEF;
-    address[2] public delegators;
     uint256 public checks;
-    uint256 public delegations;
-    uint256 public exitsWithdrawn;
-    /// What delegators' parts lost to rounding in their vaults' running sums: it stays in Settlement, owed to nobody.
-    uint256 public vaultDust;
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
@@ -128,9 +123,6 @@ contract SettlementHandler is Test {
             _approveAll(newcomers[i]);
         }
         _approveAll(verifier);
-        for (uint256 i; i < 2; ++i) {
-            delegators[i] = makeAddr(string.concat("inv-delegator", vm.toString(i)));
-        }
     }
 
     /// Every wallet whose stake the invariants read: the six, then the verifier.
@@ -220,9 +212,6 @@ contract SettlementHandler is Test {
         }
         for (uint256 i; i < 7; ++i) {
             sum += s.vestingOf(_staker(i)) + s.vestedOf(_staker(i));
-        }
-        for (uint256 i; i < 2; ++i) {
-            sum += s.vestingOf(delegators[i]) + s.vestedOf(delegators[i]);
         }
     }
 
@@ -441,7 +430,7 @@ contract SettlementHandler is Test {
 
     function _contributorsFilled() private view returns (uint256 sum) {
         for (uint256 i; i < 3; ++i) {
-            (,, uint256 f,,,) = s.bondOf(wallets[i]);
+            (, uint256 f,,,) = s.bondOf(wallets[i]);
             sum += f;
         }
     }
@@ -449,7 +438,7 @@ contract SettlementHandler is Test {
     /// A wallet tops up its bond (R6.23): UNB it sends, staked on a route it names.
     function topUp(uint256 who, uint256 route, uint256 amount) external {
         address w = wallets[who % 6];
-        (,,,,, bool left) = s.bondOf(w);
+        (,,,, bool left) = s.bondOf(w);
         if (left) return;
         amount = bound(amount, 1, 20 ether);
         unb.faucet(w, amount);
@@ -470,7 +459,7 @@ contract SettlementHandler is Test {
             vm.prank(w);
             st.release(entries[i]);
         }
-        (uint256 bond,, uint256 f,,,) = s.bondOf(w);
+        (uint256 bond, uint256 f,,,) = s.bondOf(w);
         uint256 free = f > bond ? f - bond : 0;
         if (free == 0) return;
         amount = bound(amount, 1, free);
@@ -478,7 +467,7 @@ contract SettlementHandler is Test {
         vm.prank(w);
         s.unbond(amount);
         unbonds += 1;
-        (,, uint256 f2,,,) = s.bondOf(w);
+        (, uint256 f2,,,) = s.bondOf(w);
         if (unb.balanceOf(w) - held != amount || f2 != f - amount) leftPaidWrong = true;
     }
 
@@ -495,7 +484,7 @@ contract SettlementHandler is Test {
         try s.leave() {
             leavings += 1;
             if (cooling) leftCooling += 1;
-            (uint256 bond,,, uint256 c,, bool left) = s.bondOf(w);
+            (uint256 bond,, uint256 c,, bool left) = s.bondOf(w);
             if (!left || bond != c) leftPaidWrong = true; // nothing counting or frozen goes with it
             for (uint256 i; i < 3; ++i) {
                 (address cc,,, bool live) = s.entry(ids[i]);
@@ -516,15 +505,14 @@ contract SettlementHandler is Test {
 
     // ── stake on routes (R6.24 to R6.27)
 
-    /// A wallet stakes on one of the routes what it holds unstaked, its own and delegated to it: a contributor mostly on
+    /// A wallet stakes on one of the routes what it holds unstaked: a contributor mostly on
     /// its own route, where it can pass the gate, and otherwise on any.
     function stakeOn(uint256 who, uint256 route, uint256 amount) external {
         address w = _staker(who % 7);
         RouteStakes st = s.stakes();
-        (uint256 assigned,, uint256 f,,, bool left) = s.bondOf(w);
-        uint256 held = f + st.delegated(w);
-        if (left || held <= assigned) return;
-        amount = bound(amount, 1, held - assigned);
+        (uint256 assigned, uint256 f,,, bool left) = s.bondOf(w);
+        if (left || f <= assigned) return;
+        amount = bound(amount, 1, f - assigned);
         bytes32 r = who % 7 < 3 && route % 3 != 0 ? entries[who % 7] : entries[route % 3];
         uint256 unbBefore = unb.balanceOf(w);
         vm.prank(w);
@@ -545,6 +533,25 @@ contract SettlementHandler is Test {
         stakes += 1;
     }
 
+    /// A wallet swaps withheld USDC that waited for one of the routes (a claim whose own swap couldn't be made) and
+    /// stakes it there. A swap the pool can't make reverts and the USDC waits.
+    function stakeHeld(uint256 who, uint256 route) external {
+        address w = _staker(who % 7);
+        bytes32 r = entries[route % 3];
+        if (s.heldOn(w, r) == 0) return;
+        vm.prank(w);
+        try s.stakeHeld(r) {
+            stakes += 1;
+        } catch {}
+    }
+
+    /// Withheld USDC waiting, summed over every wallet that can earn.
+    function heldSum() external view returns (uint256 sum) {
+        for (uint256 i; i < 7; ++i) {
+            sum += s.heldOf(_staker(i));
+        }
+    }
+
     /// Wallets collect what their stake earned on the routes: a claim, withheld and vested like any other. Each wallet
     /// with anything to collect on a route does, starting from a random one.
     function collect(uint256 seed) external {
@@ -562,30 +569,17 @@ contract SettlementHandler is Test {
             bytes32 r = entries[j / 7];
             (,, uint256 earned) = st.stakeOf(r, w);
             if (earned == 0) continue;
-            _collectOne(w, r, earned + st.due(w));
+            _collectOne(w, r, earned);
             collections += 1;
-        }
-        // Delegators collect what they earned.
-        for (uint256 i; i < 2; ++i) {
-            for (uint256 k; k < 7; ++k) {
-                (,, uint256 earned,,) = st.positionOf(_staker(k), delegators[i]);
-                if (earned == 0) continue;
-                vm.prank(delegators[i]);
-                if (s.collectPool(bytes32(uint256(uint160(_staker(k))))) != earned) overAssigned = true;
-                collections += 1;
-            }
         }
     }
 
-    /// Collecting pays what the view said, less what went to the wallet's delegators, plus what was split before. The
-    /// vault's running sum rounds down, so its delegators may be credited a unit or two short.
+    /// Collecting pays exactly what the view said: there is no delegators' part (spec §89). A marked wallet's is burned.
     function _collectOne(address w, bytes32 r, uint256 expected) private {
-        uint256 vault = _vaultEarned(w);
+        bool marked = s.stakes().marked(w);
         vm.prank(w);
         uint256 got = s.collectPool(r);
-        uint256 split = got + _vaultEarned(w) - vault;
-        if (split > expected || split + 4 < expected) overAssigned = true;
-        vaultDust += expected - split;
+        if (got != (marked ? 0 : expected)) overAssigned = true;
     }
 
     /// The pool's whole path for the first contributor, as a node runs it: stake on its own route if it has none, a
@@ -595,7 +589,7 @@ contract SettlementHandler is Test {
         RouteStakes st = s.stakes();
         (uint256 staked,,) = st.stakeOf(entries[0], w);
         if (staked == 0) {
-            (,,,,, bool left) = s.bondOf(w);
+            (,,,, bool left) = s.bondOf(w);
             if (left) return;
             unb.faucet(w, 1 ether);
             vm.prank(w);
@@ -609,7 +603,7 @@ contract SettlementHandler is Test {
         _payLine(amount);
         (,, uint256 earned) = st.stakeOf(entries[0], w);
         if (earned == 0) return;
-        _collectOne(w, entries[0], earned + st.due(w));
+        _collectOne(w, entries[0], earned);
         collections += 1;
     }
 
@@ -619,14 +613,6 @@ contract SettlementHandler is Test {
         ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0), 0);
         _claimAs(payer, AGENT_PK, e, ls, amount);
         claims += 1;
-    }
-
-    function _vaultEarned(address w) private view returns (uint256 sum) {
-        RouteStakes st = s.stakes();
-        for (uint256 i; i < 2; ++i) {
-            (,, uint256 earned,,) = st.positionOf(w, delegators[i]);
-            sum += earned;
-        }
     }
 
     /// The verifier pays for one line on a route and claims it itself through the court, carrying the entry's signed
@@ -710,57 +696,6 @@ contract SettlementHandler is Test {
         court.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);
     }
 
-    /// A delegator delegates to a wallet with an identity (R6.30), with no bond needed: the first contributor or the
-    /// verifier.
-    function delegate(uint256 who, uint256 wallet, uint256 amount) external {
-        address d = delegators[who % 2];
-        address w = wallet % 2 == 0 ? wallets[0] : verifier;
-        (,,,,, bool left) = s.bondOf(w);
-        if (left) return;
-        amount = bound(amount, 1 ether, 50 ether);
-        RouteStakes st = s.stakes();
-        unb.faucet(d, amount);
-        vm.startPrank(d);
-        unb.approve(address(st), amount);
-        bytes32[] memory rs = new bytes32[](3);
-        (rs[0], rs[1], rs[2]) = (entries[0], entries[1], entries[2]);
-        // A delegation splits the wallet's earnings first (R6.30), and the vault's running sum rounds down: the unit or
-        // two it leaves behind stays in Settlement, as a collection's does.
-        uint256 before = this.owedUsdc();
-        st.delegate(w, vm.toLowercase(vm.toString(w)), amount, ascending(rs));
-        vm.stopPrank();
-        uint256 after_ = this.owedUsdc();
-        if (before + 4 < after_ || after_ + 4 < before) overAssigned = true;
-        if (before > after_) vaultDust += before - after_;
-        delegations += 1;
-    }
-
-    /// A delegator takes part of its delegation out, trimming the wallet's stake on any route as needed.
-    function undelegate(uint256 who, uint256 wallet, uint256 part) external {
-        address d = delegators[who % 2];
-        address w = _staker(wallet % 7);
-        RouteStakes st = s.stakes();
-        (uint256 sh,,,,) = st.positionOf(w, d);
-        if (sh == 0) return;
-        bytes32[] memory rs = new bytes32[](3);
-        (rs[0], rs[1], rs[2]) = (entries[0], entries[1], entries[2]);
-        vm.prank(d);
-        st.undelegate(w, bound(part, 1, sh), rs);
-    }
-
-    /// Delegators withdraw UNB that finished leaving.
-    function withdrawExit(uint256 who) external {
-        address d = delegators[who % 2];
-        RouteStakes st = s.stakes();
-        for (uint256 k; k < 7; ++k) {
-            (,,, uint256 exit, uint64 at) = st.positionOf(_staker(k), d);
-            if (exit == 0 || at > s.epoch()) continue;
-            vm.prank(d);
-            st.withdrawExit(_staker(k));
-            exitsWithdrawn += 1;
-        }
-    }
-
     /// Takes `w`'s stake off every route it can have stake on: the three, and the skill's, where the withheld half of its
     /// skill lines is staked (R6.8).
     function _unstakeAll(address w) private {
@@ -807,7 +742,7 @@ contract SettlementHandler is Test {
     }
 
     /// Epochs pass with nobody claiming: prices fall, stake warms up, vesting and unbonding mature. At most five at a
-    /// time, so a run's stake keeps being checked across the gaps (a check holds for 4 epochs) and earns as well as lapses.
+    /// time. Checked stake never lapses (spec §91), so a run's stake keeps earning across the gaps.
     function quiet(uint256 epochs) external {
         vm.warp(block.timestamp + bound(epochs, 1, 5) * EPOCH);
     }
@@ -844,42 +779,16 @@ contract SettlementHandler is Test {
 
     // ─────────────────────────────────────────── what the contract owes
 
-    /// The UNB the route stakes hold for delegators: in vaults, and on its way out.
-    function delegatedHeld() external view returns (uint256 sum) {
-        RouteStakes st = s.stakes();
-        for (uint256 k; k < 7; ++k) {
-            sum += st.delegated(_staker(k));
-            for (uint256 i; i < 2; ++i) {
-                (,,, uint256 exit,) = st.positionOf(_staker(k), delegators[i]);
-                sum += exit;
-            }
-        }
-    }
-
-    /// Whether delegators' shares are worth more UNB than their vault holds.
-    function vaultOverdrawn() external view returns (bool) {
-        RouteStakes st = s.stakes();
-        for (uint256 k; k < 7; ++k) {
-            uint256 sum;
-            for (uint256 i; i < 2; ++i) {
-                (, uint256 unbOf,,,) = st.positionOf(_staker(k), delegators[i]);
-                sum += unbOf;
-            }
-            if (sum > st.delegated(_staker(k))) return true;
-        }
-        return false;
-    }
-
     /// Every wallet's own UNB Settlement holds: its own stake, and what cooled out of the bond.
     function bonded() external view returns (uint256 sum) {
         for (uint256 i; i < 7; ++i) {
-            (,, uint256 f,,,) = s.bondOf(_staker(i));
+            (, uint256 f,,,) = s.bondOf(_staker(i));
             sum += f;
         }
     }
 
     function owedUsdc() external view returns (uint256 sum) {
-        sum = s.burnBuffer();
+        sum = s.burnBuffer() + s.heldBuffer();
         for (uint256 i; i < 3; ++i) {
             (uint256 balance,,) = s.account(newcomers[i]);
             sum += balance;
@@ -888,11 +797,6 @@ contract SettlementHandler is Test {
         sum += vb;
         sum += _earnedAndEscrowed();
         sum += pooled();
-        // Split off and not yet collected: due to wallets, and their delegators' parts, rounding dust aside.
-        RouteStakes st = s.stakes();
-        for (uint256 k; k < 7; ++k) {
-            sum += st.due(_staker(k)) + _vaultEarned(_staker(k));
-        }
     }
 
     /// The USDC the route pools hold for their stakers, rounding dust included.
@@ -920,18 +824,18 @@ contract SettlementHandler is Test {
     }
 
     /// Whether some wallet's assignment is other than the sum of its stakes and its cooling stake, or its counting
-    /// stake is more than its bond, own and delegated.
+    /// stake is more than the UNB it holds.
     function stakeBroken() external view returns (bool) {
         RouteStakes st = s.stakes();
         for (uint256 k; k < 7; ++k) {
-            (uint256 assigned,, uint256 f,,,) = s.bondOf(_staker(k));
+            (uint256 assigned, uint256 f,,,) = s.bondOf(_staker(k));
             uint256 sum;
             // The three routes, and the skill's, where the withheld half of its lines is staked (R6.8).
             for (uint256 i; i < 4; ++i) {
                 (uint256 staked,,) = st.stakeOf(i < 3 ? entries[i] : keccak256("unbrowse/entry/inv-skill"), _staker(k));
                 sum += staked;
             }
-            if (sum + st.cooling(_staker(k)) != assigned || sum > f + st.delegated(_staker(k))) return true;
+            if (sum + st.cooling(_staker(k)) != assigned || sum > f) return true;
         }
         return false;
     }
@@ -973,7 +877,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](27);
+        bytes4[] memory acts = new bytes4[](28);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -995,12 +899,13 @@ contract SettlementInvariants is Test {
         acts[18] = h.unstakeFrom.selector;
         acts[19] = h.collect.selector;
         acts[20] = h.verify.selector;
-        acts[21] = h.delegate.selector;
-        acts[22] = h.undelegate.selector;
-        acts[23] = h.withdrawExit.selector;
+        acts[21] = h.stakeOn.selector;
+        acts[22] = h.unstakeFrom.selector;
+        acts[23] = h.collect.selector;
         acts[24] = h.verify.selector;
         acts[25] = h.earnAndCollect.selector;
         acts[26] = h.failBurst.selector;
+        acts[27] = h.stakeHeld.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -1010,16 +915,17 @@ contract SettlementInvariants is Test {
     }
 
     /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, escrow, vesting, burn
-    /// buffer and what the route pools hold for their stakers. A withheld share leaves for the pool as it buys the bond, and the buffer leaves only as a batch buys UNB
+    /// buffer, withheld USDC waiting to be swapped, and what the route pools hold for their stakers. A withheld share
+    /// leaves for the pool only as it buys the bond, and the burn buffer leaves only as a batch buys UNB
     /// to burn or repays the batch's caller, so nothing is left over. (Only a transfer nobody asked for, which no call
     /// makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
-        // Exact but for the vaults' rounding: a split rounds the delegators' running sum down, and a later split may
-        // give a position back part of a fraction an earlier one left, so `vaultDust` counts at most what is left.
-        uint256 held = usdc.balanceOf(address(s));
-        uint256 owed = h.owedUsdc();
-        assertGe(held, owed, "Settlement holds every USDC it owes");
-        assertLe(held - owed, h.vaultDust(), "and no more than the vaults' rounding dust beside it");
+        assertEq(usdc.balanceOf(address(s)), h.owedUsdc(), "Settlement holds exactly the USDC it owes");
+    }
+
+    /// R6.9: withheld USDC waiting is exactly every wallet's `heldOf`, never paid out and never lost.
+    function invariant_heldBufferIsEveryWalletsHeld() public view {
+        assertEq(s.heldBuffer(), h.heldSum());
     }
 
     /// R6.14, R6.24: a wallet leaves with nothing counting and its entries out of the live set, and withdraws exactly the
@@ -1073,15 +979,13 @@ contract SettlementInvariants is Test {
     }
 
     /// stake-is-the-bond (R6.24, spec §85): what a wallet has assigned is the sum of its route stakes and its cooling
-    /// stake, its counting stake never more than the UNB it holds, own and delegated, and collecting pays exactly what it
+    /// stake, its counting stake never more than the UNB it holds, and collecting pays exactly what it
     /// had earned.
     function invariant_stakeStaysWithinTheBond() public view {
         assertFalse(h.stakeBroken());
         assertFalse(h.overAssigned());
     }
 
-    /// delegation-conserves-unb (R6.30): the route stakes hold exactly the UNB delegated to wallets and on its way
-    /// out to delegators, and no vault's shares are worth more than it holds.
     /// free-failures-are-never-charged (R4.20 to R4.25): a failed line is charged only past ρ·max(n, N) over the window,
     /// and every one past it can be.
     function invariant_freeFailuresAreNeverCharged() public view {
@@ -1089,9 +993,9 @@ contract SettlementInvariants is Test {
         assertFalse(h.capMismatch());
     }
 
-    function invariant_delegatedUnbIsConserved() public view {
-        assertEq(unb.balanceOf(address(s.stakes())), h.delegatedHeld());
-        assertFalse(h.vaultOverdrawn());
+    /// no-delegation (spec §89): every bond is the wallet's own UNB, held by Settlement; the route stakes hold none.
+    function invariant_theRouteStakesHoldNoUnb() public view {
+        assertEq(unb.balanceOf(address(s.stakes())), 0);
     }
 
     function afterInvariant() external view {
@@ -1108,9 +1012,8 @@ contract SettlementInvariants is Test {
         // And wallets staked on routes, and some collected from a pool.
         assertGt(h.stakes(), 0, "stake writes");
         assertGt(h.collections(), 0, "collections");
-        // And the verifier checked routes, and delegators delegated.
+        // And the verifier checked routes.
         assertGt(h.checks(), 0, "checks");
-        assertGt(h.delegations(), 0, "delegations");
         // And failed lines were charged past the cap, and refused within it; and skill lines were claimed.
         assertGt(h.failedCharged(), 0, "failures charged past the cap");
         assertGt(h.freeRefused(), 0, "free failures refused");

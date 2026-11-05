@@ -858,9 +858,9 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
 const earnings_some = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"verifying\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0.0033,\"held\":0}," ++
-    "\"delegating\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0},\"vesting\":0.0165,\"withdrawable\":0}";
+    "\"vesting\":0.0165,\"withdrawable\":0}";
 
-test "earnings show your routes, verifying and delegating apart, and one tap collects what waits in the pools" {
+test "earnings show your routes, verifying and serving apart, and one tap collects what waits in the pools" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -876,23 +876,22 @@ test "earnings show your routes, verifying and delegating apart, and one tap col
     t.settle(1);
     try std.testing.expect(t.hasText("From your routes"));
     try std.testing.expect(t.hasText("From verifying"));
-    try std.testing.expect(!t.hasText("From delegating"));
     try std.testing.expect(!t.hasText("From serving"));
     try std.testing.expect(t.hasText("0.0165"));
     try std.testing.expect(t.containsText("Every payout is on hold for 14 days"));
     try t.clickText("Collect 0.0033 USDC");
     try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
-    // Collected, and a delegation that paid: its row shows; nothing to collect now.
-    a.store.put(.earnings, "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165},\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033},\"delegating\":{\"earned\":0.00055,\"vesting\":0.00055},\"vesting\":0.02035,\"withdrawable\":0}");
+    // Collected, and serving that paid: its row shows; nothing to collect now.
+    a.store.put(.earnings, "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165},\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033},\"serving\":{\"earned\":0.00055,\"vesting\":0.00055},\"vesting\":0.02035,\"withdrawable\":0}");
     t.settle(1);
-    try std.testing.expect(t.hasText("From delegating"));
+    try std.testing.expect(t.hasText("From serving"));
     try std.testing.expect(t.hasText("0.0006") or t.hasText("0.0005"));
     const before = a.store.log.items.len;
     _ = t.clickText("Collect") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
 }
 
-test "the security hold, verifying and delegating are explained where their controls are, under Advanced" {
+test "the security hold and verifying are explained where their controls are, under Advanced" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -912,9 +911,7 @@ test "the security hold, verifying and delegating are explained where their cont
     try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
     try std.testing.expect(!t.hasText("Add to the hold"));
     try std.testing.expect(!t.containsText("Join price"));
-    try std.testing.expect(t.hasText("Delegate UNB points to a verifier"));
-    try std.testing.expect(t.containsText("You share its route fees after its commission"));
-    try std.testing.expect(t.containsText("a fraud proof that takes its stake takes delegated points with it"));
+    try std.testing.expect(!t.containsText("Delegate"));
     a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
     a.go(.settings);
     a.settings_advanced = true;
@@ -970,7 +967,7 @@ fn loadReal(a: *App) void {
 const real_earnings = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
     "\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"delegating\":{\"earned\":0.00055,\"vesting\":0.00055,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0},\"vesting\":0.02035,\"withdrawable\":0}";
+    "\"vesting\":0.0198,\"withdrawable\":0}";
 
 test "the wallet's earnings and the verifying explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
     const a = try std.testing.allocator.create(App);

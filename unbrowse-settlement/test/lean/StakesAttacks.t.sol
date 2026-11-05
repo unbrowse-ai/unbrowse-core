@@ -6,7 +6,7 @@ import {Bounties} from "../../src/lean/Bounties.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
 
 /// The attacks the 2026-11-02 audit found on the route stakes, each built from its PoC's walk and named for the
-/// property that now stops it. Delegation (R-2) is in `Settlement.t.sol`, where its helpers are.
+/// property that now stops it. (R-2 was about delegation, retired by spec §89.)
 ///
 /// R-5: the bounty part of a stake a proof froze comes back as bounty.
 contract BountyAfterFreezeTest is BountiesBase {

@@ -496,6 +496,13 @@ impl BrowserMint {
                 if let Some(ua) = &self.user_agent {
                     args.push(format!("--user-agent={ua}"));
                 }
+                // Every name the browser resolves goes through the node's egress rule, so a page can't point a public
+                // name at the owner's loopback, intranet or metadata address (`learn::proxy`). The tunnel carries the
+                // browser's own TLS untouched, so the door still reads the handshake the identity above claims.
+                match crate::proxy::flags() {
+                    Some(flags) => args.extend(flags),
+                    None => eprintln!("[mint] the browser's egress proxy didn't start: pages resolve in the browser"),
+                }
                 args
             },
             settle_ms: 6_000,
