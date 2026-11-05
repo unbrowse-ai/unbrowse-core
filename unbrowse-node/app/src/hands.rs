@@ -105,6 +105,11 @@ pub fn asks() -> Vec<Ask> {
     ASKS.locked().iter().map(|(a, _)| a.clone()).collect()
 }
 
+/// The payment waiting on the owner's approval for `site`, if one is: a give-back that says done approves it.
+pub fn payment_waiting(site: &str) -> Option<Pay> {
+    ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site))
+}
+
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
 pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
     let mut words = Vec::new();
@@ -595,6 +600,14 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
         }
     };
     *w.touched.locked() = Instant::now();
+    // What the owner types goes to the page, and a script an agent left on it could hear it: nothing typed reaches a
+    // page an agent's script ran in. Looking, scrolling and clicking still work.
+    if matches!(ev["kind"].as_str(), Some("text" | "key")) {
+        let s = site.to_string();
+        if tokio::task::spawn_blocking(move || crate::browse::shown_page_scripted(&s)).await.unwrap_or(true) {
+            return Err(format!("nothing was typed: {}", crate::browse::SCRIPTED_FOR_THE_OWNER));
+        }
+    }
     // Scrolling only looks; a click or a key takes the page.
     if ev["kind"] != "scroll" {
         take(site, events);
@@ -954,6 +967,13 @@ mod tests {
         }
         let shown = serde_json::to_value(asks().into_iter().find(|a| a.site == "pay.example").unwrap()).unwrap();
         assert_eq!(shown["pay"], json!({ "card": "visa (card ending 4242)", "merchant": "pay.example", "route": "buy tickets", "inputs": ["qty: 2"] }));
+        // Approving it through the owner command is the owner's yes in the dialog, never the token's alone; declining
+        // asks nothing.
+        let q = crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example", "done": true })).expect("an approval is asked about");
+        assert!(q.contains("pay.example") && q.contains("4242") && q.contains("qty: 2"), "{q}");
+        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example" })).is_some(), "done defaults to yes");
+        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example", "done": false })).is_none());
+        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "other.example", "done": true })).is_none(), "no payment waits there");
         answer("pay.example", Answer::Done);
         assert_eq!(waiting.await.unwrap(), Answer::Done);
         let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, tab: None };

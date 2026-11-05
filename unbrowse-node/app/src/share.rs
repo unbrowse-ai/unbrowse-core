@@ -765,6 +765,13 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         let recipe = match recipe::verify_body(&body, content_id) {
             Ok(r) => r,
             // Never used and never paid for: the line is written for a use, and this was none (R7.19).
+            // The listed bytes themselves are refused (they set the session, the connection or a credential of their
+            // own): every provider serves the same, so the entry is set aside and no other is asked.
+            Err(e) if recipe::content_id(&body) == content_id && e.starts_with("this route can't be shared") => {
+                node.share.providers().served(content_id, peer);
+                node.share.set_aside(content_id, &e);
+                return Err(NoBody { why: e, dark: false, refused: true });
+            }
             Err(e) => {
                 node.share.providers().failed(content_id, peer, epoch);
                 why.push(format!("a provider served a body that isn't the listed one ({e})"));

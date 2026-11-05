@@ -80,6 +80,10 @@ contract RouteStakes {
     uint256 private _burnUsdc;
 
     event Staked(address indexed wallet, bytes32 indexed route, int256 delta, uint256 staked, uint256 assigned);
+    /// @notice A route's counted stake and stake still warming after every stake, unstake, release or bounty move on it
+    ///         (R8.40, spec §96, PROPOSED): clients read a fall in a route's stake from this one event, never by summing
+    ///         wallets. A fraud proof's stake changes are in `Convicted` and `Unfrozen`.
+    event RouteStake(bytes32 indexed route, uint256 counted, uint256 warming);
     /// @notice A claimed line's pool part `amount` went to `route`'s pool (R6.25).
     event Pooled(bytes32 indexed route, uint256 amount);
     /// @notice `wallet` was convicted of fraud about `entry` on `route`, which opened proof `proof` there (zero: a leak
@@ -222,8 +226,11 @@ contract RouteStakes {
     }
 
     function _staked(address who, bytes32 route, int256 delta) private {
-        (uint256 staked,,) = _book.stakeOf(route, who, epoch());
+        uint64 now_ = epoch();
+        (uint256 staked,,) = _book.stakeOf(route, who, now_);
         emit Staked(who, route, delta, staked, _book.assigned[who]);
+        (uint256 counted, uint256 warming,,) = _book.routeOf(route, now_);
+        emit RouteStake(route, counted, warming);
     }
 
     // ─────────────────────────────────────────────────────────────── Settlement's calls

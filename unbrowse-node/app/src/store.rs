@@ -455,10 +455,13 @@ pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
 
 /// Whether a call of `r` changes state on the site: its target does. A route made from another contributor's body is
 /// someone else's code, and every step of it runs on this node's session, so it writes when any step does: a body
-/// can't hide an account-changing request in front of a read target and run it for a goal that only reads.
+/// can't hide an account-changing request in front of a read target and run it for a goal that only reads. Nor do the
+/// ledger's read exceptions apply to it: a POST to a `search` path or a GraphQL body that starts with `query` is read
+/// from the request the body itself supplies, so a decoy value would pass an action off as a read. Every step of
+/// someone else's body other than GET or HEAD is a write.
 pub fn route_writes(r: &Route) -> bool {
     match r.fetched {
-        Some(_) => r.graph.steps.iter().any(changes_state),
+        Some(_) => r.graph.steps.iter().any(|s| !matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")),
         None => r.graph.steps.last().is_some_and(changes_state),
     }
 }
