@@ -27,7 +27,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your security hold backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
-        toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route and says it works, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
+        toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
         if (!a.port_seeded) {
             a.port_field.set(c.print("{d}", .{s.api_port}));
             a.port_seeded = true;
