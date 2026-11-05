@@ -754,16 +754,36 @@ pub fn on_browse(site: &str, keys: &dyn KeyStore) {
     }
 }
 
-/// The node has just signed in to `site` in its own browser (it filled a vault login there): for the next few
-/// minutes, a passkey the site offers to make is made on the node's authenticator and kept. Nothing happens when
-/// passkeys are off, the owner said never to the site, or the site offers none.
-pub fn signed_in(site: &str, keys: &dyn KeyStore) {
+/// Whose sign-in a page just saw: the owner's own act on it, or a vault login an agent filled.
+///
+/// A passkey signs in as the owner with no password and no second factor, so one an agent could make would be a
+/// credential stronger than the agent's own key — and every key on the node as strong as the weakest of them. So only
+/// the owner's own act arms an automatic enrolment; an agent's fill arms nothing, and the owner enrols one with
+/// `passkey enrol <site>` or from the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    Owner,
+    Agent,
+}
+
+/// A sign-in has just happened on `site` in the node's own browser: for the next few minutes, a passkey the site
+/// offers to make is made on the node's authenticator and kept — when the sign-in was the owner's own (`SignIn::Owner`).
+/// Nothing happens when passkeys are off, the owner said never to the site, the site offers none, or an agent filled
+/// the login (`SignIn::Agent`): returns `None` then.
+pub fn signed_in(by: SignIn, site: &str, keys: &dyn KeyStore) -> Option<Armed> {
+    if by != SignIn::Owner {
+        return None;
+    }
     let home = store::home();
     if allowed_in(&home, site).is_err() {
-        return;
+        return None;
     }
-    if let Err(e) = after_sign_in(site, &Browser::Node, keys, home) {
-        eprintln!("passkeys: {site}: {e}");
+    match after_sign_in(site, &Browser::Node, keys, home) {
+        Ok(armed) => Some(armed),
+        Err(e) => {
+            eprintln!("passkeys: {site}: {e}");
+            None
+        }
     }
 }
 
@@ -1845,6 +1865,22 @@ const signin = (n = 5) => tries(n, async (signal) => {
         wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
         assert_eq!(list_in(&dir).len(), 1);
         drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent's sign-in — a vault login it filled — arms nothing: a passkey signs in as the owner with no password
+    /// and no second factor, so one an agent could make would be a credential stronger than its own key, and every
+    /// key on the node as strong as the weakest of them. Only the owner's own act arms an enrolment.
+    #[test]
+    fn an_agents_sign_in_arms_no_enrolment() {
+        let keys = root();
+        let dir = temp("agent-vault");
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &store::Settings::default()).unwrap();
+        assert!(allowed_in(&dir, "localhost").is_ok(), "passkeys are on, and nothing says never to the site");
+        // Nothing armed, and nothing written: an agent's fill arms no enrolment at all.
+        assert!(signed_in(SignIn::Agent, "localhost", &keys).is_none(), "an agent's fill arms nothing");
+        assert!(list_in(&dir).is_empty());
+        // The owner's own act is what arms one (`after_sign_in`, and `passkey enrol` for a site already signed in to).
         let _ = std::fs::remove_dir_all(&dir);
     }
 
