@@ -1284,15 +1284,17 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
         Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
         _ => profiles.join(site).to_string_lossy().into_owned(),
     };
-    let mut args: Vec<String> = vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()];
+    let mut switches: Vec<String> = vec!["--disable-blink-features=AutomationControlled".into()];
     // The browser's own page loads resolve through the node's egress rule too (`unbrowse_learn::proxy`), so a page an
     // agent opens can't point a public name at the owner's loopback, intranet or the metadata address. The tunnel
     // carries the browser's own TLS, so a site still reads the browser's handshake.
     match unbrowse_learn::proxy::flags() {
-        Some(flags) => args.extend(flags),
+        Some(flags) => switches.extend(flags),
         None => eprintln!("browser: the egress proxy didn't start: pages resolve in the browser"),
     }
-    args
+    // The CLI takes one value after `--args`, its switches separated by commas: a second argument after it is read as
+    // the command, and every command fails ("Unknown command: --proxy-server=…", 13.16.0).
+    vec!["--profile".into(), profile, "--args".into(), switches.join(",")]
 }
 
 /// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
@@ -1954,6 +1956,27 @@ mod tests {
         // A page of another host of the site opens in the browser that is open, and the next command says the same.
         runs_in(&sockets, "shop.example", Path::new("/p/help.shop.example"));
         assert_eq!(launch(&sockets, profiles, "shop.example"), first);
+        let _ = std::fs::remove_dir_all(&sockets);
+    }
+
+    /// 13.16.0 passed the egress proxy's switches as arguments of their own after `--args`, and the browser CLI read the
+    /// first of them as the command: every browse answered "Unknown command: --proxy-server=…". The launch is flag and
+    /// value pairs only, and every switch, the proxy's among them, rides in the one comma-separated `--args` value.
+    #[test]
+    fn the_browsers_switches_ride_in_one_args_value() {
+        let sockets = std::env::temp_dir().join(format!("unbrowse-launch-args-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sockets);
+        let l = launch(&sockets, Path::new("/p"), "shop.example");
+        assert_eq!(l.len(), 4, "flag and value pairs only, nothing the CLI would read as a command: {l:?}");
+        assert_eq!((l[0].as_str(), l[2].as_str()), ("--profile", "--args"), "{l:?}");
+        let switches: Vec<&str> = l[3].split(',').collect();
+        assert!(switches.iter().all(|s| s.starts_with("--")), "every switch whole, none split by a comma: {switches:?}");
+        assert!(switches.contains(&"--disable-blink-features=AutomationControlled"), "{switches:?}");
+        if let Some(proxy) = unbrowse_learn::proxy::flags() {
+            for f in &proxy {
+                assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&sockets);
     }
 
