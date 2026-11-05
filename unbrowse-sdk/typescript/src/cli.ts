@@ -16,7 +16,7 @@
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -48,16 +48,44 @@ function platformDir(): string | undefined {
   }
 }
 
+/** An app's version from its Info.plist (`CFBundleShortVersionString`), as numbers; empty when it has none. */
+export function appVersion(app: string): number[] {
+  try {
+    const plist = readFileSync(join(app, "Contents", "Info.plist"), "utf8");
+    const m = plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/);
+    return m ? (m[1].match(/\d+/g) ?? []).slice(0, 3).map(Number) : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, else one installed in
- * Applications. `undefined` when there is none.
+ * Of the apps that exist, the newest by version; the earlier one on a tie. An app the platform package brought can
+ * be older than one the owner installed or updated in Applications, and running the older one's programs against the
+ * newer running node fails (its node tries to start a second node on the same port).
+ */
+export function newestApp(places: string[]): string | undefined {
+  const apps = places.filter((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
+  const cmp = (a: number[], b: number[]) => {
+    for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) - (b[i] ?? 0);
+    return 0;
+  };
+  let best: string | undefined;
+  for (const a of apps) if (best === undefined || cmp(appVersion(a), appVersion(best)) > 0) best = a;
+  return best;
+}
+
+/**
+ * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one the platform package brings and those
+ * installed in Applications. `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
   const env = process.env.UNBROWSE_APP;
   if (!env && process.platform !== "darwin") return undefined;
+  if (env) return newestApp([env]);
   const pkg = platformDir();
-  const places = env ? [env] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
-  return places.filter((a): a is string => !!a).find((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
+  const places = [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
+  return newestApp(places.filter((a): a is string => !!a));
 }
 
 /**
