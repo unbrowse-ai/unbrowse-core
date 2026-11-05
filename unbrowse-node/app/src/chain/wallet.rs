@@ -47,23 +47,15 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    /// The wallet's one entry bond, all in UNB (R6.3, spec §85): `bond` is its stake on every route, own and delegated,
-    /// stake cooling off a route included, from zero, with no price or target; `bond_own` its own part; `bond_cooling`
-    /// the part cooling off routes (R6.24); and `bond_free` its own UNB that has cooled out of the bond and is the
-    /// wallet's to withdraw or stake again.
+    /// The wallet's one entry bond, all in UNB (R6.3, spec §85): `bond` is its own stake on every route, stake cooling
+    /// off a route included, from zero, with no price or target; `bond_cooling` the part cooling off routes (R6.24); and
+    /// `bond_free` its UNB that has cooled out of the bond and is the wallet's to withdraw or stake again.
     pub bond: f64,
-    pub bond_own: f64,
     pub bond_cooling: f64,
     pub bond_free: f64,
     /// Whether the wallet has left (R6.14) and not listed since: its entries are out of the live set.
     pub bond_left: bool,
-    /// UNB delegated to this wallet, staked or not: it counts in the bond once staked (R6.30); its commission in
-    /// percent, the next and when it applies; and its mark: the epoch it ends at (in the past once ended) and how many
-    /// it has had (R6.33).
-    pub bond_delegated: f64,
-    pub commission: f64,
-    pub next_commission: f64,
-    pub commission_from: u64,
+    /// Its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
     pub marked_until: u64,
     pub marks: u64,
     pub earned: Earned,
@@ -105,7 +97,6 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
     let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
-    let vault = st.vaultOf(me).call().await.map_err(|e| e.to_string())?;
     let mark = st.markOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
@@ -122,14 +113,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
         bond: unb_f(bond.bond),
-        bond_own: unb_f(bond.own),
         bond_cooling: unb_f(bond.cooling),
-        bond_free: unb_f(bond.filled.saturating_sub(bond.own)),
+        bond_free: unb_f(bond.filled.saturating_sub(bond.bond)),
         bond_left: bond.left,
-        bond_delegated: unb_f(vault.unb),
-        commission: vault.kappa.saturating_to::<u64>() as f64 / 100.0,
-        next_commission: vault.nextKappa.saturating_to::<u64>() as f64 / 100.0,
-        commission_from: vault.kappaAt,
         marked_until: mark.until,
         marks: mark.count as u64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
@@ -156,7 +142,7 @@ pub struct MoneyParts {
     /// Earnings vesting, and vested and ready to cash out.
     pub vesting: f64,
     pub vested: f64,
-    /// UNB in the bond: the wallet's stake on routes, own and delegated (spec §85).
+    /// UNB in the bond: the wallet's own stake on routes (spec §85).
     pub bond: f64,
 }
 
@@ -195,8 +181,8 @@ pub fn signed_unclaimed(epoch: u64) -> f64 {
 /// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
 /// entries (Claimed), less what the line's route pool took (`RouteStakes.Pooled`, the log just before the line's
 /// `Claimed`); what it collected from route pools (PoolCollected); and everything claims and collections credited it
-/// (Vesting, and BondWithheld while its bond was short), whose rest is the serving share of the lines that named it as
-/// their server, whatever it holds on chain.
+/// (Vesting, and BondWithheld while it lists, swapped or waiting), whose rest is the serving share of the lines that
+/// named it as their server, whatever it holds on chain.
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
     let s = LeanSettlement::new(d.settlement, p);

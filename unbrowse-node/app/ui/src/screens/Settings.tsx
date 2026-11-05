@@ -48,7 +48,7 @@ export function Settings() {
           <ToggleRow label="Reach private networks" checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
           <ToggleRow label="Keep copies of others' routes" hint={`Up to ${s.storage_gb} GB`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
           <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
-          <ToggleRow label="Answer bounties for me" hint="Your agent judges; the node reports, releases and declines before a stake can burn" checked={s.bounty_auto ?? true} onChange={(v) => save({ bounty_auto: v })} />
+          <ToggleRow label="Answer bounties for me" hint="Your agent judges; the node reports, and asks you before it releases or declines" checked={s.bounty_auto ?? false} onChange={(v) => save({ bounty_auto: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="From the next start" />
         </Section>
 
@@ -171,7 +171,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
  *  your own routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said
  *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
  *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only UNB it holds
- *  unstaked, its own and delegated to it. */
+ *  unstaked. */
 function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const w = useLive<WalletData>("wallet", undefined, 30000);
   const act = useAction();
