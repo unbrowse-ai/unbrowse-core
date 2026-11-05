@@ -36,7 +36,10 @@ pub(super) async fn ask_network(node: &Node, query: &str) -> (Vec<network::Netwo
         0 => Default::default(),
         epoch => remote.iter().filter_map(|r| r.entry_id.parse().ok()).filter(|e| node.share.off_until(*e, epoch).is_some()).collect(),
     };
-    (remote, checked, Ranking { standings, off })
+    // On route coins each entry's security is shown beside its pass rate (R8.4).
+    let entries: Vec<alloy::primitives::B256> = remote.iter().filter_map(|r| r.entry_id.parse().ok()).collect();
+    let security = securities(&node.chain, &entries, SEARCH_STANDINGS_WAIT).await;
+    (remote, checked, Ranking { standings, off, security })
 }
 
 /// What a search or a pick knows of the network's entries: their standings, read from the chain (`rank::reputation`),
@@ -45,6 +48,23 @@ pub(super) async fn ask_network(node: &Node, query: &str) -> (Vec<network::Netwo
 pub(super) struct Ranking {
     pub(super) standings: rank::reputation::Standings,
     pub(super) off: std::collections::HashSet<alloy::primitives::B256>,
+    /// On route coins, each entry's security as the contract computes it (R8.1); empty on the stake economy.
+    pub(super) security: std::collections::HashMap<alloy::primitives::B256, chain::Security>,
+}
+
+/// The security of `entries` on a route-coin deployment, read within `wait` (`chain::securities`): none on the stake
+/// economy, or when the chain can't say in time.
+pub(super) async fn securities(chain: &chain::Chain, entries: &[alloy::primitives::B256], wait: std::time::Duration) -> std::collections::HashMap<alloy::primitives::B256, chain::Security> {
+    let Ok(d) = chain.deployed() else { return Default::default() };
+    if !d.is_coins() || entries.is_empty() {
+        return Default::default();
+    }
+    let entries = entries.to_vec();
+    let read = tokio::spawn(async move { chain::securities(&d, &entries).await });
+    match tokio::time::timeout(wait, read).await {
+        Ok(Ok(Ok(s))) => s,
+        _ => Default::default(),
+    }
 }
 
 /// How long a pick, and a search, wait for the chain's standings. A read that takes longer goes on in the background,
@@ -102,9 +122,14 @@ pub(super) fn reputation_json(r: &Ranking, entry: &str) -> Value {
     use rank::reputation::{rate, VERSION};
     let id: Option<alloy::primitives::B256> = entry.parse().ok();
     let st = id.and_then(|e| r.standings.of(e));
-    json!({ "default": st.is_some_and(|s| s.default), "unverified": st.is_none_or(|s| s.unverified),
+    let mut out = json!({ "default": st.is_some_and(|s| s.default), "unverified": st.is_none_or(|s| s.unverified),
             "counted_uses": st.map_or(0, |s| s.counted_uses), "pass_rate": st.map_or(rate(0.0, 0.0), |s| s.pass_rate),
-            "unavailable": id.is_some_and(|e| r.off.contains(&e)), "version": VERSION })
+            "unavailable": id.is_some_and(|e| r.off.contains(&e)), "version": VERSION });
+    // On route coins, the entry's security in UNB (R8.1): what a pick follows there, the pass rate kept as data.
+    if !r.security.is_empty() {
+        out["security"] = json!(id.and_then(|e| r.security.get(&e)).map_or(0.0, |s| s.s));
+    }
+    out
 }
 
 /// This node's routes and whatever the network answers within `wait`, ranked together. A network slower than that is

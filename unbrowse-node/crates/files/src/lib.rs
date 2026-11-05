@@ -327,6 +327,9 @@ pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
 pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
+/// A wallet's route-coin record (`app/src/chain/coins.rs`, spec §101): the holds taken because it holds or stakes an
+/// entry's coin (R6.11), and the free failures it noted on chain (R8.2).
+pub const COIN_BOOK: Format = fields("coin-book", "<chain>/coin-book-<wallet>.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
 pub const PEER_KEY: Format = fields("peer-key", "peer-key.json");
@@ -381,6 +384,7 @@ pub const ALL: &[&Format] = &[
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
+    &COIN_BOOK,
     &ERC8004,
     &PEER_KEY,
     &PEER_PORT,

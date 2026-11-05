@@ -166,7 +166,7 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
         assert_eq!((k.currency0, k.currency1), (lo, hi));
     }
 
-    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None };
+    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None, pool_manager: None };
     assert!(mainnet_guard(net, &arcs, Some(&v), None).is_ok(), "the v4 key stands for the pool");
     assert_eq!(v4_guard(net, &arcs, &v, None).unwrap(), (net.usdc, lo));
     assert!(v4_guard(net, &Existing { unb: None, ..arcs.clone() }, &v, None).unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"));
@@ -254,7 +254,7 @@ fn the_owners_network_file_is_read_over_the_built_in_one() {
     assert!(f.deployment.is_none(), "absent: no deployment recorded");
     assert_eq!(f.registry_from, Some(7));
 
-    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash() };
+    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash(Economy::Stake), ..Deployment::default() };
     let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
     store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
     let f = read_network_file(net, &home, shipped).unwrap();
@@ -835,7 +835,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     // is refused before anything is sent.
     let mut named = network_file(net).unwrap();
     named.deployment = None;
-    named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
+    named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool), pool_manager: None };
     store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
     let sent = probe.get_transaction_count(owner).await.unwrap();
     let e = deploy_shared(&l, &keys, None, &DEVNET_OPEN).await.unwrap_err();
@@ -1899,6 +1899,159 @@ async fn claim_gas_is_a_call_plus_its_lines() {
         assert!(used <= model, "{n} lines took {used} gas, past the model's {model}");
         assert!((model as f64) < used as f64 * 1.15, "the model is far above what {n} lines took: {model} for {used}");
     }
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Route coins end to end on a real Anvil (spec §101): the devnet deploys the coin set, a v4 PoolManager among it; an
+/// entry is listed and its contributor launches its coin; a paid line from another identity checks the entry for both;
+/// the contributor stakes, and the next paid line pays its stake; the payer buys and stakes too, and its free failure
+/// is noted on chain, so its stake stops counting until its next call passes; security is read once the stakes have
+/// aged; a coin bounty is named by the poster's own passed call, approved by its claim and executed; and a whale's buy
+/// sells out the curve, the coin graduates and then trades through its pool. `cargo test -p unbrowse-node-app --locked
+/// route_coins_run_end_to_end_on_a_devnet -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn route_coins_run_end_to_end_on_a_devnet() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("coins-anvil");
+    let _env = crate::testchain::Env::set(&[
+        ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
+        ("UNBROWSE_DEVNET_FORK", "none".into()),
+        ("UNBROWSE_ECONOMY", "coins".into()),
+    ]);
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    assert!(d.is_coins(), "the devnet deployed route coins");
+    let c = d.coin_set().expect("every coin contract recorded");
+    println!("route coins: Settlement {:#x}, coins {:#x}, stakes {:#x}, bounties {:#x}, pools {:#x}, manager {:#x}", d.settlement, c.coins, c.stakes, c.bounties, c.pools, c.manager);
+    let read = ProviderBuilder::new().connect_http(url());
+    assert_eq!(coin_abi::CoinSettlement::new(d.settlement, &read).coins().call().await.unwrap(), c.stakes, "Settlement names the coin stakes");
+    assert_eq!(LeanSettlement::new(d.settlement, &read).bounties().call().await.unwrap(), c.bounties, "and the coin bounties, through the lean ABI");
+    assert!(pools_flags_fit(c.pools), "the pools carry exactly their hook flags: {:#x}", c.pools);
+    assert_eq!(bounties_named(&read, &d).await.unwrap(), None, "the stake economy's bounty steps find none here");
+    // A network file recording this deployment is usable, checked as a live network's would be.
+    let checked = usable(&read, &arc::ARC_TESTNET, &d).await.expect("usable");
+    assert_eq!((checked.coin_set().unwrap(), checked.bounties), (c, None));
+    let tampered = Deployment { coin_stakes: Some(Address::repeat_byte(9)), ..d.clone() };
+    assert!(matches!(usable(&read, &arc::ARC_TESTNET, &tampered).await, Err(Missing::Absent(_))), "a file naming other coin stakes is refused");
+
+    let wallet = || {
+        let k = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&k).unwrap();
+        k
+    };
+    let (lister, payer, whale) = (wallet(), wallet(), wallet());
+    let (l_addr, p_addr) = (owner_address(&lister).unwrap(), owner_address(&payer).unwrap());
+    faucet(&chain, &lister, 100_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.25, None).await.unwrap();
+    list_entry(&chain, &lister, "route-coin", "shop.example", "Search items").await.unwrap();
+    let id = test_entry("route-coin");
+    let entry = format!("{id:#x}");
+    assert!(stake_route(&chain, &lister, "route-coin", 1.0).await.unwrap_err().contains("route coins"), "no stake on a route earns here");
+
+    // The lister launches the coin.
+    let none = coin_status(&chain, &lister, &entry).await.unwrap();
+    assert!(!none.launched && none.state == "none");
+    let launch = coin_launch(&chain, &lister, &entry, 10_000.0).await.unwrap();
+    assert!(launch.amount > 0.0, "the launch's buy bought coins");
+    assert_eq!(launch.coin, none.coin, "at the address predicted for it");
+    let st = coin_status(&chain, &lister, &entry).await.unwrap();
+    assert!(st.launched && st.state == "trading" && st.price > 0.0 && st.unb_reserve > 0.0);
+    assert!((st.balance - launch.amount).abs() < 1e-6 && !st.checked);
+    assert!(coin_launch(&chain, &payer, &entry, 1.0).await.is_err(), "a coin launches once");
+
+    // A paid line from another identity checks the entry, for its payer and for the lister.
+    faucet(&chain, &payer, 100_000.0).await.unwrap();
+    deposit(&chain, &payer, 1_000.0).await.unwrap();
+    authorize(&chain, &payer, 0, 100.0, 0).await.unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, id, None, 0.25, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &payer, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line claimed on CoinSettlement");
+    assert!(coin_status(&chain, &lister, &entry).await.unwrap().checked, "the lister is checked by another identity's paid line");
+    assert!(coin_status(&chain, &payer, &entry).await.unwrap().checked, "and so is the payer");
+
+    // The lister stakes; the next paid line pays its stake the stakers' part of the contributor share.
+    coin_stake(&chain, &lister, &entry, launch.amount).await.unwrap();
+    let st = coin_status(&chain, &lister, &entry).await.unwrap();
+    assert!((st.staked - launch.amount).abs() < 1e-6 && (st.earning_staked - launch.amount).abs() < 1e-6, "{st:?}");
+    add_network_receipt(0, epoch, id, None, 0.25, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &payer, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the second line claimed");
+    let st = coin_status(&chain, &lister, &entry).await.unwrap();
+    // 55% of 0.25 is the contributor share; 35% of it goes to the lister, 10% to the platform, and the rest to stakers.
+    let stakers = 0.25 * 0.55 - (0.25 * 0.55 * 0.35) - (0.25 * 0.55 * 0.10);
+    assert!((st.earned_usdc - stakers).abs() < 1e-9, "the stake earned {} USDC, not {stakers}", st.earned_usdc);
+    let usdc_before = USDC::new(d.usdc, &read).balanceOf(l_addr).call().await.unwrap();
+    coin_claim(&chain, &lister, &entry).await.unwrap();
+    let claimed = d.usdc_f(USDC::new(d.usdc, &read).balanceOf(l_addr).call().await.unwrap() - usdc_before);
+    assert!((claimed - stakers).abs() < 1e-9, "claimed {claimed} to the wallet, not {stakers}");
+
+    // The payer buys and stakes; its free failure is noted on chain once.
+    let bought = coin_buy(&chain, &payer, &entry, 5_000.0, 0.0).await.unwrap();
+    assert!(bought.amount > 0.0);
+    coin_stake(&chain, &payer, &entry, bought.amount).await.unwrap();
+    assert!(coin_seeds(&chain, p_addr).await.unwrap().contains(&id) && coin_seeds(&chain, l_addr).await.unwrap().contains(&id), "both wallets seed the entry");
+    assert!(coin_seeds(&chain, owner_address(&whale).unwrap()).await.unwrap().is_empty());
+    add_network_receipt(0, epoch, id, None, 0.25, false, 0.0, 100.0, 1_000.0).unwrap();
+    assert!(claim(&chain, &payer, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "a free failure is never claimed");
+    assert!(coin_status(&chain, &payer, &entry).await.unwrap().latest_passed, "the chain hasn't seen it yet");
+    note_failures(&chain, &payer, 0, epoch).await.unwrap().expect("the failure noted");
+    assert!(!coin_status(&chain, &payer, &entry).await.unwrap().latest_passed, "the payer's latest call on the entry failed");
+    assert!(note_failures(&chain, &payer, 0, epoch).await.unwrap().is_none(), "noted once");
+
+    // Once the stakes have aged (rank.stake_age), the entry's security counts the lister's stake, not the payer's.
+    for _ in 0..4 {
+        advance_day(&chain).await.unwrap();
+    }
+    forget_securities();
+    let sec = securities(&d, &[id]).await.unwrap()[&id];
+    let lister_view = coin_status(&chain, &lister, &entry).await.unwrap();
+    println!("security after the stakes aged: {sec:?}, twap {}", lister_view.twap);
+    assert!(sec.s > 0.0 && (sec.s - lister_view.security).abs() < 1e-6, "{sec:?}");
+    assert!((sec.pooled - launch.amount * lister_view.twap).abs() / sec.pooled < 1e-6, "the lister's stake valued at the coin's time-weighted price, pooled: no record of its own yet");
+    // A pick with it follows security.
+    let found = vec![(id, l_addr), (FixedBytes::<32>::repeat_byte(0x77), Address::repeat_byte(0x77))];
+    let of = |t: &(FixedBytes<32>, Address)| crate::rank::reputation::Candidate { entry: t.0, contributor: t.1, site: "shop.example".into(), fee: 0.25 };
+    let securities_now = securities(&d, &[id, FixedBytes::<32>::repeat_byte(0x77)]).await.unwrap();
+    let pick = crate::rank::reputation::by_security(&Default::default(), found, of, |e| securities_now.get(&e).map_or(0.0, |s| s.s), false, (0.5, 0.99), |_| false);
+    assert_eq!(pick.order[0].0, id, "the entry with security is picked first");
+
+    // The payer posts a coin bounty for the site; its next passed call there names it, and the claim approves it.
+    let posted = coin_bounty_post(&chain, &payer, "shop.example", 1_000.0, 7.0).await.unwrap();
+    assert!(posted.mine && posted.state == "open" && posted.entry.is_none());
+    let epoch2 = current_epoch(&chain).await.unwrap();
+    assert_eq!(coin_naming(&chain, &payer, 0, epoch2, id, false).await, None, "a failed line names nothing");
+    assert_eq!(coin_naming(&chain, &lister, 0, epoch2, id, true).await, None, "another wallet's line names nothing");
+    let naming = coin_naming(&chain, &payer, 0, epoch2, id, true).await;
+    assert_eq!(naming, Some(posted.id + 1));
+    let held = reserve(0, epoch2, 0.25, 0.0, 100.0, 1_000.0).unwrap();
+    let line = crate::autobounty::write_use_naming(&payer, held, 0, epoch2, id, None, true, naming).unwrap();
+    assert_eq!(line.bounty, Some([0, posted.id + 1]));
+    claim(&chain, &payer, 0, epoch2, ClaimWhen::Now).await.unwrap().expect("the named line claimed");
+    let approved = coin_bounties(&chain, &payer).await.unwrap().into_iter().find(|b| b.id == posted.id).unwrap();
+    assert_eq!((approved.state.as_str(), approved.entry.as_deref()), ("approved", Some(entry.as_str())), "{approved:?}");
+    assert!(coin_status(&chain, &payer, &entry).await.unwrap().latest_passed, "the passed call is the payer's latest again");
+    let (l_before, p_before) = (coin_status(&chain, &lister, &entry).await.unwrap().staked, coin_status(&chain, &payer, &entry).await.unwrap().staked);
+    let executed = coin_bounty_execute(&chain, &payer, posted.id, 0.0).await.unwrap();
+    assert_eq!(executed.state, "done");
+    let (l_after, p_after) = (coin_status(&chain, &lister, &entry).await.unwrap().staked, coin_status(&chain, &payer, &entry).await.unwrap().staked);
+    assert!(l_after > l_before && p_after > p_before, "the bounty's buy staked for the lister and the poster: {l_before}→{l_after}, {p_before}→{p_after}");
+    assert!(((l_after - l_before) - (p_after - p_before)).abs() < 1e-6, "half each");
+    assert!(coin_bounty_refund(&chain, &payer, posted.id).await.is_err(), "an executed bounty is done");
+
+    // A whale's buy sells out the curve; the coin graduates and trades through its v4 pool from then on.
+    faucet(&chain, &whale, 100_000_000.0).await.unwrap();
+    let out = coin_buy(&chain, &whale, &entry, 90_000_000.0, 0.0).await.unwrap();
+    println!("the whale's buy: {} coins, {}", out.amount, out.note);
+    assert_eq!(coin_status(&chain, &whale, &entry).await.unwrap().state, "graduated", "{}", out.note);
+    let in_pool = coin_buy(&chain, &payer, &entry, 1_000.0, 0.0).await.unwrap();
+    assert!(in_pool.amount > 0.0, "a buy through the pool");
+    let sold = coin_sell(&chain, &payer, &entry, in_pool.amount / 2.0, 0.0).await.unwrap();
+    assert!(sold.amount > 0.0, "a sale through the pool");
+    coin_collect(&chain, &payer, &entry).await.unwrap();
+    let st = coin_status(&chain, &payer, &entry).await.unwrap();
+    println!("after graduation: price {} twap {} security {} earned {} UNB {} coins", st.price, st.twap, st.security, st.earned_unb, st.earned_coins);
+    assert!(st.earned_unb > 0.0 || st.earned_coins > 0.0, "the pool's fees went to the stakers");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

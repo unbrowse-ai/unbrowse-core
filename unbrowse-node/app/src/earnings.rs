@@ -232,6 +232,10 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
 /// `collect_earnings`: collects everything still to collect, from each route this wallet's stake earned on, as one tap does in the window. Each collection vests like a claim. Answers the transactions.
 pub async fn collect_all(chain: &Chain, keys: &(dyn unbrowse_core::KeyStore + Sync)) -> Result<Vec<String>, String> {
     let d = chain.deployed()?;
+    // Route coins have no route pools (spec §101): a coin stake's earnings are claimed per coin (coin_claim).
+    if d.is_coins() {
+        return Ok(Vec::new());
+    }
     let me = chain::owner_address(keys)?;
     let p = ProviderBuilder::new().connect_http(chain::url());
     let stakes = chain::stakes_of(&p, &d).await?;

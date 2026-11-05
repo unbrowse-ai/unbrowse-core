@@ -452,7 +452,7 @@ fn a_routes_entries_reach_an_agent_default_first_and_tagged() {
     let (cheap, best, fresh) = (id(1), id(2), id(3));
     let who = |n: u64| Address::from_word(id(n));
     let h = rank::reputation::history_with_default("shop.example", "search items", &[(cheap, who(1)), (best, who(2)), (fresh, who(3))], best);
-    let ranking = Ranking { standings: rank::reputation::standings(&h, 12, &rank::reputation::NoProofYet), off: [fresh].into() };
+    let ranking = Ranking { standings: rank::reputation::standings(&h, 12, &rank::reputation::NoProofYet), off: [fresh].into(), ..Default::default() };
     let entry = |e: B256, fee: f64| network::NetworkRoute { entry_id: format!("{e:#x}"), domain: "shop.example".into(), description: "search items".into(), contributor: "0xc".into(), fee };
     // The cheapest comes first by fee and words alike; the default takes the route's first place anyway.
     let got = merged("search items", vec![], vec![entry(cheap, 0.001), entry(fresh, 0.002), entry(best, 0.01)], &ranking);

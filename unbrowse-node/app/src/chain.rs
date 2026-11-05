@@ -429,6 +429,46 @@ fn eighteen() -> u8 {
     18
 }
 
+/// Which economy a deployment runs (spec §101): the stake economy, where UNB staked on routes is the bond and earns
+/// each route's pool (`LeanSettlement`, spec §27, §71, §85), or route coins, where each entry has a coin traded on a
+/// curve and the stakers of its coin earn the stakers' part of its paid calls (`CoinSettlement`, R6.1 to R6.11, R8.1
+/// to R8.4). The two are siloed: one deployment runs one, and nothing moves between them. A deployment file or network
+/// file that names none is the stake economy, as every one written before route coins was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Economy {
+    #[default]
+    Stake,
+    Coins,
+}
+
+impl Economy {
+    /// The economy a word names: `stake` or `coins`.
+    pub fn parse(word: &str) -> Result<Economy, String> {
+        match word.trim() {
+            "stake" | "" => Ok(Economy::Stake),
+            "coins" => Ok(Economy::Coins),
+            other => Err(format!("there's no economy named {other:?}: it is stake or coins")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Economy::Stake => "stake",
+            Economy::Coins => "coins",
+        }
+    }
+}
+
+/// The economy a devnet deploys: `UNBROWSE_ECONOMY` when set, else the `economy` setting, else the stake economy. A
+/// devnet whose recorded deployment runs another deploys afresh, as it does when the contracts' code changes.
+pub fn devnet_economy() -> Result<Economy, String> {
+    match std::env::var("UNBROWSE_ECONOMY").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => Economy::parse(&v).map_err(|e| format!("UNBROWSE_ECONOMY: {e}")),
+        None => Economy::parse(&store::load_settings().economy).map_err(|e| format!("the economy setting: {e}")),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deployment {
     pub usdc: Address,
@@ -462,6 +502,22 @@ pub struct Deployment {
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
     #[serde(default)]
     pub code: String,
+    /// The economy it runs (spec §101); a file that names none runs the stake economy.
+    #[serde(default)]
+    pub economy: Economy,
+    /// Route coins only: the coins' curves (`RouteCoins`), the coin stakes (`CoinStakes`, which Settlement names as
+    /// `coins()`), the coin bounties (`CoinBounties`, which Settlement names as `bounties()`), the graduated coins'
+    /// pools (`CoinPools`, made by `RouteCoins` at a mined address) and the Uniswap v4 PoolManager they trade in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coins: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coin_stakes: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coin_bounties: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coin_pools: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_manager: Option<Address>,
 }
 
 impl Default for Deployment {
@@ -479,6 +535,12 @@ impl Default for Deployment {
             chain_id: 0,
             block: 0,
             code: String::new(),
+            economy: Economy::Stake,
+            coins: None,
+            coin_stakes: None,
+            coin_bounties: None,
+            coin_pools: None,
+            pool_manager: None,
         }
     }
 }
@@ -500,9 +562,22 @@ impl Deployment {
     }
 }
 
-/// What the node's contracts are, by their creation code.
-fn code_hash() -> String {
-    let mut all = LeanSettlement::BYTECODE.to_vec();
+/// What the node's contracts are, by their creation code, for the economy a deployment runs. The stake economy's hash
+/// is the one every deployment made before route coins recorded; the coins' covers their Settlement, stakes, bounties,
+/// curves (whose creation code makes the pools contract and the coin) and the v4 PoolManager in place of the lean
+/// Settlement.
+fn code_hash(economy: Economy) -> String {
+    let mut all = match economy {
+        Economy::Stake => LeanSettlement::BYTECODE.to_vec(),
+        Economy::Coins => {
+            let mut c = coin_abi::CoinSettlement::BYTECODE.to_vec();
+            c.extend_from_slice(&coin_abi::CoinStakes::BYTECODE);
+            c.extend_from_slice(&coin_abi::CoinBounties::BYTECODE);
+            c.extend_from_slice(&coin_abi::RouteCoins::BYTECODE);
+            c.extend_from_slice(&manager_abi::PoolManager::BYTECODE);
+            c
+        }
+    };
     all.extend_from_slice(&RouteStakes::BYTECODE);
     all.extend_from_slice(&Domains::BYTECODE);
     all.extend_from_slice(&SP1MockVerifier::BYTECODE);
@@ -765,16 +840,18 @@ impl Chain {
                 port()
             ));
         }
+        let economy = devnet_economy()?;
         let saved: Option<Deployment> = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT);
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
-            if !code.is_empty() && d.code == code_hash() {
+            // Another economy, like other code, is another deployment.
+            if !code.is_empty() && d.economy == economy && d.code == code_hash(economy) {
                 *self.deployment.locked() = Some(d.clone());
                 return Ok(d);
             }
         }
         let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier, economy).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
@@ -845,6 +922,7 @@ mod served;
 mod discovery;
 mod reputation;
 mod bounty;
+mod coins;
 pub use network::*;
 pub use amounts::*;
 pub use deploy::*;
@@ -859,6 +937,7 @@ pub use served::*;
 pub use discovery::*;
 pub use reputation::*;
 pub use bounty::*;
+pub use coins::*;
 
 #[cfg(test)]
 mod tests;

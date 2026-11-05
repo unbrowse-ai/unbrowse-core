@@ -201,6 +201,50 @@ export type ChainStatus = {
   settlement_missing: boolean;
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
+export type CoinBounty = {
+  id: number;
+  poster: string;
+  mine: boolean;
+  site_hash: string;
+  amount: number;
+  deadline: number;
+  state: "open" | "approved" | "done";
+  entry: string | null;
+};
+export type CoinDone = {
+  entry: string;
+  coin: string;
+  did: "launched" | "bought" | "sold" | "staked" | "unstaking" | "withdrawn" | "claimed" | "graduated" | "collected" | "redeemed";
+  txs: string[];
+  amount: number;
+  unit: "coins" | "UNB" | "USDC";
+  note: string;
+};
+export type CoinStatus = {
+  entry: string;
+  coin: string;
+  launched: boolean;
+  state: "none" | "trading" | "ready" | "graduated" | "expired";
+  price: number;
+  twap: number;
+  unb_reserve: number;
+  coin_reserve: number;
+  snipe_tax_bps: number;
+  balance: number;
+  staked: number;
+  unstaking: number;
+  ready_at: number;
+  earned_usdc: number;
+  earned_unb: number;
+  earned_coins: number;
+  checked: boolean;
+  latest_passed: boolean;
+  total_staked: number;
+  earning_staked: number;
+  security: number;
+  security_counted: number;
+  security_pooled: number;
+};
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Deployment = {
   usdc: string;
@@ -529,6 +573,7 @@ export type Reputation = {
   pass_rate: number;
   unavailable: boolean;
   version: number;
+  security?: number;
 };
 export type Restored = { address: string; previous: string | null };
 export type Retry = "as_is" | "check_first" | "never";
@@ -604,6 +649,7 @@ export type Settings = {
   passkeys: boolean;
   passkeys_never: string[];
   chain: string;
+  economy: "stake" | "coins";
   max_fetch_usdc: number;
   deposit_floor_usdc: number;
   auto_stake_unb: number;
@@ -984,6 +1030,66 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: number;
   };
+  coin_bounties: {
+    args: Record<string, never>;
+    result: CoinBounty[];
+  };
+  coin_bounty_execute: {
+    args: { id: number; min: number };
+    result: CoinBounty;
+  };
+  coin_bounty_post: {
+    args: { site: string; unb: number; days: number };
+    result: CoinBounty;
+  };
+  coin_bounty_refund: {
+    args: { id: number };
+    result: CoinBounty;
+  };
+  coin_buy: {
+    args: { entry: string; unb: number; min: number };
+    result: CoinDone;
+  };
+  coin_claim: {
+    args: { entry: string };
+    result: CoinDone;
+  };
+  coin_collect: {
+    args: { entry: string };
+    result: CoinDone;
+  };
+  coin_graduate: {
+    args: { entry: string };
+    result: CoinDone;
+  };
+  coin_launch: {
+    args: { entry: string; unb: number };
+    result: CoinDone;
+  };
+  coin_redeem: {
+    args: { entry: string; coins: number };
+    result: CoinDone;
+  };
+  coin_sell: {
+    args: { entry: string; coins: number; min: number };
+    result: CoinDone;
+  };
+  coin_stake: {
+    args: { entry: string; coins: number };
+    result: CoinDone;
+  };
+  coin_status: {
+    args: { entry: string };
+    result: CoinStatus;
+  };
+  coin_unstake: {
+    args: { entry: string; coins: number };
+    result: CoinDone;
+  };
+  coin_withdraw: {
+    args: { entry: string };
+    result: CoinDone;
+  };
   collect_earnings: {
     args: Record<string, never>;
     result: string[];
@@ -1205,6 +1311,7 @@ export interface OwnerCommandTypes {
         passkeys?: boolean;
         passkeys_never?: string[];
         chain?: string;
+        economy?: "stake" | "coins";
         max_fetch_usdc?: number;
         deposit_floor_usdc?: number;
         auto_stake_unb?: number;
@@ -1342,7 +1449,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */
-export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", coin_bounties: "sent", coin_bounty_execute: "sent", coin_bounty_post: "sent", coin_bounty_refund: "sent", coin_buy: "sent", coin_claim: "sent", coin_collect: "sent", coin_graduate: "sent", coin_launch: "sent", coin_redeem: "sent", coin_sell: "sent", coin_stake: "sent", coin_status: "sent", coin_unstake: "sent", coin_withdraw: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1471,6 +1578,81 @@ export abstract class OwnerCommands {
   /** Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through. */
   claimNow(): Promise<number> {
     return this.command<OwnerResult<"claim_now">>("claim_now");
+  }
+
+  /** Every coin bounty on the network, newest first: its poster, the site it is for (by hash), its UNB, deadline, state and the entry a call approved it for. */
+  coinBounties(): Promise<CoinBounty[]> {
+    return this.command<OwnerResult<"coin_bounties">>("coin_bounties");
+  }
+
+  /** Executes an approved coin bounty for at least `min` coins (0 for any): its UNB launches or buys the approved entry's coin, staked half for the entry's lister and half for the poster. The poster or that lister may. */
+  coinBountyExecute(id: number, min: number): Promise<CoinBounty> {
+    return this.command<OwnerResult<"coin_bounty_execute">>("coin_bounty_execute", { id, min });
+  }
+
+  /** Posts a coin bounty of `unb` UNB for a site, as its routes' listings name it, open for `days` days. The next passed paid call this wallet makes to an entry of that site names it, and the call's claim approves it for that entry; then this wallet or the entry's lister executes it (coin_bounty_execute), and its UNB buys the entry's coin, half staked for the lister and half for this wallet. Approved by nobody in time, it can be refunded. */
+  coinBountyPost(site: string, unb: number, days: number): Promise<CoinBounty> {
+    return this.command<OwnerResult<"coin_bounty_post">>("coin_bounty_post", { site, unb, days });
+  }
+
+  /** Returns a coin bounty to its poster: one no call approved before its deadline, or one whose approved coin expired unbought. Anyone may. */
+  coinBountyRefund(id: number): Promise<CoinBounty> {
+    return this.command<OwnerResult<"coin_bounty_refund">>("coin_bounty_refund", { id });
+  }
+
+  /** Buys an entry's coin with `unb` UNB for at least `min` coins (0 for any): on its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes. */
+  coinBuy(entry: string, unb: number, min: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_buy">>("coin_buy", { entry, unb, min });
+  }
+
+  /** Claims what this wallet's stake on an entry's coin has earned: USDC from the entry's paid calls, and UNB and coins from its pool's fees once graduated. */
+  coinClaim(entry: string): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_claim">>("coin_claim", { entry });
+  }
+
+  /** Collects a graduated coin's pool fees for its staked holders that checked the entry, to claim with coin_claim. Anyone may. */
+  coinCollect(entry: string): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_collect">>("coin_collect", { entry });
+  }
+
+  /** Graduates an entry's coin whose curve has sold out into a full-range v4 pool held forever. Anyone may; the buy that sells out the curve tries it first. */
+  coinGraduate(entry: string): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_graduate">>("coin_graduate", { entry });
+  }
+
+  /** Launches an entry's coin with a first buy of `unb` UNB for this wallet, free of the snipe tax. Only the entry's credited contributor may, and only for a site's entry; every coin is bought, none granted. */
+  coinLaunch(entry: string, unb: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_launch">>("coin_launch", { entry, unb });
+  }
+
+  /** Redeems `coins` of an entry's coin that wasn't graduated by its deadline for their share of the UNB its curve holds, expiring it first if nobody has. */
+  coinRedeem(entry: string, coins: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_redeem">>("coin_redeem", { entry, coins });
+  }
+
+  /** Sells `coins` of an entry's coin for at least `min` UNB (0 for any): to its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes. */
+  coinSell(entry: string, coins: number, min: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_sell">>("coin_sell", { entry, coins, min });
+  }
+
+  /** Stakes `coins` of an entry's coin. The stake earns the stakers' part of the entry's paid calls once this wallet has checked the entry (a paid call of its own on it that passed, or one another identity paid on its own entry), and the node serves the entry while the wallet holds or stakes its coin. */
+  coinStake(entry: string, coins: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_stake">>("coin_stake", { entry, coins });
+  }
+
+  /** On a network that runs route coins (spec §101): an entry's coin (an entry id, or a route this node lists): where it trades (none, trading on its curve, ready to graduate, graduated into its v4 pool, or expired), its price and time-weighted price in UNB, the curve's reserves, the snipe tax a buy pays now, this wallet's coins, stake and what the stake earned (USDC, UNB, coins), whether this wallet has checked the entry, and the entry's security. */
+  coinStatus(entry: string): Promise<CoinStatus> {
+    return this.command<OwnerResult<"coin_status">>("coin_status", { entry });
+  }
+
+  /** Starts unstaking `coins` of an entry's coin: it stops earning at once, and can be withdrawn (coin_withdraw) after the unstake delay. */
+  coinUnstake(entry: string, coins: number): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_unstake">>("coin_unstake", { entry, coins });
+  }
+
+  /** Withdraws an entry's coins whose unstake delay is over. */
+  coinWithdraw(entry: string): Promise<CoinDone> {
+    return this.command<OwnerResult<"coin_withdraw">>("coin_withdraw", { entry });
   }
 
   /** Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions. */

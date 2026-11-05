@@ -155,11 +155,33 @@ pub fn write_use(
     server: Option<Address>,
     passed: bool,
 ) -> Result<chain::Receipt, String> {
+    write_use_naming(keys, held, agent, epoch, entry, server, passed, None)
+}
+
+/// `write_use`, on a route-coin deployment naming coin bounty `coin_bounty` (its id plus one, as a line names it,
+/// `chain::coin_naming`) when the stake economy's bounties name nothing: the poster's passed call on an entry of the
+/// bounty's site, whose claim approves it (R6.3). A line names one bounty at most, written before any voucher covers it.
+#[allow(clippy::too_many_arguments)]
+pub fn write_use_naming(
+    keys: &(dyn KeyStore + Sync),
+    held: chain::Reserved,
+    agent: u32,
+    epoch: u64,
+    entry: FixedBytes<32>,
+    server: Option<Address>,
+    passed: bool,
+    coin_bounty: Option<u64>,
+) -> Result<chain::Receipt, String> {
     let named = match (passed, chain::owner_address(keys), chain::payer_of(keys, agent, epoch)) {
         (true, Ok(me), Ok(payer)) => naming_for(me, payer, entry).map(|n| (me, n)),
         _ => None,
     };
-    let line = held.named_line(entry, server, passed, named.map(|(_, n)| n))?;
+    // A coin bounty is named as the line's whole `bounty` field: report 0 of stake 0 is `id + 1` itself (`naming`).
+    let coin = coin_bounty.filter(|_| passed && named.is_none()).map(|id| [0, id]);
+    let line = held.named_line(entry, server, passed, named.map(|(_, n)| n).or(coin))?;
+    if let Some([_, id]) = coin {
+        note("Named a paid call for a coin bounty", "done", format!("Coin bounty {}: this passed call to entry {entry:#x} approves it for the entry when the call is claimed (R6.3); then execute it (coin_bounty_execute).", id - 1));
+    }
     if let Some((me, [id, rid])) = named {
         edit(me, |m| {
             if let Some(n) = m.named.get_mut(&report_key(id, rid)) {

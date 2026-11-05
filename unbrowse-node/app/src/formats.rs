@@ -66,7 +66,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::KEPT_MANIFEST, at: "kept-manifest.json", round: round::<crate::update::KeptManifest>, found: |v| v["manifest"] == "7b7d" },
         Check { format: &f::DEVNET_NETWORK, at: "devnet/network.json", round: round::<crate::chain::DevnetNetwork>, found: |v| v["fork"] == "arc-testnet" },
         // Fields a deployment gained later read as their defaults.
-        Check { format: &f::DEPLOYMENT, at: "devnet/deployment.json", round: round::<crate::chain::Deployment>, found: |v| v["chain_id"] == 31337 && v["usdc_decimals"] == 18 },
+        Check { format: &f::DEPLOYMENT, at: "devnet/deployment.json", round: round::<crate::chain::Deployment>, found: |v| v["chain_id"] == 31337 && v["usdc_decimals"] == 18 && v["economy"] == "stake" },
         Check { format: &f::NETWORK, at: "networks/arc-testnet.json", round: round::<crate::chain::NetworkFile>, found: |v| v["registry_from"] == 7 && v["deployment"].is_null() },
         Check { format: &f::RECEIPTS, at: "devnet/receipts/1-3.json", round: round::<Vec<crate::chain::Receipt>>, found: |v| v[0]["amount"] == 0.4 && v[0]["entry"].is_null() },
         Check { format: &f::REFUSED_PAYERS, at: "devnet/refused-payers.json", round: round::<BTreeMap<String, crate::network::Refused>>, found: |v| v["0x00000000000000000000000000000000000000aa"]["until"] == 40 },
@@ -74,6 +74,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::WITNESS, at: "devnet/witness-0x00000000000000000000000000000000000000cc.json", round: round::<crate::witness::Duty>, found: |v| v["cursor"] == 3 && v["open"][1] == 3 && v["answers"]["2"].is_string() },
         Check { format: &f::BOUNTY_AUTO, at: "devnet/bounty-auto-0x00000000000000000000000000000000000000cc.json", round: round::<crate::autobounty::Memory>, found: |v| v["reports"]["4:2"]["does"] == false && v["told"][0] == "4:2" && v["routes"].as_object().is_some_and(|m| m.len() == 1) },
         Check { format: &f::WATCHING, at: "devnet/watching.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["passed"] == true },
+        Check { format: &f::COIN_BOOK, at: "devnet/coin-book-0x00000000000000000000000000000000000000cc.json", round: round::<crate::chain::CoinBook>, found: |v| v["noted"][0][1] == 3 && v["seeds"].as_array().is_some_and(|s| s.len() == 1) },
         Check { format: &f::HANDED, at: "devnet/handed.json", round: round::<Vec<crate::watchtower::Mark>>, found: |v| v[0][0] == 1 && v[0][1] == 3 },
         Check { format: &f::ERC8004, at: "erc8004-0x2222222222222222222222222222222222222222.json", round: round::<crate::erc8004::Registration>, found: |v| v["agent_id"] == "7" },
         Check { format: &f::PEER_KEY, at: "peer-key.json", round: round::<crate::peers::PeerKey>, found: |v| v["bits"] == 8 },

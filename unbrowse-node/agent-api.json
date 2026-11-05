@@ -1139,6 +1139,220 @@
       ],
       "additionalProperties": false
     },
+    "CoinBounty": {
+      "title": "CoinBounty",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "poster": {
+          "type": "string"
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "site_hash": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "number"
+        },
+        "deadline": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "approved",
+            "done"
+          ]
+        },
+        "entry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "poster",
+        "mine",
+        "site_hash",
+        "amount",
+        "deadline",
+        "state",
+        "entry"
+      ],
+      "additionalProperties": false
+    },
+    "CoinDone": {
+      "title": "CoinDone",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "string"
+        },
+        "coin": {
+          "type": "string"
+        },
+        "did": {
+          "type": "string",
+          "enum": [
+            "launched",
+            "bought",
+            "sold",
+            "staked",
+            "unstaking",
+            "withdrawn",
+            "claimed",
+            "graduated",
+            "collected",
+            "redeemed"
+          ]
+        },
+        "txs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "amount": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "coins",
+            "UNB",
+            "USDC"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entry",
+        "coin",
+        "did",
+        "txs",
+        "amount",
+        "unit",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "CoinStatus": {
+      "title": "CoinStatus",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "string"
+        },
+        "coin": {
+          "type": "string"
+        },
+        "launched": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "none",
+            "trading",
+            "ready",
+            "graduated",
+            "expired"
+          ]
+        },
+        "price": {
+          "type": "number"
+        },
+        "twap": {
+          "type": "number"
+        },
+        "unb_reserve": {
+          "type": "number"
+        },
+        "coin_reserve": {
+          "type": "number"
+        },
+        "snipe_tax_bps": {
+          "type": "integer"
+        },
+        "balance": {
+          "type": "number"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "unstaking": {
+          "type": "number"
+        },
+        "ready_at": {
+          "type": "integer"
+        },
+        "earned_usdc": {
+          "type": "number"
+        },
+        "earned_unb": {
+          "type": "number"
+        },
+        "earned_coins": {
+          "type": "number"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "latest_passed": {
+          "type": "boolean"
+        },
+        "total_staked": {
+          "type": "number"
+        },
+        "earning_staked": {
+          "type": "number"
+        },
+        "security": {
+          "type": "number"
+        },
+        "security_counted": {
+          "type": "number"
+        },
+        "security_pooled": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "entry",
+        "coin",
+        "launched",
+        "state",
+        "price",
+        "twap",
+        "unb_reserve",
+        "coin_reserve",
+        "snipe_tax_bps",
+        "balance",
+        "staked",
+        "unstaking",
+        "ready_at",
+        "earned_usdc",
+        "earned_unb",
+        "earned_coins",
+        "checked",
+        "latest_passed",
+        "total_staked",
+        "earning_staked",
+        "security",
+        "security_counted",
+        "security_pooled"
+      ],
+      "additionalProperties": false
+    },
     "Cut": {
       "title": "Cut",
       "type": "object",
@@ -3432,6 +3646,9 @@
         },
         "version": {
           "type": "integer"
+        },
+        "security": {
+          "type": "number"
         }
       },
       "required": [
@@ -3896,6 +4113,13 @@
         "chain": {
           "type": "string"
         },
+        "economy": {
+          "type": "string",
+          "enum": [
+            "stake",
+            "coins"
+          ]
+        },
         "max_fetch_usdc": {
           "type": "number"
         },
@@ -3943,6 +4167,7 @@
         "passkeys",
         "passkeys_never",
         "chain",
+        "economy",
         "max_fetch_usdc",
         "deposit_floor_usdc",
         "auto_stake_unb",
@@ -5965,6 +6190,394 @@
       }
     },
     {
+      "command": "coin_bounties",
+      "description": "Every coin bounty on the network, newest first: its poster, the site it is for (by hash), its UNB, deadline, state and the entry a call approved it for.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/CoinBounty"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinBounties",
+        "py": "coin_bounties"
+      }
+    },
+    {
+      "command": "coin_bounty_execute",
+      "description": "Executes an approved coin bounty for at least `min` coins (0 for any): its UNB launches or buys the approved entry's coin, staked half for the entry's lister and half for the poster. The poster or that lister may.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "min": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "min"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinBounty"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinBountyExecute",
+        "py": "coin_bounty_execute"
+      }
+    },
+    {
+      "command": "coin_bounty_post",
+      "description": "Posts a coin bounty of `unb` UNB for a site, as its routes' listings name it, open for `days` days. The next passed paid call this wallet makes to an entry of that site names it, and the call's claim approves it for that entry; then this wallet or the entry's lister executes it (coin_bounty_execute), and its UNB buys the entry's coin, half staked for the lister and half for this wallet. Approved by nobody in time, it can be refunded.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "unb": {
+            "type": "number"
+          },
+          "days": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "site",
+          "unb",
+          "days"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinBounty"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinBountyPost",
+        "py": "coin_bounty_post"
+      }
+    },
+    {
+      "command": "coin_bounty_refund",
+      "description": "Returns a coin bounty to its poster: one no call approved before its deadline, or one whose approved coin expired unbought. Anyone may.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinBounty"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinBountyRefund",
+        "py": "coin_bounty_refund"
+      }
+    },
+    {
+      "command": "coin_buy",
+      "description": "Buys an entry's coin with `unb` UNB for at least `min` coins (0 for any): on its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "unb": {
+            "type": "number"
+          },
+          "min": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "unb",
+          "min"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinBuy",
+        "py": "coin_buy"
+      }
+    },
+    {
+      "command": "coin_claim",
+      "description": "Claims what this wallet's stake on an entry's coin has earned: USDC from the entry's paid calls, and UNB and coins from its pool's fees once graduated.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinClaim",
+        "py": "coin_claim"
+      }
+    },
+    {
+      "command": "coin_collect",
+      "description": "Collects a graduated coin's pool fees for its staked holders that checked the entry, to claim with coin_claim. Anyone may.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinCollect",
+        "py": "coin_collect"
+      }
+    },
+    {
+      "command": "coin_graduate",
+      "description": "Graduates an entry's coin whose curve has sold out into a full-range v4 pool held forever. Anyone may; the buy that sells out the curve tries it first.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinGraduate",
+        "py": "coin_graduate"
+      }
+    },
+    {
+      "command": "coin_launch",
+      "description": "Launches an entry's coin with a first buy of `unb` UNB for this wallet, free of the snipe tax. Only the entry's credited contributor may, and only for a site's entry; every coin is bought, none granted.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "unb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "unb"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinLaunch",
+        "py": "coin_launch"
+      }
+    },
+    {
+      "command": "coin_redeem",
+      "description": "Redeems `coins` of an entry's coin that wasn't graduated by its deadline for their share of the UNB its curve holds, expiring it first if nobody has.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinRedeem",
+        "py": "coin_redeem"
+      }
+    },
+    {
+      "command": "coin_sell",
+      "description": "Sells `coins` of an entry's coin for at least `min` UNB (0 for any): to its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          },
+          "min": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "coins",
+          "min"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinSell",
+        "py": "coin_sell"
+      }
+    },
+    {
+      "command": "coin_stake",
+      "description": "Stakes `coins` of an entry's coin. The stake earns the stakers' part of the entry's paid calls once this wallet has checked the entry (a paid call of its own on it that passed, or one another identity paid on its own entry), and the node serves the entry while the wallet holds or stakes its coin.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinStake",
+        "py": "coin_stake"
+      }
+    },
+    {
+      "command": "coin_status",
+      "description": "On a network that runs route coins (spec §101): an entry's coin (an entry id, or a route this node lists): where it trades (none, trading on its curve, ready to graduate, graduated into its v4 pool, or expired), its price and time-weighted price in UNB, the curve's reserves, the snipe tax a buy pays now, this wallet's coins, stake and what the stake earned (USDC, UNB, coins), whether this wallet has checked the entry, and the entry's security.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinStatus",
+        "py": "coin_status"
+      }
+    },
+    {
+      "command": "coin_unstake",
+      "description": "Starts unstaking `coins` of an entry's coin: it stops earning at once, and can be withdrawn (coin_withdraw) after the unstake delay.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinUnstake",
+        "py": "coin_unstake"
+      }
+    },
+    {
+      "command": "coin_withdraw",
+      "description": "Withdraws an entry's coins whose unstake delay is over.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "coinWithdraw",
+        "py": "coin_withdraw"
+      }
+    },
+    {
       "command": "collect_earnings",
       "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
       "input": {
@@ -7234,6 +7847,13 @@
               },
               "chain": {
                 "type": "string"
+              },
+              "economy": {
+                "type": "string",
+                "enum": [
+                  "stake",
+                  "coins"
+                ]
               },
               "max_fetch_usdc": {
                 "type": "number"

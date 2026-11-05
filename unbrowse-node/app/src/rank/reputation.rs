@@ -733,6 +733,75 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
     Pick { order: fresh.into_iter().chain(failed).map(|(_, _, t)| t).collect(), explored }
 }
 
+/// The order to try `found` in on a route-coin deployment (R8.4): drawn in proportion to each entry's security
+/// (`security`, the contract's `CoinStakes.security` in UNB), the drawn entry first and the rest by security, highest
+/// first, then as they're shown. Pass rates are kept as data and decide nothing here. For a goal that only reads,
+/// `draws.0` below `EXPLORATION_SHARE` still puts one unverified entry (too few counted uses) first instead, chosen as
+/// `order` chooses it, when another entry is verified; otherwise `draws.1` draws the first by security.
+/// With no security anywhere the order is `order`'s. An entry demoted here goes last.
+pub fn by_security<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, security: impl Fn(B256) -> f64, reads: bool, draws: (f64, f64), demoted: impl Fn(B256) -> bool) -> Pick<T> {
+    let sec = |e: B256| {
+        let x = security(e);
+        if x.is_finite() && x > 0.0 { x } else { 0.0 }
+    };
+    let entries: Vec<B256> = found.iter().map(|t| of(t).entry).collect();
+    if entries.iter().all(|e| sec(*e) == 0.0) {
+        return order(s, found, of, reads, draws, demoted);
+    }
+    let mut ranked: Vec<(B256, f64, bool, Address, String, T)> = found
+        .into_iter()
+        .map(|t| {
+            let c = of(&t);
+            let unverified = s.of(c.entry).is_none_or(|st| st.unverified);
+            (c.entry, sec(c.entry), unverified, c.contributor, c.site, t)
+        })
+        .collect();
+    // Highest security first; ties as the route shows them.
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| match (s.of(a.0), s.of(b.0)) {
+            (Some(x), Some(y)) => shown_order(x, y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+    });
+    let mut explored = None;
+    let unverified: Vec<usize> = (0..ranked.len()).filter(|&k| ranked[k].2).collect();
+    let first = if reads && draws.0 < EXPLORATION_SHARE && !unverified.is_empty() && unverified.len() < ranked.len() {
+        let weights: Vec<f64> = unverified.iter().map(|&k| s.contributor_rate(ranked[k].3, &ranked[k].4)).collect();
+        let k = draw(&unverified, &weights, draws.1);
+        explored = Some(ranked[k].0);
+        k
+    } else {
+        let all: Vec<usize> = (0..ranked.len()).collect();
+        let weights: Vec<f64> = ranked.iter().map(|r| r.1).collect();
+        draw(&all, &weights, draws.1)
+    };
+    let picked = ranked.remove(first);
+    ranked.insert(0, picked);
+    let (fresh, failed): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|r| !demoted(r.0));
+    if explored.is_some_and(&demoted) {
+        explored = None;
+    }
+    Pick { order: fresh.into_iter().chain(failed).map(|r| r.5).collect(), explored }
+}
+
+/// One of `among`, drawn in proportion to `weights` by `at` in [0, 1); the last when every weight is zero.
+fn draw(among: &[usize], weights: &[f64], at: f64) -> usize {
+    let total: f64 = weights.iter().sum();
+    if !(total > 0.0) {
+        return among[0];
+    }
+    let mut left = at.clamp(0.0, 1.0) * total;
+    for (k, w) in among.iter().zip(weights) {
+        if left < *w {
+            return *k;
+        }
+        left -= w;
+    }
+    *among.iter().zip(weights).rev().find(|(_, w)| **w > 0.0).map(|(k, _)| k).unwrap_or(&among[0])
+}
+
 /// Two numbers in [0, 1) for a pick: whether it explores, and which unverified entry.
 pub fn draws() -> (f64, f64) {
     let mut b = [0u8; 16];
@@ -1160,6 +1229,56 @@ mod tests {
         let fresh = id(77);
         let p = order(&st, vec![(x, wallet(1)), (fresh, wallet(7))], of, true, (0.0, 0.5), |_| false);
         assert_eq!(p.explored, Some(fresh));
+    }
+
+    /// On route coins the first pick is drawn in proportion to security (R8.4), whatever the pass rates say; an entry
+    /// with none is never first unless exploration puts an unverified one there; and with no security anywhere the pick
+    /// is the stake economy's.
+    #[test]
+    fn on_route_coins_the_pick_follows_security() {
+        let mut s = Script::default();
+        s.honest_payers(PAYERS, PAYERS + 40);
+        let x = s.list(1, 1, "shop.example", "search items", 1);
+        let y = s.list(2, 2, "shop.example", "search items", 2);
+        let z = s.list(3, 3, "shop.example", "search items", 2);
+        for e in 5..=10 {
+            for j in PAYERS..PAYERS + 40 {
+                s.pay(j, x, e);
+            }
+        }
+        let st = s.at(11);
+        assert_eq!(default_of(&st, x), Some(x), "x is the default by its pass rate");
+        let found = || vec![(x, wallet(1)), (y, wallet(2)), (z, wallet(3))];
+        let of = |t: &(B256, Address)| Candidate { entry: t.0, contributor: t.1, site: "shop.example".into(), fee: FEE };
+        // y has three times z's security; x, the pass rate's default, has none.
+        let sec = |e: B256| if e == y { 300.0 } else if e == z { 100.0 } else { 0.0 };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut firsts, n) = (HashMap::<B256, u32>::new(), 20_000);
+        for _ in 0..n {
+            // A write never explores, so every first is drawn by security.
+            let p = by_security(&st, found(), of, sec, false, (next(), next()), |_| false);
+            *firsts.entry(p.order[0].0).or_default() += 1;
+            assert_eq!(p.order.len(), 3);
+            assert!(p.explored.is_none());
+        }
+        assert_eq!(firsts.get(&x), None, "an entry with no security is never drawn first: {firsts:?}");
+        let share_y = firsts[&y] as f64 / n as f64;
+        assert!((share_y - 0.75).abs() < 0.02, "y is first in proportion to its security: {share_y}");
+        // After the first, the rest by security.
+        let p = by_security(&st, found(), of, sec, false, (1.0, 0.99), |_| false);
+        assert_eq!(p.order.iter().map(|t| t.0).collect::<Vec<_>>(), vec![z, y, x]);
+        // A read may still explore an unverified entry, as often as the stake economy's picks do.
+        let p = by_security(&st, found(), of, sec, true, (0.0, 0.0), |_| false);
+        assert!(p.explored.is_some_and(|e| e == y || e == z));
+        // No security anywhere: the stake economy's order, its default first.
+        let p = by_security(&st, found(), of, |_| 0.0, false, (0.5, 0.5), |_| false);
+        assert_eq!(p.order[0].0, x);
     }
 
     #[test]

@@ -175,11 +175,19 @@ pub fn silence_deadline(reports: &[BountyReport]) -> Option<u64> {
 
 /// The bounties the deployment's Settlement names.
 pub async fn bounties_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    if d.is_coins() {
+        return Err("this network runs route coins, whose bounties buy an entry's coin: post one with coin_bounty_post, and list them with coin_bounties".into());
+    }
     bounties_named(p, d).await?.ok_or_else(|| "this network has no bounties: its Settlement was deployed naming none, before bounties shipped in every deployment (spec §80, R8.11)".into())
 }
 
 /// The same, none when Settlement names none: the network has no bounties, which is no error.
 pub async fn bounties_named(p: &impl Provider, d: &Deployment) -> Result<Option<Address>, String> {
+    // Route coins have bounties of their own (`CoinBounties`, R6.3), with another ABI: the stake economy's bounty
+    // steps and commands have none to work on there.
+    if d.is_coins() {
+        return Ok(None);
+    }
     let b = LeanSettlement::new(d.settlement, p).bounties().call().await.map_err(|e| e.to_string())?;
     Ok((b != Address::ZERO).then_some(b))
 }
