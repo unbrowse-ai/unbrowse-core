@@ -712,6 +712,8 @@ mod tests {
             entry: FixedBytes::ZERO,
             route: FixedBytes::ZERO,
             builder: Address::ZERO,
+            brk: U256::ZERO,
+            proverPaid: false,
         };
         assert!(!withdraw_blocked(&stake(0, 0, 1, 0)), "none asked");
         assert!(!withdraw_blocked(&stake(40, 0, 1, 0)), "no report before the ask");
