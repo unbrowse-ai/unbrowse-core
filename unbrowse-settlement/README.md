@@ -905,17 +905,11 @@ done
 
 On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes,
 and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
-<<<<<<< Updated upstream
 `LeanSettlement` change only in metadata).
 On 4 November 2026 `RouteStakes`, `LeanSettlement` and `Domains` were copied again for spec §89 (no delegation), `Bounties` with them (metadata only).
+On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item D9).
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
-=======
-`LeanSettlement` change only in metadata);
-the others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
-pools (spec §71). On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item
-D9); the others changed only in metadata and were left. The landing site's
->>>>>>> Stashed changes
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
 
 `chain::deploy_as` deploys them in this order, signed by one key that becomes `platform` and nothing more:

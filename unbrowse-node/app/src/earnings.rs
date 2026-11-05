@@ -5,24 +5,14 @@
 //! - **from serving**: the serving share of lines that named this node as a server (R4.3);
 //! - **from verifying**: what its stake earned from route pools (R6.26), collected and still to collect.
 //!
-<<<<<<< Updated upstream
-//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the bond is short)
-//! covers every role a claim paid it in. A claim's take is split between roles by what each role was owed in that
-//! transaction, read from its own `Claimed` and `Pooled` events with the contract's arithmetic, and a pool collection is
-//! all verifying. A vesting tranche is withdrawable
-//! once `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes
-//! everything vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the
-//! wallet's `vestingOf` and `vestedOf`.
-=======
 //! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the wallet lists,
 //! whether the withheld half was swapped then or waits as USDC) covers every role a claim paid it in. A claim's take is
 //! split between roles by what each role was owed in that transaction, read from its own `Claimed` and `Pooled` events
-//! with the contract's arithmetic, and a pool collection is all verifying, or all delegating when the "route" it collects
-//! is a wallet's vault. A vesting tranche is withdrawable once `VEST_EPOCHS` have passed, and withdrawn once a
-//! `VestedWithdrawn` came after that, since a withdrawal takes everything vested: so each role's vesting, withdrawable
-//! and withdrawn sums are exact, and the roles add up to the wallet's `vestingOf` and `vestedOf`. Withheld USDC that
-//! waited is staked later by `stakeHeld`, whose `HeldStaked` is no new earning, so it isn't read here.
->>>>>>> Stashed changes
+//! with the contract's arithmetic, and a pool collection is all verifying. A vesting tranche is withdrawable once
+//! `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes everything
+//! vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the wallet's
+//! `vestingOf` and `vestedOf`. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
+//! earning, so it isn't read here.
 
 use std::collections::{BTreeMap, HashMap};
 
