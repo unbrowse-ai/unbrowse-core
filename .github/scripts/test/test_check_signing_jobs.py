@@ -33,6 +33,23 @@ class SigningJobs(unittest.TestCase):
         self.assertIn("other.yml: job leak names a signing key", found)
         self.assertIn("other.yml: job leak reads a signing key outside the release environment", found)
 
+    def test_a_key_handed_over_without_its_name_or_outside_a_step_is_caught(self):
+        folder = pathlib.Path(tempfile.mkdtemp(prefix="signing-jobs-"))
+        shutil.copy(WORKFLOWS / "release.yml", folder / "release.yml")
+        cases = {
+            "wide.yml": "on: push\nenv:\n  K: ${{ secrets.UNBROWSE_RELEASE_KEY }}\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: pip install x\n",
+            "other.yaml": "on: push\njobs:\n  leak:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ${{ secrets.UNBROWSE_TARGETS_KEY }}\n",
+            "all.yml": "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: npx evil\n        env:\n          S: ${{ toJSON(secrets) }}\n",
+            "called.yml": "on: push\njobs:\n  a:\n    uses: ./.github/workflows/x.yml\n    secrets: inherit\n",
+        }
+        for name, text in cases.items():
+            (folder / name).write_text(text)
+        found = "\n".join(check_signing_jobs.problems(folder))
+        self.assertIn("wide.yml names a signing key in the workflow's env", found)
+        self.assertIn("other.yaml: job leak names a signing key", found)
+        self.assertIn("all.yml hands a job every secret", found)
+        self.assertIn("called.yml hands a job every secret", found)
+
 
 if __name__ == "__main__":
     unittest.main()
