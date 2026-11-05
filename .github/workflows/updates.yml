@@ -29,24 +29,25 @@ permissions:
   contents: read
 
 jobs:
-  updates:
-    name: Update metadata
+  # The keys sign here and nowhere else: the runner's own Node and npm, the checkout of the script and the roots, and
+  # nothing installed, so nothing a package registry gave a job shares a runner with them.
+  sign:
+    name: Sign the update metadata
     # Main only: the environment's branch rule says so too.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - run: npm install -g npm@11.6.2
-      # The keys are in this step alone.
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
       - name: Sign
         env:
           ACTION: ${{ inputs.action || 'refresh' }}
@@ -60,6 +61,36 @@ jobs:
             promote | share | halt) node .github/scripts/updates.mjs "$ACTION" "$VALUE" --out "$RUNNER_TEMP/updates" ;;
             *) echo "::error::no action $ACTION"; exit 1 ;;
           esac
-          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
+          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: updates
+          path: updates/*.tgz
+          if-no-files-found: error
+
+  # Publishes what `sign` made, by npm's trusted publishing, which names this workflow and the `release` environment.
+  # It reads no signing key.
+  updates:
+    name: Update metadata
+    needs: sign
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: updates
+          path: updates
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install -g npm@11.6.2
       - name: Publish
         run: sh .github/scripts/npm-publish.sh metadata updates.yml ./updates/*.tgz

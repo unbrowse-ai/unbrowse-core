@@ -215,15 +215,84 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # `unbrowse` for npm and PyPI, each with the skill and the client, and each machine's programs beside it.
-  sdks:
-    name: unbrowse packages
+  # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
+  # scripts) never shares a runner with a signing key.
+  platforms:
+    name: Machine packages
     needs: [version, programs]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    # The release key is a secret of the `release` environment, which GitHub hands only to a run of main (its
-    # deployment branch rule): a workflow edited on another branch can't sign with it, whatever its conditions say.
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: programs-*
+          path: programs
+          merge-multiple: true
+      - name: Pack each machine's programs
+        run: |
+          sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
+          # Every machine made it into the packages, and each has its browser add-on apart from them.
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            test -f "dist/unbrowse-$p-$VERSION.tgz"
+            test -f "dist/unbrowse-browser-$p-$VERSION.tgz"
+            if tar -tzf "dist/unbrowse-$p-$VERSION.tgz" | grep -q 'agent-browser'; then echo "::error::@unbrowse/$p carries the browser"; exit 1; fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: platforms
+          path: dist/*
+          if-no-files-found: error
+
+  # The release key signs the manifest here and nowhere else. The job installs nothing and runs nothing a package
+  # registry gave it: the checkout of the signing script and the node's trusted key, the manifest, and the runner's own
+  # Node with its built-in crypto. Its runner is GitHub's, fresh for this job, so no earlier step of another job can
+  # be waiting on it to read the key. The key is a secret of the `release` environment, which GitHub hands only to a
+  # run of main (its deployment branch rule).
+  sign-manifest:
+    name: Sign the manifest
+    needs: [version, platforms]
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
     environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/sign-manifest.mjs
+            unbrowse-node/app/src/update.rs
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: platforms
+          path: dist
+      - name: Refuse anything but main
+        run: |
+          test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
+      - name: Sign the manifest
+        env:
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+        run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: manifest-sig
+          path: dist/manifest.sig
+          if-no-files-found: error
+
+  # `unbrowse` for npm and PyPI, each with the skill and the client, the signed manifest and each machine's programs
+  # beside it. No secret here: building them installs packages from npm and PyPI.
+  sdks:
+    name: unbrowse packages
+    needs: [version, platforms, sign-manifest]
+    if: needs.version.outputs.version != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -240,33 +309,59 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@v8
         with:
-          pattern: programs-*
-          path: programs
-          merge-multiple: true
-      # Each machine's package and the manifest of their hashes, before anything from a package registry runs here.
-      - name: Pack each machine's programs
+          name: platforms
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: manifest-sig
+          path: dist
+      - name: Pack unbrowse
+        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdks
+          path: dist/*
+          if-no-files-found: error
+
+  # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
+  # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against the
+  # root nodes trust before anything is published. Like `sign-manifest`, the keys are in this job alone, which installs
+  # nothing: the runner's own Node and npm (`npm pack` of the metadata, which has no scripts) and the system's tar.
+  sign-updates:
+    name: Sign the update metadata
+    needs: [version, sdks]
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    environment: release
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdks
+          path: dist
+      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
+      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
+      # review round 4).
+      - uses: actions/download-artifact@v8
+        with:
+          name: platforms
+          path: built
+      - name: The packages are the ones the machine packages job made
         run: |
-          sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
-          # Every machine made it into the packages, and each has its browser add-on apart from them.
-          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
-            test -f "dist/unbrowse-$p-$VERSION.tgz"
-            test -f "dist/unbrowse-browser-$p-$VERSION.tgz"
-            if tar -tzf "dist/unbrowse-$p-$VERSION.tgz" | grep -q 'agent-browser'; then echo "::error::@unbrowse/$p carries the browser"; exit 1; fi
-          done
-      # The release key is in this step alone, and only for a release of main: the environment keeps it from any other
-      # branch's run.
+          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
       - name: Refuse anything but main
         run: |
           test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
-      - name: Sign the manifest
-        env:
-          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
-        run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
-      - name: Pack unbrowse
-        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
-      # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
-      # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against
-      # the root nodes trust before anything is published. In this step alone, as with the manifest.
       - name: Sign the update metadata
         env:
           UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
@@ -274,13 +369,8 @@ jobs:
           UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
         run: |
           node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates"
-          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
+          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
           ls updates
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sdks
-          path: dist/*
-          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: updates
@@ -289,7 +379,7 @@ jobs:
 
   release:
     name: Release
-    needs: [version, programs, sdks]
+    needs: [version, programs, sdks, sign-updates]
     if: github.event_name != 'pull_request'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -369,7 +459,7 @@ jobs:
   # GitHub lets into that environment can publish.
   npm:
     name: Publish to npm
-    needs: [version, sdks, release]
+    needs: [version, sdks, sign-updates, release]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     environment: release
@@ -393,6 +483,16 @@ jobs:
         with:
           name: updates
           path: updates
+      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
+      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
+      # review round 4).
+      - uses: actions/download-artifact@v8
+        with:
+          name: platforms
+          path: built
+      - name: The packages are the ones the machine packages job made
+        run: |
+          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
