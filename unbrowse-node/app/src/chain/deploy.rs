@@ -10,6 +10,30 @@ pub struct PoolSeed {
     pub unb: f64,
 }
 
+/// The verifier a deploy gives the leak proofs (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock
+/// shape, which takes only empty proofs, so on a chain others share anyone could forfeit any bond with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeakVerifier {
+    Groth16,
+    Mock,
+}
+
+/// A shared network's leak verifier: always Groth16. The mock is for a devnet this node runs itself, so a deploy that
+/// asks for it (`UNBROWSE_LEAK_VERIFIER=mock`) is refused whatever the chain, a network this build doesn't know included.
+pub(super) fn shared_leak_verifier(mock_asked: bool) -> Result<LeakVerifier, String> {
+    if mock_asked {
+        return Err("UNBROWSE_LEAK_VERIFIER=mock is only for a devnet this node runs: SP1's mock verifier takes empty proofs, so on a shared network anyone could forfeit any bond. Unset it to deploy with SP1's Groth16 verifier".into());
+    }
+    Ok(LeakVerifier::Groth16)
+}
+
+/// Whether an RPC address is this machine's own loopback, where only a devnet runs.
+pub(super) fn loopback(rpc: &reqwest_url::Url) -> bool {
+    rpc.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost") || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 /// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
 /// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
@@ -27,7 +51,12 @@ pub(super) async fn deploy_as(
     seed: Option<PoolSeed>,
     escrow_wait: u64,
     open: &OpenValues,
+    verifier: LeakVerifier,
 ) -> Result<Deployment, String> {
+    // Before anything is sent: the mock goes only to a chain on this machine's loopback.
+    if verifier == LeakVerifier::Mock && !loopback(&url()) {
+        return Err(format!("the mock leak verifier takes empty proofs, so it is only for a devnet on this machine; {} is not one", url()));
+    }
     let me = signer.address();
     let platform = me;
     let p = paying(signer, gas).await?;
@@ -127,15 +156,9 @@ pub(super) async fn deploy_as(
     // for them under EIP-3860's limit.
     // The leak proof's verifier (R6.15 (b), `fraud.proof_system`): SP1's Groth16 verifier, or its mock shape on a devnet
     // asked for one. Made first, so the route stakes are still the key's next contract but one before Settlement.
-    let verifier = if leak_mock() {
-        // The mock takes empty proofs, so with it anyone could forfeit any bond. Allow it only on a plain local devnet
-        // (an allowlist, so a network this build doesn't know is refused too), or in this crate's own tests.
-        if chain_id != arc::LOCAL_CHAIN_ID && !cfg!(test) {
-            return Err(format!("the mock leak verifier is only for a local devnet (chain {}); chain {chain_id} refuses it", arc::LOCAL_CHAIN_ID));
-        }
-        made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?
-    } else {
-        made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?
+    let verifier = match verifier {
+        LeakVerifier::Mock => made("the mock leak verifier", &crate::rpc::mined!(SP1MockVerifier::deploy_builder(&p), "deploy the mock leak verifier"))?,
+        LeakVerifier::Groth16 => made("the leak verifier", &crate::rpc::mined!(SP1VerifierGroth16::deploy_builder(&p), "deploy the leak verifier"))?,
     };
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
@@ -282,7 +305,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     if let Some(v) = &v4 {
         v4_guard(l.net, &file.existing, v, seed)?;
     }
-    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow_wait(file.escrow_wait)?, open).await?;
+    let verifier = shared_leak_verifier(leak_mock_asked())?;
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow_wait(file.escrow_wait)?, open, verifier).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
