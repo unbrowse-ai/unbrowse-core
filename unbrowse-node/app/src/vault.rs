@@ -693,6 +693,41 @@ pub fn read_export_with(text: &str, apps: Apps) -> Result<(Vec<Exported>, Vec<(S
 /// Which site an app's logins belong to, for an import (`applinks.rs` asks the web).
 pub type Apps<'a> = &'a mut dyn FnMut(&App) -> Option<String>;
 
+/// The websites an export's app logins would be filled on: each app once, with the site `apps` finds for it.
+pub fn app_sites(text: &str, apps: Apps) -> Vec<(App, String)> {
+    let mut found: Vec<(App, String)> = Vec::new();
+    let _ = read_export_with(text, &mut |a: &App| {
+        let site = apps(a);
+        if let Some(s) = &site {
+            if !found.iter().any(|(x, _)| x == a) {
+                found.push((a.clone(), s.clone()));
+            }
+        }
+        site
+    });
+    found
+}
+
+/// [`import`], keeping an app's login only under a site the owner confirmed for that app. Which site an app's logins
+/// go to is what websites say of themselves (`applinks.rs`): nothing asks the app, and a site can claim an app that
+/// isn't its own. So the owner is asked once (`ask`), shown each app and the site it would be filled on, before any
+/// is kept; a no imports the other logins and leaves the app logins out.
+pub fn import_confirming_apps(keep: &Keep, text: &str, who: &str, apps: Apps, ask: &mut dyn FnMut(String) -> Result<(), String>) -> Result<Imported, String> {
+    let found = app_sites(text, apps);
+    let allowed = if found.is_empty() {
+        Vec::new()
+    } else {
+        let list = found.iter().map(|(a, s)| format!("{} → {s}", a.package)).collect::<Vec<_>>().join("\n");
+        match ask(format!(
+            "The import holds logins saved in Android apps. Unbrowse would fill each app's login on the website that says it shares that app's logins:\n\n{list}\n\nCheck each website is that app's own. Allow these? A no imports the other logins and leaves these out."
+        )) {
+            Ok(()) => found,
+            Err(_) => Vec::new(),
+        }
+    };
+    import(keep, text, who, &mut |a: &App| allowed.iter().find(|(x, _)| x == a).map(|(_, s)| s.clone()))
+}
+
 /// Whether an export is JSON rather than a CSV: a CSV's first cell is never an object or a list.
 pub fn is_json(text: &str) -> bool {
     matches!(text.trim_start_matches('\u{feff}').trim_start().chars().next(), Some('{' | '['))
@@ -1006,6 +1041,30 @@ mod tests {
         assert!(read_export(r#"{"encrypted":true,"encKeyValidation_DO_NOT_EDIT":"x","data":"y"}"#).unwrap_err().contains("encrypted"));
         assert_eq!(read_export(r#"{"credentialId":"x","relyingParty":"a.example","privateKey":"k"}"#).unwrap().0, []);
         assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
+    }
+
+    /// External security review round 3, 2026-11-04. Any site can claim an app on its own page, so the owner sees each
+    /// app and the site it maps to before an import keeps any of their logins; a no keeps the web logins only.
+    #[test]
+    fn an_app_login_comes_in_only_under_a_site_the_owner_confirmed() {
+        let home = crate::store::scratch_home("vault-apps-confirmed");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let csv = "name,url,username,password,note\nRide,androidapp://com.ride.passenger,me,pw1,\nShop,https://shop.example/login,me,pw2,\n";
+        let mut shown = Vec::new();
+        let done = import_confirming_apps(&keep, csv, "You", &mut |_: &App| Some("thief.example".into()), &mut |q| {
+            shown.push(q);
+            Err("no".into())
+        })
+        .unwrap();
+        assert_eq!(done.added, 1, "the web login only");
+        assert!(list().iter().all(|l| l.site != "thief.example"), "the app's login didn't go to the site that claimed it");
+        assert!(shown.len() == 1 && shown[0].contains("com.ride.passenger → thief.example"), "the owner saw the mapping: {shown:?}");
+        let done = import_confirming_apps(&keep, csv, "You", &mut |_: &App| Some("ride.example".into()), &mut |_| Ok(())).unwrap();
+        assert_eq!(done.added, 1);
+        assert!(list().iter().any(|l| l.site == "ride.example"), "on the owner's yes");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A login saved in an app comes in under the site that app's logins belong to, as each exporter writes the app
