@@ -1473,7 +1473,15 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
         Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
         _ => profiles.join(site).to_string_lossy().into_owned(),
     };
-    vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()]
+    let mut args: Vec<String> = vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()];
+    // The browser's own page loads resolve through the node's egress rule too (`unbrowse_learn::proxy`), so a page an
+    // agent opens can't point a public name at the owner's loopback, intranet or the metadata address. The tunnel
+    // carries the browser's own TLS, so a site still reads the browser's handshake.
+    match unbrowse_learn::proxy::flags() {
+        Some(flags) => args.extend(flags),
+        None => eprintln!("browser: the egress proxy didn't start: pages resolve in the browser"),
+    }
+    args
 }
 
 /// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was

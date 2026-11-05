@@ -5,13 +5,14 @@
 //! - **from serving**: the serving share of lines that named this node as a server (R4.3);
 //! - **from verifying**: what its stake earned from route pools (R6.26), collected and still to collect.
 //!
-//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the bond is short)
-//! covers every role a claim paid it in. A claim's take is split between roles by what each role was owed in that
-//! transaction, read from its own `Claimed` and `Pooled` events with the contract's arithmetic, and a pool collection is
-//! all verifying. A vesting tranche is withdrawable
-//! once `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes
-//! everything vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the
-//! wallet's `vestingOf` and `vestedOf`.
+//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the wallet lists,
+//! whether the withheld half was swapped then or waits as USDC) covers every role a claim paid it in. A claim's take is
+//! split between roles by what each role was owed in that transaction, read from its own `Claimed` and `Pooled` events
+//! with the contract's arithmetic, and a pool collection is all verifying. A vesting tranche is withdrawable once
+//! `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes everything
+//! vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the wallet's
+//! `vestingOf` and `vestedOf`. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
+//! earning, so it isn't read here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,7 +35,8 @@ pub struct Line {
     pub withdrawable: f64,
     /// Already withdrawn to the wallet.
     pub withdrawn: f64,
-    /// Withheld into the bond as UNB while the bond was short (R6.8): not USDC to withdraw.
+    /// Withheld into the bond (R6.8, R6.9): staked as UNB, or USDC waiting to be when the claim couldn't swap it. Not
+    /// USDC to withdraw.
     pub to_bond: f64,
     /// Earned on the chain and not yet collected (a route pool's): collecting it vests it.
     pub uncollected: f64,

@@ -4,9 +4,11 @@
 # - Adds the node's MCP server to $CODEX_HOME/config.toml (default ~/.codex/config.toml) as [mcp_servers.unbrowse].
 #   The file is only appended to. If it already names an unbrowse server, it is left alone.
 #   The token is never written: Codex reads it from UNBROWSE_AGENT_TOKEN.
-# - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. Each is replaced whole.
+# - Copies the skills into ~/.agents/skills, where Codex reads a user's skills. A folder already there under a skill's
+#   name that isn't this copy is moved aside (to <name>.before-unbrowse-<time>), never deleted.
 #
-# Safe to run again. UNBROWSE_NODE, when set, is the node's address (default http://127.0.0.1:7788).
+# Safe to run again. UNBROWSE_NODE, when set, is the node's address (default http://127.0.0.1:7788): http:// or
+# https://, a host and an optional port, nothing else.
 set -eu
 
 case "${1:-}" in
@@ -27,6 +29,20 @@ config="$codex_home/config.toml"
 skills_to="$HOME/.agents/skills"
 node=${UNBROWSE_NODE:-http://127.0.0.1:7788}
 node=${node%/}
+
+# The address goes into config.toml as a TOML string, through sed: only a plain address may, never a quote, a
+# backslash, a newline or anything sed or TOML reads as more than text.
+nl='
+'
+case "$node" in
+  *"$nl"*) bad=1 ;;
+  http://?* | https://?*) bad=$(printf '%s' "${node#*://}" | LC_ALL=C tr -d 'A-Za-z0-9.:[]-') ;;
+  *) bad=1 ;;
+esac
+if [ -n "$bad" ]; then
+  echo "install.sh: UNBROWSE_NODE is http://host[:port] or https://host[:port], and nothing else; nothing was written" >&2
+  exit 2
+fi
 
 # ---- the MCP server ----
 
@@ -99,9 +115,24 @@ fi
 mkdir -p "$skills_to"
 for skill in "$here"/plugins/unbrowse/skills/*/; do
   name=$(basename "$skill")
-  rm -rf "${skills_to:?}/$name"
-  cp -R "$skill" "$skills_to/$name"
-  echo "skill: $skills_to/$name"
+  target="$skills_to/$name"
+  if [ -d "$target" ] && [ ! -L "$target" ] && diff -r "$skill" "$target" > /dev/null 2>&1; then
+    echo "skill: $target is this copy already"
+    continue
+  fi
+  # Whatever is there (the user's own skill of that name, an edited or older copy) is kept, moved aside.
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    kept="$target.before-unbrowse-$(date +%Y%m%d%H%M%S)"
+    n=0
+    while [ -e "$kept" ] || [ -L "$kept" ]; do
+      n=$((n + 1))
+      kept="$target.before-unbrowse-$(date +%Y%m%d%H%M%S)-$n"
+    done
+    mv "$target" "$kept"
+    echo "skill: kept what was at $target as $kept"
+  fi
+  cp -R "$skill" "$target"
+  echo "skill: $target"
 done
 
 if [ -z "${UNBROWSE_AGENT_TOKEN:-}" ]; then

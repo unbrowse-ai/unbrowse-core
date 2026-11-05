@@ -115,6 +115,22 @@ fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
 /// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
 /// together with an `IUnbPool` or a seed.
 #[test]
+fn a_shared_network_never_gets_the_mock_leak_verifier() {
+    // The mock takes empty proofs: on a network others share, anyone could forfeit any bond with it (audit H2, #178).
+    let e = shared_leak_verifier(true).unwrap_err();
+    assert!(e.contains("UNBROWSE_LEAK_VERIFIER=mock") && e.contains("Groth16"), "{e}");
+    assert_eq!(shared_leak_verifier(false).unwrap(), LeakVerifier::Groth16);
+    // And a deploy makes the mock only on a chain at this machine's loopback, whatever chain id it answers with: a
+    // devnet forked from a live network answers with that network's.
+    for local in ["http://127.0.0.1:8546", "http://localhost:8545", "http://LOCALHOST:1", "http://[::1]:8545", "http://127.0.0.2:8545"] {
+        assert!(loopback(&local.parse().unwrap()), "{local}");
+    }
+    for shared in ["https://rpc.testnet.arc.network", "http://10.0.0.1:8545", "http://0.0.0.0:8545", "http://127.0.0.1.example.com", "http://localhost.example.com"] {
+        assert!(!loopback(&shared.parse().unwrap()), "{shared}");
+    }
+}
+
+#[test]
 fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     let net = &arc::ARC_MAINNET;
     let all: std::collections::HashMap<String, String> = [
@@ -745,6 +761,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let w = wallet(&chain, &keys).await.unwrap();
     assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, STAKE, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
+    assert!(!leak_verifier_is_mock(&chain).await.unwrap(), "a shared network's court checks Groth16 proofs, even in the node's own tests");
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
     assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5);
