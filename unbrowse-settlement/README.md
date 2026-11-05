@@ -933,6 +933,7 @@ On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` wer
 and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
 `LeanSettlement` change only in metadata).
 On 4 November 2026 `RouteStakes`, `LeanSettlement` and `Domains` were copied again for spec §89 (no delegation), `Bounties` with them (metadata only).
+On 5 November 2026 `Bounties` (which now carries `Breaks`' creation code) and `RouteStakes` were copied again for spec §96 (proposed).
 On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item D9).
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
