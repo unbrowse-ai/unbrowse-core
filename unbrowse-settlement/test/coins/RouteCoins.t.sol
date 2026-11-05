@@ -466,6 +466,8 @@ contract RouteCoinsTest is Test {
         uint256 out = cp.swap(coin, true, 100_000 ether, 0, FAR, buyer);
         vm.stopPrank();
         assertGt(out, 0);
+        assertGt(cp.priceOf(coin), lastCurvePrice, "a buy lifts the pool's price");
+        assertEq(rc.price(coin), cp.priceOf(coin), "and the swap's price is recorded for the time-weighted price");
         cp.collect(coin);
         assertGt(cs.earned(coin, contributor)[1], 0, "UNB fees to the staker");
     }

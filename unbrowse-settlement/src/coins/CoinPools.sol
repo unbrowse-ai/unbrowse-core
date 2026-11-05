@@ -195,6 +195,8 @@ contract CoinPools is IUnlockCallback {
         // Input the pool didn't take (it ran out of liquidity) goes back to the swapper.
         uint256 unused = a - uint256(uint128(-in_));
         if (unused != 0) IERC20(buyCoin ? unb : coin).safeTransfer(to, unused);
+        // The PoolManager calls no hook on a swap the hook itself makes, so this swap's price is reported here.
+        _report(coin, key);
         return abi.encode(got);
     }
 
@@ -212,9 +214,13 @@ contract CoinPools is IUnlockCallback {
     {
         if (msg.sender != address(manager)) revert NotManager();
         address coin = Currency.unwrap(key.currency0) == unb ? Currency.unwrap(key.currency1) : Currency.unwrap(key.currency0);
+        _report(coin, key);
+        return (IHooks.afterSwap.selector, 0);
+    }
+
+    function _report(address coin, PoolKey memory key) private {
         (uint160 sqrtP,,,) = StateLibrary.getSlot0(manager, key.toId());
         IRecordsPrice(coins).record(coin, _price(coin, sqrtP));
-        return (IHooks.afterSwap.selector, 0);
     }
 
     // ─────────────────────────────────────────────────────────────── internals
