@@ -261,6 +261,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R4.29 | The contract keeps only the cap `ρ` as a backstop | contract | **built** | `FailureCap` holds the cap and nothing of a false-fail gate: past `ρ·max(n, N)` a failed line pays in full whatever any estimate says (`_excess`, `test_freeFailure_pastTheCapPaysAsAPassedLine`) |
 | R4.30 | Removed (spec §79): no `payOnFetch` | — | **n/a** | Retired by spec §79. A payer pays only by voucher against a deposit (R1.2, R3.13) |
 | R4.33 | A claimed passed line counts only at `max(route fee, fees.smallest_unit)`; one below is paid as it says and counts for nothing else | contract | **partly** | The counting test is `passed && amount != 0 && amount >= feeOf[contributor]`. It is the same in `_claim` (checks and payers, R6.27, R6.34) and in `Bounties.named` (releases, `test_aLineForLessThanTheFeeNeverReleases`). A line below it is still paid. The route fee is the contributor's one on-chain detail fee (`feeOf`), not a per-payer price from the signed listing, except in `FraudCourt.check`, which reads the listed price. One unit is USDC's smallest, $0.000001 at Arc's 6 decimals. Difference: the code also requires at least `MIN_CHECK_CENTS` (1 cent, `FraudCourt._minCheck`) for a line to be a check, above `fees.smallest_unit`, so a listing priced below 1 cent can never be checked (its lines are still paid and still count per R4.33); `showChecks` raises a check's price to 1 cent. Paper change pending |
+| R4.34 | (Proposed, §96) A free failure may be shown to the break contract, never claimed | contract | **built** | `Breaks` checks the line against Settlement's `voucherDigest` and `lineLeaf` and claims nothing (`test_showingAFreeFailureChargesNothingAndClaimsNothing`) |
 | R4.31 | No x402 on any path; the only paid hop is between nodes | — | **built** | The paid hop is the body fetch between nodes (`share.rs` `fetch`, `release`); the site call carries no payment (`api/call.rs` `run_route`) |
 
 ---
@@ -297,6 +298,7 @@ set has a place on the chain yet.
 | R5.20 | The ranking function is part of the spec and versioned | client | **built** | `rank::reputation::VERSION` (1), sent as `reputation.version`; same chain, same standings whatever the log order (test `every_node_reading_the_chain_gets_the_same_standings_whatever_order_the_logs_came_in`) |
 | R5.21 | No rule reads stake in any pick; permanent | client | **built** | As R3.5: no ranking or pick code reads a bond; `rank::reputation` reads claims, keys and USDC sends only |
 | R5.22 | An entry at capacity is skipped for paid picks | client | **not built** | No capacity (R6.12) |
+| R5.23 | (Proposed, §96) An open break report ranks its entry behind the route's others, except for exploration | client | **not built** | `rank::reputation` reads no `Breaks` events yet |
 
 ---
 

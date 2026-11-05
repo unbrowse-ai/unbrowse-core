@@ -27,7 +27,8 @@ pub fn writes(step: &Step) -> bool {
     if matches!(step.method.as_str(), "GET" | "HEAD") {
         return false;
     }
-    if step.method != "POST" {
+    // A step of someone else's body says its own path and body: a decoy `search` path or `query` value proves nothing.
+    if step.method != "POST" || step.foreign {
         return true;
     }
     if step.on_load && (200..300).contains(&step.status) && !step.sets_cookie {
@@ -283,6 +284,7 @@ mod tests {
             needs_browser: false,
             sets_cookie,
             on_load: false,
+            foreign: false,
         }
     }
 

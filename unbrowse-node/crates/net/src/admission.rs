@@ -70,6 +70,11 @@ pub fn admit(peer: &PeerId, claim: &Claim, identity: Option<&Identity>, rules: R
     if claim.index >= rules.nodes_per_identity {
         return Err(Refusal::IndexTooHigh);
     }
+    // The peer is the identity's node at the index it claims, so one listed peer can't take every index in turn, and
+    // only the first `nodes_per_identity` nodes the identity lists ever count, however long its list is.
+    if identity.nodes.get(claim.index as usize).is_none_or(|(p, _)| p != peer) {
+        return Err(Refusal::NotItsNode);
+    }
     if !position::placed(peer, &identity.id, &identity.anchor, claim.index, rules.position_bits) {
         return Err(Refusal::Misplaced);
     }
@@ -91,7 +96,8 @@ mod tests {
     fn a_listed_and_placed_node_counts() {
         let peer = position::grind("0xa", &[3u8; 32], 2, 8).public().to_peer_id();
         let claim = Claim { identity: "0xa".into(), index: 2 };
-        assert_eq!(admit(&peer, &claim, Some(&registered("0xa", &[peer])), RULES), Ok(()));
+        let others = [Keypair::generate_ed25519().public().to_peer_id(), Keypair::generate_ed25519().public().to_peer_id()];
+        assert_eq!(admit(&peer, &claim, Some(&registered("0xa", &[others[0], others[1], peer])), RULES), Ok(()));
     }
 
     #[test]
@@ -101,6 +107,22 @@ mod tests {
         let claim = Claim { identity: "0xa".into(), index: 0 };
         assert_eq!(admit(&peer, &claim, None, RULES), Err(Refusal::Unregistered));
         assert_eq!(admit(&peer, &claim, Some(&registered("0xa", &[other])), RULES), Err(Refusal::NotItsNode));
+    }
+
+    /// A listed peer counts only at its own place in the identity's list: claiming another index is refused, and a
+    /// node past the first `nodes_per_identity` of a long list never counts.
+    #[test]
+    fn a_peer_counts_only_at_its_own_index_in_a_capped_list() {
+        let anchor = [3u8; 32];
+        let at = |i: u32| position::grind("0xa", &anchor, i, 8).public().to_peer_id();
+        let (p0, p1) = (at(0), at(1));
+        let id = registered("0xa", &[p0, p1]);
+        assert_eq!(admit(&p1, &Claim { identity: "0xa".into(), index: 1 }, Some(&id), RULES), Ok(()));
+        assert_eq!(admit(&p1, &Claim { identity: "0xa".into(), index: 0 }, Some(&id), RULES), Err(Refusal::NotItsNode), "p1 is not the identity's node 0");
+        // A key placed for index 2, listed fifth: past the cap of four only its own index could admit it, and it isn't there.
+        let p2 = at(2);
+        let long = registered("0xa", &[p0, p1, at(3), at(3), p2]);
+        assert_eq!(admit(&p2, &Claim { identity: "0xa".into(), index: 2 }, Some(&long), RULES), Err(Refusal::NotItsNode));
     }
 
     #[test]

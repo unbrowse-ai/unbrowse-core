@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {LeanSettlement, IBurnable} from "./LeanSettlement.sol";
 import {RouteStakes} from "./RouteStakes.sol";
+import {Breaks} from "./Breaks.sol";
 
 /// @title Bounties: UNB staked on a route that doesn't exist yet, released by the poster's own named call (spec §80, §84)
 /// @notice Anyone holding UNB may `post` a bounty stake on an intent ("index facebook"), any whole number of `UNIT`s
@@ -52,6 +53,13 @@ import {RouteStakes} from "./RouteStakes.sol";
 ///         A report filed before the request is answered before the withdrawal completes (one `declineThrough` answers
 ///         them all); one filed after it neither blocks the withdrawal nor can burn the stake, and the poster may still
 ///         release it by a named call until the withdrawal completes.
+///
+///         Repair bounties (spec §96, PROPOSED; R8.38, R8.39). `postRepair` posts a bounty stake that names a break
+///         report in `breaks`, which this contract makes. It releases by the poster's named call as above, but only once
+///         its poster has confirmed the report with its own failed line on the broken entry (`Breaks.confirm`), and only
+///         on an entry other than the broken one. On that release `PROVER_SHARE_BPS` of the stake is paid in UNB to the
+///         report's first prover, out of the part the poster keeps staked; the builder's part, the burn and the platform
+///         share are unchanged. A reopened repair bounty pays no second prover's share.
 /// @dev UNAUDITED. No owner, no admin, no reserve, no founder path, no oracle or price feed, no swap. Escrowed UNB leaves
 ///      only to a poster (`withdraw`), onto routes as stake through Settlement (`bounty`), to the platform and the burn on
 ///      release, or to the burn on `burnSilent`. It comes back in from a poster's bond only on `reopen`, through
@@ -70,6 +78,9 @@ contract Bounties is ReentrancyGuard {
     uint256 public constant BUILDER_SHARE_BPS = 5_000;
     /// @notice Epochs a poster has after a report to answer it (`bounty.respond_window`, R8.28).
     uint64 public constant RESPOND_WINDOW = 30;
+    /// @notice The first prover's share of a released repair bounty, out of the poster's kept part (`break.prover_share`,
+    ///         R8.39). OPEN in spec §96.4; 10% is the proposed value.
+    uint256 public constant PROVER_SHARE_BPS = 1_000;
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     enum State {
@@ -122,6 +133,8 @@ contract Bounties is ReentrancyGuard {
         bytes32 entry; // the entry that answered, once released
         bytes32 route;
         address builder;
+        uint256 brk; // the break report a repair bounty names (spec §96); zero for an ordinary bounty
+        bool proverPaid; // the first prover's share was paid on a release of it (R8.39)
     }
 
     struct Report {
@@ -135,6 +148,8 @@ contract Bounties is ReentrancyGuard {
 
     LeanSettlement public immutable settlement;
     IERC20 public immutable unb;
+    /// @notice The break reports repair bounties name (spec §96), made by this contract's constructor.
+    Breaks public immutable breaks;
 
     mapping(uint256 => Bounty) private _bounty;
     mapping(uint256 => Report) private _reports;
@@ -175,6 +190,10 @@ contract Bounties is ReentrancyGuard {
     /// @notice `id`'s route failed: `amount` of the poster's bounty stake came off it, open again on the bounty (R8.5).
     event Reopened(uint256 indexed id, Failure why, bytes32 route, uint256 amount);
     event Burned(uint256 indexed id, uint256 indexed rid, uint256 amount);
+    /// @notice Stake `id` is a repair bounty naming break report `brk` (spec §96).
+    event RepairPosted(uint256 indexed id, uint256 indexed brk);
+    /// @notice The first prover of break report `brk` was paid `amount` UNB on the release of repair bounty `id` (R8.39).
+    event ProverPaid(uint256 indexed id, uint256 indexed brk, address indexed prover, uint256 amount);
 
     error BadAmount();
     error NotPoster();
@@ -189,12 +208,14 @@ contract Bounties is ReentrancyGuard {
     error Unanswered();
     error Failed();
     error LiveReport();
+    error NoBreak();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`bounties`).
     /// @param unb_ The UNB it settles in: the same token as that Settlement's.
     constructor(LeanSettlement settlement_, IERC20 unb_) {
         settlement = settlement_;
         unb = unb_;
+        breaks = new Breaks(settlement_);
         unb_.forceApprove(address(settlement_), type(uint256).max);
     }
 
@@ -217,6 +238,19 @@ contract Bounties is ReentrancyGuard {
 
     /// @notice Locks `amount` UNB, a whole number of `UNIT`s, as a bounty stake on the intent `text` (R8.1 to R8.3).
     function post(string calldata text, uint256 amount) external nonReentrant returns (uint256 id) {
+        id = _post(text, amount);
+    }
+
+    /// @notice Posts a repair bounty: a bounty stake as `post` makes, naming break report `brk`, which must be standing
+    ///         (not void). It releases only once the caller has confirmed `brk` itself (R8.38).
+    function postRepair(string calldata text, uint256 amount, uint256 brk) external nonReentrant returns (uint256 id) {
+        if (!breaks.standing(brk)) revert NoBreak();
+        id = _post(text, amount);
+        _bounty[id].brk = brk;
+        emit RepairPosted(id, brk);
+    }
+
+    function _post(string calldata text, uint256 amount) private returns (uint256 id) {
         if (amount == 0 || amount % UNIT != 0) revert BadAmount();
         unb.safeTransferFrom(msg.sender, address(this), amount);
         bytes32 intent = intentOf(text);
@@ -356,6 +390,9 @@ contract Bounties is ReentrancyGuard {
         if (!passed || amount == 0 || _status(d, r) != Status.Live) return;
         (address builder,, uint256 fee, bool live) = settlement.entry(entryId);
         if (amount < fee) return;
+        // A repair bounty releases only once its poster saw the break itself, and never on the broken entry (R8.38).
+        // Until then its named calls answer nothing: the report stays live.
+        if (d.brk != 0 && (!breaks.confirmedBy(d.brk, payer) || breaks.breakOf(d.brk).entry == entryId)) return;
         // A counting named call by the poster answers the report (R8.28); it releases the stake only to the builder
         // that reported the entry, while the entry is still its live one, on a pair no reopen barred (R8.5).
         bytes32 route = settlement.entryRoute(entryId);
@@ -396,6 +433,15 @@ contract Bounties is ReentrancyGuard {
         if (toBuilder != 0) settlement.bounty(builder, toBuilder, 0, route, true);
         if (toPlatform != 0) unb.safeTransfer(settlement.platform(), toPlatform);
         _burn(burned);
+        // A repair bounty pays its first prover out of the poster's kept part, once (R8.39).
+        if (d.brk != 0 && !d.proverPaid) {
+            uint256 cut = x * PROVER_SHARE_BPS / BPS;
+            d.proverPaid = true;
+            staked -= cut;
+            address prover = breaks.breakOf(d.brk).reporter;
+            if (cut != 0) unb.safeTransfer(prover, cut);
+            emit ProverPaid(id, d.brk, prover, cut);
+        }
         if (staked != 0) settlement.bounty(d.poster, staked, 0, route, false);
         d.amount = staked;
         emit Released(id, rid, builder, route, toBuilder, burned, toPlatform, staked);

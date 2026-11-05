@@ -62,8 +62,10 @@ the window offers to keep the login in the vault.
 
 ## Passkeys and cards
 
-Website passkeys are on by default: when the node signs in with a vault login and the site offers a passkey, the node
-keeps it and answers later prompts itself. Read the risk before you rely on it, and turn it off for a site with
+Website passkeys are on by default: when the **owner** signs in on a page by hand and the site offers a passkey, the
+node keeps it and answers later prompts itself. A vault login an agent fills arms nothing: a passkey signs in as the
+owner with no password and no second factor, so one an agent could make would be a credential stronger than its own
+key. Read the risk before you rely on it, and turn it off for a site with
 `unbrowse passkey never <site>` or everywhere with `passkey off`
 ([README](../../README.md#website-passkeys-on-by-default)). Cards are filled by reference
 (`vault:card:<label>:<field>`), and every checkout asks the owner first.
