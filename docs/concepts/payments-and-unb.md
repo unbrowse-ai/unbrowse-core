@@ -150,7 +150,7 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 | | The papers | The code |
 |---|---|---|
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
-| Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
+| Withholding into the bond | always 50% of a claim of a wallet that lists (R6.9) | when the pool swap can't be made, still withheld: it waits as USDC until the wallet's `stakeHeld` swaps it, and a fraud proof forfeits it (`WithholdHeld`) |
 | Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
 | Epochs | 24 hours counted in blocks, never timestamps (R0.7, R1.28); agent-key expiry in blocks (R1.20) | `block.timestamp / epochLength` (`epoch()`), with `epochLength` 86,400 (`chain.rs` `EPOCH`); expiry in unix seconds |
 | Price | each entry's schedule, possibly by payer (R3.31) | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
