@@ -40,6 +40,11 @@ pub struct Existing {
     pub unb: Option<Address>,
     #[serde(default)]
     pub pool: Option<Address>,
+    /// The network's Uniswap v4 PoolManager, which a route-coin deploy builds the graduated coins' pools on (spec
+    /// §101): Arc mainnet has one, so the deploy never stands up its own there. Left out, a deploy of route coins
+    /// deploys one (a devnet, a fork of the testnet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_manager: Option<Address>,
 }
 
 /// The owner's own copy of a network's file, read over the one the build ships.
@@ -62,7 +67,7 @@ pub fn existing_var(net: &arc::Network, what: &str) -> String {
 /// `f` with its `existing` USDC, UNB and pool taken from the owner's variables where they are set (`existing_var`).
 /// A value that isn't an address is refused, so a typo never deploys a test token in its place.
 pub(super) fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Option<String>) -> Result<NetworkFile, String> {
-    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool)] {
+    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool), ("pool_manager", &mut f.existing.pool_manager)] {
         let name = existing_var(net, what);
         if let Some(v) = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             *slot = Some(v.parse::<Address>().map_err(|_| format!("{name} is set to {v:?}, which isn't an address"))?);
@@ -199,7 +204,7 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
         return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));
     }
     // A deployment that records no code was written by hand; one that records other code talks another ABI.
-    if !d.code.is_empty() && d.code != code_hash() {
+    if !d.code.is_empty() && d.code != code_hash(d.economy) {
         return Err(Missing::Absent(format!("Settlement on {} was deployed from other contracts than this node's; update the node", net.name)));
     }
     // Every amount on it is counted in its USDC's decimals, so they are the token's own word, not the file's: a file
@@ -223,5 +228,21 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     }
     // The bounties are Settlement's word too: a file written before they shipped names none.
     let bounties = s.bounties().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's bounties on {}: {e}", net.name)))?;
+    if d.economy == Economy::Coins {
+        // The coins' contracts are the file's word, checked against Settlement's: its coin stakes and its bounties, and
+        // code at every address the file names.
+        let c = d.coin_set().map_err(Missing::Absent)?;
+        let named = coin_abi::CoinSettlement::new(d.settlement, p).coins().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's coin stakes on {}: {e}", net.name)))?;
+        if named != c.stakes || bounties != c.bounties {
+            return Err(Missing::Absent(format!("Settlement on {} names other coin stakes or bounties than its network file; update the network file", net.name)));
+        }
+        for (what, a) in [("the coins", c.coins), ("the coin stakes", c.stakes), ("the coin bounties", c.bounties), ("the coin pools", c.pools), ("the v4 PoolManager", c.manager)] {
+            if p.get_code_at(a).await.map_err(|e| Missing::Unreachable(format!("reading {what} on {}: {e}", net.name)))?.is_empty() {
+                return Err(Missing::Absent(format!("the {} network file names {what} at {a:#x}, but there's no contract there", net.name)));
+            }
+        }
+        // The old bounties aren't this economy's: the coin bounties are recorded apart.
+        return Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, bounties: None, ..d.clone() });
+    }
     Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, bounties: (bounties != Address::ZERO).then_some(bounties), ..d.clone() })
 }

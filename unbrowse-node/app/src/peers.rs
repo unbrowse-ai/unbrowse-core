@@ -549,9 +549,18 @@ pub async fn hold_tick(node: &Arc<Node>) {
             Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
         }
     }
+    // On route coins the node seeds the entries whose coin its wallet holds or stakes (R6.11), whether or not it holds
+    // routes for others, unless it serves nothing (light mode, R1.11). Unreadable, it changes nothing this tick.
+    let seeds = if s.light { Some(BTreeSet::new()) } else { coin_seed_targets(node, me).await };
+    if let Some(want) = &seeds {
+        changed |= seed_coins(node, me, &mut held, want).await;
+    }
     if !s.hold_routes || s.light {
         let before = held.len();
-        held = release_all(node, me, held).await;
+        // A seed stays held for its coin while holding for others is off.
+        let (kept, others): (Vec<_>, Vec<_>) = held.into_iter().partition(|h| seeds.as_ref().is_some_and(|w| w.contains(&h.entry_id.to_lowercase())));
+        held = kept;
+        held.extend(release_all(node, me, others).await);
         if held.len() != before || changed {
             let _ = store::save_held(&held);
         }
@@ -627,6 +636,83 @@ pub async fn hold_tick(node: &Arc<Node>) {
             let _ = net.provide(&site).await;
         }
     }
+}
+
+/// The entries the node seeds for its wallet's coins (R6.11), as lowercase hex: those whose coin `me` holds or has
+/// staked. Empty on the stake economy; `None` when the chain can't say now.
+async fn coin_seed_targets(node: &Node, me: Address) -> Option<std::collections::BTreeSet<String>> {
+    let d = node.chain.deployed().ok()?;
+    if !d.is_coins() {
+        return Some(Default::default());
+    }
+    match chain::coin_seeds(&node.chain, me).await {
+        Ok(e) => Some(e.iter().map(|e| format!("{e:#x}")).collect()),
+        Err(e) => {
+            eprintln!("holding: couldn't read this wallet's coins yet: {e}");
+            None
+        }
+    }
+}
+
+/// Holds each entry in `want` that isn't held, recording it in the coin book as held for its coin, and releases each
+/// hold the book took that `want` no longer names (R6.11): the wallet sold or withdrew the coin. A hold the node took
+/// for another reason is never released here. Returns whether `held` changed.
+async fn seed_coins(node: &Node, me: Address, held: &mut Vec<store::HeldRoute>, want: &std::collections::BTreeSet<String>) -> bool {
+    let mut book = chain::coin_book(me);
+    let before = (held.len(), book.seeds.len());
+    for e in want {
+        if held.iter().any(|h| h.entry_id.eq_ignore_ascii_case(e)) {
+            continue;
+        }
+        let Ok(id) = e.parse::<FixedBytes<32>>() else { continue };
+        let on_chain = chain::is_holding(&node.chain, me, e).await.unwrap_or(false);
+        if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), e, true).await.is_err() {
+            continue;
+        }
+        let listing = listing::held_listing(&node.chain, id);
+        let on = chain::entry_by_hash(&node.chain, id).await.ok().flatten();
+        held.push(store::HeldRoute {
+            entry_id: e.clone(),
+            site: listing.as_ref().map(|l| l.listing.site.clone()).unwrap_or_default(),
+            contributor: on.as_ref().map(|(c, _)| format!("{c:#x}")).unwrap_or_default(),
+            description: listing.as_ref().map(|l| l.listing.terms.description.clone()).unwrap_or_default(),
+            fee: on.as_ref().map(|(_, v)| v.fee).unwrap_or_default(),
+            held_at: store::now(),
+        });
+        let _ = store::save_held(held);
+        if !book.seeds.contains(e) {
+            book.seeds.push(e.clone());
+        }
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: listing.map(|l| l.listing.site).unwrap_or_default(),
+            what: "Held a route whose coin this wallet holds".into(),
+            kind: "bond".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some("Serving it brings the paid calls the coin's stake earns from (R6.11)".into()),
+        });
+    }
+    let gone: Vec<String> = book.seeds.iter().filter(|e| !want.contains(*e)).cloned().collect();
+    for e in gone {
+        if let Some(k) = held.iter().position(|h| h.entry_id.eq_ignore_ascii_case(&e)) {
+            let h = held.remove(k);
+            held.extend(release_all(node, me, vec![h]).await);
+        }
+        if !held.iter().any(|h| h.entry_id.eq_ignore_ascii_case(&e)) {
+            book.seeds.retain(|s| *s != e);
+        }
+    }
+    if (held.len(), book.seeds.len()) != before {
+        if let Err(e) = chain::keep_coin_book(me, &book) {
+            eprintln!("holding: couldn't keep the coin book: {e}");
+        }
+        return true;
+    }
+    false
 }
 
 /// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the

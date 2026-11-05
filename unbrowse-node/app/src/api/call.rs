@@ -64,7 +64,10 @@ pub(super) struct Use {
 pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     // A passed use of an entry the owner gave its word to release a bounty on is its named call (R8.26).
-    let line = crate::autobounty::write_use(node.keys.as_ref(), held, a.index, u.epoch, u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    // On route coins, a passed call the owner's wallet pays on an entry of a site it posted a coin bounty for approves
+    // the bounty (R6.3).
+    let coin_bounty = chain::coin_naming(&node.chain, node.keys.as_ref(), a.index, u.epoch, u.entry, passed).await;
+    let line = crate::autobounty::write_use_naming(node.keys.as_ref(), held, a.index, u.epoch, u.entry, u.server, passed, coin_bounty).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
     // To the node that served the body, which keeps and claims it (R3.22); the contributor's own when none is named. A
     // contributor that is an owner's wallet runs no node of its own: its nodes serve and claim for it (spec §76.2 item 1).

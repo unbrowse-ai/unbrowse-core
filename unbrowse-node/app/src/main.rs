@@ -275,6 +275,7 @@ fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
         }
     }
     store::check_claim_gas_share(settings.claim_gas_share)?;
+    chain::Economy::parse(&settings.economy)?;
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -1377,6 +1378,9 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     for a in agents::list() {
         for e in [epoch.saturating_sub(1), epoch] {
             count(chain::claim(&node.chain, node.key()?, a.index, e, when).await);
+            // On route coins, the wallet's free failures on entries whose coin it stakes are noted on chain (R8.2):
+            // what the claim left unclaimed and only the voucher shows.
+            count(chain::note_failures(&node.chain, node.key()?, a.index, e).await);
         }
     }
     count(chain::claim_owed(&node.chain, node.key()?, when).await);
@@ -2642,10 +2646,14 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
 ///                                       own USDC, whose seed is never assumed
+///   unbrowse-node chain deploy … --economy coins
+///                                       the route coins' contracts instead of the stake economy's (spec §101), on the
+///                                       network's v4 PoolManager when its file names one (`existing.pool_manager`),
+///                                       else one deployed with them; never deployed on Arc mainnet
 fn chain_cli(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
         None => chain_show(),
-        Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
+        Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open, economy)| chain_deploy(seed, &open, economy)),
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
             let mut s = store::load_settings();
             s.chain = name.into();
@@ -2658,7 +2666,7 @@ fn chain_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
+                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>] [--economy stake|coins]]",
                 chain::names().join(" | ")
             );
             return 2;
@@ -2680,15 +2688,20 @@ fn chain_show() -> Result<(), String> {
         None => "the setting",
     };
     match chain::chosen()? {
-        chain::Mode::Devnet => println!("devnet ({why}): the node's own Anvil on 127.0.0.1, with test UNB from its faucet"),
+        chain::Mode::Devnet => println!("devnet ({why}): the node's own Anvil on 127.0.0.1, with test UNB from its faucet, on the {} economy", chain::devnet_economy()?.name()),
         chain::Mode::Live(l) => {
             println!("{} ({why}), chain {}, RPC {}", l.net.name, l.net.chain_id, l.rpc);
             let home = chain::home_network_file(l.net);
             let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
             match chain::network_file(l.net)?.deployment {
                 Some(d) => println!(
-                    "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})",
-                    d.settlement, d.usdc, d.unb, d.pool, d.block
+                    "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, the {} economy, from block {} ({from})",
+                    d.settlement,
+                    d.usdc,
+                    d.unb,
+                    d.pool,
+                    d.economy.name(),
+                    d.block
                 ),
                 None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
             }
@@ -2698,11 +2711,12 @@ fn chain_show() -> Result<(), String> {
 }
 
 /// `chain deploy`'s flags: the pool's seed, if any, and the four open values, each required (`chain::OpenValues`).
-fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenValues), String> {
+fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenValues, chain::Economy), String> {
     let num = |flag: &str, v: Option<&String>| -> Result<f64, String> {
         v.and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("{flag} takes a number above zero"))
     };
     let (mut seed, mut juror, mut deposit, mut fee, mut loss) = (None, None, None, None, None);
+    let mut economy = chain::Economy::Stake;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -2717,6 +2731,7 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
             "--domain-deposit" => deposit = Some(num(flag, args.get(i + 1))?),
             "--witness-fee" => fee = Some(num(flag, args.get(i + 1))?),
             "--minority-loss" => loss = Some(num(flag, args.get(i + 1))?),
+            "--economy" => economy = chain::Economy::parse(args.get(i + 1).map(String::as_str).unwrap_or("?")).map_err(|e| format!("--economy: {e}"))?,
             other => return Err(format!("`chain deploy` doesn't take {other}")),
         }
         i += 2;
@@ -2729,13 +2744,13 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
         minority_loss: need(loss, "--minority-loss", "domain.minority_loss, the share of an answer deposit a witness off the settled answer loses")?,
     };
     open.units(6)?;
-    Ok((seed, open))
+    Ok((seed, open, economy))
 }
 
 /// `chain deploy`: the shared contracts on the live chain, signed by the owner's key, then what to copy into the
 /// repository so every node on the network uses them. `seed` is what a stand-in pool is seeded with; `open` the values
 /// the papers leave to the owner.
-fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Result<(), String> {
+fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues, economy: chain::Economy) -> Result<(), String> {
     let chain::Mode::Live(l) = chain::chosen()? else {
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
@@ -2743,7 +2758,7 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed, open))?;
+    let (path, file) = rt.block_on(chain::deploy_shared_as(&l, keys.as_ref(), seed, open, economy))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
         "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, bounties {}, in block {}",
@@ -2756,6 +2771,12 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
         d.bounties.map(|b| format!("{b:#x}")).unwrap_or_else(|| "none".into()),
         d.block
     );
+    if let Ok(c) = d.coin_set() {
+        println!(
+            "route coins: coins {:#x}, coin stakes {:#x}, coin bounties {:#x}, coin pools {:#x}, v4 PoolManager {:#x}",
+            c.coins, c.stakes, c.bounties, c.pools, c.manager
+        );
+    }
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
@@ -3258,8 +3279,11 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
-        autostake::pass(n).await;
-        verify_pass(n).await;
+        // Stake by use and its checks are the stake economy's (spec §74); route coins earn through coins (spec §101).
+        if !n.chain.deployed().is_ok_and(|d| d.is_coins()) {
+            autostake::pass(n).await;
+            verify_pass(n).await;
+        }
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
         sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");

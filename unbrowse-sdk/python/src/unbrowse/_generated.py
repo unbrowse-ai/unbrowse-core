@@ -318,6 +318,53 @@ class Checked(TypedDict):
     stake: RouteStake
 
 
+class CoinBounty(TypedDict):
+    id: int
+    poster: str
+    mine: bool
+    site_hash: str
+    amount: float
+    deadline: int
+    state: Literal["open", "approved", "done"]
+    entry: Optional[str]
+
+
+class CoinDone(TypedDict):
+    entry: str
+    coin: str
+    did: Literal["launched", "bought", "sold", "staked", "unstaking", "withdrawn", "claimed", "graduated", "collected", "redeemed"]
+    txs: List[str]
+    amount: float
+    unit: Literal["coins", "UNB", "USDC"]
+    note: str
+
+
+class CoinStatus(TypedDict):
+    entry: str
+    coin: str
+    launched: bool
+    state: Literal["none", "trading", "ready", "graduated", "expired"]
+    price: float
+    twap: float
+    unb_reserve: float
+    coin_reserve: float
+    snipe_tax_bps: int
+    balance: float
+    staked: float
+    unstaking: float
+    ready_at: int
+    earned_usdc: float
+    earned_unb: float
+    earned_coins: float
+    checked: bool
+    latest_passed: bool
+    total_staked: float
+    earning_staked: float
+    security: float
+    security_counted: float
+    security_pooled: float
+
+
 class ConfirmationsResultItem(TypedDict):
     id: str
     question: str
@@ -1028,13 +1075,17 @@ class ReportRoute(TypedDict):
     steps: int
 
 
-class Reputation(TypedDict):
+class _ReputationRequired(TypedDict):
     default: bool
     unverified: bool
     counted_uses: int
     pass_rate: float
     unavailable: bool
     version: int
+
+
+class Reputation(_ReputationRequired, total=False):
+    security: float
 
 
 class RestartResult(TypedDict):
@@ -1155,6 +1206,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    economy: Literal["stake", "coins"]
     max_fetch_usdc: float
     deposit_floor_usdc: float
     auto_stake_unb: float
@@ -1205,6 +1257,7 @@ class _SettingsRequired(TypedDict):
     passkeys: bool
     passkeys_never: List[str]
     chain: str
+    economy: Literal["stake", "coins"]
     max_fetch_usdc: float
     deposit_floor_usdc: float
     auto_stake_unb: float
@@ -1544,6 +1597,21 @@ OWNER_WEB: Dict[str, str] = {
     "check_route": "sent",
     "choose_browser": "sent",
     "claim_now": "sent",
+    "coin_bounties": "sent",
+    "coin_bounty_execute": "sent",
+    "coin_bounty_post": "sent",
+    "coin_bounty_refund": "sent",
+    "coin_buy": "sent",
+    "coin_claim": "sent",
+    "coin_collect": "sent",
+    "coin_graduate": "sent",
+    "coin_launch": "sent",
+    "coin_redeem": "sent",
+    "coin_sell": "sent",
+    "coin_stake": "sent",
+    "coin_status": "sent",
+    "coin_unstake": "sent",
+    "coin_withdraw": "sent",
     "collect_earnings": "sent",
     "collect_pool": "sent",
     "confirm": "never",
@@ -1736,6 +1804,66 @@ class OwnerCommands:
     def claim_now(self) -> int:
         """Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through."""
         return self.command("claim_now")
+
+    def coin_bounties(self) -> List[CoinBounty]:
+        """Every coin bounty on the network, newest first: its poster, the site it is for (by hash), its UNB, deadline, state and the entry a call approved it for."""
+        return self.command("coin_bounties")
+
+    def coin_bounty_execute(self, id: int, min: float) -> CoinBounty:
+        """Executes an approved coin bounty for at least `min` coins (0 for any): its UNB launches or buys the approved entry's coin, staked half for the entry's lister and half for the poster. The poster or that lister may."""
+        return self.command("coin_bounty_execute", {"id": id, "min": min})
+
+    def coin_bounty_post(self, site: str, unb: float, days: float) -> CoinBounty:
+        """Posts a coin bounty of `unb` UNB for a site, as its routes' listings name it, open for `days` days. The next passed paid call this wallet makes to an entry of that site names it, and the call's claim approves it for that entry; then this wallet or the entry's lister executes it (coin_bounty_execute), and its UNB buys the entry's coin, half staked for the lister and half for this wallet. Approved by nobody in time, it can be refunded."""
+        return self.command("coin_bounty_post", {"site": site, "unb": unb, "days": days})
+
+    def coin_bounty_refund(self, id: int) -> CoinBounty:
+        """Returns a coin bounty to its poster: one no call approved before its deadline, or one whose approved coin expired unbought. Anyone may."""
+        return self.command("coin_bounty_refund", {"id": id})
+
+    def coin_buy(self, entry: str, unb: float, min: float) -> CoinDone:
+        """Buys an entry's coin with `unb` UNB for at least `min` coins (0 for any): on its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes."""
+        return self.command("coin_buy", {"entry": entry, "unb": unb, "min": min})
+
+    def coin_claim(self, entry: str) -> CoinDone:
+        """Claims what this wallet's stake on an entry's coin has earned: USDC from the entry's paid calls, and UNB and coins from its pool's fees once graduated."""
+        return self.command("coin_claim", {"entry": entry})
+
+    def coin_collect(self, entry: str) -> CoinDone:
+        """Collects a graduated coin's pool fees for its staked holders that checked the entry, to claim with coin_claim. Anyone may."""
+        return self.command("coin_collect", {"entry": entry})
+
+    def coin_graduate(self, entry: str) -> CoinDone:
+        """Graduates an entry's coin whose curve has sold out into a full-range v4 pool held forever. Anyone may; the buy that sells out the curve tries it first."""
+        return self.command("coin_graduate", {"entry": entry})
+
+    def coin_launch(self, entry: str, unb: float) -> CoinDone:
+        """Launches an entry's coin with a first buy of `unb` UNB for this wallet, free of the snipe tax. Only the entry's credited contributor may, and only for a site's entry; every coin is bought, none granted."""
+        return self.command("coin_launch", {"entry": entry, "unb": unb})
+
+    def coin_redeem(self, entry: str, coins: float) -> CoinDone:
+        """Redeems `coins` of an entry's coin that wasn't graduated by its deadline for their share of the UNB its curve holds, expiring it first if nobody has."""
+        return self.command("coin_redeem", {"entry": entry, "coins": coins})
+
+    def coin_sell(self, entry: str, coins: float, min: float) -> CoinDone:
+        """Sells `coins` of an entry's coin for at least `min` UNB (0 for any): to its curve while it trades, through its v4 pool once it has graduated. The trade must be mined within five minutes."""
+        return self.command("coin_sell", {"entry": entry, "coins": coins, "min": min})
+
+    def coin_stake(self, entry: str, coins: float) -> CoinDone:
+        """Stakes `coins` of an entry's coin. The stake earns the stakers' part of the entry's paid calls once this wallet has checked the entry (a paid call of its own on it that passed, or one another identity paid on its own entry), and the node serves the entry while the wallet holds or stakes its coin."""
+        return self.command("coin_stake", {"entry": entry, "coins": coins})
+
+    def coin_status(self, entry: str) -> CoinStatus:
+        """On a network that runs route coins (spec §101): an entry's coin (an entry id, or a route this node lists): where it trades (none, trading on its curve, ready to graduate, graduated into its v4 pool, or expired), its price and time-weighted price in UNB, the curve's reserves, the snipe tax a buy pays now, this wallet's coins, stake and what the stake earned (USDC, UNB, coins), whether this wallet has checked the entry, and the entry's security."""
+        return self.command("coin_status", {"entry": entry})
+
+    def coin_unstake(self, entry: str, coins: float) -> CoinDone:
+        """Starts unstaking `coins` of an entry's coin: it stops earning at once, and can be withdrawn (coin_withdraw) after the unstake delay."""
+        return self.command("coin_unstake", {"entry": entry, "coins": coins})
+
+    def coin_withdraw(self, entry: str) -> CoinDone:
+        """Withdraws an entry's coins whose unstake delay is over."""
+        return self.command("coin_withdraw", {"entry": entry})
 
     def collect_earnings(self) -> List[str]:
         """Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions."""

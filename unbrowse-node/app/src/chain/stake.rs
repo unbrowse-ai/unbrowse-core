@@ -37,6 +37,9 @@ pub(crate) fn keep_fixed(settlement: Address, name: &'static str, at: Address) {
 /// there at its price, or a line its own entry served for another payer. The route is named as the node names it.
 pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
+    if d.is_coins() {
+        return Err(ON_COINS.into());
+    }
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
@@ -78,6 +81,10 @@ pub async fn release_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id
 pub async fn stake_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
+    // Route coins withhold nothing (spec §101): nothing waits to be staked.
+    if d.is_coins() {
+        return Ok(None);
+    }
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
@@ -115,11 +122,17 @@ pub async fn stake_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
 /// wallet is marked (R6.33) it is burned instead.
 pub async fn collect_pool(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
+    if d.is_coins() {
+        return Err(ON_COINS.into());
+    }
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(route_key(route_id)?), "collecting from the route's pool");
     log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim; while this wallet is marked they are burned".into()));
     Ok(tx)
 }
+
+/// What a stake-economy write says on a route-coin deployment, where no stake on a route earns (spec §101).
+pub const ON_COINS: &str = "this network runs route coins: stake on a route earns nothing here. Stake an entry's coin instead (coin_stake), and claim what it earns with coin_claim";
 
 /// `route_pool.check_every`: a check keeps stake counting this many epochs (R6.27).
 pub const CHECK_EVERY: u64 = 4;

@@ -325,7 +325,10 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     let (candidates, others): (Vec<_>, Vec<_>) =
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said);
     let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
-    let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
+    let mut ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, ..Default::default() };
+    // On route coins the pick follows each candidate's security, read from the contract (R8.4).
+    let entries: Vec<_> = candidates.iter().map(|v| v.entry()).collect();
+    ranking.security = securities(&node.chain, &entries, STANDINGS_WAIT).await;
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate {
         entry: v.entry(),
         contributor: v.contributor,
@@ -338,7 +341,12 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
         Err(_) => false,
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
+    let pick = if ranking.security.is_empty() {
+        rank::reputation::order(&ranking.standings, candidates, of, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted)
+    } else {
+        let sec = |e| ranking.security.get(&e).map_or(0.0, |s| s.s);
+        rank::reputation::by_security(&ranking.standings, candidates, of, sec, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted)
+    };
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {

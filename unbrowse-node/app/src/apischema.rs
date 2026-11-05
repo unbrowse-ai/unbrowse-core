@@ -106,7 +106,11 @@ pub fn types() -> Map<String, Value> {
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
             "Reputation",
-            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int() })),
+            obj(
+                json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int(),
+                    "security": num() }),
+                &["default", "unverified", "counted_uses", "pass_rate", "unavailable", "version"],
+            ),
         ),
         ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })), "reputation": r("Reputation") }))),
         (
@@ -407,6 +411,23 @@ pub fn types() -> Map<String, Value> {
                 "silence_deadline": int_null(), "burnable": yes(), "reports": list(r("BountyReport")), "entry": s_null(), "route": s_null(), "builder": s_null() })),
         ),
         ("BountyAuto", all(json!({ "on": yes() }))),
+        (
+            "CoinStatus",
+            all(json!({ "entry": s(), "coin": s(), "launched": yes(), "state": one_of(&["none", "trading", "ready", "graduated", "expired"]), "price": num(),
+                "twap": num(), "unb_reserve": num(), "coin_reserve": num(), "snipe_tax_bps": int(), "balance": num(), "staked": num(), "unstaking": num(),
+                "ready_at": int(), "earned_usdc": num(), "earned_unb": num(), "earned_coins": num(), "checked": yes(), "latest_passed": yes(),
+                "total_staked": num(), "earning_staked": num(), "security": num(), "security_counted": num(), "security_pooled": num() })),
+        ),
+        (
+            "CoinDone",
+            all(json!({ "entry": s(), "coin": s(), "did": one_of(&["launched", "bought", "sold", "staked", "unstaking", "withdrawn", "claimed", "graduated", "collected", "redeemed"]),
+                "txs": list(s()), "amount": num(), "unit": one_of(&["coins", "UNB", "USDC"]), "note": s() })),
+        ),
+        (
+            "CoinBounty",
+            all(json!({ "id": int(), "poster": s(), "mine": yes(), "site_hash": s(), "amount": num(), "deadline": int(), "state": one_of(&["open", "approved", "done"]),
+                "entry": s_null() })),
+        ),
         ("BountyDone", all(json!({ "id": int(), "did": one_of(&["posted", "reported", "named", "declined", "withdraw_requested", "withdrawn"]), "txs": list(s()), "note": s() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
         (
@@ -470,7 +491,7 @@ pub fn settings(taking: bool) -> Value {
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
-        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
+        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "economy": { "type": "string", "enum": ["stake", "coins"] }, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes
     });
     if taking {

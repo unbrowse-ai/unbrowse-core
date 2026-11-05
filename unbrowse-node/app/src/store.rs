@@ -730,6 +730,11 @@ pub struct Settings {
     /// the node starts; `UNBROWSE_CHAIN` overrides it (`unbrowse-node chain`).
     #[serde(default = "devnet")]
     pub chain: String,
+    /// The economy a devnet deploys (`chain::Economy`, spec §101): `stake` or `coins`. A live network's is its
+    /// deployment's. Read when the devnet starts; `UNBROWSE_ECONOMY` overrides it, and a change deploys the devnet
+    /// afresh.
+    #[serde(default = "stake_economy")]
+    pub economy: String,
     /// The most the node pays, in USDC, to fetch one route another contributor lists: an entry whose fee is above it
     /// is passed over as if it weren't offered, so the node never pays more (R3.3). Agents spend up to it on their
     /// own, with nothing to approve. 0: the node pays for no fetch and uses only free entries and its own routes. A
@@ -921,6 +926,10 @@ fn devnet() -> String {
     crate::chain::DEVNET.into()
 }
 
+fn stake_economy() -> String {
+    "stake".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -946,6 +955,7 @@ impl Default for Settings {
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: crate::build_config::default_chain().into(),
+            economy: stake_economy(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
             auto_stake_unb: 0.0,
