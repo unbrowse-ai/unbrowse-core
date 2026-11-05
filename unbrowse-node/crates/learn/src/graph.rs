@@ -96,6 +96,11 @@ pub struct Step {
     /// every visit to the page sends it again. Set by the learner from the walk; never on a step another node sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_load: bool,
+    /// The step is someone else's: made from a body another node served (`recipe::into_route` in the node). Its
+    /// request is the body's word, so none of the ledger's read exceptions apply to it (`ledger::writes`): anything
+    /// but GET and HEAD writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -310,6 +315,7 @@ fn build_with(
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
                 on_load: false,
+                foreign: false,
                 fields,
             }
         })

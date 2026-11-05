@@ -296,6 +296,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?);
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
@@ -402,9 +403,12 @@ fn node_vault(node: St) -> Result<vault::Keep, String> {
 /// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
 async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, String> {
     let keep = node_vault(node)?;
+    let n = node.clone();
+    let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut apps = applinks::AppSites::new();
-        vault::import(&keep, &text, "You", &mut |a| apps.site(a))
+        // The owner confirms which site each app's logins go to, in the node's own question.
+        vault::import_confirming_apps(&keep, &text, "You", &mut |a| apps.site(a), &mut |q| rt.block_on(owner_dialog::ask(n.key().ok(), q)))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2864,7 +2868,8 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
     let passkeys = if json { passkey::count_in(text) } else { 0 };
     let keep = cli_vault_keep()?;
     let mut apps = applinks::AppSites::new();
-    let logins = match vault::import(&keep, text, "You", &mut |a| apps.site(a)) {
+    let keys = root_store()?;
+    let logins = match vault::import_confirming_apps(&keep, text, "You", &mut |a| apps.site(a), &mut |q| owner_dialog::ask_blocking(keys.as_ref(), &q)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
         Err(_) if passkeys > 0 => vault::Imported::default(),
@@ -3458,6 +3463,8 @@ fn main() {
     }
     passkey::announce();
     autolist::announce();
+    // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
+    browse::restore_holds();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {

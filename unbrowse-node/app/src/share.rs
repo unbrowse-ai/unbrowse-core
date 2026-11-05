@@ -613,7 +613,12 @@ async fn evict(node: &Node, content_id: &str) {
 pub fn cached(entry: &str) -> Option<store::Route> {
     let entry: FixedBytes<32> = entry.parse().ok()?;
     let entry = format!("{entry:#x}");
-    store::load_routes().into_iter().find(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry)))
+    // A kept body is run from the cache only while it passes the check a fetched body passes now: one kept before a
+    // rule was added (`recipe::check_foreign`, external security review round 4) is not run from the cache. A route
+    // whose body bytes the store let go of can't be checked again and runs as it was kept.
+    store::load_routes().into_iter().find(|r| {
+        r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_none_or(|b| recipe::verify_body(&b, &f.content_id).is_ok()))
+    })
 }
 
 /// A fetched route that failed is let go: a version is reused only while it works (R3.12), and the next call fetches
@@ -765,6 +770,13 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         let recipe = match recipe::verify_body(&body, content_id) {
             Ok(r) => r,
             // Never used and never paid for: the line is written for a use, and this was none (R7.19).
+            // The listed bytes themselves are refused (they set the session, the connection or a credential of their
+            // own): every provider serves the same, so the entry is set aside and no other is asked.
+            Err(e) if recipe::content_id(&body) == content_id && e.starts_with("this route can't be shared") => {
+                node.share.providers().served(content_id, peer);
+                node.share.set_aside(content_id, &e);
+                return Err(NoBody { why: e, dark: false, refused: true });
+            }
             Err(e) => {
                 node.share.providers().failed(content_id, peer, epoch);
                 why.push(format!("a provider served a body that isn't the listed one ({e})"));
