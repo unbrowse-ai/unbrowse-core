@@ -461,13 +461,21 @@ pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
 /// someone else's body other than GET or HEAD is a write.
 pub fn route_writes(r: &Route) -> bool {
     match r.fetched {
-        Some(_) => r.graph.steps.iter().any(|s| !matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")),
+        // Its steps are marked foreign (`recipe::into_route`), so the ledger's rule holds every POST of it a write; one
+        // kept before that mark existed is held to the same rule here.
+        Some(_) => r.graph.steps.iter().any(|s| changes_state(s) || !matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")),
         None => r.graph.steps.last().is_some_and(changes_state),
     }
 }
 
 /// Routes saved before a labelling rule changed carry the old label; read them with the current one.
 fn relabel(mut r: Route) -> Route {
+    // A route made from someone else's body is that body's word in every step, kept before the mark or after.
+    if r.fetched.is_some() {
+        for s in &mut r.graph.steps {
+            s.foreign = true;
+        }
+    }
     if !r.graph.steps.is_empty() {
         r.write = route_writes(&r);
     }
