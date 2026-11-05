@@ -621,4 +621,17 @@ contract RouteCoinsTest is Test {
         assertGe(unb.balanceOf(address(rc)), reserve, "solvent");
         assertGt(back, 0);
     }
+
+    function test_graduation_theFillingBuyRefusesTooLittleGas_soEstimatesCoverGraduation() public {
+        (address coin,) = _launch(ENTRY_A, 1_000 ether);
+        vm.warp(vm.getBlockTimestamp() + 10 minutes);
+        uint256 need = CoinMath.graduationReserve(rc.VIRTUAL_UNB()) * 2;
+        _unb(buyer, need);
+        vm.prank(buyer);
+        vm.expectRevert(RouteCoins.LowGas.selector);
+        rc.buy{gas: 1_000_000}(coin, need, 0, FAR, buyer);
+        vm.prank(buyer);
+        rc.buy(coin, need, 0, FAR, buyer);
+        assertEq(uint256(rc.stateOf(coin)), uint256(RouteCoins.State.Graduated));
+    }
 }

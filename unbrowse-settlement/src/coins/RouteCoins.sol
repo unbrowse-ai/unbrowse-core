@@ -80,6 +80,9 @@ contract RouteCoins is ReentrancyGuard {
     uint64 public constant SNAP_EVERY = 3 hours;
     uint8 public constant SNAPS = 32; // 96 hours of snapshots, more than rank.price_window
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
+    /// @notice The gas the buy that fills a curve keeps for graduating it. The buy refuses to run with less, so a gas
+    ///         estimate always covers graduation and no wallet's estimate starves it into the catch.
+    uint256 public constant GRADUATION_GAS = 2_000_000;
 
     // ─────────────────────────────────────────────────────────────── state
 
@@ -120,6 +123,7 @@ contract RouteCoins is ReentrancyGuard {
     error NotPools();
     error BadHookAddress();
     error NothingBought();
+    error LowGas();
 
     /// @param platform_ the platform, which takes the trade fee: Settlement's `platform`, given here because Settlement
     ///        is deployed after this, naming it.
@@ -325,8 +329,10 @@ contract RouteCoins is ReentrancyGuard {
         if (c.coins == CoinMath.HELD) {
             c.state = State.Ready;
             emit Ready(coin);
-            // Graduation is tried here and can be retried by anyone: a failure never undoes the buy.
-            try this.graduate(coin) {}
+            // Graduation is tried here with gas it is sure of, and can be retried by anyone: a failure never undoes
+            // the buy. Too little gas left refuses the buy instead (EIP-150 keeps 1/64 back from the call).
+            if (gasleft() < GRADUATION_GAS + GRADUATION_GAS / 32) revert LowGas();
+            try this.graduate{gas: GRADUATION_GAS}(coin) {}
             catch {
                 emit GraduationFailed(coin);
             }

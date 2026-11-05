@@ -1,5 +1,11 @@
 # Unbrowse Settlement
 
+**Two designs.** `src/lean/` is the current design, described in this file. `src/coins/` is the route-coin design of
+spec §101: one coin per entry, staked to earn from its paid calls, with picks following security. It is a deployment of
+its own, which reuses this design's listings, domains, court and free-failure cap; a network's file says which one it
+runs (`economy`). Its contracts, how they were built from Clank's launch contracts, and what is open are in
+[`src/coins/README.md`](src/coins/README.md).
+
 The contracts a node deploys and calls. Payers deposit USDC, their agent keys sign running vouchers off chain, and
 whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share splits again
 between the entry that served and the stake on its route. A contributor's and a server's share fills their UNB entry
@@ -918,6 +924,10 @@ The node doesn't compile Solidity. It embeds the forge artifacts of the deployab
 `Bounties.json` (deployed with every Settlement, and called as the bounties its Settlement names) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
+
+The route-coin design adds `CoinSettlement.json`, `CoinStakes.json`, `CoinBounties.json`, `RouteCoins.json`,
+`CoinPools.json`, `RouteCoin.json` and `PoolManager.json` (v4-core's, from `FOUNDRY_PROFILE=v4 forge build`, deployed
+only on the devnet and on a fork without one).
 
 After changing a contract, rebuild and copy the artifacts:
 
