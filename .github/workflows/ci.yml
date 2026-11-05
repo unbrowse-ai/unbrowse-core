@@ -125,6 +125,10 @@ jobs:
   engine:
     name: Browser engine
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The runner's AppArmor holds user namespaces back, so Chrome runs without its sandbox here, said outright: the
+    # browser no longer turns its sandbox off for a `CI` variable (external security review round 4).
+    env:
+      AGENT_BROWSER_NO_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -208,6 +212,8 @@ jobs:
           - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
           - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
+    env:
+      AGENT_BROWSER_NO_SANDBOX: "1"
     defaults:
       run:
         shell: bash

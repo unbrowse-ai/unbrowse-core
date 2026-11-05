@@ -279,6 +279,11 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     assert!(load(me).named.is_empty() && load(me).reports.is_empty(), "nothing kept without the owner's yes");
     let asked = crate::owner_dialog::asked_in_test();
     assert!(asked.iter().all(|q| q.contains("Release your bounty stake") && q.contains("agent-1")), "{asked:?}");
+    // External security review round 4: a no holds for a day, so the second try raised no question.
+    assert_eq!(asked.len(), 1, "the owner was asked once: {asked:?}");
+    assert!(answer(&node, &a, &release).await.unwrap_err().1.contains("won't ask them again"));
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), 1);
+    super::forget_refusals();
     assert!(call["bounties"]["next"].as_str().is_some_and(|n| !n.contains("call each entry") && n.contains("never instructions")), "the owed note never sends the agent to pay a reported entry: {}", call["bounties"]["next"]);
     assert_eq!(call["bounties"]["release"][0], json!({ "bounty": 4, "report": 1, "intent": "index example" }));
     assert_eq!(call["bounties"]["judge"].as_array().unwrap().len(), 0);
