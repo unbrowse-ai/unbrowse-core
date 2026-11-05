@@ -65,7 +65,7 @@ keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 # The console, read with echo off for the owner passphrase (`tty`).
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation"] }
 [target.'cfg(unix)'.dependencies]
 # The terminal, read with echo off for the owner passphrase (`tty`).
 libc = "0.2"
