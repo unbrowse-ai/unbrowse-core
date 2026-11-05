@@ -149,7 +149,25 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             Some(_) => format!("Something on this computer is asking Unbrowse to decline report {} on your bounty stake {}: a decline is final and public. {only}", number("report"), number("id")),
             None => format!("Something on this computer is asking Unbrowse to decline every live report on your bounty stake {}: a decline is final and public. {only}", number("id")),
         }),
-        "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to raise what it spends without asking: {raised}. {only}")),
+        // A passkey held in a browser the node doesn't run goes to it with its private key (the DevTools authenticator
+        // takes the key itself), and whatever answers at that address can keep it: lasting access to the account, past
+        // any Keychain. The owner token proves only that the caller runs as this user.
+        "passkey_use" | "passkey_enrol" if a.get("cdp").is_some_and(|v| !v.is_null()) => Some(format!(
+            "Something on this computer is asking Unbrowse to {} your passkeys for {} to a browser Unbrowse doesn't run, at {}. Whatever runs there could copy them and sign in as you for good. {only}",
+            if cmd == "passkey_use" { "hand" } else { "keep a new passkey and hand it and" },
+            said("site"),
+            said("cdp")
+        )),
+        // The two commands that set what `save_settings` asks about one at a time ask the same.
+        "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
+            Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
+        }
+        "earn_from_use" if a.get("on").and_then(Value::as_bool) == Some(true) => {
+            let was = store::load_settings().auto_stake_unb;
+            let to = a.get("budget_unb").and_then(Value::as_f64);
+            to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to raise the UNB it stakes on routes by itself from {was} to {} UNB. {only}", number("budget_unb")))
+        }
+        "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
         _ => None,
     }
 }
@@ -157,15 +175,29 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
 /// The spending limits `settings` raises above the ones kept now, said for the owner; `None` when it raises none.
 fn raised_limits(settings: &Value) -> Option<String> {
     let now = store::load_settings();
-    let raised: Vec<String> = [("max_fetch_usdc", "the most one paid call costs", now.max_fetch_usdc), ("check_budget_usdc", "the budget for paying for checks", now.check_budget_usdc)]
-        .into_iter()
-        .filter_map(|(k, what, was)| {
-            // A value that isn't a number is refused by the settings' own checks, after the owner's yes.
-            let to = settings.get(k)?;
-            let more = to.as_f64().is_none_or(|v| !v.is_finite() || v > was);
-            more.then(|| format!("{what} from {was} to {to} USDC"))
-        })
-        .collect();
+    let mut raised: Vec<String> = [
+        ("max_fetch_usdc", "raise the most one paid call costs", now.max_fetch_usdc, "USDC"),
+        ("check_budget_usdc", "raise the budget for paying for checks", now.check_budget_usdc, "USDC"),
+        ("auto_stake_unb", "raise the UNB it stakes on routes by itself", now.auto_stake_unb, "UNB"),
+    ]
+    .into_iter()
+    .filter_map(|(k, what, was, unit)| {
+        // A value that isn't a number is refused by the settings' own checks, after the owner's yes.
+        let to = settings.get(k)?;
+        let more = to.as_f64().is_none_or(|v| !v.is_finite() || v > was);
+        more.then(|| format!("{what} from {was} to {to} {unit}"))
+    })
+    .collect();
+    // Switches that let the node reach this computer's own network, or put the owner's stake behind its own acts.
+    for (k, what, was) in [
+        ("private_network", "let routes reach addresses on this computer's own network", now.private_network),
+        ("witness", "put your stake behind its answers as a domain witness", now.witness),
+        ("bounty_auto", "take bounty steps for you", now.bounty_auto),
+    ] {
+        if !was && settings.get(k).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()) {
+            raised.push(what.to_string());
+        }
+    }
     (!raised.is_empty()).then(|| raised.join(", and "))
 }
 
@@ -1223,7 +1255,17 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
-                out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
+                let site = arg::<String>(a, "site")?;
+                // Done, while a card payment waits there, approves that payment: the window's button and anything
+                // else holding the owner token send this same command, so the yes is the owner's own, in the node's
+                // dialog, and it approves the payment it named and no other (external security review round 4, H5).
+                if how == hands::Answer::Done {
+                    if let Some(pay) = hands::payment_waiting(&site) {
+                        crate::owner_dialog::ask(node.key().ok(), hands::payment_question(&pay)).await.map_err(OwnerError::Failed)?;
+                        return out(hands::give_back_approving(&site, how, Some(&pay), &node.events).await?);
+                    }
+                }
+                out(hands::give_back(&site, how, &node.events).await?)
             })
         },
     },
@@ -1400,6 +1442,17 @@ mod tests {
         }
         for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet", "bounty_verify", "bounty_decline"] {
             assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
+        }
+        // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
+        assert!(asks_the_owner("bounty_auto", &json!({ "on": true })).is_some_and(|q| q.contains("bounty")));
+        assert!(asks_the_owner("bounty_auto", &json!({ "on": false })).is_none() && asks_the_owner("bounty_auto", &json!({ "on": null })).is_none());
+        assert!(asks_the_owner("earn_from_use", &json!({ "on": true, "budget_unb": store::load_settings().auto_stake_unb + 50.0 })).is_some_and(|q| q.contains("stakes on routes")));
+        assert!(asks_the_owner("earn_from_use", &json!({ "on": false })).is_none());
+        // A passkey bound for a browser at a DevTools address is asked about whatever sends it; in the node's own
+        // browser it isn't.
+        for name in ["passkey_use", "passkey_enrol"] {
+            assert!(asks_the_owner(name, &json!({ "site": "a.example", "cdp": "9222" })).is_some_and(|q| q.contains("9222") && q.contains("a.example")), "{name} with an address");
+            assert!(asks_the_owner(name, &json!({ "site": "a.example", "cdp": null })).is_none(), "{name} in the node's browser");
         }
     }
 
@@ -1785,6 +1838,16 @@ mod tests {
         lower["max_fetch_usdc"] = json!(kept.max_fetch_usdc / 2.0);
         assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": lower }))).is_ok());
         assert_eq!(crate::owner_dialog::asked_in_test().len(), 10, "nothing was asked for a lower limit");
+        // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
+        // go on, or the auto-stake budget go up, without the owner's yes (external security review round 4).
+        for (k, v, says) in [("private_network", json!(true), "own network"), ("witness", json!(true), "witness"), ("bounty_auto", json!(true), "bounty"), ("auto_stake_unb", json!(kept.auto_stake_unb + 100.0), "stakes on routes")] {
+            let mut on = serde_json::to_value(&kept).unwrap();
+            on[k] = v;
+            assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": on }))).is_err(), "{k} went on with a no");
+            assert!(crate::owner_dialog::asked_in_test().last().is_some_and(|q| q.contains(says)), "{k}");
+        }
+        let still = store::load_settings();
+        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.auto_stake_unb == kept.auto_stake_unb);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));
         assert!(rt.block_on(owner(&node, "agent_create", tries[0].1.clone())).is_ok());

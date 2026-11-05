@@ -461,10 +461,21 @@ pub struct Verified {
     pub note: String,
 }
 
+/// Held for the whole of a pick (`verify`).
+static VERIFYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The agent picks route `route` to verify through `entry` with `amount` UNB (§74.1 item 5): within the owner's
 /// budget, on another identity's live entry there. The stake goes on (or, at `amount` 0, comes off, cooling), and one
 /// check is paid through the entry now unless this epoch's check budget can't cover it.
 pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amount: f64) -> Result<Verified, String> {
+    // An amount is what the pick holds after the call, from 0 up: a negative one would take off more than the pick
+    // holds, the owner's stake by use with it.
+    if !amount.is_finite() || amount < 0.0 {
+        return Err(format!("amount is the UNB to have staked on the route, 0 or more, not {amount}"));
+    }
+    // One pick at a time: each reads the book, checks the budget against it and stakes, so two at once would each see
+    // the budget free and stake it twice.
+    let _one = VERIFYING.lock().await;
     let keys = node.key()?;
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();

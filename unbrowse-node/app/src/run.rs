@@ -229,8 +229,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let writes = writes(&route);
     let possible_commit = ledger.possible_commit();
     let retry = Some(ledger.retry(writes));
-    // Nothing the call hands back, or keeps, says a secret the vault filled in: it says the reference.
-    let scrub = Scrub(&filled.secrets);
+    // Nothing the call hands back, or keeps, says a secret the vault filled in: it says the reference. Nor one the
+    // node typed on the route's site, or the vault holds for it: a page that shows a password shows it in the answer
+    // of the call that read it too.
+    let mut secrets = filled.secrets.clone();
+    secrets.extend(crate::browse::secrets_of(&unbrowse_learn::identity::site_of(&route.site)));
+    let scrub = Scrub(&secrets);
     let mut truncated = None;
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
@@ -387,12 +391,14 @@ struct Scrub<'a>(&'a [(String, String)]);
 
 impl Scrub<'_> {
     fn forms(secret: &str) -> Vec<String> {
-        let mut forms = vec![
+        // Every way a browse reply hides it (markup, base64 and the rest), and the ways an address and a form carry it.
+        let mut forms = crate::browse::said_forms(secret);
+        forms.extend([
             secret.to_string(),
             percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string(),
             url::form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
             serde_json::to_string(secret).unwrap_or_default().trim_matches('"').to_string(),
-        ];
+        ]);
         forms.retain(|f| !f.is_empty());
         forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
         forms.dedup();
@@ -598,6 +604,32 @@ mod tests {
         assert_eq!((failed.id, failed.ok), (a.id, Some(false)));
         let text = serde_json::to_string(&end).unwrap();
         assert!(text.contains(r#""id":"#) && text.contains(r#""at_ms":"#));
+    }
+
+    /// External security review round 3, 2026-11-04. A password a page shows (the vault's for the site, or one the
+    /// node typed there) is said as its login's name in a route's answer, its error and the activity log too, as in a
+    /// browse reply, however the page encodes it.
+    #[test]
+    fn a_password_a_page_shows_never_comes_back_from_a_route_or_into_the_log() {
+        use base64::Engine;
+        store::scratch_home("run-shown-password");
+        let pw = "Sh0wn-Pass-91";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pw);
+        let port = test_site(vec![
+            ("/rows", 200, "application/json", serde_json::json!({ "note": format!("your password is {pw}"), "b64": b64, "html": "Sh0wn&#45;Pass-91" }).to_string()),
+            ("/broken", 500, "text/plain", format!("failed for password {pw}")),
+        ]);
+        crate::browse::know(&unbrowse_learn::identity::site_of("127.0.0.1"), pw, "vault:127.0.0.1:me");
+        read_route("shown", &format!("http://127.0.0.1:{port}/rows"));
+        let r = call("shown", &HashMap::new(), "You").unwrap();
+        let out = serde_json::to_string(&r.data).unwrap();
+        assert!(r.ok && !out.contains(pw) && !out.contains(&b64) && out.contains("vault:127.0.0.1:me"), "{out}");
+        read_route("broken", &format!("http://127.0.0.1:{port}/broken"));
+        let r = call("broken", &HashMap::new(), "You").unwrap();
+        assert!(!r.ok);
+        assert!(!r.error.as_deref().unwrap_or_default().contains(pw), "{:?}", r.error);
+        let logged = serde_json::to_string(&store::read_activity(20)).unwrap();
+        assert!(!logged.contains(pw), "the activity log says the name: {logged}");
     }
 
     #[test]

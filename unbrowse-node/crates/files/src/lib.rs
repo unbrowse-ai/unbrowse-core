@@ -259,8 +259,30 @@ const fn items(name: &'static str, file: &'static str) -> Format {
     Format { name, file, shape: Shape::Items, steps: V1 }
 }
 
+/// Settings version 2 turns off the two settings that put the owner's stake behind the node's own acts, witness duty
+/// and the bounty steps: nodes before the off default wrote both as on in every settings file, so a node that only
+/// upgraded kept them on (external security review round 4, 2026-11-05). Each is the owner's to turn on again.
+fn risky_defaults_off(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    for k in ["witness", "bounty_auto"] {
+        if fields.contains_key(k) {
+            fields.insert(k.into(), Value::Bool(false));
+        }
+    }
+    Ok(contents)
+}
+
+/// Bounty memory version 2 drops the releases named before a release needed the owner's yes and that no line carries
+/// yet: those were named on an agent's word alone. A naming a line already carries is history, and stays.
+fn unasked_namings_dropped(mut contents: Value) -> Result<Value, String> {
+    if let Some(named) = contents.get_mut("named").and_then(Value::as_object_mut) {
+        named.retain(|_, n| n.get("line").is_some_and(|l| !l.is_null()));
+    }
+    Ok(contents)
+}
+
 // The node's own records (`app/src/store.rs`).
-pub const SETTINGS: Format = fields("settings", "settings.json");
+pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off] };
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
@@ -303,7 +325,7 @@ pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
-pub const BOUNTY_AUTO: Format = fields("bounty-auto", "<chain>/bounty-auto-<wallet>.json");
+pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
@@ -516,6 +538,31 @@ mod tests {
         let bytes = JAR.to_vec(&jar).unwrap();
         assert_eq!(JAR.read::<Value>(&bytes).unwrap(), jar);
         assert_eq!(JAR.decode(jar.to_string().as_bytes()).unwrap(), jar, "an old jar with a cookie named v reads as a jar");
+    }
+
+    /// A settings file a node wrote before the off defaults reads with witness duty and the bounty steps off, whatever
+    /// it said; one this build wrote keeps the owner's choice. Nothing else in it changes.
+    #[test]
+    fn an_upgraded_node_starts_with_witness_duty_and_bounty_steps_off() {
+        let old = json!({ "v": 1, "paused": false, "witness": true, "bounty_auto": true, "max_fetch_usdc": 0.5 });
+        let read = SETTINGS.decode(old.to_string().as_bytes()).unwrap();
+        assert_eq!(read, json!({ "paused": false, "witness": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
+        assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true }), "a setting a file never had stays unset");
+        let chosen = SETTINGS.to_vec(&json!({ "witness": true, "bounty_auto": true })).unwrap();
+        assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "witness": true, "bounty_auto": true }), "turned on again after the upgrade");
+    }
+
+    /// A release named on an agent's word before releases needed the owner's yes is dropped on upgrade; one a line
+    /// already carries stays, as does everything else the memory holds.
+    #[test]
+    fn an_upgraded_node_drops_releases_named_on_an_agents_word() {
+        let old = json!({ "v": 1, "told": ["4:2"], "named": {
+            "4:2": { "bounty": 4, "report": 2, "entry": "0x00", "line": null, "by": "agent-1", "at": 1 },
+            "5:1": { "bounty": 5, "report": 1, "entry": "0x00", "by": "agent-1", "at": 2 },
+            "6:3": { "bounty": 6, "report": 3, "entry": "0x00", "line": [1, 9, 0], "by": "agent-1", "at": 3 } } });
+        let read = BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap();
+        assert_eq!(read["told"], json!(["4:2"]));
+        assert_eq!(read["named"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["6:3"]);
     }
 
     /// Every format the node writes has one entry, a version, and a fixture of its oldest form that reads.

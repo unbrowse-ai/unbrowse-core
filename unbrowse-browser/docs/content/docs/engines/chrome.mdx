@@ -105,4 +105,4 @@ In Docker, CI runners, or other sandboxed environments, Chrome's user namespace 
 agent-browser --args "--no-sandbox" open example.com
 ```
 
-agent-browser automatically adds `--no-sandbox` when it detects a container environment (Docker, Podman, running as root).
+agent-browser automatically adds `--no-sandbox` when it detects a container environment (Docker, Podman, running as root). It also adds it when the kernel turns unprivileged user namespaces off, or when `AGENT_BROWSER_NO_SANDBOX=1` is set (a CI runner whose AppArmor holds user namespaces back). A `CI` variable alone no longer turns the sandbox off.

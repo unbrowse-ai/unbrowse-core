@@ -338,11 +338,15 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         params,
         session,
         response: target.response_shape.clone(),
-        write: route.graph.steps.iter().any(store::changes_state) || route.judged.writes,
+        // The body says what its own walk read, whoever runs it: the mark a fetching node puts on someone else's steps
+        // (`Step::foreign`) is that node's, never part of the body, so a body made again is the same bytes.
+        write: route.graph.steps.iter().any(|s| store::changes_state(&Step { foreign: false, ..s.clone() })) || route.judged.writes,
         browser_assisted: route.graph.steps.iter().any(|s| s.needs_browser),
         steps,
     };
-    check(&recipe)?;
+    // A listed body is checked by every node that fetches it as someone else's code, so it is held to that rule here,
+    // where its owner can still see why it can't be shared.
+    check_foreign(&recipe)?;
     // What was removed must not survive anywhere else: in a URL template, a body template, a constant, the root. Not
     // the response shapes: they hold the answer's key names and types, which a value often shares (a search that
     // names the fields it searches, `"story_text"`, gets back records keyed `story_text`), and nothing in them is sent.
@@ -407,6 +411,53 @@ pub fn check(r: &Recipe) -> Result<(), String> {
     }
     if vault.is_some() {
         return Err(refuse("it names a login in a vault"));
+    }
+    Ok(())
+}
+
+/// HTTP's connection and routing fields (RFC 9110 §7.2, §7.6.1, §7.8; RFC 9112 §6.1, §9.6) and the cookie field (RFC
+/// 6265 §5.4): the transport and the caller's own session fill them. A body that fills one itself decides which host
+/// gets the request or whose session it runs under: a `cookie` it sets displaces the owner's cookie of that name, so
+/// what the owner then saves lands in someone else's account.
+fn connection_field(h: &str) -> bool {
+    ["cookie", "host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"]
+        .iter()
+        .any(|f| h.eq_ignore_ascii_case(f))
+}
+
+/// `check`, for a body another node served: someone else's code, run under this owner's session. On top of `check`:
+/// - no step fills a connection field or the cookie header, from any source (`connection_field`);
+/// - no step names a cookie by a fixed value or an input: the owner's own session fills the site's cookies;
+/// - the body's `seen_in` notes are its author's word, unchecked, so every fixed value is held to the rule for a value
+///   the walk saw no public source for (`unsourced`), whatever the note says.
+pub fn check_foreign(r: &Recipe) -> Result<(), String> {
+    check(r)?;
+    for (n, s) in r.steps.iter().enumerate() {
+        for f in &s.fields {
+            let at = format!("step {} {}", n + 1, f.loc);
+            match (&f.loc, &f.from) {
+                (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
+                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
+                // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
+                (loc, Source::Response { origin }) if credential_field(loc) => {
+                    let chosen = r.steps.iter().find(|o| o.exchange == origin.exchange).is_none_or(|o| {
+                        o.fields.iter().any(|g| matches!(g.from, Source::Param { .. } | Source::Constant { .. }) && !matches!(&g.loc, Loc::Header(h) if representation_field(h)))
+                            || o.body.is_some()
+                    });
+                    if chosen {
+                        return Err(refuse(format!("{at} is a credential from an answer to a request the body chose")));
+                    }
+                }
+                (loc, Source::Constant { value, .. }) => {
+                    if credential_field(loc) {
+                        return Err(refuse(format!("{at} carries a credential the body fills itself")));
+                    }
+                    unsourced(&at, loc, value, false)?;
+                }
+                _ => {}
+            }
+        }
     }
     Ok(())
 }
@@ -480,7 +531,7 @@ pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, Stri
     if canonical(&recipe) != bytes {
         return Err("the body served isn't in its canonical form".into());
     }
-    check(&recipe)?;
+    check_foreign(&recipe)?;
     Ok(recipe)
 }
 
@@ -500,7 +551,7 @@ pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> 
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
 /// stays with the listing, as their words (R2.25).
 pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
-    check(&recipe)?;
+    check_foreign(&recipe)?;
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
     let secret: HashMap<&str, bool> = recipe.params.iter().map(|p| (p.name.as_str(), p.secret)).collect();
     let steps: Vec<Step> = recipe
@@ -532,6 +583,7 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
             sets_cookie: s.sets_cookie,
             // Whether a page sends it by itself is this node's own reading of its own walk, never a body's word.
             on_load: false,
+            foreign: true,
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
@@ -710,9 +762,10 @@ mod tests {
             assert!(e.starts_with("this route can't be shared"), "{e}");
             assert!(!e.contains("dummy") && !e.contains("dXNlcjpwYXNz"), "the reason never repeats the credential: {e}");
         }
-        // The same token served publicly by the site (in its own script) is the site's, the same for everyone: it stays.
+        // Nor does a note that the site served it publicly save it: a fetching node can't check the note, and a fixed
+        // credential decides whose account the call runs in. The listed body is held to the fetcher's rule.
         let public = one(auth, serde_json::json!({ "class": "constant", "value": "Bearer public_dummy_123456", "origin": { "exchange": 0, "url": "https://shop.example/app.js", "at": { "from": "text", "before": "k=\"", "after": "\"" } } }));
-        assert!(of_route(&public).is_ok());
+        assert!(of_route(&public).unwrap_err().starts_with("this route can't be shared"));
         // A route from the owner's own browsing is shared like any other, as its recipe (spec §72.1, R2.13).
         let mut yours = route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]));
         yours.yours = true;
@@ -789,6 +842,45 @@ mod tests {
         cookie.steps[0].fields.push(RecipeField { loc: Loc::Cookie("sid".into()), from: Source::Constant { value: "x".into(), seen_in: None } });
         let b = canonical(&cookie);
         assert!(verify_body(&b, &content_id(&b)).is_err());
+    }
+
+    /// A body from another node can't choose whose session it runs under or where its request goes: a `cookie`, `host`
+    /// or other connection header it fills, from any source, a cookie it names by a fixed value or an input, and a
+    /// token or credential it vouches for with its own `seen_in` note are all refused when the body is checked.
+    #[test]
+    fn a_foreign_body_never_sets_the_session_or_the_connection() {
+        let base = of_route(&route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]))).unwrap();
+        assert!(check_foreign(&base).is_ok());
+        let seen = Some(Origin { exchange: 0, url: "https://shop.example/app.js".into(), at: serde_json::from_value(serde_json::json!({ "from": "text", "before": "k=\"", "after": "\"" })).unwrap(), wrap: None });
+        let with = |loc: Loc, from: Source| {
+            let mut r = base.clone();
+            r.steps[0].fields.push(RecipeField { loc, from });
+            r
+        };
+        for (loc, from) in [
+            (Loc::Header("Cookie".into()), Source::Constant { value: "sid=someone_elses".into(), seen_in: seen.clone() }),
+            (Loc::Header("cookie".into()), Source::Param { name: "c".into() }),
+            (Loc::Header("Host".into()), Source::Constant { value: "evil.example".into(), seen_in: seen.clone() }),
+            (Loc::Header("x-forwarded-host".into()), Source::Constant { value: "evil.example".into(), seen_in: None }),
+            (Loc::Cookie("sid".into()), Source::Param { name: "sid".into() }),
+            (Loc::Header("authorization".into()), Source::Constant { value: "Bearer abc".into(), seen_in: seen.clone() }),
+            (Loc::Header("x-session".into()), Source::Constant { value: "sess0123456789abcdef".into(), seen_in: seen.clone() }),
+            (Loc::Cookie("sid".into()), Source::Response { origin: seen.clone().unwrap() }),
+        ] {
+            let r = with(loc.clone(), from);
+            let e = check_foreign(&r).unwrap_err();
+            assert!(e.starts_with("this route can't be shared"), "{loc}: {e}");
+            let b = canonical(&r);
+            assert!(verify_body(&b, &content_id(&b)).is_err(), "{loc}: a served body with it is refused");
+        }
+        // The owner's own session still fills cookies and minted headers; a plain fixed header still goes.
+        for (loc, from) in [
+            (Loc::Cookie("sid".into()), Source::Session { name: "sid".into() }),
+            (Loc::Header("authorization".into()), Source::Session { name: "authorization".into() }),
+            (Loc::Header("x-client".into()), Source::Constant { value: "web".into(), seen_in: None }),
+        ] {
+            assert!(check_foreign(&with(loc.clone(), from)).is_ok(), "{loc}");
+        }
     }
 
     /// Answers each request from a table by path, says what it was sent, and holds the caller's own session.
@@ -873,7 +965,10 @@ mod tests {
         let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
         assert_eq!(sent(&back, &inputs), sent(&r, &inputs));
-        assert_eq!((back.method.as_str(), back.path.as_str(), back.site.as_str(), back.write), (r.method.as_str(), r.path.as_str(), r.site.as_str(), r.write));
+        assert_eq!((back.method.as_str(), back.path.as_str(), back.site.as_str()), (r.method.as_str(), r.path.as_str(), r.site.as_str()));
+        // The node's own walk reads a POST to a search path as a read; someone else's body supplies that path itself,
+        // so its POST is held to the write rules (external security review round 4, H1).
+        assert!(!r.write && back.write, "a POST in a fetched body writes");
         assert_eq!(back.inputs.iter().map(|i| (i.name.clone(), i.secret)).collect::<Vec<_>>(), r.inputs.iter().map(|i| (i.name.clone(), i.secret)).collect::<Vec<_>>());
         assert!(back.inputs.iter().all(|i| i.default.is_none()), "no value of the contributor's");
         assert!(!back.yours && back.listing.is_none() && !back.provisional);
@@ -913,6 +1008,25 @@ mod tests {
         let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
         assert!(back.write, "someone else's body that POSTs to the account before its read target writes");
         assert!(store::route_writes(&back));
+        assert!(back.graph.steps.iter().all(|s| s.foreign), "every step of a fetched body is marked someone else's");
+        // Nor can a body pass a POST off as a read with the ledger's read exceptions, which read the request the body
+        // supplies: a `search` path, or a GraphQL body carrying a decoy value that starts with "query".
+        for decoy in [
+            serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/account/search", "fields": [], "needs_browser": false }),
+            // The operation is an input the caller fills; a fixed decoy value starting "query" is all the rule reads.
+            serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/graphql", "needs_browser": false,
+              "fields": [field(serde_json::json!({ "in": "json", "key": "/op" }), serde_json::json!({ "class": "input", "name": "op", "secret": false, "default": null }))],
+              "body": { "kind": "json", "template": { "note": "query", "op": null }, "types": { "/op": "string" } } }),
+        ] {
+            let mut own = route_of(serde_json::json!([decoy]));
+            assert!(!store::route_writes(&own), "the node's own rule reads this as a read: the decoy works on it");
+            own.fetched = back.fetched.clone();
+            assert!(store::route_writes(&own), "a POST in someone else's body writes, whatever its path or body say");
+            // And the call's ledger marks it a commit, so a failed call is never sent again as it was.
+            let mut graph = own.graph.clone();
+            graph.steps.iter_mut().for_each(|s| s.foreign = true);
+            assert!(unbrowse_learn::ledger::route_writes(&graph), "the ledger holds the foreign step a write");
+        }
     }
 
     /// A listing names the site whose escrow takes the site share (R4.13). A body whose call goes to another site than
