@@ -39,7 +39,7 @@ bounties (`DeployLean`, `chain deploy`, the devnet).
 
 The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
 client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
-on by default, with `bounty auto off` to stop it. Since §84 a release is the node naming the owner's next paid call to the
+off by default since the external security review round 3, 2026-11-04 (R8.35 departs: `bounty auto on` starts it), and a release or decline waits on the owner's yes. Since §84 a release is the node naming the owner's next paid call to the
 reported entry once the agent says yes; the node then claims that line itself.
 
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
@@ -49,6 +49,12 @@ R1.3, R2.4, R2.15, R2.16, R2.18, R3.13, R3.22), fraud proofs (R2.11, R6.6), a no
 relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against the papers' staging at faa967d it added
 the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
 changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
+
+Spec §92 item D9 (core, 5 November 2026) closed a dodge in R6.9 without changing a status: a claim whose withholding
+swap failed, for example because a batch of claims was too big for the pool's 1% impact limit, used to be paid in full.
+Now the withheld half waits in Settlement as USDC for the claim's routes, is swapped and staked by the wallet's
+`stakeHeld` at most 0.5% of the pool a swap, and is forfeited by a fraud proof. It is never paid out. The 50% share is
+unchanged.
 
 The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
 poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline

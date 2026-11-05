@@ -181,8 +181,8 @@ pub fn signed_unclaimed(epoch: u64) -> f64 {
 /// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
 /// entries (Claimed), less what the line's route pool took (`RouteStakes.Pooled`, the log just before the line's
 /// `Claimed`); what it collected from route pools (PoolCollected); and everything claims and collections credited it
-/// (Vesting, and BondWithheld while its bond was short), whose rest is the serving share of the lines that named it as
-/// their server, whatever it holds on chain.
+/// (Vesting, and BondWithheld while it lists, swapped or waiting), whose rest is the serving share of the lines that
+/// named it as their server, whatever it holds on chain.
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
     let s = LeanSettlement::new(d.settlement, p);

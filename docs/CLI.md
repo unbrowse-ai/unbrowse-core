@@ -81,7 +81,7 @@ Settlement names no bounties (`LeanSettlement.bounties()` zero, the default depl
 | `bounty withdraw <bounty id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a report filed before the ask is unanswered by a batch decline, saying so; reports filed after the ask don't hold it |
 | `bounty list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`bounty_list`) |
 | `bounty show <bounty id> [--json]` | One stake (`bounty_show`): `--json` prints the `BountyView` record |
-| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), on by default: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, once that call is claimed; it declines a report your agent says doesn't; it tells your agent (in its replies' `result.bounties.owed`) and the activity log when an unanswered report has 3 epochs of its window left; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. Settings in both windows has the same switch (Answer bounties for me) |
+| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), off until you turn it on: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, and you allow it in the node's own question, once that call is claimed; it declines a report your agent says doesn't, on your yes too (only the agent the reply asked can answer, after its own call to that entry); it lists an unanswered report with 3 epochs of its window left in your agent's replies (`result.bounties.owed`, never as something to call) and the activity log; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. Settings in both windows has the same switch (Answer bounties for me) |
 
 What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties`
 (`BountyAsks`: `judge`, `release`, `owed`, `next`), and the agent answers with `unbrowse_judge`: `intent` with verdict
@@ -97,7 +97,7 @@ this and says nothing.
 | `domain prove-http <domain>` | **Running node:** a domain proof by HTTP witnesses (R4.15, `domain_prove_http`). Prints the file to serve at `https://<domain>/.well-known/unbrowse-escrow` (`wallet=0x…`, the node's wallet), whether the site serves it now, which wallet it serves or why it couldn't be read, and the request it would send with its deposit (`deposit_usdc`: USDC, `domain.deposit`, OPEN; 0 until the owner sets it). Sends nothing |
 | `domain prove-http <domain> --send` | **Running node:** the same, then sends the request, paying the deposit, and prints its round id; refused while the site doesn't serve this wallet. The node's pass draws and settles the round |
 | `domain status <domain>` | **Running node:** the domain's wallet and how it was proven (`dnssec`, `http` or `none`), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether it is seasoned, and its open or binding round (`domain_status`), as JSON |
-| `domain witness` | Whether the node is a domain witness (the `witness` setting, on by default) |
+| `domain witness` | Whether the node is a domain witness (the `witness` setting, off until you turn it on) |
 | `domain witness on` \| `domain witness off` | Turns it on or off from the next pass: off, the node takes itself off the witness list; answers it already gave keep their deposits until they settle or season |
 
 ### max-fetch
@@ -164,7 +164,7 @@ itself (`/dev/tty`, the console on Windows), never stdin.
 
 | Command | What it does and prints |
 |---|---|
-| `passphrase` | Sets the owner passphrase, 10 characters or more, typed twice; changing it asks for the one set now. The node keeps only its scrypt hash, sealed with the root key, in `~/.unbrowse/owner.passphrase` |
+| `passphrase` | Sets the owner passphrase, 10 characters or more, typed twice; setting the first one takes the owner's yes (the dialog, or with no screen a code shown on the terminal and typed back), and changing it asks for the one set now. The node keeps only its scrypt hash, sealed with the root key, in `~/.unbrowse/owner.passphrase` |
 | `confirm [--wait <seconds>]` | **Running node:** shows each question the node waits on the owner's yes for (the recovery phrase, a password, a key backup, a new key, an agent's cap, a wallet to link), and allows it with the owner passphrase typed there, or refuses it on Enter. With nothing waiting it waits two minutes for a question, or `--wait` |
 
 ### passkey
@@ -359,8 +359,10 @@ owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (
 is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
 JPEG. An unknown command is refused.
 
-Six of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
-`wallet_export`, `wallet_restore`, `wallet_import` and `agent_set_cap` (`commands::asks_the_owner`). The node opens a
+Nine of them run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
+`wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, and `save_settings`
+when it raises `max_fetch_usdc` or `check_budget_usdc` (`commands::asks_the_owner`). A withdrawal to a linked wallet
+the node didn't seal asks too (SECURITY.md, "Linking a wallet"). The node opens a
 dialog, or on a node with no screen waits on the owner passphrase (`confirm`). The web window's bridge asks nothing of
 its own.
 
