@@ -39,7 +39,7 @@ bounties (`DeployLean`, `chain deploy`, the devnet).
 
 The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
 client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
-on by default, with `bounty auto off` to stop it. Since §84 a release is the node naming the owner's next paid call to the
+off by default since the external security review round 3, 2026-11-04 (R8.35 departs: `bounty auto on` starts it), and a release or decline waits on the owner's yes. Since §84 a release is the node naming the owner's next paid call to the
 reported entry once the agent says yes; the node then claims that line itself.
 
 The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to

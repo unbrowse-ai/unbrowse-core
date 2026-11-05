@@ -323,7 +323,7 @@ Linux).
 
 ### Domain witnesses
 
-Every node whose own stake counts (R6.27) is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
+A node whose own stake counts (R6.27) can be a domain witness once its owner turns it on with `unbrowse-node domain witness on` (off by default since the external security review round 3, 2026-11-04; R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
 it enlists on `Domains` pledging that stake, which weighs its draw, and for each request that draws it it fetches the
 domain's file, commits and reveals its answer, posting an answer deposit of 10% of its pledge from the wallet's own UNB
 with each, paid the deployment's witness fee in USDC per answer (`domain.witness_fee`, OPEN; 0 until the owner sets

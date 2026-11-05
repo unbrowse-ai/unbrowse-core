@@ -661,7 +661,7 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     intent: str
     """A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."""
     bounty: int
-    """Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report."""
+    """Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."""
     report: int
     """The report on that bounty, with bounty."""
 
@@ -1531,12 +1531,12 @@ OWNER_WEB: Dict[str, str] = {
     "backing": "sent",
     "board": "sent",
     "bounty_auto": "sent",
-    "bounty_decline": "sent",
+    "bounty_decline": "asked",
     "bounty_list": "sent",
     "bounty_post": "sent",
     "bounty_report": "sent",
     "bounty_show": "sent",
-    "bounty_verify": "sent",
+    "bounty_verify": "asked",
     "bounty_withdraw": "sent",
     "browsers": "sent",
     "call_route": "sent",
@@ -1682,7 +1682,7 @@ class OwnerCommands:
         return self.command("board")
 
     def bounty_auto(self, on: Optional[bool] = None) -> BountyAuto:
-        """Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
+        """Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
         return self.command("bounty_auto", _args({}, on=on))
 
     def bounty_decline(self, id: int, report: Optional[int] = None) -> BountyDone:
