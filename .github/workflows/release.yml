@@ -349,6 +349,16 @@ jobs:
         with:
           name: sdks
           path: dist
+      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
+      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
+      # review round 4).
+      - uses: actions/download-artifact@v8
+        with:
+          name: platforms
+          path: built
+      - name: The packages are the ones the machine packages job made
+        run: |
+          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
       - name: Refuse anything but main
         run: |
           test "${{ github.event.workflow_run.head_branch || github.ref_name }}" = main || { echo "::error::a release signs only main"; exit 1; }
@@ -473,6 +483,16 @@ jobs:
         with:
           name: updates
           path: updates
+      # The packages and manifest signed or published here are the machine-packages job's own, byte for byte: the
+      # unbrowse packages job runs package managers, so what it hands on is checked, never trusted (external security
+      # review round 4).
+      - uses: actions/download-artifact@v8
+        with:
+          name: platforms
+          path: built
+      - name: The packages are the ones the machine packages job made
+        run: |
+          for f in built/*; do cmp "$f" "dist/${f#built/}" || { echo "::error::${f#built/} isn't the one the machine packages job made"; exit 1; }; done
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
