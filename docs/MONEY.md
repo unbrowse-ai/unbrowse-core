@@ -157,13 +157,10 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 |---|---|---:|---:|---|---|
 | Withdraw vested earnings | `withdrawVested`, then `USDC.transfer` to the linked wallet if one is linked, in one batch (`chain::withdraw_vested_to`) | 92,506 for `withdrawVested` | 0.0023 | earnings, Settlement USDC, to the owner's wallet | Owner (window Wallet, `withdraw_vested`) |
 | Allow Settlement to take UNB | `UNB.approve(amount)` | 46,269 | 0.0012 | | Node, before a top-up (`stake_route`) |
-| Stake on a route | `RouteStakes.stakeOn(route, amount)`; what free and delegated UNB don't cover is a top-up Settlement takes in (`topUp`) | 129,407 first, before the top-up; not re-measured | 0.0032 | the top-up, UNB | Owner (`stake_route`), or the node by its agents' use or pick (`agent.auto_stake`); stake earns from the route's pool from the epoch after this wallet's check of the route, while it checks it every 4 epochs |
+| Stake on a route | `RouteStakes.stakeOn(route, amount)`; what free UNB doesn't cover is a top-up Settlement takes in (`topUp`) | 129,407 first, before the top-up; not re-measured | 0.0032 | the top-up, UNB | Owner (`stake_route`), or the node by its agents' use or pick (`agent.auto_stake`); stake earns from the route's pool from the epoch after this wallet's check of the route, and keeps earning until it is taken off (spec §91) |
 | Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 97,022 | 0.0024 | | Owner (`unstake_route`); the stake cools for 30 epochs |
 | Free cooled stake | `RouteStakes.release(route)` | 51,544 | 0.0013 | | Owner (`release_route`), 30 epochs after taking it off |
 | Collect from a route's pool | `collectPool(route)` | 170,002 | 0.0042 | the pool earnings, USDC, vesting | Owner (`collect_pool`); burned while the wallet is marked |
-| Delegate UNB to a wallet | `RouteStakes.delegate(wallet, amount, routes)` (every route the wallet stakes on, ascending: its earnings are split first) | 132,201 first | 0.0033 | the amount, UNB | Owner (`delegate`), after approving the route stakes for UNB |
-| Take a delegation out | `RouteStakes.undelegate(wallet, shares, routes)`, then `withdrawExit(wallet)` | 111,738, then 46,464 | 0.0028, 0.0012 | the amount comes back 30 epochs later | Owner (`undelegate`, `withdraw_exit`) |
-| Set the delegators' commission | `RouteStakes.setCommission(bps)` | 50,798 | 0.0013 | | Owner (`set_commission`); applies 30 epochs later |
 | Unbond | `unbond(amount)` | 43,210 before §85; not re-measured | 0.0011 | the wallet's own UNB out of the bond | Owner (`unbond`), or the node by itself, once stake has cooled and been released |
 | Leave the network | `leave` | 128,267 median before §85; not re-measured | 0.0032 | nothing moves: the stake cools on its routes | Owner (R6.14). Its stake must be off its routes first; its entries leave the live set; listing again joins again |
 | Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone, on `Domains`); more for a longer one | 0.0143 | | Anyone, with the domain's DNSSEC proof (R4.14) |
@@ -261,8 +258,8 @@ the sender. Each fee splits:
   route; its stake counts while it verifies the route, from the epoch close after its first check: within 4 epochs its
   entry served a claimed line another identity paid, or it paid another identity's entry there at that contributor's
   price and the line was claimed (spec §73). With no counted stake on the route, the entry is paid all 55%. A staker
-  collects with `collectPool(route)`, and its earnings vest like any claim's; UNB delegated to it earns its delegators
-  `(1 − κ)` of that in proportion of delegated to total bond. Pool earnings are not detail fees: they count in no payer
+  collects with `collectPool(route)`, and its earnings vest like any claim's; all of it is the staker's (no delegation,
+  spec §89). Pool earnings are not detail fees: they count in no payer
   record and toward no capacity.
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
   a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`Domains.claimEscrow`, R4.14), or, with
@@ -286,11 +283,15 @@ the sender. Each fee splits:
 
 **The contributor's and servers' shares** go through the same steps (`_withhold`, `_vest`):
 
-1. **Withholding into the bond.** Each wallet has one entry bond in UNB: exactly its stake on routes, own and
-   delegated, cooling included, from zero, with no price, floor or target (spec §85). Half of every claim of a wallet
+1. **Withholding into the bond.** Each wallet has one entry bond in UNB: exactly its stake on routes, all its
+   own, cooling included, from zero, with no price, floor or target (spec §85). Half of every claim of a wallet
    that lists is swapped for UNB through the pool and staked on the routes the claim's lines came from, pro rata to
    what each paid (R6.8, R6.9). A wallet that never lists (a host or seeder) is never withheld from.
-   A swap that would move the pool more than 1% isn't made; the claim is then paid in full and an event says why.
+   A swap that would move the pool more than 1% isn't made. The withheld half is then never paid out: it waits in
+   Settlement as USDC for the claim's routes (`heldOn`) until the wallet swaps it with `stakeHeld`, 0.5% of the
+   pool's USDC at a time, and a fraud proof forfeits it like a claim still vesting. Batching claims past the impact
+   limit therefore withholds exactly half all the same. The node runs `stakeHeld` from its claim loop
+   (`chain::stake_held`).
 2. **Vesting.** The rest vests for 14 epochs (`VEST_EPOCHS`). Until then a fraud proof could claw it back.
 3. **Withdrawing.** `withdrawVested` pays every vested claim out in Settlement USDC.
 
@@ -311,11 +312,11 @@ nothing. Delisting releases nothing: the one bond stands behind every entry.
 earnings`). Settlement vests each earner's take of a claim once, so the node splits it back out from the chain's own
 events: from your routes, the contributor share of each `Claimed` line on the wallet's entries, `amount × 55 / 100`
 less that line's `Pooled`, or a skill author's 90%; from serving, the rest of a claim's take; from verifying, each
-`PoolCollected` on a route; from delegating, each `PoolCollected` whose key is a wallet's vault. Each source's share of a
+`PoolCollected` on a route. Each source's share of a
 claim's `Vesting` and `BondWithheld` is split in proportion, and a tranche is withdrawable `VEST_EPOCHS` after it vested
 and withdrawn once a `VestedWithdrawn` came after that, so the sources add up to `vestingOf` and `vestedOf`. Still to
-collect is `stakeOf(...).earned` and `positionOf(...).earned`; held is `frozenOf(...).held`. `collect_earnings`
-collects every pool and delegation with something in it.
+collect is `stakeOf(...).earned`; held is `frozenOf(...).held`. `collect_earnings`
+collects every route pool with something in it.
 | All fees together | the deposit | `deposit`, `request_withdraw` |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
 | Gas for identity writes, claims, repricing and holds (listing needs none, §4) | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
