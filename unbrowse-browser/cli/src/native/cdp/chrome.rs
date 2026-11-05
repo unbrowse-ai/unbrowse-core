@@ -1623,6 +1623,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the kernel refuses this user the namespaces Chrome's sandbox is built on: unprivileged user namespaces
+/// turned off (`kernel.unprivileged_userns_clone = 0`, `user.max_user_namespaces = 0`). AppArmor's restriction isn't
+/// read: Ubuntu desktops set it and still run Chrome's sandbox under Chrome's own profile.
+#[cfg(target_os = "linux")]
+fn user_namespaces_blocked() -> bool {
+    let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+    read("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0") || read("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
+}
+
 /// Returns true if Chrome's sandbox should be disabled because the environment
 /// doesn't support it (containers, VMs, CI runners, running as root).
 fn should_disable_sandbox(existing_args: &[String]) -> bool {
@@ -1630,9 +1639,16 @@ fn should_disable_sandbox(existing_args: &[String]) -> bool {
         return false; // already set by user
     }
 
-    // CI environments (GitHub Actions, GitLab CI, etc.) often lack user namespace
-    // support due to AppArmor or kernel restrictions.
-    if std::env::var("CI").is_ok() {
+    // A kernel that refuses user namespaces can't run the sandbox at all. A CI
+    // runner whose AppArmor holds them back (GitHub Actions on Ubuntu 24.04)
+    // says so with `AGENT_BROWSER_NO_SANDBOX=1`, never by a `CI` variable: any
+    // program sets that one, and the sandbox is what keeps a page's code off
+    // the machine.
+    #[cfg(target_os = "linux")]
+    if user_namespaces_blocked() {
+        return true;
+    }
+    if std::env::var("AGENT_BROWSER_NO_SANDBOX").is_ok_and(|v| v == "1") {
         return true;
     }
 
