@@ -147,9 +147,15 @@ sol!(
 /// program changes, and checked against the prover's own answer in the prover's tests.
 pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
 
-/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one.
+/// Whether the operator asked for SP1's mock leak verifier (`UNBROWSE_LEAK_VERIFIER=mock`).
+fn leak_mock_asked() -> bool {
+    std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
+}
+
+/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one: when asked, and in the node's
+/// own tests. Only a devnet's deploy reads it; a shared network's refuses the mock (`deploy::shared_leak_verifier`).
 fn leak_mock() -> bool {
-    cfg!(test) || std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
+    cfg!(test) || leak_mock_asked()
 }
 
 sol!(
@@ -767,7 +773,8 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN).await?;
+        let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
