@@ -572,6 +572,32 @@ release on cold storage (`test_theReleaseFitsItsGas`: 512k).
   (`LowGas`, `test_aNamedClaimStarvedOfGasRevertsWhole`). Without that check, a claimer could send just enough gas for
   the inner call to run out and the claim to succeed, and `eth_estimateGas` would find that amount.
 
+## 2c. Breaks: the staker who leaves proves the break (spec §96, PROPOSED)
+
+As spec §96 proposes it (lekt9/unbrowse-papers PR #91, not adopted). UNAUDITED. `Bounties`' constructor makes it
+(`breaks`), so no deploy script changes. It holds no token and moves none. The constants are the proposed values of
+parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`), `MIN_EXIT` 1,000 UNB
+(`break.min_exit`) and, in `Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`).
+
+| Function | Who | What |
+|---|---|---|
+| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
+| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, within `VOID_WINDOW` of the report: the report is void, final (R8.37) |
+| `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
+| `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |
+
+`Bounties.postRepair(text, amount, brk)` posts a bounty stake naming a standing report. Its poster's named call
+releases it only after `confirmedBy(brk, poster)`, and never on the broken entry; until then the call answers nothing
+and the report stays live. On release, `PROVER_SHARE_BPS` of the stake goes in UNB to the report's reporter, out of the
+poster's kept part, once per repair bounty (`proverPaid`); the builder still nets 40%. A void after a confirmation does
+not stop that poster's release.
+
+Events: `BreakReported`, `BreakVoided`, `BreakConfirmed`, `Bounties.RepairPosted` and `Bounties.ProverPaid`.
+`RouteStakes` emits `RouteStake(route, counted, warming)` after every stake, unstake, release or bounty move (R8.40).
+
+Tests: `test/lean/Breaks.t.sol`, including a false report and two washes (§96.2): against an honest poster the owner
+of the reporter and the builder recovers nothing; an owner that is also the poster gets back 90% of what it posted.
+
 ## 3. Bond, the bond arithmetic
 
 [`src/lean/Bond.sol`](src/lean/Bond.sol) is a library of pure functions, matched to the machine-checked proofs in the
