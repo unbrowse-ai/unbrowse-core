@@ -50,6 +50,12 @@ relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against t
 the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
 changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
 
+Spec §92 item D9 (core, 5 November 2026) closed a dodge in R6.9 without changing a status: a claim whose withholding
+swap failed, for example because a batch of claims was too big for the pool's 1% impact limit, used to be paid in full.
+Now the withheld half waits in Settlement as USDC for the claim's routes, is swapped and staked by the wallet's
+`stakeHeld` at most 0.5% of the pool a swap, and is forfeited by a fraud proof. It is never paid out. The 50% share is
+unchanged.
+
 The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
 poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
 cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and

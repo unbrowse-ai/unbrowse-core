@@ -533,6 +533,25 @@ contract SettlementHandler is Test {
         stakes += 1;
     }
 
+    /// A wallet swaps withheld USDC that waited for one of the routes (a claim whose own swap couldn't be made) and
+    /// stakes it there. A swap the pool can't make reverts and the USDC waits.
+    function stakeHeld(uint256 who, uint256 route) external {
+        address w = _staker(who % 7);
+        bytes32 r = entries[route % 3];
+        if (s.heldOn(w, r) == 0) return;
+        vm.prank(w);
+        try s.stakeHeld(r) {
+            stakes += 1;
+        } catch {}
+    }
+
+    /// Withheld USDC waiting, summed over every wallet that can earn.
+    function heldSum() external view returns (uint256 sum) {
+        for (uint256 i; i < 7; ++i) {
+            sum += s.heldOf(_staker(i));
+        }
+    }
+
     /// Wallets collect what their stake earned on the routes: a claim, withheld and vested like any other. Each wallet
     /// with anything to collect on a route does, starting from a random one.
     function collect(uint256 seed) external {
@@ -769,7 +788,7 @@ contract SettlementHandler is Test {
     }
 
     function owedUsdc() external view returns (uint256 sum) {
-        sum = s.burnBuffer();
+        sum = s.burnBuffer() + s.heldBuffer();
         for (uint256 i; i < 3; ++i) {
             (uint256 balance,,) = s.account(newcomers[i]);
             sum += balance;
@@ -858,7 +877,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](27);
+        bytes4[] memory acts = new bytes4[](28);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -886,6 +905,7 @@ contract SettlementInvariants is Test {
         acts[24] = h.verify.selector;
         acts[25] = h.earnAndCollect.selector;
         acts[26] = h.failBurst.selector;
+        acts[27] = h.stakeHeld.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -895,11 +915,17 @@ contract SettlementInvariants is Test {
     }
 
     /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, escrow, vesting, burn
-    /// buffer and what the route pools hold for their stakers. A withheld share leaves for the pool as it buys the bond, and the buffer leaves only as a batch buys UNB
+    /// buffer, withheld USDC waiting to be swapped, and what the route pools hold for their stakers. A withheld share
+    /// leaves for the pool only as it buys the bond, and the burn buffer leaves only as a batch buys UNB
     /// to burn or repays the batch's caller, so nothing is left over. (Only a transfer nobody asked for, which no call
     /// makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc(), "Settlement holds exactly the USDC it owes");
+    }
+
+    /// R6.9: withheld USDC waiting is exactly every wallet's `heldOf`, never paid out and never lost.
+    function invariant_heldBufferIsEveryWalletsHeld() public view {
+        assertEq(s.heldBuffer(), h.heldSum());
     }
 
     /// R6.14, R6.24: a wallet leaves with nothing counting and its entries out of the live set, and withdraws exactly the
