@@ -338,7 +338,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         params,
         session,
         response: target.response_shape.clone(),
-        write: route.graph.steps.iter().any(store::changes_state) || route.judged.writes,
+        // The body says what its own walk read, whoever runs it: the mark a fetching node puts on someone else's steps
+        // (`Step::foreign`) is that node's, never part of the body, so a body made again is the same bytes.
+        write: route.graph.steps.iter().any(|s| store::changes_state(&Step { foreign: false, ..s.clone() })) || route.judged.writes,
         browser_assisted: route.graph.steps.iter().any(|s| s.needs_browser),
         steps,
     };
