@@ -5111,7 +5111,7 @@
     },
     {
       "tool": "unbrowse_judge",
-      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release or bounties.owed) with verdict right when the answer you got from the reported route does your owner's bounty, and the node releases it to the builder, or wrong, and it declines the report. Each is asked once.",
+      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release, in the reply to your own call to the reported entry) with verdict right when the answer you got from it does your owner's bounty, or wrong when it doesn't: the node asks your owner, and releases the bounty to the builder or declines the report only on their yes. Never call a reported entry only to answer: calls are paid. Each is asked once.",
       "method": "POST",
       "path": "/v1/routes/{id}/judge",
       "renamed": [
@@ -5184,7 +5184,7 @@
           },
           "bounty": {
             "type": "integer",
-            "description": "Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report."
+            "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."
           },
           "report": {
             "type": "integer",
@@ -5479,7 +5479,7 @@
       "returns": {
         "$ref": "#/types/NewAgent"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "createAgent",
         "py": "agent_create"
@@ -5614,7 +5614,7 @@
     },
     {
       "command": "bounty_auto",
-      "description": "Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+      "description": "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
       "input": {
         "type": "object",
         "properties": {
@@ -5660,7 +5660,7 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "bountyDecline",
         "py": "bounty_decline"
@@ -5795,7 +5795,7 @@
       "returns": {
         "$ref": "#/types/BountyDone"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "bountyVerify",
         "py": "bounty_verify"
@@ -6740,7 +6740,7 @@
       "returns": {
         "$ref": "#/types/OwnerLink"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "linkWallet",
         "py": "link_wallet"
@@ -7278,7 +7278,7 @@
       "returns": {
         "$ref": "#/types/Settings"
       },
-      "web": "sent",
+      "web": "asked",
       "sdk": {
         "ts": "saveSettings",
         "py": "save_settings"

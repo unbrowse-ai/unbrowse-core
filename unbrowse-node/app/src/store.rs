@@ -750,15 +750,18 @@ pub struct Settings {
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
     /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. On unless the
-    /// owner turns it off (`unbrowse-node domain witness off`); off, it leaves the list.
-    #[serde(default = "on")]
+    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
+    /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
+    /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
+    /// 2026-11-04). Off, it leaves the list.
+    #[serde(default)]
     pub witness: bool,
     /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
     /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
-    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. On unless
-    /// the owner turns it off (`unbrowse-node bounty auto off`); the `bounty` commands stay either way.
-    #[serde(default = "on")]
+    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. Off until
+    /// the owner turns it on (`unbrowse-node bounty auto on`), and even on, a release or a decline waits on the owner's
+    /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
+    #[serde(default)]
     pub bounty_auto: bool,
 }
 
@@ -938,8 +941,8 @@ impl Default for Settings {
             check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
-            witness: true,
-            bounty_auto: true,
+            witness: false,
+            bounty_auto: false,
         }
     }
 }
