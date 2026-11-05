@@ -502,9 +502,30 @@ fn dialog(question: &str) -> Shown {
             c.args(["--title", "Unbrowse", "--warningcontinuecancel", question, "--continue-label", "Allow"]);
         }
     }
-    match c.output() {
-        Ok(out) => judged(program, out.status.code(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)),
+    match within_the_wait(c) {
+        Ok(Some(out)) => judged(program, out.status.code(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)),
+        Ok(None) => Shown::Answered(Err(declined())),
         Err(e) => Shown::Answered(Err(format!("the dialog couldn't start ({e}), which counts as no: nothing was done"))),
+    }
+}
+
+/// Runs a dialog program for at most [`WAIT_SECS`]: osascript and zenity give up by themselves, but Windows'
+/// message box and kdialog have no wait of their own, so a dialog nobody answers is closed here and counts as no.
+/// `None` when the wait ran out.
+#[cfg(not(test))]
+fn within_the_wait(mut c: std::process::Command) -> std::io::Result<Option<std::process::Output>> {
+    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output().map(Some);
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

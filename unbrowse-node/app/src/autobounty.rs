@@ -639,6 +639,17 @@ fn release_question(a: &Agent, id: u64, rid: u64, does: bool) -> Result<String, 
     })
 }
 
+/// The releases and declines the owner refused, by (bounty, report), and when: none is asked again for
+/// [`REFUSED_FOR`] seconds, by any agent. The owner's own `bounty` commands still run whenever they are sent.
+static REFUSED: Mutex<BTreeMap<(u64, u64), u64>> = Mutex::new(BTreeMap::new());
+const REFUSED_FOR: u64 = 24 * 60 * 60;
+
+/// Forgets every refusal, so a test can have the owner answer again at once.
+#[cfg(test)]
+pub(crate) fn forget_refusals() {
+    REFUSED.lock().unwrap().clear();
+}
+
 /// Whether an `unbrowse_judge` call answers a bounty ask rather than judging a route's answer for a page.
 pub fn is_answer(args: &Value) -> bool {
     ["intent", "bounty", "report"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
@@ -665,8 +676,20 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     let rid = args.get("report").and_then(Value::as_u64);
     // A release or a decline is asked of this agent only, and is the owner's to allow: the stake is the owner's.
     if let (None, Some(id), Some(rid)) = (intent, id, rid) {
+        if let Some(at) = REFUSED.lock().ok().and_then(|r| r.get(&(id, rid)).copied()).filter(|at| store::now() < at + REFUSED_FOR) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("your owner said no to this answer on report {rid} of bounty {id} {} minutes ago: the node won't ask them again for a day, so nothing was kept", store::now().saturating_sub(at) / 60),
+            ));
+        }
         let question = release_question(a, id, rid, does)?;
-        crate::owner_dialog::ask(node.key().ok(), question).await.map_err(|e| (StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e})")))?;
+        if let Err(e) = crate::owner_dialog::ask(node.key().ok(), question).await {
+            // A no, or no answer, holds for a day: an agent can't keep raising the question until the owner gives in.
+            if let Ok(mut r) = REFUSED.lock() {
+                r.insert((id, rid), store::now());
+            }
+            return Err((StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e})")));
+        }
         if let Ok(mut asked) = ASKED.lock() {
             asked.remove(&(a.index, id, rid));
         }
