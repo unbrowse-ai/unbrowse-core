@@ -1339,7 +1339,7 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// (`chain::burn_batch`) and any withheld USDC still waiting to be staked (`chain::stake_held`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
 /// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -1362,6 +1362,10 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     count(watchtower::claim_watched(node, when).await);
     // The burn batch is no claim, so it isn't counted, but its failure is said like one.
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
+        failed.get_or_insert(e);
+    }
+    // Withheld USDC a claim couldn't swap waits until this wallet swaps it into stake (R6.9).
+    if let Err(e) = chain::stake_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
