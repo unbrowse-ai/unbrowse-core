@@ -7,12 +7,26 @@ evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
 via_ir = true
+fs_permissions = [{ access = "read", path = "./out-v4" }]
 remappings = [
   "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
   "forge-std/=lib/forge-std/src/",
   "@ensdomains/dnssec-oracle/=lib/ens-contracts/contracts/dnssec-oracle/",
   "@ensdomains/buffer/=lib/ensdomains-buffer/",
+  "@uniswap/v4-core/=lib/v4-core/",
+  "solmate/=lib/solmate/",
 ]
+
+# The route-coin tests and the private devnet deploy a Uniswap v4 PoolManager, which pins solc 0.8.26
+# (lib/v4-core/UPSTREAM). It builds in its own profile and output: `FOUNDRY_PROFILE=v4 forge build`.
+[profile.v4]
+src = "lib/v4-core/src"
+out = "out-v4"
+solc_version = "0.8.26"
+via_ir = true
+fs_permissions = [{ access = "read", path = "./out-v4" }]
+optimizer_runs = 44444444
+skip = ["src/**", "test/**", "script/**"]
 
 [fuzz]
 runs = 512

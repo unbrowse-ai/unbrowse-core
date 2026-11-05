@@ -1,0 +1,8 @@
+solmate's Owned, vendored unchanged: v4-core's ProtocolFees (PoolManager) imports it, and PoolManager is compiled only for
+tests and the private devnet (lib/v4-core/UPSTREAM).
+
+Repository: https://github.com/transmissions11/solmate
+Commit:     89365b880c4f3c786bdd453d4b8e8fe410344a69 (2025-07-21)
+Licence:    MIT (src/auth/Owned.sol's SPDX header; LICENSE is the repository's)
+
+  15d0a73cb7778e668c32bee766ca5870c0019d4d5c7ba48cf3f470135dc9a50c  src/auth/Owned.sol
