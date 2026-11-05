@@ -577,7 +577,11 @@ Read from the live services on 30 October 2026.
   3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
 - **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
   scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
-  `release` environment, and the signing job refuses any branch but main. The environment itself still has no
+  `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
+  2026-11-04, the keys sit in jobs of their own (`sign-manifest`, `sign-updates`, and `updates.yml`'s `sign`) on
+  GitHub's fresh runners, which install nothing and run only the signing scripts (Node's built-in crypto and the
+  system's tar); the jobs that install packages from npm and PyPI hold no key. `release-check.yml` checks every
+  workflow for it (`.github/scripts/test/check_signing_jobs.py`). The environment itself still has no
   protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
   What the owner does, once, in the repository's settings:
   1. Environments → `release` → Deployment branches and tags: **Selected branches**, `main` only.
