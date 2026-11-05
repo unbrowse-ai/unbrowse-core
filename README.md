@@ -256,8 +256,11 @@ site's profile, so the agent carries on signed in
 
 A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent until a
 person acts. The node keeps a site's passkey in its vault and answers that prompt itself. **This is on by default.**
-When the node signs in to a site with a vault login and the site then offers to make a passkey (its "add a passkey?"
-prompt after sign-in, or one it makes on its own), the node accepts it and keeps it, with no step from you. A site
+When **you** sign in on a page by hand (you take it over when the agent asks, and give it back done) and the site then
+offers to make a passkey (its "add a passkey?" prompt after sign-in, or one it makes on its own), the node accepts it
+and keeps it, with no further step from you. A vault login an *agent* fills arms nothing: a passkey signs in as you
+with no password and no second factor, so one an agent could make would be a credential stronger than its own key —
+and every key on the node as strong as the weakest of them. A site
 that never offers one gets none: the node doesn't go into a site's settings to make one. The passkey is sealed in the
 vault under a key derived from the root key, and it never goes to the network, a peer or a log. The node says so the
 first time it starts, and `unbrowse-node passkey list` shows every passkey it holds and whether it was enrolled
