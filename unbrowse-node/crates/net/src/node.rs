@@ -2189,6 +2189,12 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                     match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
                         Ok(Ok(identity)) => {
                             let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                            // A peer counts under the identity as the registry names it, never as the peer spelled it:
+                            // "5" and "0x5" are one identity, and count once.
+                            let claim = match (&verdict, &identity) {
+                                (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
+                                _ => claim,
+                            };
                             let _ = itx.send(Inner::Judged(peer, claim, verdict));
                         }
                         Ok(Err(_)) | Err(_) => {
