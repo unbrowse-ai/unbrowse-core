@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod mint;
 pub mod page;
 pub mod provenance;
+pub mod proxy;
 pub mod replay;
 pub mod robots;
 pub mod schema;
