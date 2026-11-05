@@ -614,9 +614,10 @@ pub fn cached(entry: &str) -> Option<store::Route> {
     let entry: FixedBytes<32> = entry.parse().ok()?;
     let entry = format!("{entry:#x}");
     // A kept body is run from the cache only while it passes the check a fetched body passes now: one kept before a
-    // rule was added (`recipe::check_foreign`, external security review round 4) is not run from the cache.
+    // rule was added (`recipe::check_foreign`, external security review round 4) is not run from the cache. A route
+    // whose body bytes the store let go of can't be checked again and runs as it was kept.
     store::load_routes().into_iter().find(|r| {
-        r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_some_and(|b| recipe::verify_body(&b, &f.content_id).is_ok()))
+        r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_none_or(|b| recipe::verify_body(&b, &f.content_id).is_ok()))
     })
 }
 
