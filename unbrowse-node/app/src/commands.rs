@@ -158,14 +158,15 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             said("site"),
             said("cdp")
         )),
-        // Giving a page back done, while a card payment waits on it, approves the payment: the window's button and
-        // anything else holding the owner token send the same command, so the yes is the owner's own, in the dialog.
-        // A decline needs none.
-        "hands_give_back" if a.get("done").and_then(Value::as_bool) != Some(false) => crate::hands::payment_waiting(&said("site")).map(|p| {
-            let what = p.route.map(|r| format!(" for \"{r}\"")).unwrap_or_default();
-            let sent = if p.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", p.inputs.join(", ").chars().take(300).collect::<String>()) };
-            format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent} {only}", p.merchant, p.card)
-        }),
+        // The two commands that set what `save_settings` asks about one at a time ask the same.
+        "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
+            Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
+        }
+        "earn_from_use" if a.get("on").and_then(Value::as_bool) == Some(true) => {
+            let was = store::load_settings().auto_stake_unb;
+            let to = a.get("budget_unb").and_then(Value::as_f64);
+            to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to raise the UNB it stakes on routes by itself from {was} to {} UNB. {only}", number("budget_unb")))
+        }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
         _ => None,
     }
@@ -1254,7 +1255,17 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| {
             Box::pin(async move {
                 let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
-                out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
+                let site = arg::<String>(a, "site")?;
+                // Done, while a card payment waits there, approves that payment: the window's button and anything
+                // else holding the owner token send this same command, so the yes is the owner's own, in the node's
+                // dialog, and it approves the payment it named and no other (external security review round 4, H5).
+                if how == hands::Answer::Done {
+                    if let Some(pay) = hands::payment_waiting(&site) {
+                        crate::owner_dialog::ask(node.key().ok(), hands::payment_question(&pay)).await.map_err(OwnerError::Failed)?;
+                        return out(hands::give_back_approving(&site, how, Some(&pay), &node.events).await?);
+                    }
+                }
+                out(hands::give_back(&site, how, &node.events).await?)
             })
         },
     },
@@ -1432,6 +1443,11 @@ mod tests {
         for name in ["agent_set_cap", "vault_reveal", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "agent_create", "save_settings", "link_wallet", "bounty_verify", "bounty_decline"] {
             assert!(OWNER_COMMANDS.iter().any(|c| c.name == name && c.web == Web::Asked), "{name} is still asked about");
         }
+        // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
+        assert!(asks_the_owner("bounty_auto", &json!({ "on": true })).is_some_and(|q| q.contains("bounty")));
+        assert!(asks_the_owner("bounty_auto", &json!({ "on": false })).is_none() && asks_the_owner("bounty_auto", &json!({ "on": null })).is_none());
+        assert!(asks_the_owner("earn_from_use", &json!({ "on": true, "budget_unb": store::load_settings().auto_stake_unb + 50.0 })).is_some_and(|q| q.contains("stakes on routes")));
+        assert!(asks_the_owner("earn_from_use", &json!({ "on": false })).is_none());
         // A passkey bound for a browser at a DevTools address is asked about whatever sends it; in the node's own
         // browser it isn't.
         for name in ["passkey_use", "passkey_enrol"] {
