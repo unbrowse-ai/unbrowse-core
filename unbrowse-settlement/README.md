@@ -264,7 +264,9 @@ only that contributor may list it again.
 | `withdrawVested()` | the earner | pays every vested claim; walks 14 buckets whatever the history |
 | `collectPool(route)` | the staker | takes what its stake earned from the route's pool, all of it the staker's (spec §89), and pays it as a claim: half withheld and staked back on the route when the caller lists, the rest vesting; burned into the buffer while the wallet is marked. `ZeroAmount` (from the route stakes) when there is nothing |
 | `vestedOf(who)`, `vestingOf(who)` | view | what is withdrawable now, and what is still vesting |
-| `poolBuy(usdcMax, burn)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert |
+| `poolBuy(usdcMax, capped)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert; `capped` swaps at most 0.5% of the pool's USDC reserve |
+| `stakeHeld(route)` | the wallet | swaps its withheld USDC waiting for `route` for UNB, at most 0.5% of the pool's USDC reserve at a time, and stakes it there; `Refused(why)` when the pool can't swap it yet, `ZeroAmount` when nothing waits |
+| `heldOf(wallet)`, `heldOn(wallet, route)`, `heldBuffer()` | view | withheld USDC waiting to be swapped: a wallet's, its part for a route, and everyone's |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
@@ -326,8 +328,21 @@ sells, sets the allowance back to zero, and checks that exactly that much USDC l
 back. Before swapping it compares the swap's quote with a sliver's quote (one hundredth of the size, at least one unit)
 on the same reserves, and refuses a swap that would cost more than 1% against it. No price feed is read.
 
-A claim never waits on the pool. When a swap can't be made, the share is paid in full and `WithholdSkipped` says why.
-The reasons (`NoSwap`) are `NoPool`, `NoLiquidity`, `PriceImpact` and `PoolFailed`.
+A claim never waits on the pool, and is never paid in full because a swap failed. When the withheld half can't be
+swapped at the claim, it is withheld all the same: it waits in Settlement as USDC (`heldOf`, `heldOn(wallet, route)`,
+`heldBuffer`), split over the claim's routes in the same proportions, and `WithholdHeld(identity, route, usdc, why)`
+says why. The reasons (`NoSwap`) are `NoLiquidity`, `PriceImpact` and `PoolFailed`. The wallet then has it swapped with
+`stakeHeld(route)`, at most `BURN_BATCH_BPS` of the pool's USDC a swap, with the same guard and checks, and the UNB
+staked on that route (`HeldStaked`). A swap that still can't be made reverts and the USDC waits. Nothing is ever paid
+out of it, and a fraud proof forfeits it to the burn buffer, like a claim still vesting. So batching claims until the
+withheld half is too big for the pool's impact limit withholds exactly half all the same (spec §92 item D9). Only a
+deployment with no pool named, fixed at construction, withholds nothing.
+
+Why not D9's full design, one swap a batch with the burn and a running sum crediting each earner's stake? The burn
+batch swaps at most 0.5% of the pool a time, so a batch can convert only part of the waiting USDC, and a running sum
+over partial conversions needs a running product beside it, as Liquity's stability pool does. Crediting stake through a
+running sum would also have to live in `RouteStakes`, which sits 18 bytes under EIP-170. Holding only the halves whose
+swap failed, and swapping them per wallet and route, closes the dodge in about 1 KB of `LeanSettlement`.
 
 ### The burn batch (R4.6)
 
@@ -399,8 +414,9 @@ pays out only through `payEscrow`.
 | `AgentAuthorized(payer, agent, capPerEpoch, expiry)`, `AgentRevoked(payer, agent)` | the agent key calls |
 | `Joined(identity, epoch)` | a wallet's first listing, or its first since it left |
 | `BondFilled(identity, amount, filled)` | a top-up or a bounty's UNB came in to be staked |
-| `BondWithheld(identity, usdcWithheld, unbBought, filled)` | a claim's withholding bought UNB, staked on its routes |
-| `WithholdSkipped(identity, usdcClaimed, why)` | a listing wallet's swap couldn't be made |
+| `BondWithheld(identity, usdcWithheld, unbBought, filled)` | a claim's withholding: it bought UNB, staked on its routes, or `unbBought` is zero and the USDC waits |
+| `WithholdHeld(identity, route, usdc, why)` | a claim's withheld `usdc` for `route` couldn't be swapped, and waits for `stakeHeld` |
+| `HeldStaked(identity, route, usdcIn, unbBought, filled)` | `stakeHeld` swapped withheld USDC that waited and staked it on `route` |
 | `BurnBuffered(usdc, buffer)` | a claim call added its burn share to the buffer |
 | `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)` | `burnBatch`; a batch that can't swap reverts |
 | `UnbondRequested(identity, amount, availableAt)`, `Unbonded(identity, amount)` | the unbonding calls |
@@ -889,10 +905,17 @@ done
 
 On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes,
 and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
+<<<<<<< Updated upstream
 `LeanSettlement` change only in metadata).
 On 4 November 2026 `RouteStakes`, `LeanSettlement` and `Domains` were copied again for spec §89 (no delegation), `Bounties` with them (metadata only).
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
+=======
+`LeanSettlement` change only in metadata);
+the others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
+pools (spec §71). On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item
+D9); the others changed only in metadata and were left. The landing site's
+>>>>>>> Stashed changes
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
 
 `chain::deploy_as` deploys them in this order, signed by one key that becomes `platform` and nothing more:
