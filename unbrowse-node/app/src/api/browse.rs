@@ -84,9 +84,11 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
-            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            // A vault login filled is an *agent's* sign-in, and a passkey one could make would be a credential
+            // stronger than the agent's own key: this arms nothing (`passkey::SignIn`). The owner's own sign-in
+            // (`ask_owner`) is what enrols one, and `passkey enrol <site>` arms it by hand.
             if crate::browse::vault_fill(&args).is_some() {
-                crate::passkey::signed_in(&on, keys);
+                crate::passkey::signed_in(crate::passkey::SignIn::Agent, &on, keys);
             }
         }
         if learning && acts && done.is_ok() {
@@ -336,6 +338,15 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     .await;
     let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
     let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
+    // The owner just signed in by hand, on the page itself: a passkey the site offers to make next is theirs to keep.
+    // This is the one place an enrolment arms itself, because it is the one sign-in that is the owner's own act. A
+    // vault login an *agent* filled arms nothing (`passkey::signed_in`): a passkey signs in as the owner with no
+    // password and no second factor, so an agent that could make one would hold a credential stronger than its key.
+    if answer == crate::hands::Answer::Done {
+        if let Ok(keys) = node.key() {
+            crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
+        }
+    }
     let (output, note) = match answer {
         crate::hands::Answer::Done => (
             "The owner did it on the page and gave it back.",
