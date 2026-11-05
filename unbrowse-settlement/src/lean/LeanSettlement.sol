@@ -859,21 +859,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      through the pool, and the UNB is staked on the routes the claim's lines came from, `o`'s pairs of the earner
     ///      from `first` on, in proportion to what each route's lines paid (R6.8 (b)); it counts from the next epoch close
     ///      like any stake added (R6.27) and comes back only by unstaking (R6.24). The rest vests (§33): paid plus
-<<<<<<< Updated upstream
     ///      withheld is `c`, and at least `c − ⌊s·c⌋` is paid. A claim with no route has nowhere to stake and
-    ///      vests whole. When no swap can be made the claim vests whole, and
-    ///      `WithholdSkipped` says why. Summed over a call's lines, this withholds at least what claiming them one by one
-    ///      would: the half of a sum is at least the sum of the halves.
-=======
-    ///      withheld is `c`, and at least `c − ⌊s·c⌋` is paid. A claim with no route (a delegator's collected
-    ///      earnings) has nowhere to stake and vests whole, and so does every claim when no pool is named (fixed at
-    ///      construction, so no claimant can choose it). When the swap can't be made (too much price impact, no
+    ///      vests whole, and so does every claim when no pool is named (fixed at construction, so no claimant can
+    ///      choose it). When the swap can't be made (too much price impact, no
     ///      liquidity, a pool that breaks its word, a swap starved of gas), `w` is withheld all the same: it waits here as
     ///      USDC, split over the same routes in the same proportions (`heldOn`), until `stakeHeld` swaps it, and
     ///      `WithholdHeld` says why. So however a claimant batches its claims, exactly `⌊s·c⌋` is withheld. Summed over
     ///      a call's lines, this withholds at least what claiming them one by one would: the half of a sum is at least
     ///      the sum of the halves.
->>>>>>> Stashed changes
     function _withhold(address who, uint256 c, uint256 first, Owed memory o) private {
         uint256 w;
         if (_bond[who].joined && o.route[first] != 0 && address(pool) != address(0)) w = Bond.withheld(c);
@@ -1077,14 +1070,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice A forfeit (R6.16, R6.31), only from the route stakes, which judge it and say how much of `who`'s own UNB
-<<<<<<< Updated upstream
     ///         it takes: `amount`, its stake on routes, cooling and frozen included. With a `reporter`, a
-    ///         fraud proof against `who`: every claim still vesting is forfeited too, and its entries stop being live;
-=======
-    ///         it takes: `amount`, its own part of its stake on routes, cooling and frozen included. With a `reporter`, a
     ///         fraud proof against `who`: every claim still vesting and its withheld USDC still waiting (`heldOf`) are
     ///         forfeited too, to the burn buffer, and its entries stop being live;
->>>>>>> Stashed changes
     ///         the reporter is paid `REPORTER_BPS` of the UNB taken (R6.32) and the rest is burned. Without one, `amount`
     ///         of `who`'s stake backed a route proven fraudulent and is burned. Own UNB already out of the bond, cooled
     ///         and free, is no part of it. `usdcBurn` more joins the burn buffer: pool earnings the forfeit took.
