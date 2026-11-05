@@ -435,7 +435,18 @@ pub fn check_foreign(r: &Recipe) -> Result<(), String> {
             let at = format!("step {} {}", n + 1, f.loc);
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
-                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
+                // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
+                // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
+                (loc, Source::Response { origin }) if credential_field(loc) => {
+                    let chosen = r.steps.iter().find(|o| o.exchange == origin.exchange).is_none_or(|o| {
+                        o.fields.iter().any(|g| matches!(g.from, Source::Param { .. } | Source::Constant { .. }) && !matches!(&g.loc, Loc::Header(h) if representation_field(h)))
+                            || o.body.is_some()
+                    });
+                    if chosen {
+                        return Err(refuse(format!("{at} is a credential from an answer to a request the body chose")));
+                    }
+                }
                 (loc, Source::Constant { value, .. }) => {
                     if credential_field(loc) {
                         return Err(refuse(format!("{at} carries a credential the body fills itself")));
@@ -570,6 +581,7 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
             sets_cookie: s.sets_cookie,
             // Whether a page sends it by itself is this node's own reading of its own walk, never a body's word.
             on_load: false,
+            foreign: true,
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
@@ -851,6 +863,7 @@ mod tests {
             (Loc::Cookie("sid".into()), Source::Param { name: "sid".into() }),
             (Loc::Header("authorization".into()), Source::Constant { value: "Bearer abc".into(), seen_in: seen.clone() }),
             (Loc::Header("x-session".into()), Source::Constant { value: "sess0123456789abcdef".into(), seen_in: seen.clone() }),
+            (Loc::Cookie("sid".into()), Source::Response { origin: seen.clone().unwrap() }),
         ] {
             let r = with(loc.clone(), from);
             let e = check_foreign(&r).unwrap_err();
@@ -993,17 +1006,24 @@ mod tests {
         let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
         assert!(back.write, "someone else's body that POSTs to the account before its read target writes");
         assert!(store::route_writes(&back));
+        assert!(back.graph.steps.iter().all(|s| s.foreign), "every step of a fetched body is marked someone else's");
         // Nor can a body pass a POST off as a read with the ledger's read exceptions, which read the request the body
         // supplies: a `search` path, or a GraphQL body carrying a decoy value that starts with "query".
         for decoy in [
             serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/account/search", "fields": [], "needs_browser": false }),
-            serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/graphql", "fields": [], "needs_browser": false,
-              "body": { "kind": "json", "template": { "note": "query", "query": "mutation SetEmail { setEmail }" }, "types": {} } }),
+            // The operation is an input the caller fills; a fixed decoy value starting "query" is all the rule reads.
+            serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/graphql", "needs_browser": false,
+              "fields": [field(serde_json::json!({ "in": "json", "key": "/op" }), serde_json::json!({ "class": "input", "name": "op", "secret": false, "default": null }))],
+              "body": { "kind": "json", "template": { "note": "query", "op": null }, "types": { "/op": "string" } } }),
         ] {
             let mut own = route_of(serde_json::json!([decoy]));
-            let read_by_rule = !store::route_writes(&own);
+            assert!(!store::route_writes(&own), "the node's own rule reads this as a read: the decoy works on it");
             own.fetched = back.fetched.clone();
-            assert!(store::route_writes(&own), "a POST in someone else's body writes, whatever its path or body say (own rule reads it as a read: {read_by_rule})");
+            assert!(store::route_writes(&own), "a POST in someone else's body writes, whatever its path or body say");
+            // And the call's ledger marks it a commit, so a failed call is never sent again as it was.
+            let mut graph = own.graph.clone();
+            graph.steps.iter_mut().for_each(|s| s.foreign = true);
+            assert!(unbrowse_learn::ledger::route_writes(&graph), "the ledger holds the foreign step a write");
         }
     }
 
