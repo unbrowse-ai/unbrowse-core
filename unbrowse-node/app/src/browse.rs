@@ -391,13 +391,21 @@ fn document_of(site: &str, tab: &str) -> Option<String> {
 static SCRIPTED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Notes that an agent's script runs in `tab` on `site`, before it runs.
-pub(crate) fn mark_scripted(site: &str, tab: &str) {
+pub(crate) fn mark_scripted(site: &str, tab: &str) -> bool {
     let mut s = SCRIPTED.locked();
     if !s.iter().any(|(a, b)| a == site && b == tab) {
         s.push((site.to_string(), tab.to_string()));
         drop(s);
         save_holds();
+        return true;
     }
+    false
+}
+
+/// Takes back a mark `mark_scripted` just made for a script that was then refused, so it never ran.
+fn unmark_scripted(site: &str, tab: &str) {
+    SCRIPTED.locked().retain(|(a, b)| !(a == site && b == tab));
+    save_holds();
 }
 
 /// The mark a closed scripted tab leaves on its site while pages it may have opened (popups, which no session's tab
@@ -574,8 +582,11 @@ fn hold_secret(site: &str, secret: &str, name: &str, page: &str, at: &str) {
 
 /// Holds `secret` on its page (`hold_secret`), then has the browser type it (`type_it`): whatever the browser answers, even
 /// an error after it typed, the page is held already.
-fn held_then_typed<T>(site: &str, secret: &str, name: &str, page: &str, at: &str, type_it: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn held_then_typed<T>(site: &str, tab: &str, secret: &str, name: &str, page: &str, at: &str, type_it: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     hold_secret(site, secret, name, page, at);
+    // Read again now that the page is held: a script sent at once with this fill may have marked the tab after the
+    // first check, and from here on any script sees the hold.
+    no_secret_after_a_script(site, tab)?;
     type_it()
 }
 
@@ -618,6 +629,10 @@ fn save_holds() {
     if !store::has_scratch_home() {
         return;
     }
+    // One save at a time, each writing what is held as it writes: two at once could rename an older copy over a newer
+    // one, or interleave into a file that doesn't read.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.locked();
     let h = Holds { places: PLACES.locked().clone(), scripted: SCRIPTED.locked().clone() };
     let path = holds_file();
     let Ok(text) = serde_json::to_string(&h) else { return };
@@ -642,7 +657,12 @@ static UNSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub fn restore_holds() {
     let path = holds_file();
     let h: Holds = match std::fs::read_to_string(&path) {
-        Err(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("{} can't be read ({e}): every page of the node's browsers is held as holding a secret until it restarts", path.display());
+            UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         Ok(t) => match serde_json::from_str(&t) {
             Ok(h) => h,
             Err(e) => {
@@ -1011,10 +1031,15 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     }
     excluded(&settings, &site)?;
     let tab = tab_of(session);
-    no_script_near_a_login(&site, &tab, args)?;
-    no_script_near_a_passkey(&site, args)?;
-    if runs_script(args) {
-        mark_scripted(&site, &tab);
+    // The script's mark goes on before the holds are read, and a fill holds the page before it reads the marks
+    // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
+    // beside a secret typed after its check (external security review round 4, on #223).
+    let marked = runs_script(args) && mark_scripted(&site, &tab);
+    if let Err(e) = no_script_near_a_login(&site, &tab, args).and_then(|_| no_script_near_a_passkey(&site, args)) {
+        if marked {
+            unmark_scripted(&site, &tab);
+        }
+        return Err(e);
     }
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
@@ -1233,7 +1258,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // Held before it is typed, whatever the browser answers: a browser that types it and then fails (one too old to
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
     let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-    let sent = held_then_typed(&site, &password, &r.name(), &held, &page, || {
+    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
         send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
             .and_then(|said| checked_field(&said))
     });
@@ -1357,6 +1382,8 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
             let grouped = value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
             hold_secret(&site, &grouped, &r.name(), &held, &page);
         }
+        // As for a login (`held_then_typed`): read the marks again now the page is held.
+        no_secret_after_a_script(&site, &tab)?;
     }
     let sent = send(&site, cmd).and_then(|said| if checks { checked_field(&said) } else { Ok(said) });
     store::log_activity(&Activity {
@@ -2388,10 +2415,25 @@ mod tests {
     /// or one whose answer never comes, leaves the page held, never open to scripts.
     #[test]
     fn a_fill_that_fails_after_typing_still_holds_its_page() {
-        let failed: Result<(), String> = held_then_typed("late.example", "Late-Pass-51", "vault:late.example:me", "document:L1", "https://late.example/login", || Err("the browser didn't say it checked the field".into()));
+        let failed: Result<(), String> = held_then_typed("late.example", "t-late", "Late-Pass-51", "vault:late.example:me", "document:L1", "https://late.example/login", || Err("the browser didn't say it checked the field".into()));
         assert!(failed.is_err());
         assert!(holds_a_secret("late.example", "document:L1"), "held though the fill failed");
         assert_eq!(unsaid("late.example", "value=Late-Pass-51".into()), "value=vault:late.example:me", "and said as its name");
+    }
+
+    /// A script marked on the tab between a fill's first check and its hold (the two sent at once) stops the fill
+    /// before anything is typed: the fill reads the marks again once the page is held.
+    #[test]
+    fn a_script_sent_with_a_fill_stops_it_before_anything_is_typed() {
+        mark_scripted("race.example", "t-race");
+        let mut typed = false;
+        let r: Result<(), String> = held_then_typed("race.example", "t-race", "Race-Pass-71", "vault:race.example:me", "document:R1", "https://race.example/login", || {
+            typed = true;
+            Ok(())
+        });
+        assert!(r.is_err() && !typed, "nothing typed into a tab a script ran in");
+        assert!(held_then_typed("race.example", "t-other", "Race-Pass-71", "vault:race.example:me", "document:R2", "https://race.example/login", || Ok(())).is_ok(), "another tab");
+        scripts_closed("race.example", None);
     }
 
     /// External security review round 3, 2026-11-04 (the hold is tied to the document only). It fails closed: when
