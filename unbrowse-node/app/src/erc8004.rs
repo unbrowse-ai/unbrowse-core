@@ -307,10 +307,12 @@ impl Erc8004Registry {
             .topic1(B256::from(id));
         let found = chain::logs(&p, filter, at, Some(at)).await?;
         let Some(anchor) = found.first().and_then(|l| l.block_hash) else { return Ok(None) };
+        // A node's place in the list is its index (`admission::admit`), so a peer id that doesn't read ends the list
+        // there rather than moving the nodes after it into its place.
         let nodes = peers
             .iter()
             .enumerate()
-            .filter_map(|(i, peer)| {
+            .map_while(|(i, peer)| {
                 let addrs: Vec<Multiaddr> = addrs.get(i).into_iter().flatten().filter_map(|a| a.parse().ok()).collect();
                 Some((peer.parse().ok()?, addrs))
             })
