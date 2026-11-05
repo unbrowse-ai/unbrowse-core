@@ -2561,19 +2561,21 @@ mod tests {
         assert!(no_secret_after_a_script("scripted.example", &tab).is_ok(), "the site's browser closed");
     }
 
-    /// Nor is a page an agent's script ran in handed to the owner: the window's page counts as scripted when its shown
-    /// tab is, or, when the node can't say which tab it shows, when any of the site's tabs is.
+    /// Nor is a page an agent's script ran in handed to the owner: the window types into the page it attached to, so
+    /// that page counts as scripted when a scripted tab is it, when the node can't name a scripted tab's page (no
+    /// browser answers here, as when it has closed or can't say), or when a scripted tab left pages it opened.
     #[test]
     fn the_owner_is_never_shown_a_page_a_script_ran_in() {
         let site = "owner-scripted.example";
-        assert!(!shown_page_scripted(site));
+        assert!(!page_scripted(site, "T-front"), "no script ran on the site");
         mark_scripted(site, &tab_of("2:a"));
-        assert!(shown_page_scripted(site), "the node can't say which tab is shown: any scripted tab counts");
-        in_front(site, "2:a");
-        assert!(shown_page_scripted(site));
-        in_front(site, "2:b");
-        assert!(!shown_page_scripted(site), "another session's tab, which no script ran in");
+        assert!(page_scripted(site, "T-front"), "the scripted tab's page can't be named, so any page of the site counts");
+        assert!(!page_scripted("other-site.example", "T-front"));
         scripts_closed(site, None);
+        SCRIPTED.locked().push((site.to_string(), OPENED_BY_A_SCRIPT.to_string()));
+        assert!(page_scripted(site, "T-front"), "a page a scripted tab opened");
+        SCRIPTED.locked().retain(|(a, _)| a != site);
+        assert!(!page_scripted(site, "T-front"));
     }
 
     /// A fill the browser was asked to check counts only when the browser says it checked the field.
