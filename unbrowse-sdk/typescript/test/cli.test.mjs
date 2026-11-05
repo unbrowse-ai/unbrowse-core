@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir, newestApp, appVersion } from "../dist/cli.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -114,6 +114,20 @@ test("the programs run from inside the app the package brings", () => {
   const r = spawnSync(process.execPath, [cli, "whoami"], { env });
   assert.equal(r.status, 3, r.stderr.toString());
   assert.equal(readFileSync(said, "utf8").trim(), "unb whoami");
+});
+
+test("the newest app wins over the one the platform package brought", () => {
+  const plist = (v) => `<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>${v}</string></dict></plist>`;
+  const old = fakeApp(), cur = fakeApp(), none = fakeApp();
+  writeFileSync(join(old.app, "Contents", "Info.plist"), plist("13.0.1"));
+  writeFileSync(join(cur.app, "Contents", "Info.plist"), plist("13.9.0-dev"));
+  assert.deepEqual(appVersion(cur.app), [13, 9, 0]);
+  assert.deepEqual(appVersion(none.app), []);
+  assert.equal(newestApp([old.app, cur.app]), cur.app);
+  assert.equal(newestApp([cur.app, old.app]), cur.app);
+  assert.equal(newestApp([none.app, old.app]), old.app);
+  assert.equal(newestApp([old.app, join(tmpdir(), "no-such", "Unbrowse.app")]), old.app);
+  assert.equal(newestApp([]), undefined);
 });
 
 test("unbrowse app says plainly when there's no app to open", () => {
