@@ -78,29 +78,63 @@ messages that carry it to the browser are not.
 ### The owner's yes
 
 Some owner commands run only once the owner says yes on this machine, whoever sent them (`commands::asks_the_owner`):
-`wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, a wallet the
-sign-in page answers with (`link_start`), and `unbrowse-node wallet export` of a key the OS keystore keeps.
+`wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`
+(a new key with any cap), `save_settings` when it raises the most one paid call costs (`max_fetch_usdc`) or the check
+budget (`check_budget_usdc`), `link_wallet`, a wallet the sign-in page answers with (`link_start`), the first
+withdrawal to a linked wallet the node didn't seal (below), and, from a shell with the key in an OS keystore,
+`unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. Setting the first owner passphrase
+takes the owner's yes too (below).
 
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a
   MessageBox on Windows). The web window's bridge sends these commands on and asks nothing itself (`window/src/door.zig`).
+  - Whether there is a screen is read from the node's own session before anything starts: on macOS whether the
+    session has the window server (`SessionGetInfo`), on Windows whether its window station is the visible one, on
+    Linux whether the node was given `DISPLAY` or `WAYLAND_DISPLAY`.
+  - Each dialog program runs from the system's own folder (`/usr/bin/osascript`; zenity or kdialog in `/usr/bin`,
+    `/bin` or NixOS's system profile, owned by root and writable by no one else; Windows PowerShell from the folder
+    Windows names as its system folder), never one found on `PATH`, with an environment of its own rather than the
+    caller's, and PowerShell's modules from the system folder only.
+  - Once a dialog has started, how it ends is the owner's answer. A dialog that is killed, crashes or ends in a way
+    no answer ends it is a **no**, never a reason to fall back on the passphrase.
+  - The question is shown as plain text: control characters and invisible or right-to-left formatting in a site's or
+    an agent's words are dropped (`owner_dialog::plain`). Each question ends with its own request id, which
+    `unbrowse-node confirm` shows too, so two questions that read alike still look different.
 - **With no screen** (a server, an SSH session), the node waits two minutes on the **owner passphrase** instead:
-  - The owner sets it once on a terminal with `unbrowse-node passphrase`. It needs 10 characters or more.
+  - The owner sets it once on a terminal with `unbrowse-node passphrase`. It needs 10 characters or more. Setting the
+    first one takes the owner's yes: the dialog where there is a screen, or with none a code the terminal shows and
+    the owner types back. Changing it takes the one set now.
   - The node keeps only its scrypt hash (2^17, r 8) in `~/.unbrowse/owner.passphrase`, mode 0600, sealed with
     HMAC-SHA256 under a key derived from the root key (`unbrowse_core::owner_pass`). A record the node's key didn't
     seal is refused, so a program that can write the owner's files but can't read the root key can't put a passphrase
     of its own in place.
   - The owner answers with `unbrowse-node confirm` on a terminal. It reads the passphrase from `/dev/tty` (the
-    console on Windows) with echo off, never from stdin, and sends it over the owner door (`confirm`).
+    console on Windows) with echo off, never from stdin, and sends it over the owner door (`confirm`). It asks only
+    on the process's own controlling terminal with the process in its foreground, and throws away anything typed
+    ahead of the question (`tty::ours`; on Windows the console's input is flushed).
   - 3 wrong passphrases refuse a question. 5 wrong in a row lock every question for 15 minutes. The count is kept on
     disk (`owner.passphrase.tries`), so a restart doesn't reset it.
   - With no passphrase set, the node refuses and says how to set one.
 - **Why a passphrase, not a paired device.** The node has no channel to an owner device it can trust. The sign-in
   relay belongs to whoever serves the site, and a linked wallet is optional and confirmed through this same yes. A
   passphrase in the owner's head needs nothing paired.
-- **What it doesn't stop.** A same-user program that reads the owner's keystrokes on the terminal, or reads the root
-  key where its store lets this user read it (a file-kept `root.key`, a Linux Secret Service collection, Windows
-  Credential Manager). Such a program has the node's wallet already. A same-user program that reads the passphrase file
-  can guess offline against the slow hash: choose a long passphrase. Running agents as another OS user (`unbrowse-node agent-user`, [guides/agents-os-user.md](docs/guides/agents-os-user.md)) closes all three.
+- **What it doesn't stop.**
+  - A same-user program that reads the root key where its store lets this user read it (a file-kept `root.key`, a
+    Linux Secret Service collection, Windows Credential Manager). Such a program has the node's wallet already, so on
+    a default install on Linux and Windows the owner's yes guards against mistakes and simple programs, not against a
+    hostile program running as the owner. On macOS the Keychain keeps the key from other programs, and the yes holds.
+  - A same-user program that starts `unbrowse-node passphrase` or `confirm` inside a pseudo-terminal of its own, and
+    so reads the prompt and types the answer. No terminal check can tell such a terminal from the owner's. It still
+    needs the passphrase to answer a question, and, where there is a screen, the dialog to set the first one. On
+    Linux a shell's command takes its screen from its caller's environment, so a program that clears `DISPLAY` gets
+    the terminal instead.
+  - A same-user program that reads the owner's keystrokes on the terminal, or pushes keys into it while a prompt is
+    up (Linux kernels that still allow `TIOCSTI`).
+  - A same-user program that reads the passphrase file can guess offline against the slow hash: choose a long
+    passphrase.
+  - A same-user program that writes the node's files directly (`settings.json`, `agents.json`) rather than through
+    the owner's token. The node's limits there are files of this user's.
+  - Running agents as another OS user (`unbrowse-node agent-user`, [guides/agents-os-user.md](docs/guides/agents-os-user.md))
+    closes all of these. It is opt-in, so a default install carries them.
 
 ### Agents as their own OS user
 
@@ -118,7 +152,13 @@ owner allows its full address in the node's own question, a dialog or, with no s
 (`link::keep_once_confirmed`). The signature
 alone can't say the wallet is the owner's: whoever serves the sign-in page (`UNBROWSE_SITE`, or a site that took the
 page over) reads its nonce and can sign with a wallet of its own. A wallet the owner names themselves
-(`link_message`, `link_wallet`) needs no dialog.
+(`link_message`, `link_wallet`) is asked about the same way when `link_wallet` arrives, since the owner's token can be
+sent by another program.
+
+Every link kept on the owner's yes is sealed with a key derived from the root key (`link::seal`). A withdrawal goes to
+the linked wallet only when the node sealed its link; a link file the node didn't seal (written by another program, with
+that program's wallet and that wallet's own valid signature, or kept before links were sealed) waits on the owner's yes,
+showing the address, before anything is withdrawn to it (`link::payout`). A no withdraws nothing.
 
 ### Certificates
 
