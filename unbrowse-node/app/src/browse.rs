@@ -425,6 +425,26 @@ pub(crate) fn scripted_sites() -> Vec<String> {
     SCRIPTED.locked().iter().map(|(site, _)| site.clone()).collect()
 }
 
+/// Whether an agent's script ran in `tab` on `site` since the tab opened.
+pub(crate) fn scripted(site: &str, tab: &str) -> bool {
+    SCRIPTED.locked().iter().any(|(a, b)| a == site && b == tab)
+}
+
+/// Whether the page the owner's window is attached to (`target`, the browser's id for it) may be one an agent's script
+/// ran in: a scripted tab of the site that is that page, or whose page the node can't name; a page a scripted tab
+/// opened (a popup, which no tab names); or holds the last run left that couldn't be read. The window types into the
+/// page it attached to, whichever tab is in front now, so this is what decides.
+pub(crate) fn page_scripted(site: &str, target: &str) -> bool {
+    if UNSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let tabs: Vec<String> = SCRIPTED.locked().iter().filter(|(a, _)| a == site).map(|(_, t)| t.clone()).collect();
+    tabs.iter().any(|tab| tab == OPENED_BY_A_SCRIPT || target_of(site, tab).is_none_or(|t| t == target))
+}
+
+/// What the owner and the asking agent are told when a page an agent's script ran in would be handed to the owner.
+pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab since it opened, and what it left on the page could read what the owner types there: the node hands no such page to the owner. Close this tab (close), open the page again, and ask the owner before running any script";
+
 /// How many pages `site`'s browser has open that no session's tab names (popups a tab opened): `None` when it can't
 /// say, or isn't running.
 fn unnamed_pages(site: &str) -> Option<usize> {
@@ -433,23 +453,6 @@ fn unnamed_pages(site: &str) -> Option<usize> {
     }
     Some(tabs(site)?.iter().filter(|t| t["label"].as_str().is_none_or(str::is_empty)).count())
 }
-
-/// Whether an agent's script ran in `tab` on `site` since the tab opened.
-pub(crate) fn scripted(site: &str, tab: &str) -> bool {
-    SCRIPTED.locked().iter().any(|(a, b)| a == site && b == tab)
-}
-
-/// Whether the page the owner's window shows for `site` is one an agent's script ran in: the shown tab, or, when the
-/// node can't say which tab that is, any of the site's tabs.
-pub(crate) fn shown_page_scripted(site: &str) -> bool {
-    match shown_tab(site) {
-        Some(tab) => scripted(site, &tab),
-        None => SCRIPTED.locked().iter().any(|(a, _)| a == site),
-    }
-}
-
-/// What the owner and the asking agent are told when a page an agent's script ran in would be handed to the owner.
-pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab since it opened, and what it left on the page could read what the owner types there: the node hands no such page to the owner. Close this tab (close), open the page again, and ask the owner before running any script";
 
 /// Refuses an agent's script where a passkey is in reach (`passkey::holds_scripts`): it could have the node's
 /// authenticator sign a challenge of its own and carry the assertion off the node.
@@ -2558,19 +2561,21 @@ mod tests {
         assert!(no_secret_after_a_script("scripted.example", &tab).is_ok(), "the site's browser closed");
     }
 
-    /// Nor is a page an agent's script ran in handed to the owner: the window's page counts as scripted when its shown
-    /// tab is, or, when the node can't say which tab it shows, when any of the site's tabs is.
+    /// Nor is a page an agent's script ran in handed to the owner: the window types into the page it attached to, so
+    /// that page counts as scripted when a scripted tab is it, when the node can't name a scripted tab's page (no
+    /// browser answers here, as when it has closed or can't say), or when a scripted tab left pages it opened.
     #[test]
     fn the_owner_is_never_shown_a_page_a_script_ran_in() {
         let site = "owner-scripted.example";
-        assert!(!shown_page_scripted(site));
+        assert!(!page_scripted(site, "T-front"), "no script ran on the site");
         mark_scripted(site, &tab_of("2:a"));
-        assert!(shown_page_scripted(site), "the node can't say which tab is shown: any scripted tab counts");
-        in_front(site, "2:a");
-        assert!(shown_page_scripted(site));
-        in_front(site, "2:b");
-        assert!(!shown_page_scripted(site), "another session's tab, which no script ran in");
+        assert!(page_scripted(site, "T-front"), "the scripted tab's page can't be named, so any page of the site counts");
+        assert!(!page_scripted("other-site.example", "T-front"));
         scripts_closed(site, None);
+        SCRIPTED.locked().push((site.to_string(), OPENED_BY_A_SCRIPT.to_string()));
+        assert!(page_scripted(site, "T-front"), "a page a scripted tab opened");
+        SCRIPTED.locked().retain(|(a, _)| a != site);
+        assert!(!page_scripted(site, "T-front"));
     }
 
     /// A fill the browser was asked to check counts only when the browser says it checked the field.

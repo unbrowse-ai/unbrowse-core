@@ -223,8 +223,13 @@ fn which(program: &str) -> bool {
 
 /// Answers every ask waiting on `site`; returns how many there were.
 pub fn answer(site: &str, how: Answer) -> usize {
+    answer_where(site, how, |_| true)
+}
+
+/// `answer`, for the asks on `site` that `which` picks; the rest wait on.
+fn answer_where(site: &str, how: Answer, which: impl Fn(&Ask) -> bool) -> usize {
     let mut asks = ASKS.locked();
-    let (on, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *asks).into_iter().partition(|(a, _)| a.site == site);
+    let (on, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *asks).into_iter().partition(|(a, _)| a.site == site && which(a));
     *asks = rest;
     let n = on.len();
     for (_, tx) in on {
@@ -603,8 +608,8 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
     // What the owner types goes to the page, and a script an agent left on it could hear it: nothing typed reaches a
     // page an agent's script ran in. Looking, scrolling and clicking still work.
     if matches!(ev["kind"].as_str(), Some("text" | "key")) {
-        let s = site.to_string();
-        if tokio::task::spawn_blocking(move || crate::browse::shown_page_scripted(&s)).await.unwrap_or(true) {
+        let (s, target) = (site.to_string(), w.target.clone());
+        if tokio::task::spawn_blocking(move || crate::browse::page_scripted(&s, &target)).await.unwrap_or(true) {
             return Err(format!("nothing was typed: {}", crate::browse::SCRIPTED_FOR_THE_OWNER));
         }
     }
@@ -744,7 +749,25 @@ fn forget_failed(site: &str, why: &str) {
 
 /// The owner gives `site`'s page back: what they typed is put away, the learner's next flow starts from here, and an
 /// agent waiting on them hears how it went.
+/// What the owner is asked before a give-back approves `pay`: the merchant, the card, what the call does and sends.
+pub fn payment_question(pay: &Pay) -> String {
+    let what = pay.route.as_ref().map(|r| format!(" for \"{r}\"")).unwrap_or_default();
+    let sent = if pay.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", pay.inputs.join(", ").chars().take(300).collect::<String>()) };
+    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
+}
+
+/// Gives `site`'s page back. A give-back that says done approves a payment waiting there only when it is `approved`,
+/// the payment the owner said yes to in the node's dialog: any other payment, one that came after the question was
+/// asked among them, waits on. A decline answers every ask.
+pub async fn give_back_approving(site: &str, how: Answer, approved: Option<&Pay>, events: &Events) -> Result<Value, String> {
+    give_back_inner(site, how, approved, events).await
+}
+
 pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value, String> {
+    give_back_inner(site, how, None, events).await
+}
+
+async fn give_back_inner(site: &str, how: Answer, approved: Option<&Pay>, events: &Events) -> Result<Value, String> {
     if let Some(w) = current(site) {
         end_typing(&w).await;
     }
@@ -760,7 +783,7 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
     if was_held || !paying {
         crate::learn::end_flow(site);
     }
-    let answered = answer(site, how);
+    let answered = answer_where(site, how, |a| how != Answer::Done || a.pay.as_ref().is_none_or(|p| approved == Some(p)));
     if was_held || answered > 0 {
         let what = match (paying, how == Answer::Declined) {
             (true, false) => "Approved the payment",
@@ -967,14 +990,16 @@ mod tests {
         }
         let shown = serde_json::to_value(asks().into_iter().find(|a| a.site == "pay.example").unwrap()).unwrap();
         assert_eq!(shown["pay"], json!({ "card": "visa (card ending 4242)", "merchant": "pay.example", "route": "buy tickets", "inputs": ["qty: 2"] }));
-        // Approving it through the owner command is the owner's yes in the dialog, never the token's alone; declining
-        // asks nothing.
-        let q = crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example", "done": true })).expect("an approval is asked about");
+        // A give-back that says done approves only the payment the owner said yes to: with none, or another, the payment
+        // waits on (external security review round 4, H5).
+        let q = payment_question(&payment_waiting("pay.example").unwrap());
         assert!(q.contains("pay.example") && q.contains("4242") && q.contains("qty: 2"), "{q}");
-        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example" })).is_some(), "done defaults to yes");
-        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "pay.example", "done": false })).is_none());
-        assert!(crate::commands::asks_the_owner("hands_give_back", &json!({ "site": "other.example", "done": true })).is_none(), "no payment waits there");
-        answer("pay.example", Answer::Done);
+        let events = Events::default();
+        give_back("pay.example", Answer::Done, &events).await.unwrap();
+        let other = Pay { card: "visa (card ending 1111)".into(), ..pay.clone() };
+        give_back_approving("pay.example", Answer::Done, Some(&other), &events).await.unwrap();
+        assert!(payment_waiting("pay.example").is_some(), "not approved by the token alone, nor by a yes to another payment");
+        give_back_approving("pay.example", Answer::Done, Some(&pay), &events).await.unwrap();
         assert_eq!(waiting.await.unwrap(), Answer::Done);
         let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, tab: None };
         assert!(serde_json::to_value(plain).unwrap().get("pay").is_none());
