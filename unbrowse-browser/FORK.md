@@ -101,6 +101,10 @@ What holds only for the open browser (its refs, frames, dialog, routes, origin h
 
 A browser that dies comes back from the `launch` command it came from, with its proxy, profile and identity; upstream rebuilt it from the environment and the session carried on without them. `close` ends that. A proxy's login is given only to a prompt whose `authChallenge.source` is `Proxy`: upstream gave it to any site that answered 401.
 
+## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
+
+A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
+
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
 
 A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click left down because a dialog opened mid-click is let go once no dialog is open, whoever answered it: the daemon answers alerts itself.
