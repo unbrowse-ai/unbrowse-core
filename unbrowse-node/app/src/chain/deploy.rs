@@ -488,7 +488,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     let pending = read.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     key_is_quiet(me, mined, pending)?;
     // What an earlier run of this deploy made, by this key on this chain; one of another key or chain is no use here.
-    let asked = format!("{:?} {v4:?} {seed:?} {escrow} {open:?} {verifier:?}", file.existing);
+    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, open, verifier);
     let progress_at = deploying_path(l.net);
     let kept: Progress = store::read_json_strict(&progress_at, &unbrowse_files::DEPLOYING)?;
     let so_far = if kept.by == me && kept.chain_id == l.net.chain_id {
@@ -513,6 +513,11 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     // The deployment is recorded, and with it everything made on the way.
     let _ = std::fs::remove_file(&progress_at);
     Ok((path, file))
+}
+
+/// A deploy as `Progress::asked` records it: everything the contracts are made with that the owner chooses.
+pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, open: &OpenValues, verifier: LeakVerifier) -> String {
+    format!("{existing:?} {v4:?} {seed:?} {escrow} {open:?} {verifier:?}")
 }
 
 /// Whether `me` is free for a deploy: no write of its still pending (`pending` past `mined`). A deploy's contracts go
