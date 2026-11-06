@@ -904,15 +904,17 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     // That page is no longer answered by the route: it is learned afresh, which here needs the browser.
     let (status, Json(r)) = ask(&phones);
     assert_eq!((status, r["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("browser_missing")), "the route was passed over: {r}");
-    // Another page of the same search is still the route's.
-    let (_, Json(r)) = ask(&lamps);
-    assert_eq!((r["how"].clone(), r["result"]["data"]["items"][0]["name"].clone()), (json!("called"), json!("desk lamp")), "{r}");
+    // What was searched is the caller's, not the page: the same search for something else is the same page.
+    let (status, Json(r)) = ask(&lamps);
+    assert_eq!((status, r["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("browser_missing")), "one verdict covers every value: {r}");
 
-    // Judged right for the page again, the route answers it again.
-    let (status, Json(_)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "url": phones }));
+    // Judged right for the page again, under any value, the route answers it again.
+    let (status, Json(_)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "url": lamps }));
     assert_eq!(status, StatusCode::OK);
     let (_, Json(r)) = ask(&phones);
     assert_eq!(r["how"], "called", "{r}");
+    let (_, Json(r)) = ask(&lamps);
+    assert_eq!((r["how"].clone(), r["result"]["data"]["items"][0]["name"].clone()), (json!("called"), json!("desk lamp")), "{r}");
 
     // A wrong verdict says which page and why, or what the route really does.
     let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong" }));
@@ -960,6 +962,41 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What a route takes as inputs isn't part of the page a verdict names: a query's value, or a piece of the path where the
+/// page it was learned on has an input's value. Everything else still tells two pages apart.
+#[test]
+fn a_verdict_holds_whatever_value_the_route_is_asked() {
+    let mut r = route("v", "shop.example", "search shop", &["q"]);
+    r.root = "https://shop.example/search/lamp/videos?tab=all".into();
+    r.inputs[0].default = Some("lamp".into());
+    r.judged.wrong.push(store::WrongPage { page: store::page_key("https://shop.example/search/lamp/videos?tab=all&q=lamp").unwrap(), why: "no items".into(), by: "agent".into(), at: 1 });
+    assert!(r.wrong_for("https://shop.example/search/tiny%20house/videos?tab=all&q=tiny%20house").is_some(), "another value, in the query and in the path");
+    assert!(r.wrong_for("https://shop.example/search/chair/videos?tab=all").is_some(), "the value in the path alone");
+    assert!(r.wrong_for("https://shop.example/search/chair/videos?tab=new").is_none(), "a value the route doesn't take is another page");
+    assert!(r.wrong_for("https://shop.example/search/chair/photos?tab=all").is_none(), "another piece of the path is another page");
+    assert!(r.wrong_for("https://other.example/search/chair/videos?tab=all").is_none());
+}
+
+/// A second learn can retire the route that answered the first ask before the agent has read that answer. Its verdict
+/// still lands: the route comes back to carry it, so the next learn of the page passes the call over.
+#[test]
+fn a_route_a_newer_one_replaced_can_still_be_judged() {
+    let home = store::scratch_home("judged-retired");
+    store::use_home(&home);
+    let keys = unbrowse_core::MemoryStore::default();
+    let _ = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    store::save_route(&route("old", "shop.example", "search shop", &["q"])).unwrap();
+    assert!(store::retire_route("old").unwrap());
+    assert!(store::load_route("old").is_none(), "retired, it answers nothing");
+    assert!(store::load_routes().iter().all(|r| r.id != "old"));
+    let judged = judge::do_judge(&a, &json!({ "route_id": "old", "verdict": "wrong", "url": "https://shop.example/search?q=lamp", "why": "the site's header, not its search" })).unwrap();
+    assert_eq!(judged["judged"]["wrong_pages"][0]["why"], "the site's header, not its search");
+    assert!(store::load_route("old").unwrap().wrong_for("https://shop.example/search?q=chair").is_some());
+    assert_eq!(judge::do_judge(&a, &json!({ "route_id": "never", "verdict": "right" })).unwrap_err().0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Learning a call again keeps what agents judged of it: the pages it doesn't do, and an agent's name and fields
 /// over the learn's goal and the node's own choice. Without an agent's word, a learn names the route as before.
 #[test]
@@ -978,9 +1015,10 @@ fn a_learn_of_the_same_call_keeps_what_agents_judged() {
     let (kept, fresh) = store::keep_learned(route("same-call", "shop.example", "search shop items", &["q"])).unwrap();
     assert!(fresh);
     assert_eq!((kept.what.as_str(), kept.fields.clone()), ("get shop search suggestions", vec!["items[].name".to_string()]));
-    assert!(kept.judged.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
+    assert!(kept.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
     assert!(store::load_route("same-call").unwrap().write, "and a write an agent saw stays one");
-    assert!(kept.judged.wrong_for("https://shop.example/search?q=lamp").is_none());
+    assert!(kept.wrong_for("https://shop.example/search?q=lamp").is_some(), "the value is the caller's");
+    assert!(kept.wrong_for("https://shop.example/deals?q=lamp").is_none(), "another page is another page");
     // An unjudged route takes the learn's goal, as before.
     store::save_route(&route("other-call", "shop.example", "old words", &[])).unwrap();
     let (kept, _) = store::keep_learned(route("other-call", "shop.example", "new words", &[])).unwrap();
