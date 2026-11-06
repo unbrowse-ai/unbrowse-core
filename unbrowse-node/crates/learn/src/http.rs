@@ -172,12 +172,18 @@ impl ChromeFetch {
         let mut at = req.clone();
         // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
         let mut kept: Vec<HopCookie> = Vec::new();
+        // What the request's own origin set on the way (a sign-in's session, set on its redirect): handed on with the
+        // answer, before the answer's own, so the route's jar keeps it for the calls after this one.
+        let mut set_on_the_way: Vec<(String, String)> = Vec::new();
         for _ in 0..=crate::egress::MAX_REDIRECTS {
             let (status, headers, body) = self.send_once(&at)?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
                     keep_hop_cookies(&mut kept, &at.url, &headers);
+                    if at.url.origin() == req.url.origin() {
+                        set_on_the_way.extend(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).cloned());
+                    }
                     at = next_hop(self.egress, &began, &at, status, &location)?;
                     send_hop_cookies(&mut at, &kept);
                 }
@@ -190,7 +196,7 @@ impl ChromeFetch {
                         request_headers: req.headers.clone(),
                         request_body: req.text().map(String::from),
                         status,
-                        response_headers: headers,
+                        response_headers: set_on_the_way.into_iter().chain(headers).collect(),
                         response_body: (!body.is_empty()).then_some(body),
                         response_mime: String::new(),
                         resource_type: None,
@@ -499,6 +505,9 @@ mod tests {
         let r = req("GET", &format!("http://{at}/search?q=dune"), None);
         let ex = Fetch::fetch(&mut chrome, &r).unwrap();
         assert_eq!((ex.status, ex.response_body.as_deref()), (200, Some(r#"{"ok":true}"#)), "the cookie the redirect set went with the next hop, beside the route's own");
+        // And it is handed on with the answer, for the route's jar: a sign-in that sets its session on the redirect
+        // signs in the calls after it too (a demo bank's login, 2026-11-06).
+        assert!(ex.response_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with("passed=1")), "{:?}", ex.response_headers);
     }
 
     /// What a hop keeps: a cookie for its host or a domain it is in, never one for a domain it isn't; one dated in

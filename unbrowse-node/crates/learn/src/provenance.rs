@@ -83,10 +83,12 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
     if host.is_some() {
         return find_origin_on(trace, before, value, None);
     }
-    // Not found whole: look for an earlier response value inside it.
+    // Not found whole: look for an earlier response value inside it, as most of it (`Bearer <token>`). A word a long
+    // text happens to hold (`Video` inside a GraphQL query) is no part of where the text comes from: rebuilt around
+    // that word as a later answer gives it, the text would change on every call.
     for i in (0..n).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
         for (candidate, at) in response_values(trace, i).iter() {
-            if candidate.len() < MIN_TRACEABLE || candidate == value {
+            if candidate.len() < MIN_TRACEABLE || candidate == value || candidate.len() * 2 < value.len() {
                 continue;
             }
             if let Some(pos) = value.find(candidate.as_str()) {
@@ -356,6 +358,17 @@ mod tests {
         let t = trace(vec![ex(r#"{"guestToken":"g_424242"}"#, &[])]);
         let o = find_origin(&t, 1, "Bearer g_424242").unwrap();
         assert_eq!(o.wrap, Some(("Bearer ".into(), String::new())));
+    }
+
+    /// A word an earlier answer holds, inside a long text the request sends (a GraphQL query naming the type
+    /// `Video`), is not where the text comes from: the text has no origin, rather than one rebuilt around that word.
+    /// The query that exposed it: a video site's search, whose replays sent a query rebuilt around another type name
+    /// and answered an empty list (2026-11-06).
+    #[test]
+    fn a_word_inside_a_long_text_is_not_its_origin() {
+        let t = trace(vec![ex(r#"{"data":{"story":{"__typename":"VideoStory"}}}"#, &[])]);
+        let query = "fragment VIDEO_BASE_FRAGMENT on VideoStory { id xid title duration thumbnail channel { id xid name displayName } } query SEARCH_QUERY($query: String!) { search { videos(query: $query) { edges { node { ...VIDEO_BASE_FRAGMENT } } } } }";
+        assert!(find_origin(&t, 1, query).is_none());
     }
 
     #[test]

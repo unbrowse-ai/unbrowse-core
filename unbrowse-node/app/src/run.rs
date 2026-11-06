@@ -204,7 +204,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes);
+        // A route learned before graphs said their page goes out from the page it was learned on all the same.
+        let mut graph = route.graph.clone();
+        graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
+        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir());
@@ -278,7 +281,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
-            let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+            let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             let defaults = if !route.judged.fields && (route.fields.is_empty() || stale) {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
@@ -345,6 +348,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     let _ = store::update_route(&route.id, |now| {
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
+            now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
         }
         now.stats.calls += 1;
         if ok {
