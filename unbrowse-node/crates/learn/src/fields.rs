@@ -173,6 +173,14 @@ fn keys(path: &str) -> Vec<&str> {
 
 /// The list of records a path sits in: everything up to its last `[]` or `{}` (`items[].price.amount` is in
 /// `items[]`), or the answer itself.
+/// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
+/// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
+/// choice is the same when the answer is one thing that happens to hold a list.
+pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
+    let has_records = all.iter().any(|f| !records_of(&f.path).is_empty() && f.kind != "empty" && f.kind != "object");
+    has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
+}
+
 fn records_of(path: &str) -> &str {
     match path.rfind("[]").into_iter().chain(path.rfind("{}")).max() {
         Some(at) => &path[..at + 2],
@@ -639,6 +647,19 @@ mod tests {
         let d = defaults(&paths(&answer), "search the site's news stories", &["climate".into()]);
         assert!(d.iter().any(|p| p.starts_with("result[]")), "{d:?}");
         assert!(!d.iter().any(|p| p.starts_with("meta.")), "{d:?}");
+    }
+
+    /// Defaults chosen before the rule told a search's results from its counts (`meta.*`) are chosen again: they miss
+    /// the answer's records. Defaults that hold a list's fields, or an answer with no list, stand.
+    #[test]
+    fn defaults_that_miss_the_records_are_chosen_again() {
+        let answer = serde_json::json!({ "meta": { "of": 1959, "total": 10 }, "result": [{ "headline": "a", "url": "https://n.example/a" }, { "headline": "b", "url": "https://n.example/b" }] });
+        let all = paths(&answer);
+        assert!(misses_the_records(&["meta.of".into(), "meta.total".into()], &all));
+        assert!(!misses_the_records(&["result[].headline".into()], &all));
+        assert!(!misses_the_records(&[], &all));
+        let one = paths(&serde_json::json!({ "price": 3, "name": "coin" }));
+        assert!(!misses_the_records(&["price".into()], &one));
     }
 
     #[test]
