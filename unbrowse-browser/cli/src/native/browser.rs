@@ -491,6 +491,8 @@ pub struct BrowserManager {
     /// (externally, or found missing at attach time): `(target_id, last_url)`.
     /// While set, commands that need the active page fail with `tab_gone`.
     bound_target_gone: Option<(String, String)>,
+    /// The user agent the session set, which preparing a page session must not undo ([`Self::prepare_domains`]).
+    pub session_user_agent: Option<String>,
     /// Whether the daemon-spawned browser actually runs headless after
     /// launch rules such as extension-forced headed mode. Meaningless for
     /// attached browsers (browser_process is None).
@@ -655,6 +657,7 @@ impl BrowserManager {
                 pin_tab: false,
                 bound_target_id: None,
                 bound_target_gone: None,
+                session_user_agent: None,
                 headless,
             };
             if let Err(error) = manager.discover_and_attach_targets().await {
@@ -761,6 +764,7 @@ impl BrowserManager {
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless,
         };
         if let Err(error) = manager.discover_and_attach_targets().await {
@@ -802,6 +806,7 @@ impl BrowserManager {
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless: true,
         };
 
@@ -1028,6 +1033,12 @@ impl BrowserManager {
             agent_browser_core::fingerprint::apply_browser_identity(&self.client, session_id).await
         {
             eprintln!("[identity] {e}");
+        }
+        // That is the browser's identity, and it replaces the session's: every tab switch comes through here, and of two
+        // sessions on one target the last to speak wins. What the session set stays what the page reads.
+        if let Some(ref user_agent) = self.session_user_agent {
+            let params = json!({ "userAgent": user_agent });
+            let _ = self.client.send_command("Emulation.setUserAgentOverride", Some(params), Some(session_id)).await;
         }
         // A window is never bigger than the screen it is on. Headless reports
         // the opposite, which no real display produces.
@@ -2620,6 +2631,7 @@ async fn initialize_lightpanda_manager(
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless: true,
         };
 
@@ -2729,6 +2741,7 @@ async fn initialize_obscura_manager(
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless: true,
         };
 
@@ -3537,6 +3550,7 @@ mod tests {
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless: true,
         }
     }
@@ -3597,6 +3611,7 @@ mod tests {
             pin_tab: false,
             bound_target_id: None,
             bound_target_gone: None,
+            session_user_agent: None,
             headless: true,
         };
         manager.close().await.unwrap();
