@@ -22,6 +22,7 @@ mod frames;
 mod hands;
 mod health;
 mod import;
+mod inflight;
 mod leak;
 mod learn;
 mod listing;
@@ -3321,6 +3322,13 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
+        // What became of the writes that must not go twice, and of a write holding back every one after it.
+        inflight::pass(&rpc::ProviderBuilder::new().connect_http(chain::url())).await;
+        if let Ok(keys) = n.key() {
+            if let Err(e) = chain::unstick(keys).await {
+                eprintln!("writes: {e}");
+            }
+        }
         autostake::pass(n).await;
         verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
