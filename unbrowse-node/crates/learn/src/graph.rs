@@ -12,7 +12,9 @@
 //! | Computed | no                 | no: made by page code, so the step needs a browser |
 //!
 //! From a single trace, a value with no source can't yet be told apart as constant or
-//! computed: it is `Unconfirmed`, and the graph is provisional until a second sighting.
+//! computed: it is `Unconfirmed`, and the graph is provisional: built from two traces, it settles. The node walks a
+//! page once, so its routes settle the mark another way: the site taking the value on a second day
+//! (`store::RouteStats::sighted`), which says the route works and leaves the value's class as it is.
 //!
 //! Two kinds of value are read from the walk as a whole rather than one slot at a time. An id the
 //! page's own code made up for the call (an upload's id read off the clock) is `Fresh`: made anew on
@@ -113,6 +115,10 @@ pub struct Step {
     /// Each is swapped for what the caller sends now, so a call never asks for the search the walk made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<Held>,
+    /// The page was the answer, read as `page::answer` reads it, and `response_shape` is only a JSON script it carries (a
+    /// site's menu, its settings). That shape still says a later page is this page, but the script is never the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_page: bool,
 }
 
 /// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
@@ -312,6 +318,8 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(&is_target).ok_or(GraphError::NoTarget)?;
     let read = pages_read(first, goal);
+    // The walk's own pages, by address, before the pages are set aside: a call that sends one back reports it.
+    let pages = page_addresses(first);
     // An upload is one step: its chunks, and the status probes and preflights to the same address among them, are
     // its parts, and its last chunk (the answer later steps read) stands for the whole. The ids the page made up for
     // the call are read from the whole walk, every page and answer in it, before anything is set aside.
@@ -368,10 +376,13 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     // The site knows an id the page made up only from the steps that sent it first (the upload it
                     // names): those run first, and a preflight is the browser's own.
                     // Only this site's steps: a beacon that sent the id to another site's analytics told this one nothing.
+                    // Nor does one on the site's own hosts that reports a page (it sends the page's own address back) or
+                    // answered with nothing: it told the site about the page, and no call waits on what it was told.
                     Class::Fresh { id, .. } => {
                         let here = a.exchanges[i].url.host_str().unwrap_or_default();
                         let same_site = |j: usize| a.exchanges[j].url.host_str().is_some_and(|h| crate::identity::same_site(h, here));
-                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && same_site(j) && crate::fresh::carries(&a.exchanges[j], id)));
+                        let told = |j: usize| !reports_a_page(&a.exchanges[j], &pages) && a.exchanges[j].response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
+                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && same_site(j) && told(j) && crate::fresh::carries(&a.exchanges[j], id)));
                     }
                     _ => {}
                 }
@@ -420,7 +431,8 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     Some(u) => Some(Body::Upload { input: u.input.clone(), protocol: u.protocol.clone(), content_type: u.content_type.clone() }),
                     None => body_template(ex, &fields),
                 },
-                response_shape: ex.json_body().map(|v| shape(&v)),
+                response_shape: answer_shape(ex, &a.inputs),
+                reads_page: reads_page(ex, &a.inputs),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
                 on_load: false,
@@ -493,6 +505,58 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
 
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional, page_origin: None })
+}
+
+/// The shape of what a step answers with, which a replay must reproduce: its JSON, or for a page the state it embeds
+/// when that state holds what the page shows (`page::answer`). A page whose state is a scrap of config (search
+/// parameters, a phrasebook) answers with the page read, as the learner judged it, and keeps no shape: kept, the scrap's
+/// would make every call answer with the scrap.
+fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> {
+    let body = ex.response_body.as_deref()?;
+    let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
+    if crate::page::is_markup(content_type, body) && serde_json::from_str::<Value>(body).is_err() {
+        let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
+        return match crate::page::answer_asked(body, &ex.url, &asked) {
+            (state, false) => Some(shape(&state)),
+            // Read for its text, a page still keeps the shape of the JSON script it carries: that shape is what tells a
+            // later page from a wall put in its place (`ShapeMismatch`), though the script is never the answer.
+            (_, true) => ex.json_body().map(|v| shape(&v)),
+        };
+    }
+    ex.json_body().map(|v| shape(&v))
+}
+
+/// Whether a route that targets `ex` answers with the page read rather than a state it embeds (`page::answer_asked`).
+fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
+    let Some(body) = ex.response_body.as_deref() else { return false };
+    let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
+    let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
+    crate::page::is_markup(content_type, body) && serde_json::from_str::<Value>(body).is_err() && crate::page::answer_asked(body, &ex.url, &asked).1
+}
+
+/// The walk's own pages by address, host and path as read, the way a call reporting one sends it back
+/// (`www.shop.example/search-results`). A site's front page (`/`) is left out: its host alone is in every address.
+fn page_addresses(t: &Trace) -> Vec<String> {
+    let mut out: Vec<String> = t
+        .exchanges
+        .iter()
+        .filter(|e| e.is_main_document())
+        .filter_map(|e| {
+            let path = percent_encoding::percent_decode_str(e.url.path()).decode_utf8_lossy().trim_end_matches('/').to_string();
+            let host = e.url.host_str()?;
+            (!path.is_empty()).then(|| format!("{host}{path}").to_lowercase())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a call reports a page of the walk rather than asking the site for anything: it sends that page's own address
+/// back, in its query or its body (an analytics hit, an ad conversion, a tag saying where it fired).
+fn reports_a_page(e: &Exchange, pages: &[String]) -> bool {
+    let (query, body) = (e.url.query().unwrap_or_default(), e.request_body.as_deref().unwrap_or_default());
+    pages.iter().any(|p| crate::trace::carries_text(query, p) || crate::trace::carries_text(body, p))
 }
 
 /// A page: the browser's material, not a call.
@@ -601,7 +665,7 @@ impl Walk {
         if matches!(slot.loc, Loc::Cookie(_)) {
             return None;
         }
-        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| slot.value.contains(id.as_str())) {
+        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| crate::fresh::holds(&slot.value, id)) {
             return Some(Class::Fresh { value: slot.value.clone(), id: id.clone(), clock: *clock });
         }
         if !matches!(slot.loc, Loc::Path(_)) {
@@ -660,7 +724,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                     loc: slot.loc,
                 };
             }
-            if !a.inputs.iter().any(|inp| inp.value == slot.value && !crate::slots::is_flag(&inp.value)) {
+            if !a.inputs.iter().any(|inp| inp.value == slot.value && !by_key_only(inp)) {
                 if let Some(class) = walk.class_of(i, &slot) {
                     return Field { class, loc: slot.loc };
                 }
@@ -732,22 +796,34 @@ pub fn key_of(loc: &Loc) -> Option<String> {
 /// value under (`amount`, `fromAccountId`). A caller passes inputs by these names, and a ref is renumbered by every
 /// snapshot.
 fn input_name(said: &str, loc: &Loc) -> String {
-    let s = said.trim();
-    let a_ref = s.strip_prefix('@').is_some_and(|r| r.chars().any(|c| c.is_ascii_digit()) && r.chars().all(|c| c.is_ascii_alphanumeric()));
-    let a_kind = matches!(s.to_ascii_lowercase().as_str(), "" | "input" | "textbox" | "textarea" | "combobox" | "select" | "searchbox" | "spinbutton");
-    match key_of(loc).filter(|k| !k.trim().is_empty() && (a_ref || a_kind)) {
+    match key_of(loc).filter(|k| !k.trim().is_empty() && names_no_field(said)) {
         Some(k) => k,
         None => said.to_string(),
     }
+}
+
+/// Whether an input's name says nothing of the field it fills: the ref a snapshot numbered the control by (`@e129`), or
+/// the control's kind (`input`).
+fn names_no_field(said: &str) -> bool {
+    let s = said.trim();
+    let a_ref = s.strip_prefix('@').is_some_and(|r| r.chars().any(|c| c.is_ascii_digit()) && r.chars().all(|c| c.is_ascii_alphanumeric()));
+    a_ref || matches!(s.to_ascii_lowercase().as_str(), "" | "input" | "textbox" | "textarea" | "combobox" | "select" | "searchbox" | "spinbutton")
+}
+
+/// Whether input `i` holds its value only under its own key (`slots::bound_by_key`): a flag, or a value one character
+/// long that the page was asked for under a key (`adults=2`). A value typed into a control (an amount of `1` in `@e5`)
+/// has no key to go by, and binds by its value as typed values do.
+fn by_key_only(i: &crate::trace::Input) -> bool {
+    crate::slots::is_flag(&i.value) || (crate::slots::bound_by_key(&i.value) && !names_no_field(&i.name))
 }
 
 fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Option<&'t crate::trace::Input> {
     let slot = &all[n];
     let path = matches!(slot.loc, Loc::Path(_));
     let own = key_of(&slot.loc);
-    let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
+    let same = |v: &str| if path { crate::slots::piece_holds(&slot.value, v) } else { v == slot.value };
     let holding: Vec<&crate::trace::Input> =
-        inputs.iter().filter(|i| same(&i.value)).filter(|i| !crate::slots::is_flag(&i.value) || own.as_deref() == Some(i.name.as_str())).collect();
+        inputs.iter().filter(|i| same(&i.value)).filter(|i| !by_key_only(i) || own.as_deref() == Some(i.name.as_str())).collect();
     if holding.len() <= 1 {
         return holding.first().copied();
     }
@@ -764,17 +840,18 @@ fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Op
 
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
 fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, host: Option<&str>) -> Class {
-    // A flag that reached here is under another input's name (`input_at`): the call's own setting.
-    if let Some(input) = a.inputs.iter().find(|inp| inp.value == value && !crate::slots::is_flag(value)) {
+    // A flag or a single character that reached here is under another input's name (`input_at`): the call's own setting.
+    if let Some(input) = a.inputs.iter().find(|inp| inp.value == value && !by_key_only(inp)) {
         return Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()), optional: false };
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
     match find_origin_on(a, i, value, host) {
+        Some(origin) if same && one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         // A value from an API response is re-fetched at call time even if it didn't change.
         Some(origin) if !same || !matches!(origin.at, At::Text { .. }) => Class::Derived { origin },
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
-        None if same || value.len() < MIN_TRACEABLE => {
+        None if same || value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => {
             Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
         }
         None => minted_or_computed(a, i, value),
@@ -797,13 +874,29 @@ fn minted_or_computed(a: &Trace, i: usize, value: &str) -> Class {
     }
 }
 
+/// Whether `value` was found only as one item of a list of words an earlier answer names (`"eligibleSources":
+/// ["TRIP_SR", "SEARCH_RESULTS_MAP"]`): a word (letters, `_` or `-`, no digit) beside other words. The list offers
+/// choices, and its order is the answer's to change; the call sends that word by the page's own code, so it is the
+/// call's setting, kept with where it was seen. An id handed over (a token, a cursor) has digits, and is still traced.
+fn one_of_a_list(a: &Trace, origin: &Origin, value: &str) -> bool {
+    let At::Json { pointer } = &origin.at else { return false };
+    let word = !value.is_empty() && value.chars().all(|c| c.is_alphabetic() || c == '_' || c == '-');
+    let Some((parent, last)) = pointer.rsplit_once('/') else { return false };
+    if !word || last.parse::<usize>().is_err() {
+        return false;
+    }
+    let Some(answer) = a.exchanges.get(origin.exchange).and_then(|e| e.json_body()) else { return false };
+    answer.pointer(parent).and_then(Value::as_array).is_some_and(|items| items.iter().any(|item| item.as_str().is_some_and(|s| s != value)))
+}
+
 /// From one sighting: a value found in the page or an API response is re-fetched each time;
 /// found only in static JS or CSS it is constant; found nowhere, a cookie is minted by an
 /// earlier visit and anything else is unconfirmed.
 fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Class {
     match find_origin_on(a, i, value, host) {
+        Some(origin) if one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         Some(origin) => Class::Derived { origin },
-        None if value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
+        None if value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => Class::Constant { value: value.into(), origin: None },
         None => {
             if let Some(origin) = find_in_static(a, i, value) {
                 return Class::Constant { value: value.into(), origin: Some(origin) };
@@ -1325,6 +1418,19 @@ mod page_read_tests {
         }
     }
 
+    /// A page read as text keeps the shape of the JSON script it carries: that shape is what tells a later page from a
+    /// wall the site put in its place, though the script is never the answer.
+    #[test]
+    fn a_page_answered_by_its_text_keeps_the_shape_that_guards_it() {
+        let rows: String = (0..30).map(|n| format!("<p>Lamp number {n} in a fine cut with a long name</p>")).collect();
+        let html = format!(r#"<html><body><script type="application/json">{{"navigation":{{"footer":[{{"label":"Help"}}]}}}}</script>{rows}</body></html>"#);
+        let trace = Trace { exchanges: vec![ex("GET", "https://shop.example/search/?q=lamp", "text/html", &html, None)], inputs: vec![crate::trace::Input::new("q", "lamp")] };
+        let g = build(&[trace], |e| e.url.path() == "/search/").unwrap();
+        let page = g.steps.last().unwrap();
+        assert!(page.reads_page);
+        assert!(page.response_shape.as_ref().is_some_and(|s| s.get("navigation").is_some()), "{:?}", page.response_shape);
+    }
+
     /// A search value that survives a redirect into the final path, with its case canonicalised by the site
     /// (?search=planet -> /wiki/Planet), still binds as the input, not the route's address (#23).
     #[test]
@@ -1511,6 +1617,7 @@ mod held_tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            reads_page: false,
         }
     }
 
@@ -1550,5 +1657,112 @@ mod held_tests {
         let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/search").unwrap();
         let hosts: Vec<&str> = g.steps.iter().map(|s| s.url.split('/').nth(2).unwrap()).collect();
         assert!(!hosts.contains(&"events.metrics.example"), "{hosts:?}");
+    }
+
+    /// The site's own analytics hear the same id, on the site's own hosts: a hit that sends the walked page's own address
+    /// back reports the page, and one answered with nothing was told, not asked. Neither is a step a route needs, and
+    /// neither drags the ad tags and consent files it read from into the route. A call of the site's that took the id
+    /// and answered still is one.
+    #[test]
+    fn the_sites_own_beacons_are_no_step_of_a_route() {
+        // The page's answer says when it was sent; the id is a reading of the clock at that moment.
+        let id = "1793383794123";
+        let mut page = exchange("GET", "https://www.shop.example/search-results?q=lamp", None, vec![], "<html><body>lamps</body></html>");
+        (page.resource_type, page.response_mime, page.main_frame) = (Some("Document".into()), "text/html".into(), Some(true));
+        page.response_headers = vec![("date".into(), "Fri, 30 Oct 2026 18:09:54 GMT".into())];
+        let json = vec![("content-type", "application/json")];
+        let body = |extra: &str| format!(r#"{{"visit":"{id}"{extra}}}"#);
+        let hit = exchange("POST", "https://metrics.shop.example/v1/multitrack", Some(&body(r#","page":"https://www.shop.example/search-results?q=lamp""#)), json.clone(), r#"{"status":"ok"}"#);
+        let told = exchange("POST", "https://tags.shop.example/g/hit", Some(&body("")), json.clone(), "");
+        let own = exchange("POST", "https://api.shop.example/visit", Some(&body("")), json, r#"{"known":true}"#);
+        let call = exchange("GET", "https://api.shop.example/search", None, vec![("x-visit-id", id)], r#"{"items":[{"name":"lamp"}]}"#);
+        let trace = Trace { exchanges: vec![page, hit, told, own, call], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/search").unwrap();
+        let target = g.steps.last().unwrap();
+        assert!(target.fields.iter().any(|f| matches!(f.class, Class::Fresh { .. })), "the id is the page's own: {:?}", target.fields);
+        let urls: Vec<&str> = g.steps.iter().map(|s| s.url.as_str()).collect();
+        assert!(!urls.iter().any(|u| u.contains("multitrack") || u.contains("/g/hit")), "{urls:?}");
+        assert!(urls.contains(&"https://api.shop.example/visit"), "the site's own call that took the id still runs first: {urls:?}");
+    }
+
+    /// A page's answer is what the learner judged it by: the state it embeds when that holds what the page shows, else
+    /// the page read. A page whose only state is a scrap of search parameters is read for its text (`reads_page`), so its
+    /// calls answer with the page read, never the scrap; the scrap's shape stays only as the guard against a wall.
+    #[test]
+    fn a_page_keeps_the_shape_of_the_answer_it_gives() {
+        let results: String = (0..40).map(|i| format!("<li><a href=\"/p/{i}\">Lamp model {i} with a long name</a> S$ {i}.99</li>")).collect();
+        let scrap = r#"<script type="application/json">{"searchParams":{"k":"lamp","pageType":"Search"}}</script>"#;
+        let mut page = exchange("GET", "https://www.shop.example/s?k=lamp", None, vec![], &format!("<html><body>{scrap}<ul>{results}</ul></body></html>"));
+        (page.resource_type, page.response_mime) = (Some("Document".into()), "text/html".into());
+        assert!(reads_page(&page, &[]), "the page read answers, not the scrap");
+        let props = r#"<script type="application/json">{"items":[{"name":"Lamp model 1 with a long name"}]}</script>"#;
+        let mut small = exchange("GET", "https://www.shop.example/p/1", None, vec![], &format!("<html><body>{props}<h1>Lamp model 1 with a long name</h1></body></html>"));
+        (small.resource_type, small.response_mime) = (Some("Document".into()), "text/html".into());
+        assert!(answer_shape(&small, &[]).is_some() && !reads_page(&small, &[]), "a state that holds the page is its answer");
+        let api = exchange("GET", "https://api.shop.example/search", None, vec![], r#"{"items":[]}"#);
+        assert!(answer_shape(&api, &[]).is_some());
+        // A frame whose script draws the results from its state: its text (menus, a footer) never says the city asked,
+        // and the state does, so the state is the answer.
+        let menu: String = (0..80).map(|i| format!("<a href=\"/help/{i}\">Help topic {i}</a> ")).collect();
+        let state = r#"<script type="application/json">{"results":[{"name":"Riverside loft","city":"Bangkok","price":"S$ 120"}]}</script>"#;
+        let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<nav>{menu}</nav></body></html>"));
+        (frame.resource_type, frame.response_mime) = (Some("Document".into()), "text/html".into());
+        assert!(reads_page(&frame, &[]), "asked nothing, the frame's text reads as the page");
+        let asked = [crate::trace::Input::new("s", "Bangkok")];
+        assert!(answer_shape(&frame, &asked).is_some() && !reads_page(&frame, &asked), "the state says back what was asked, the frame never does");
+    }
+
+    /// A word the page's code sends (`"source": "SEARCH_RESULTS_MAP"`) that an earlier answer happens to list among its
+    /// options (`"eligibleSources": ["TRIP_SR", "SEARCH_RESULTS_MAP"]`) is the call's setting: the list's order is the
+    /// answer's, and the next page lists them otherwise. An id the answer hands over in a list is still taken from it.
+    #[test]
+    fn a_word_an_answer_lists_among_others_is_the_calls_own() {
+        let config = exchange("GET", "https://www.stay.example/config", None, vec![], r#"{"eligibleSources":["TRIP_SR","SEARCH_RESULTS_MAP"],"ids":["a1b2c3d4e5","f6g7h8i9j0"]}"#);
+        let search = exchange("POST", "https://www.stay.example/graphql", Some(r#"{"source":"SEARCH_RESULTS_MAP","pick":"f6g7h8i9j0"}"#), vec![("content-type", "application/json")], r#"{"data":{"results":[{"name":"x"}]}}"#);
+        let trace = Trace { exchanges: vec![config, search], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/graphql").unwrap();
+        let class = |p: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Json(p.into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class("/source"), Class::Constant { value, origin: Some(_) } if value == "SEARCH_RESULTS_MAP"), "{:?}", class("/source"));
+        assert!(matches!(class("/pick"), Class::Derived { .. }), "{:?}", class("/pick"));
+    }
+
+    /// A plain word a call sends (`"value": "Flight"`) that a config answer happens to say too (`"productLine":
+    /// "Flight"`) is the call's own setting: tracing it would make the route ask the config first, a call a plain
+    /// client may not be let make. A token in the same answer is still taken from it.
+    #[test]
+    fn a_plain_word_an_answer_also_says_is_the_calls_own() {
+        assert!(crate::provenance::a_plain_word("Flight") && crate::provenance::a_plain_word("ONLINE") && crate::provenance::a_plain_word("homes"));
+        assert!(!crate::provenance::a_plain_word("aBcDeFgH") && !crate::provenance::a_plain_word("tok3n9") && !crate::provenance::a_plain_word("red-runner"));
+        let config = exchange("POST", "https://www.air.example/getConfiguration", None, vec![], r#"{"baseInfo":{"productLine":"Flight","token":"Zx81kQ0pL2"}}"#);
+        let search = exchange("POST", "https://www.air.example/FlightListSearch", Some(r#"{"ext":[{"name":"entrance","value":"Flight"},{"name":"t","value":"Zx81kQ0pL2"}]}"#), vec![("content-type", "application/json")], r#"{"flights":[{"no":"SQ1"}]}"#);
+        let trace = Trace { exchanges: vec![config, search], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/FlightListSearch").unwrap();
+        let class = |p: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Json(p.into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class("/ext/0/value"), Class::Constant { value, .. } if value == "Flight"), "{:?}", class("/ext/0/value"));
+        assert!(matches!(class("/ext/1/value"), Class::Derived { .. }), "{:?}", class("/ext/1/value"));
+    }
+
+    /// A value too short to say where it sits (a guest count, `adults=2`) is the caller's only under its own key: the
+    /// page's own call sending `adults=2` takes it, another's `version=2` keeps its own value.
+    #[test]
+    fn a_one_character_value_binds_only_under_its_own_key() {
+        let call = exchange("GET", "https://api.stay.example/search?city=bangkok&adults=2&version=2", None, vec![], r#"{"homes":[{"name":"x"}]}"#);
+        let trace = Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("city", "bangkok"), crate::trace::Input::new("adults", "2")] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/search").unwrap();
+        let class = |k: &str| g.steps[0].fields.iter().find(|f| f.loc == Loc::Query(k.into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class("adults"), Class::Input { name, .. } if name == "adults"));
+        assert!(!matches!(class("version"), Class::Input { .. }), "{:?}", class("version"));
+        assert!(g.steps[0].url.contains("version=2"), "{}", g.steps[0].url);
+    }
+
+    /// A path written the way a form writes (`/maps/search/coffee+shops/`) holds the caller's value with its spaces, so
+    /// a page that is its own route takes it as the input its calls send as "coffee shops".
+    #[test]
+    fn a_path_piece_with_pluses_holds_the_spaced_value() {
+        let mut page = exchange("GET", "https://www.maps.example/maps/search/coffee+shops/", None, vec![], "<html><body>coffee shops near you</body></html>");
+        (page.resource_type, page.response_mime) = (Some("Document".into()), "text/html".into());
+        let trace = Trace { exchanges: vec![page], inputs: vec![crate::trace::Input::new("search", "coffee shops")] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path().starts_with("/maps/search/")).unwrap();
+        assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Path(2) && matches!(&f.class, Class::Input { name, .. } if name == "search")), "{:?}", g.steps[0].fields);
     }
 }
