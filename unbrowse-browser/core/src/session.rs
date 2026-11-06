@@ -916,16 +916,17 @@ async fn walk_tab(
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
 ) -> Result<MintedSession, String> {
-    let _ = client
+    // A walk with the network off would land with no calls and say nothing of why.
+    client
         .send_command(
             "Network.enable",
             Some(serde_json::json!({})),
             Some(&session_id),
         )
-        .await;
+        .await?;
     // Subscribe before navigating: the walk's first exchange is the page
     // itself, and a subscription made after the navigation misses it.
-    let mut events = client.subscribe_raw();
+    let mut events = client.relay();
     let mut missed: u64 = 0;
     client
         .send_command(
@@ -1006,7 +1007,7 @@ async fn walk_tab(
     let pass_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     loop {
-        if tokio::time::Instant::now() >= pass_deadline {
+        if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
         if page_state(&client, &session_id).await == "ready" {
@@ -1081,7 +1082,7 @@ async fn walk_tab(
             _ => deadline,
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
-            Ok(Ok(msg)) => {
+            Ok(Some(Ok(msg))) => {
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1178,11 +1179,11 @@ async fn walk_tab(
             }
             // Events came faster than the walk read them: those are missed, and the walk goes on with the rest. Only
             // the line closing ends it.
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+            Ok(Some(Err(n))) => {
                 missed += n;
                 continue;
             }
-            Ok(Err(_)) => break,
+            Ok(None) => break,
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
@@ -1356,7 +1357,14 @@ async fn walk_tab(
         // walking in a profile at all.
         let _ = client.send_command_no_params("Browser.close", None).await;
         if let Some(c) = chrome.as_mut() {
-            c.wait_or_kill(std::time::Duration::from_secs(5));
+            // Waited for here, not in a blocking call: this runs on a worker other walks may share.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !c.has_exited() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if !c.has_exited() {
+                c.kill();
+            }
         }
     } else if let Some(c) = chrome.as_mut() {
         c.kill();

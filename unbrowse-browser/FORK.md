@@ -160,3 +160,8 @@ Everything else passes: 1,459 passed and 150 ignored (most need a live browser).
 ## Licences
 
 agent-browser is Apache-2.0. Lightpanda is AGPL-3.0: ship its unmodified binary as a separate process with its licence and source offer, and never link it into the node.
+
+## A walk reads everything the browser said, and ends when it goes (`core/src/cdp/client.rs` `Relay`, `core/src/session.rs` `walk_tab`)
+
+Upstream's raw broadcast keeps 4096 messages and drops the oldest, and never closes while the client lives. A walk reads
+through `CdpClient::relay()`, which keeps what the browser said until it is read and ends when the line closes.
