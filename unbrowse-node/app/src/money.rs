@@ -103,19 +103,26 @@ fn points(x: f64) -> String {
     format!("{x:.2}")
 }
 
+/// Whether the node can take and make payments: the one answer `chain_status`, `money` and so both windows give. The
+/// devnet is test mode: its money is minted on this machine. A live network pays for real once it has a Settlement to
+/// use; until then payments aren't open there.
+pub fn payments(live: bool, up: bool, settlement_missing: bool, error: bool) -> &'static str {
+    match (live, up) {
+        (false, true) => "test",
+        (true, true) => "open",
+        (true, false) if settlement_missing => "not_open",
+        (_, false) if error => "offline",
+        (_, false) => "starting",
+    }
+}
+
 /// The Money screen's reply for this node.
 pub async fn of(node: St<'_>) -> Result<Money, String> {
     let keys = node.key()?;
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
     let live = node.chain.network();
-    let payments = match (live, node.chain.deployed().is_ok()) {
-        (None, true) => "test",
-        (Some(_), true) => "open",
-        (Some(_), false) if node.chain_error.lock().unwrap().is_none() => "not_open",
-        _ if node.chain_error.lock().unwrap().is_some() => "offline",
-        _ => "starting",
-    };
+    let payments = crate::chain_status(node).payments;
     let all = agents::list();
     let live_keys: Vec<&agents::Agent> = all.iter().filter(|a| !a.revoked && a.expires > store::now()).collect();
     if !matches!(payments, "test" | "open") {
@@ -185,6 +192,17 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payments_are_said_one_way() {
+        assert_eq!(payments(false, true, false, false), "test");
+        assert_eq!(payments(false, false, false, false), "starting");
+        assert_eq!(payments(false, false, false, true), "offline");
+        assert_eq!(payments(true, true, false, false), "open");
+        assert_eq!(payments(true, false, true, true), "not_open", "a live network with no Settlement: nothing is broken");
+        assert_eq!(payments(true, false, false, true), "offline");
+        assert_eq!(payments(true, false, false, false), "starting", "a live chain not yet read isn't one with payments closed");
+    }
 
     /// The smallest top-up that starts a node covers the deposit floor, the fees it keeps and its registration, less
     /// what it already holds, and is nothing once it has them.
