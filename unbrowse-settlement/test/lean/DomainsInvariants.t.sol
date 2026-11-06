@@ -203,7 +203,12 @@ contract DomainsHandler is Test {
         (,,,,, uint64 b,,,,,,,,) = dm.roundOf(id);
         vm.roll(b + 1);
         vm.setBlockhash(b, seed);
-        dm.draw(id);
+        // A round is drawn over as many calls as it takes (each makes at most MAX_PROBES probes).
+        for (uint256 k; k <= dm.MAX_DRAW_PROBES() / dm.MAX_PROBES(); ++k) {
+            (,,,, Domains.State now_,,,,,,,,,) = dm.roundOf(id);
+            if (now_ != Domains.State.Waiting) break;
+            dm.draw(id);
+        }
         (, address wallet,,, Domains.State st,,,, address[5] memory ws,,,,,) = dm.roundOf(id);
         if (st != Domains.State.Drawn) return;
         for (uint256 i; i < 5; ++i) {

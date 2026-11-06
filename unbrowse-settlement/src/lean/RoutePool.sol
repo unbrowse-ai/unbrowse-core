@@ -48,15 +48,26 @@ import {Bond} from "./Bond.sol";
 ///         earned on the route and not taken (§73.5 item 6: held, not burned). Freezing ends when the vote does
 ///         (`Proof.until`); the court then decides the proof, and `unfreeze` returns each backer's frozen stake to be
 ///         burned, up to the cap pro rata, or released, and its held earnings burned or paid back to its record.
+///
+///         **Early earned stake weighs more (R6.38, spec §93).** The pool pays counted *weight*, not counted stake. A
+///         route counts its paid use (`paid`: the prices of its claimed counting lines, R4.33). Earned stake, which the
+///         contract stakes from a wallet's own work (the withheld part of a claim, R6.9, and the builder's part of a
+///         released bounty, R8.10), weighs `a · earlyMult(paid) / B`, fixed when it is staked; every other stake weighs
+///         its UNB. Taking stake off removes weight in proportion, so what stays keeps its weight per UNB. Everything
+///         else that reads stake (the bond, backing, the juror's clock, freezes, cooling) reads UNB, never weight.
 library RoutePool {
+    /// @notice One times, in basis points (R6.38).
+    uint256 internal constant EARLY_B = 10_000;
+
     /// @notice One route's pool.
     struct Route {
-        uint128 total; // Σ_r: counted stake
-        uint128 warming; // stake counting from the close of `warmEpoch`
-        uint256 acc; // pool earned per unit of counted stake since the route began, scaled by Bond.ACC_SCALE
+        uint128 total; // Ω_r: counted weight (R6.38; equal to counted stake when nothing earned early)
+        uint128 warming; // weight counting from the close of `warmEpoch`
+        uint256 acc; // pool earned per unit of counted weight since the route began, scaled by Bond.ACC_SCALE
         uint96 held; // USDC pooled and not yet taken by its stakers, rounding dust included
         uint64 warmEpoch;
         uint32 proofs; // fraud proofs opened on the route
+        uint128 paid; // U_r: the prices of the route's claimed counting lines, in USDC's smallest unit (R6.38)
     }
 
     /// @notice One wallet's stake on one route.
@@ -74,6 +85,8 @@ library RoutePool {
         uint256 debt; // the route's running sum at this record's last checkpoint
         uint32 run; // the epoch its stake has counted from uninterrupted (R6.34); zero: not counting
         uint128 runStake; // stake that has counted in every epoch since `run`
+        uint128 wAmount; // the weight of `amount` (R6.38): at least `amount`
+        uint128 wWarm; // the weight of `warm`: at least `warm`
     }
 
     /// @notice What a proof froze of one wallet's: its stake, and what it had earned on the route and not taken.
@@ -137,7 +150,22 @@ library RoutePool {
         internal
         returns (uint256 took)
     {
+        took = line(bk, r, p, contributor, payer, e, 0, now_);
+    }
+
+    /// @notice `line`, for a line that counts (R4.33) and paid `used`: the route's paid use grows by it (R6.38).
+    function line(
+        Book storage bk,
+        bytes32 r,
+        uint256 p,
+        address contributor,
+        address payer,
+        bytes32 e,
+        uint256 used,
+        uint64 now_
+    ) internal returns (uint256 took) {
         Route storage R = _fold(bk, r, now_);
+        if (used != 0) R.paid += uint128(used); // a line's amount is far below 2^128: it was drawn from a deposit
         uint256 total = R.total;
         if (total != 0 && p != 0) {
             R.acc += Bond.accStep(p, total);
@@ -183,11 +211,14 @@ library RoutePool {
         if (s.checked) return; // already counting: a check keeps it counting and records itself
         _sync(bk, r, R, s, now_);
         uint256 x = uint256(s.amount) + s.warm;
+        uint256 xw = uint256(s.wAmount) + s.wWarm;
         s.amount = 0;
         s.warm = uint128(x);
+        s.wAmount = 0;
+        s.wWarm = uint128(xw);
         s.warmEpoch = now_;
         if (x != 0) {
-            R.warming += uint128(x);
+            R.warming += uint128(xw);
             R.warmEpoch = now_;
         }
         s.checked = true;
@@ -206,6 +237,15 @@ library RoutePool {
         internal
         returns (uint256 over)
     {
+        over = stake(bk, r, who, amount, amount, held, now_);
+    }
+
+    /// @notice `stake` with the stake's weight (R6.38): `weight` is `amount` for a top-up, and more for earned stake
+    ///         staked early on the route (`earnedWeight`). It is never less than `amount`.
+    function stake(Book storage bk, bytes32 r, address who, uint256 amount, uint256 weight, uint256 held, uint64 now_)
+        internal
+        returns (uint256 over)
+    {
         (Route storage R, Stake storage s) = _own(bk, r, who, now_);
         _release(bk, s, who, now_);
         uint256 a = bk.assigned[who] + amount;
@@ -214,10 +254,12 @@ library RoutePool {
         if (a > held) over = a - held > amount ? amount : a - held;
         bk.assigned[who] = a;
         uint128 x = uint128(amount);
+        uint128 xw = uint128(weight); // at most 12x a stake below 2^128 / 12: far below 2^128
         s.warm += x;
+        s.wWarm += xw;
         s.warmEpoch = now_;
         if (s.checked) {
-            R.warming += x;
+            R.warming += xw;
             R.warmEpoch = now_;
         }
     }
@@ -231,13 +273,18 @@ library RoutePool {
         uint128 fromWarm = amount < w ? uint128(amount) : w;
         uint256 rest = amount - fromWarm;
         if (rest > s.amount) revert OverStake();
+        // Weight leaves in proportion to the stake taken off each part, all of it with the last UNB (R6.38).
+        uint128 wFromWarm = fromWarm == w ? s.wWarm : uint128(uint256(s.wWarm) * fromWarm / w);
+        uint128 wRest = rest == s.amount ? s.wAmount : uint128(uint256(s.wAmount) * rest / s.amount);
         s.warm = w - fromWarm;
+        s.wWarm -= wFromWarm;
         s.amount -= uint128(rest);
+        s.wAmount -= wRest;
         uint128 left = s.amount + s.warm;
         if (s.runStake > left) s.runStake = left;
         if (s.checked) {
-            R.warming -= fromWarm;
-            R.total -= uint128(rest);
+            R.warming -= wFromWarm;
+            R.total -= wRest;
         }
         _release(bk, s, who, now_);
         if (coolUntil == 0) {
@@ -335,8 +382,8 @@ library RoutePool {
         uint256 coolIn = s.coolUntil > bk.proofs[r][k].epoch ? s.cool : 0;
         uint256 x = live + coolIn;
         if (s.checked) {
-            R.total -= s.amount;
-            R.warming -= s.warm;
+            R.total -= s.wAmount;
+            R.warming -= s.wWarm;
         }
         uint128 owed = s.owed;
         R.held -= uint96(owed);
@@ -347,6 +394,8 @@ library RoutePool {
         }
         s.amount = 0;
         s.warm = 0;
+        s.wAmount = 0;
+        s.wWarm = 0;
         s.checked = false;
         s.run = 0;
         s.runStake = 0;
@@ -402,11 +451,13 @@ library RoutePool {
         burned = s.owed;
         R.held -= uint96(burned);
         if (s.checked) {
-            R.total -= s.amount;
-            R.warming -= s.warm;
+            R.total -= s.wAmount;
+            R.warming -= s.wWarm;
         }
         s.amount = 0;
         s.warm = 0;
+        s.wAmount = 0;
+        s.wWarm = 0;
         s.checked = false;
         s.cool = 0;
         s.coolUntil = 0;
@@ -436,10 +487,10 @@ library RoutePool {
         staked = uint256(s.amount) + s.warm;
         uint256 acc = R.acc;
         earned = s.owed;
-        if (s.amount != 0 && acc > s.debt) earned += Bond.accPay(s.amount, acc - s.debt);
+        if (s.wAmount != 0 && acc > s.debt) earned += Bond.accPay(s.wAmount, acc - s.debt);
         if (s.checked && s.warm != 0 && s.warmEpoch < now_) {
             uint256 start = R.warming != 0 && R.warmEpoch == s.warmEpoch ? acc : bk.warmAcc[r][s.warmEpoch];
-            if (acc > start) earned += Bond.accPay(s.warm, acc - start);
+            if (acc > start) earned += Bond.accPay(s.wWarm, acc - start);
         }
         counted = s.checked && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
     }
@@ -468,8 +519,8 @@ library RoutePool {
         return _reach(bk, r, s, who, k, now_);
     }
 
-    /// @notice Route `r`'s counted stake as of `now_` (warmed stake in), stake still warming, its running sum, and the
-    ///         USDC its pool holds.
+    /// @notice Route `r`'s counted weight as of `now_` (warmed weight in), weight still warming, its running sum, and the
+    ///         USDC its pool holds (R6.38: weight is stake, earned stake staked early weighing more).
     function routeOf(Book storage bk, bytes32 r, uint64 now_)
         internal
         view
@@ -478,6 +529,29 @@ library RoutePool {
         Route storage R = bk.routes[r];
         (total, warming, acc, held) = (R.total, R.warming, R.acc, R.held);
         if (warming != 0 && R.warmEpoch < now_) (total, warming) = (total + warming, 0);
+    }
+
+    /// @notice `who`'s weight on `r` (warm or not) and the route's paid use (R6.38). A void record weighs nothing.
+    function weightOf(Book storage bk, bytes32 r, address who) internal view returns (uint256 weight, uint256 paid) {
+        Stake storage s = bk.stakes[r][who];
+        paid = bk.routes[r].paid;
+        if (s.gen == bk.gen[who]) weight = uint256(s.wAmount) + s.wWarm;
+    }
+
+    /// @notice The early multiplier, in basis points (R6.38, spec §93): `B + (M − B)·h(U)/B`, with the fade
+    ///         `h(U) = (B >> k)·(2H − ρ)/(2H)` for `k = ⌊U/H⌋ < 64` and `ρ = U mod H`, and zero from `k = 64` or when
+    ///         `H` is zero. Exactly `UnbPool.earlyMult` in formal/UnbPool.lean.
+    function earlyMult(uint256 U, uint256 M, uint256 H) internal pure returns (uint256) {
+        if (H == 0 || M <= EARLY_B) return EARLY_B;
+        uint256 k = U / H;
+        if (k >= 64) return EARLY_B;
+        uint256 h = (EARLY_B >> k) * (2 * H - U % H) / (2 * H);
+        return EARLY_B + (M - EARLY_B) * h / EARLY_B;
+    }
+
+    /// @notice The weight of `a` UNB of earned stake staked when the route's paid use is `U` (R6.38).
+    function earnedWeight(uint256 a, uint256 U, uint256 M, uint256 H) internal pure returns (uint256) {
+        return a * earlyMult(U, M, H) / EARLY_B;
     }
 
     /// @notice The epoch of `who`'s first check on `r` through `entry`, plus one (zero: never), and its latest check on
@@ -506,13 +580,15 @@ library RoutePool {
     function _sync(Book storage bk, bytes32 r, Route storage R, Stake storage s, uint64 now_) private {
         uint256 acc = R.acc;
         uint256 owed = s.owed;
-        if (s.amount != 0 && acc > s.debt) owed += Bond.accPay(s.amount, acc - s.debt);
+        if (s.wAmount != 0 && acc > s.debt) owed += Bond.accPay(s.wAmount, acc - s.debt);
         uint128 w = s.warm;
         if (w != 0 && s.warmEpoch < now_ && s.checked) {
             uint256 start = bk.warmAcc[r][s.warmEpoch];
-            if (acc > start) owed += Bond.accPay(w, acc - start);
+            if (acc > start) owed += Bond.accPay(s.wWarm, acc - start);
             s.amount += w;
             s.warm = 0;
+            s.wAmount += s.wWarm;
+            s.wWarm = 0;
         }
         if (owed != s.owed) s.owed = uint128(owed);
         if (s.debt != acc) s.debt = acc;

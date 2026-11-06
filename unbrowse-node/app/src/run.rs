@@ -39,6 +39,10 @@ pub struct CallResult {
     /// (`unbrowse_learn::fields`). None when the call failed.
     #[serde(default)]
     pub fields: Option<unbrowse_learn::fields::Shown>,
+    /// The inputs that read on to the list's next page, by name: None when the route doesn't page, or the answer says
+    /// the list ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<HashMap<String, String>>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -132,20 +136,21 @@ impl CallEvent {
 /// The route runs as the caller was shown it and the vault was checked against: this record, not whatever is on
 /// disk by the time it runs.
 /// `fields` are the answer's fields the caller adds to the route's defaults, by path, or `*` for the whole answer.
-pub fn call_watched(route: store::Route, inputs: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, fields: &[String]) -> Result<CallResult, String> {
-    call_with(route, inputs, who, frames, fields)
+/// `node` opens the vault, should the site need signing in again.
+pub fn call_watched(route: store::Route, inputs: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, fields: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
+    call_with(route, inputs, who, frames, fields, node)
 }
 
 /// Calls route `id` with `inputs` for `who`. Blocking.
 #[cfg(test)]
 pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
     let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
-    call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None, &[])
+    call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None, &[], None)
 }
 
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
-fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String]) -> Result<CallResult, String> {
+fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
@@ -164,7 +169,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     }
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
-    if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
+    if let Some(missing) = route.inputs.iter().find(|i| !i.optional && !values.contains_key(&i.name)) {
         return Err(format!("the route needs a value for {}", missing.name));
     }
     // A login still named, not filled in, is a call nobody with the vault made (a remote caller): the reference
@@ -215,7 +220,29 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
-        let (answer, ledger) = client.call_with_ledger(&values);
+        // What the owner's browsing did on this site, when the route is the node's own to run in the browser.
+        let site = unbrowse_learn::identity::site_of(&root_host);
+        let own = egress == unbrowse_learn::egress::Egress::Own;
+        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone()) } else { None });
+        // A choice the route's calls depend on that the jar has lost is made again first: a store picked on the page asks
+        // nothing back, so nothing later would show it had gone. A write's own steps are left as they were learned.
+        if own && !route.write {
+            let sends: Vec<&str> = route.graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let unbrowse_learn::Loc::Cookie(c) = &f.loc { Some(c.as_str()) } else { None }).collect();
+            let jar: HashMap<String, String> = store::read_json(&store::jar_path(&root_host), &unbrowse_files::JAR);
+            if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))) {
+                if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None) {
+                    client.absorb(earned);
+                }
+            }
+        }
+        let (mut answer, mut ledger) = client.call_with_ledger(&values);
+        // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
+        if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))) {
+            if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
+                client.absorb(jar);
+                (answer, ledger) = client.call_with_ledger(&values);
+            }
+        }
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         if let Err(unbrowse_learn::ReplayError::Refused(why)) = &answer {
             refused = Some(why.clone());
@@ -239,9 +266,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut shown = None;
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
+    let mut more = None;
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
+            more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again.
             let all = unbrowse_learn::fields::paths(&v);
@@ -298,7 +327,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -599,7 +628,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -748,7 +777,7 @@ mod tests {
         assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
         // Asked for the whole of it, the answer is over a reply, and is cut.
         let route = store::load_route("big").unwrap();
-        let r = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()]).unwrap();
+        let r = call_with(route, &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();
         assert!(r.ok, "{:?}", r.error);
         let t = r.truncated.expect("a cut answer says so");
         let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();

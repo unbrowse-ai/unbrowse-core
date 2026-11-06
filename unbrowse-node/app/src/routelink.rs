@@ -42,6 +42,11 @@ impl fmt::Display for Link {
     }
 }
 
+/// A DNS label a person could read: not empty, and no hyphen at either end.
+fn plain_label(label: &str) -> bool {
+    !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+}
+
 fn entry_of(path: &str) -> Option<String> {
     let hex = path.strip_prefix("0x").unwrap_or(path);
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("0x{}", hex.to_ascii_lowercase()))
@@ -58,7 +63,7 @@ pub fn parse(text: &str) -> Result<Link, String> {
         _ => return Err("an Unbrowse link starts with unbrowse://".into()),
     };
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if !host.contains('.') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+    if !host.contains('.') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || !host.split('.').all(plain_label) {
         return Err("a link names a site by its plain domain: no port, login or non-ASCII letters".into());
     }
     let site = unbrowse_net::site_of(host).ok_or("that link names no site")?;
@@ -118,6 +123,10 @@ mod tests {
             "unbrowse://owner@example.com".into(),
             "unbrowse://owner:pw@example.com".into(),
             "unbrowse://exämple.com".into(),
+            "unbrowse://-example.com".into(),
+            "unbrowse://example-.com".into(),
+            "unbrowse://www.-example.com".into(),
+            "unbrowse://example..com".into(),
             "unbrowse://xn--exmple-cua.com/%2e%2e".into(),
             "unbrowse://example.com/search".into(),
             "unbrowse://example.com?q=lamp".into(),

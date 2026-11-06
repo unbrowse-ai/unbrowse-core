@@ -518,8 +518,9 @@ contract ListingsTest is ListingsBase {
         assertEq(route, keccak256("unbrowse/entry/a1b2c3"), "chain::entry_id(route_id)");
     }
 
-    /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their stake,
-    /// from any entry's lines (R6.26, R6.27, `UnbPool.pool_payouts_within_pool`).
+    /// Two wallets with entries on one route, each verifying it by serving, share its pool in proportion to their weight
+    /// (their stake, the withheld halves weighing early, R6.38), from any entry's lines (R6.26, R6.27,
+    /// `UnbPool.pool_payouts_within_pool`).
     function test_twoStakersShareTheRoutesPoolProRata() public {
         bytes32 route = ls.routeKeyOf("a1b2c3");
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
@@ -539,8 +540,8 @@ contract ListingsTest is ListingsBase {
         vm.warp(block.timestamp + EPOCH);
 
         // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
-        (uint256 aliceStake,,) = s.stakes().stakeOf(route, alice);
-        (uint256 copierStake,,) = s.stakes().stakeOf(route, copier);
+        (uint256 aliceStake,,) = s.stakes().weightOf(route, alice);
+        (uint256 copierStake,,) = s.stakes().weightOf(route, copier);
         uint256 aliceBefore = earned(alice);
         uint256 copierBefore = earned(copier);
         _claimN(_id(CONTENT), 1, 100 ether); // c = 55: 38.5 to alice's entry, 16.5 to the pool
@@ -548,7 +549,7 @@ contract ListingsTest is ListingsBase {
         assertEq(earned(copier), copierBefore, "the copier's entry served nothing");
         (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
         (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
-        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's stake");
+        assertApproxEqAbs(aliceOwed, 16.5 ether * aliceStake / (aliceStake + copierStake), 2, "pro rata to alice's weight");
         assertApproxEqAbs(copierOwed, 16.5 ether * copierStake / (aliceStake + copierStake), 2, "and the copier's");
         (,,, uint256 held) = s.stakes().routePool(route);
         assertLe(aliceOwed + copierOwed, held);
@@ -570,8 +571,8 @@ contract ListingsTest is ListingsBase {
         stc2.stakeOn(route, 2 ether);
         _claimN(id, 1, 1 ether); // the copier's check
         vm.warp(block.timestamp + EPOCH);
-        // Its stake there: the 2 it staked and the withheld half of its first claim (R6.9).
-        (uint256 copierStake,,) = stc2.stakeOf(route, copier);
+        // Its weight there: the 2 it staked and the withheld half of its first claim (R6.9), weighing early (R6.38).
+        (uint256 copierStake,,) = stc2.weightOf(route, copier);
         (uint256 counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake);
 
@@ -713,6 +714,47 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(squat));
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the builder keeps its entry");
+    }
+
+    /// External security review round 3, 2026-11-04: the credit window opens only at a claim that pays the entry's
+    /// use, as Settlement counts one (R6.27). A copier whose claim carries its copy with a line that pays nothing, or a
+    /// line it pays itself, starts no clock: long after the window would have closed, the original's earlier listing
+    /// still takes the credit back.
+    function test_aZeroOrSelfPaidLineNeverMakesACopysCreditFinal() public {
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        _claimWith(_one(copy), id, 0); // a line of nothing, which costs the copier nothing
+        // A line the copier pays its own entry, from its own deposit and agent key.
+        uint256 copierAgentPk = 0xC0C1;
+        usdc.faucet(copier, 100 ether);
+        vm.startPrank(copier);
+        usdc.approve(address(s), type(uint256).max);
+        s.deposit(100 ether);
+        s.authorizeAgent(vm.addr(copierAgentPk), 100 ether, 0);
+        vm.stopPrank();
+        Batch memory b;
+        b.lines = new LeanSettlement.Line[](1);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, id, 10 ether, true, new address[](0), 0);
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = s.lineLeaf(b.lines[0]);
+        uint64 e = s.epoch();
+        b.vs = new LeanSettlement.Voucher[](1);
+        b.vs[0] = LeanSettlement.Voucher(copier, vm.addr(copierAgentPk), e, 10 ether, 0, 0, Merkle.root(leaves));
+        b.sigs = new bytes[](1);
+        b.sigs[0] = _sig(copierAgentPk, s.voucherDigest(b.vs[0]));
+        b.proofs = new bytes32[][](1);
+        b.proofs[0] = Merkle.proof(leaves, 0);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = TERMS;
+        ls.showAndClaim(_one(copy), terms, b.vs, b.sigs, b.lines, b.proofs);
+        (address c,,,) = s.entry(id);
+        assertEq(c, copier, "the copy is credited for now");
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        ls.correctCredit(original);
+        (c,,,) = s.entry(id);
+        assertEq(c, alice, "no clock started: the original takes its content back");
     }
 
     /// Finding 7b (2026-11-04 review): a copier that shows its later copy before the original's first claim, with no
