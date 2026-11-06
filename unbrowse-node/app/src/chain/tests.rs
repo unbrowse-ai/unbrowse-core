@@ -193,6 +193,52 @@ async fn the_platform_share_goes_to_the_address_named() {
     }
 }
 
+/// A deploy that stopped partway is picked up by the next run: what it made and recorded is used, not made again, and
+/// the record goes once the deployment is written. A rerun asked with other values is refused before anything is sent.
+/// `cargo test -p unbrowse-node-app a_deploy_run_again -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn a_deploy_run_again_uses_what_the_last_run_made() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("deploy-resume");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    // No devnet port this machine may be using: every write here goes to this test's Anvil.
+    let _env = crate::testchain::Env::set(&[
+        ("UNBROWSE_CHAIN", "arc-testnet".into()),
+        ("UNBROWSE_RPC", anvil.url()),
+        ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
+    ]);
+    let net = &arc::ARC_TESTNET;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    let owner = owner_address(&operator).unwrap();
+    anvil.fund(owner).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    set_live(Some(l.clone()));
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), deployment: None, ..network_file(net).unwrap() }).unwrap();
+    let file = network_file(net).unwrap();
+    // A first run that stopped once it had made its test UNB.
+    let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
+    let unb = *UNB::deploy(&p).await.unwrap().address();
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), &DEVNET_OPEN, LeakVerifier::Groth16);
+    let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
+    let at = deploying_path(net);
+    let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+
+    store::write_json(&at, &unbrowse_files::DEPLOYING, &record("another deploy".into())).unwrap();
+    let sent = read.get_transaction_count(owner).await.unwrap();
+    let e = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.unwrap_err();
+    assert!(e.contains("other values") && e.contains("deploying.json"), "{e}");
+    assert_eq!(read.get_transaction_count(owner).await.unwrap(), sent, "nothing was sent");
+
+    store::write_json(&at, &unbrowse_files::DEPLOYING, &record(asked)).unwrap();
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    assert_eq!(d.unb, unb, "the UNB the first run made");
+    assert_eq!(UnbPool::new(d.pool, &read).unb().call().await.unwrap(), unb, "and the pool trades it");
+    assert!(!at.exists(), "the record goes once the deployment is written");
+}
+
 /// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
 /// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
 /// together with an `IUnbPool` or a seed.
