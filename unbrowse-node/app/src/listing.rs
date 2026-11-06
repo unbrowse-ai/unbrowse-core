@@ -369,6 +369,50 @@ async fn granted(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
     Ok(None)
 }
 
+/// Who can write a route's entry on the chain, read from the entry as the chain has it: `(contributor, live)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EntryStep {
+    /// Nothing to write: the chain already has it so, or holds no entry yet (R2.18).
+    Nothing,
+    /// This node's own key writes it.
+    Node,
+    /// The contract takes it from that wallet alone, and the node holds no key of a linked wallet: the owner sends it.
+    Wallet(Address),
+    /// The entry is another contributor's: nothing of this node's can write it.
+    Theirs,
+}
+
+/// What it takes for an entry on the chain to read `live`, when this node's key is `me` and it lists under `wallet`.
+pub fn entry_step(on_chain: Option<(Address, bool)>, live: bool, me: Address, wallet: Address) -> EntryStep {
+    match on_chain {
+        None => EntryStep::Nothing,
+        Some((by, _)) if by != me && by != wallet => EntryStep::Theirs,
+        Some((_, now)) if now == live => EntryStep::Nothing,
+        Some((by, _)) if by == me => EntryStep::Node,
+        Some((by, _)) => EntryStep::Wallet(by),
+    }
+}
+
+/// What a pass does about a route whose mark and chain entry disagree (`local_live` against `on_chain`), so the two can't
+/// stay apart: a crash between a chain write and the record leaves them so, and a payer's claim shows a listing the owner
+/// delisted before any claim had credited it, live again (`Listings.showAndClaim`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mend {
+    Nothing,
+    /// The owner delisted it and the chain shows it live: delist it again. A wallet's entry is left to the wallet.
+    Delist,
+    /// The chain took it out of the live set: the route stops reading as listed.
+    MarkDelisted,
+}
+
+pub fn mend(local_live: bool, on_chain: Option<(Address, bool)>, me: Address, wallet: Address) -> Mend {
+    match on_chain {
+        Some((by, true)) if !local_live && by == me => Mend::Delist,
+        Some((by, false)) if local_live && (by == me || by == wallet) => Mend::MarkDelisted,
+        _ => Mend::Nothing,
+    }
+}
+
 /// The wallet this node's listings are credited to (`lister`): the owner's wallet when the node lists under it, else
 /// its own. Registers nothing.
 pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
@@ -762,6 +806,37 @@ mod tests {
         assert!(!contests(them, me, (11, 0), (10, 9)), "a later root: this listing is the copy");
         assert!(!contests(me, me, (10, 0), (11, 0)), "its own credit");
         assert!(!contests(Address::ZERO, me, (10, 0), (0, 0)), "no credit yet: its first claim credits it");
+    }
+
+    fn wallets() -> (Address, Address, Address) {
+        (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3))
+    }
+
+    /// A delist or a relist goes to whoever the chain takes it from, and never reads as done by a key the chain refuses.
+    #[test]
+    fn an_entry_is_written_by_the_key_the_chain_takes_it_from() {
+        let (me, wallet, other) = wallets();
+        assert_eq!(entry_step(Some((me, true)), false, me, wallet), EntryStep::Node);
+        assert_eq!(entry_step(Some((wallet, true)), false, me, wallet), EntryStep::Wallet(wallet), "a wallet's entry stays live until the wallet says");
+        assert_eq!(entry_step(Some((me, false)), true, me, wallet), EntryStep::Node);
+        assert_eq!(entry_step(Some((wallet, false)), true, me, wallet), EntryStep::Wallet(wallet));
+        assert_eq!(entry_step(Some((other, false)), true, me, wallet), EntryStep::Theirs);
+        assert_eq!(entry_step(Some((wallet, false)), false, me, wallet), EntryStep::Nothing, "already so");
+        assert_eq!(entry_step(None, false, me, wallet), EntryStep::Nothing, "no claim credited it yet");
+    }
+
+    /// The owner's delist stands when a claim brings the entry back, and a record never reads listed past what the chain
+    /// says of this node's own entry.
+    #[test]
+    fn a_routes_mark_and_its_entry_are_brought_back_together() {
+        let (me, wallet, other) = wallets();
+        assert_eq!(mend(false, Some((me, true)), me, wallet), Mend::Delist, "shown live by a claim after the owner delisted it");
+        assert_eq!(mend(false, Some((wallet, true)), me, wallet), Mend::Nothing, "the node can't send a wallet's");
+        assert_eq!(mend(true, Some((me, false)), me, wallet), Mend::MarkDelisted);
+        assert_eq!(mend(true, Some((wallet, false)), me, wallet), Mend::MarkDelisted);
+        assert_eq!(mend(true, Some((other, false)), me, wallet), Mend::Nothing);
+        assert_eq!(mend(true, Some((me, true)), me, wallet), Mend::Nothing);
+        assert_eq!(mend(true, None, me, wallet), Mend::Nothing, "no claim credited it yet");
     }
 
     /// An agent key's grant is judged live at the listing's first claim (R2.14): a credited listing keeps standing when
