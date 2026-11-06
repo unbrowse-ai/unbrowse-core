@@ -138,6 +138,25 @@ test("a halt stops both channels until it is lifted, and promotion and the share
   assert.ok(signedBy(read(at, "targets.json"), { keys: [targetsKey.id], threshold: 1 }));
 });
 
+test("a halt and a release signed from the same metadata take the same version, and signing again keeps the halt", async () => {
+  const { dir, opts, empty } = await world();
+  const sign = async (name, from, ...args) => {
+    await main([...args, "--from", from, "--out", join(dir, name), ...opts]);
+    return join(dir, name);
+  };
+  const first = await sign("a", empty, "release", "13.5.0", dist(dir, "13.5.0"));
+  const now = await sign("b", first, "release", "13.6.0", dist(dir, "13.6.0"));
+  // Out of the release's queue a halt can be signed while a release is between signing and publishing. npm takes one
+  // version once, so the two can't both land: that is what makes the separate queue safe.
+  const release = await sign("c", now, "release", "13.7.0", dist(dir, "13.7.0"));
+  const halt = await sign("d", now, "halt", "13.6.0 loses calls");
+  assert.equal(read(release, "package.json").version, read(halt, "package.json").version);
+  // The halt published first: the release, signed again on what npm has, can't lift it.
+  const again = await sign("e", halt, "release", "13.7.0", dist(dir, "13.7.0"));
+  assert.equal(read(again, "targets.json").signed.halt, "13.6.0 loses calls");
+  assert.notEqual(read(again, "package.json").version, read(halt, "package.json").version);
+});
+
 test("the daily refresh signs a new timestamp, and promotes canary once it has run unhalted long enough", async () => {
   const { dir, opts, at: clock, empty } = await world();
   let at = join(dir, "a");
