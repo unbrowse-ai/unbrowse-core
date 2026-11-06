@@ -170,6 +170,14 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&
     }
 }
 
+/// Whether a route that targets `ex` answers with the page read rather than a state it embeds (`answer`). A page's
+/// largest JSON script is not its answer for being there: a site's menu in one would be taken for the answer on every
+/// call after, whatever the page was asked.
+pub fn reads_as_the_page(ex: &crate::trace::Exchange) -> bool {
+    let body = ex.response_body.as_deref().unwrap_or_default();
+    is_markup(ex.response_header("content-type").unwrap_or(&ex.response_mime), body) && serde_json::from_str::<Value>(body).is_err() && answer(body, &ex.url).1
+}
+
 /// The most a page read can say and still be a check rather than a page (`a_check_not_the_page`).
 const A_CHECK_SAYS_AT_MOST: usize = 600;
 
@@ -436,6 +444,36 @@ mod tests {
             let v = read(&format!("<html><body>{page}</body></html>"), &base);
             assert!(v["state"].to_string().contains("Brass lamp"), "{page}: {v}");
         }
+    }
+
+    /// A page that carries its menu as a JSON script and shows its results as text: the page is the answer, so its route
+    /// says so, and a call reads the page it got. Followed, the menu's shape answered the menu for every value. A page
+    /// whose JSON script is what it shows is still read as that script.
+    #[test]
+    fn a_pages_menu_is_not_its_answer() {
+        let menu = format!(r#"<script type="application/json">{{"navigation":{{"footer":[{{"label":"Help"}},{{"label":"Track order"}}]}},"pad":"{}"}}</script>"#, "x".repeat(4000));
+        let page = |item: &str| {
+            let rows: String = (0..30).map(|n| format!("<p>{item} number {n} in a fine cut with a long name</p>")).collect();
+            format!("<html><head><title>Search: {item}</title></head><body>{menu}{rows}</body></html>")
+        };
+        let ex = |html: String, url: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            response_body: Some(html),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        assert!(reads_as_the_page(&ex(page("Lamp"), "https://shop.example/search/?q=lamp")), "the menu is not the answer");
+        let items: Vec<String> = (0..30).map(|n| format!(r#"{{"title":"Lamp number {n} in a fine cut with a long name"}}"#)).collect();
+        let state = format!(r#"<script type="application/json">{{"items":[{}]}}</script>"#, items.join(","));
+        let rows: String = (0..30).map(|n| format!("<p>Lamp number {n} in a fine cut with a long name</p>")).collect();
+        assert!(!reads_as_the_page(&ex(format!("<html><body>{state}{rows}</body></html>"), "https://shop.example/search/?q=lamp")));
+        assert!(!reads_as_the_page(&ex(r#"{"items":[]}"#.into(), "https://shop.example/api/items")), "data is no page");
     }
 
     /// A string's escapes are undone the way a script's engine undoes them, so the state holds what the page shows.

@@ -115,6 +115,10 @@ pub struct Step {
     /// Each is swapped for what the caller sends now, so a call never asks for the search the walk made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<Held>,
+    /// The page was the answer, read as `page::answer` reads it, and `response_shape` is only a JSON script it carries (a
+    /// site's menu, its settings). That shape still says a later page is this page, but the script is never the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_page: bool,
 }
 
 /// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
@@ -428,6 +432,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     None => body_template(ex, &fields),
                 },
                 response_shape: answer_shape(ex, &a.inputs),
+                reads_page: reads_page(ex, &a.inputs),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
                 on_load: false,
@@ -513,10 +518,20 @@ fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> 
         let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
         return match crate::page::answer_asked(body, &ex.url, &asked) {
             (state, false) => Some(shape(&state)),
-            (_, true) => None,
+            // Read for its text, a page still keeps the shape of the JSON script it carries: that shape is what tells a
+            // later page from a wall put in its place (`ShapeMismatch`), though the script is never the answer.
+            (_, true) => ex.json_body().map(|v| shape(&v)),
         };
     }
     ex.json_body().map(|v| shape(&v))
+}
+
+/// Whether a route that targets `ex` answers with the page read rather than a state it embeds (`page::answer_asked`).
+fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
+    let Some(body) = ex.response_body.as_deref() else { return false };
+    let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
+    let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
+    crate::page::is_markup(content_type, body) && serde_json::from_str::<Value>(body).is_err() && crate::page::answer_asked(body, &ex.url, &asked).1
 }
 
 /// The walk's own pages by address, host and path as read, the way a call reporting one sends it back
@@ -650,7 +665,7 @@ impl Walk {
         if matches!(slot.loc, Loc::Cookie(_)) {
             return None;
         }
-        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| slot.value.contains(id.as_str())) {
+        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| crate::fresh::holds(&slot.value, id)) {
             return Some(Class::Fresh { value: slot.value.clone(), id: id.clone(), clock: *clock });
         }
         if !matches!(slot.loc, Loc::Path(_)) {
@@ -1403,6 +1418,19 @@ mod page_read_tests {
         }
     }
 
+    /// A page read as text keeps the shape of the JSON script it carries: that shape is what tells a later page from a
+    /// wall the site put in its place, though the script is never the answer.
+    #[test]
+    fn a_page_answered_by_its_text_keeps_the_shape_that_guards_it() {
+        let rows: String = (0..30).map(|n| format!("<p>Lamp number {n} in a fine cut with a long name</p>")).collect();
+        let html = format!(r#"<html><body><script type="application/json">{{"navigation":{{"footer":[{{"label":"Help"}}]}}}}</script>{rows}</body></html>"#);
+        let trace = Trace { exchanges: vec![ex("GET", "https://shop.example/search/?q=lamp", "text/html", &html, None)], inputs: vec![crate::trace::Input::new("q", "lamp")] };
+        let g = build(&[trace], |e| e.url.path() == "/search/").unwrap();
+        let page = g.steps.last().unwrap();
+        assert!(page.reads_page);
+        assert!(page.response_shape.as_ref().is_some_and(|s| s.get("navigation").is_some()), "{:?}", page.response_shape);
+    }
+
     /// A search value that survives a redirect into the final path, with its case canonicalised by the site
     /// (?search=planet -> /wiki/Planet), still binds as the input, not the route's address (#23).
     #[test]
@@ -1589,6 +1617,7 @@ mod held_tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            reads_page: false,
         }
     }
 
@@ -1657,19 +1686,19 @@ mod held_tests {
     }
 
     /// A page's answer is what the learner judged it by: the state it embeds when that holds what the page shows, else
-    /// the page read. A page whose only state is a scrap of search parameters keeps no shape of it, so its calls answer
-    /// with the page read, never the scrap.
+    /// the page read. A page whose only state is a scrap of search parameters is read for its text (`reads_page`), so its
+    /// calls answer with the page read, never the scrap; the scrap's shape stays only as the guard against a wall.
     #[test]
     fn a_page_keeps_the_shape_of_the_answer_it_gives() {
         let results: String = (0..40).map(|i| format!("<li><a href=\"/p/{i}\">Lamp model {i} with a long name</a> S$ {i}.99</li>")).collect();
         let scrap = r#"<script type="application/json">{"searchParams":{"k":"lamp","pageType":"Search"}}</script>"#;
         let mut page = exchange("GET", "https://www.shop.example/s?k=lamp", None, vec![], &format!("<html><body>{scrap}<ul>{results}</ul></body></html>"));
         (page.resource_type, page.response_mime) = (Some("Document".into()), "text/html".into());
-        assert!(answer_shape(&page, &[]).is_none(), "the page read answers, not the scrap");
+        assert!(reads_page(&page, &[]), "the page read answers, not the scrap");
         let props = r#"<script type="application/json">{"items":[{"name":"Lamp model 1 with a long name"}]}</script>"#;
         let mut small = exchange("GET", "https://www.shop.example/p/1", None, vec![], &format!("<html><body>{props}<h1>Lamp model 1 with a long name</h1></body></html>"));
         (small.resource_type, small.response_mime) = (Some("Document".into()), "text/html".into());
-        assert!(answer_shape(&small, &[]).is_some(), "a state that holds the page is its answer");
+        assert!(answer_shape(&small, &[]).is_some() && !reads_page(&small, &[]), "a state that holds the page is its answer");
         let api = exchange("GET", "https://api.shop.example/search", None, vec![], r#"{"items":[]}"#);
         assert!(answer_shape(&api, &[]).is_some());
         // A frame whose script draws the results from its state: its text (menus, a footer) never says the city asked,
@@ -1678,8 +1707,9 @@ mod held_tests {
         let state = r#"<script type="application/json">{"results":[{"name":"Riverside loft","city":"Bangkok","price":"S$ 120"}]}</script>"#;
         let mut frame = exchange("GET", "https://www.stay.example/s/Bangkok/homes", None, vec![], &format!("<html><body>{state}<nav>{menu}</nav></body></html>"));
         (frame.resource_type, frame.response_mime) = (Some("Document".into()), "text/html".into());
-        assert!(answer_shape(&frame, &[]).is_none(), "asked nothing, the frame's text reads as the page");
-        assert!(answer_shape(&frame, &[crate::trace::Input::new("s", "Bangkok")]).is_some(), "the state says back what was asked, the frame never does");
+        assert!(reads_page(&frame, &[]), "asked nothing, the frame's text reads as the page");
+        let asked = [crate::trace::Input::new("s", "Bangkok")];
+        assert!(answer_shape(&frame, &asked).is_some() && !reads_page(&frame, &asked), "the state says back what was asked, the frame never does");
     }
 
     /// A word the page's code sends (`"source": "SEARCH_RESULTS_MAP"`) that an earlier answer happens to list among its

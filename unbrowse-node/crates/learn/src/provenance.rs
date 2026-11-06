@@ -93,6 +93,13 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
                 return Some(origin(trace, i, at, None));
             }
         }
+        // That holds for what a page's own text says, too: a site that says its address back in every answer would
+        // otherwise hand a read to whichever POST the page happened to send first.
+        for i in (0..n).filter(|&i| preferred(i) && reads(i) && !trace.exchanges[i].is_asset()) {
+            if let Some(at) = find_in_text(trace, i, value) {
+                return Some(origin(trace, i, at, None));
+            }
+        }
     }
     for i in (0..n).rev().filter(|&i| preferred(i)) {
         if let Some(at) = find_structured(trace, i, value) {
@@ -379,6 +386,24 @@ mod tests {
 
     fn trace(exchanges: Vec<Exchange>) -> Trace {
         Trace { exchanges, inputs: vec![] }
+    }
+
+    /// A page says a value in its text, and a POST it sent first says it back as JSON, as every answer of the site does.
+    /// A read takes it from the page, so no POST rides along on every call. What only a POST gave stays the POST's, and a
+    /// step that writes keeps the latest issuer.
+    #[test]
+    fn a_read_takes_a_value_from_a_pages_text_before_a_writes_answer() {
+        let page = ex(r#"<html><head><meta content="/search/pins/?q=kitchen" property="og:url"/></head></html>"#, &[]);
+        let mut write = ex(r#"{"context":{"visible_url":"/search/pins/?q=kitchen","order_id":"o_778899"}}"#, &[]);
+        write.method = "POST".into();
+        write.request_body = Some("experiment=one".into());
+        let read = ex("{}", &[]);
+        let t = trace(vec![page, write, read]);
+        assert_eq!(find_origin(&t, 2, "/search/pins/?q=kitchen").unwrap().exchange, 0);
+        assert_eq!(find_origin(&t, 2, "o_778899").unwrap().exchange, 1, "only the POST gave it");
+        let mut t = t;
+        t.exchanges[2].method = "POST".into();
+        assert_eq!(find_origin(&t, 2, "/search/pins/?q=kitchen").unwrap().exchange, 1, "a write keeps the latest issuer");
     }
 
     #[test]
