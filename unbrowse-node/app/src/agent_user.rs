@@ -75,13 +75,19 @@ pub struct Step {
     pub what: String,
     pub argv: Vec<String>,
     pub stdin: Option<String>,
-    /// It makes the user, its group or its home: skipped when the user is there already, where only the settings and
-    /// the sudoers rule are written again.
+    /// It makes the user, and can't run twice: skipped when the user is there already. Every other step runs on every
+    /// install, so one that was cut short after the user was made is finished by the next: a user left with no home, or
+    /// a home left open, doesn't stay that way.
     pub make: bool,
 }
 
 fn step(what: &str, argv: &[&str]) -> Step {
     Step { what: what.into(), argv: argv.iter().map(|s| s.to_string()).collect(), stdin: None, make: true }
+}
+
+/// `s`, safe to run again on a user that is there already.
+fn again(s: Step) -> Step {
+    Step { make: false, ..s }
 }
 
 /// The agent user's login shell: none.
@@ -90,7 +96,7 @@ pub const NO_SHELL_MAC: &str = "/usr/bin/false";
 
 /// The step that takes the agent user's login shell away, run on every install.
 fn no_shell(argv: &[&str]) -> Step {
-    Step { make: false, ..step(&format!("give {NAME} no login shell"), argv) }
+    again(step(&format!("give {NAME} no login shell"), argv))
 }
 
 /// A user name the sudoers rule and the commands can carry as it is: letters, digits, `.`, `_` and `-`, not starting
@@ -131,6 +137,28 @@ pub fn free_mac_id(users: &str, groups: &str) -> Option<u32> {
     (401..500).find(|id| !u.contains(id) && !g.contains(id))
 }
 
+/// The id the agent user has on macOS: the one it has when it is there (`existing`, as `id -u` prints it), since every
+/// step is run again with this id and a new one would move the user off its own home; else a free one. None for an
+/// answer that doesn't read: nothing is guessed for a user that exists.
+pub fn mac_id(existing: Option<&str>, users: &str, groups: &str) -> Option<u32> {
+    match existing {
+        Some(id) => id.trim().parse().ok(),
+        None => free_mac_id(users, groups),
+    }
+}
+
+/// What the agent user's own key is called.
+pub fn key_name() -> String {
+    format!("agents (OS user {NAME})")
+}
+
+/// Which of the `live` keys (index and name) the agent user already has, so an install run again doesn't leave another
+/// behind it. Not one in `exposed`: its token is in the owner's files, where the owner's programs read it.
+pub fn own_key<'a>(mut live: impl Iterator<Item = (u32, &'a str)>, exposed: &[u32]) -> Option<u32> {
+    let name = key_name();
+    live.find(|(index, n)| *n == name && !exposed.contains(index)).map(|(index, _)| index)
+}
+
 /// The steps that make the agent user, its home and its settings, on `os`. `owner` is the owner's user name, `env`
 /// what [`env_file`] writes, `mac_id` the id [`free_mac_id`] found.
 pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Result<Vec<Step>, String> {
@@ -155,7 +183,7 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
             step(&format!("make the user {NAME}, with no password and no groups but its own"), &["sudo", "useradd", "--system", "--user-group", "--create-home", "--home-dir", &home_s, "--shell", NO_SHELL_LINUX, "--comment", "Unbrowse agents", NAME]),
             // No login shell, on an older install's user too: `run` starts `sh -c` itself, and no one logs in as it.
             no_shell(&["sudo", "usermod", "--shell", NO_SHELL_LINUX, NAME]),
-            step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s]),
+            again(step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s])),
             write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
             sudoers,
         ],
@@ -163,7 +191,8 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
             let id = mac_id.ok_or("no free user id below 500 for the agent user")?.to_string();
             let user = format!("/Users/{NAME}");
             let group = format!("/Groups/{NAME}");
-            vec![
+            // Every one of these sets a value or makes what may be there already, so none is the kind that can't run twice.
+            [
                 // Its own group, never staff: the owner's home is group staff.
                 step(&format!("make the group {NAME}"), &["sudo", "dscl", ".", "-create", &group, "PrimaryGroupID", &id]),
                 step(&format!("make the user {NAME}"), &["sudo", "dscl", ".", "-create", &user, "UniqueID", &id]),
@@ -179,6 +208,9 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
                 write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
                 sudoers,
             ]
+            .into_iter()
+            .map(again)
+            .collect()
         }
         Os::Windows => {
             // An Administrator PowerShell. The password goes in on stdin, never as an argument; the node keeps it in
@@ -206,7 +238,7 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
                         owner = ps_quote(&format!("{owner}:(OI)(CI)F")),
                     ),
                     None,
-                    true,
+                    false,
                 ),
                 ps(&format!("write the agent's settings to {env_path}"), &format!("[IO.File]::WriteAllText({}, [Console]::In.ReadToEnd())", ps_quote(&env_path)), Some(env.to_string()), false),
             ]
@@ -423,6 +455,46 @@ mod tests {
         for bad in ["lewis ALL=(ALL)", "a,b", "-x", "", "x\nroot ALL=(ALL) ALL", "%admin"] {
             assert!(sudoers_rule(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// An install cut short leaves a user that exists and steps that never ran. Only what truly can't run twice is
+    /// skipped the next time, so a Mac user with a password field still unset, or a home still open, gets finished.
+    #[test]
+    fn an_install_cut_short_is_finished_by_the_next() {
+        let rerun = |os: Os| -> String {
+            let steps = install_steps(os, "lewis", "", Some(450)).unwrap();
+            steps.iter().filter(|s| !s.make).map(|s| s.argv.join(" ")).collect::<Vec<_>>().join("\n")
+        };
+        let linux = rerun(Os::Linux);
+        assert!(linux.contains("chmod 0700") && !linux.contains("useradd"), "{linux}");
+        let mac = rerun(Os::Mac);
+        for needed in ["Password *", "IsHidden 1", "NFSHomeDirectory", "mkdir -p", "chown 450:450", "chmod 0700"] {
+            assert!(mac.contains(needed), "{needed} in {mac}");
+        }
+        let windows = rerun(Os::Windows);
+        assert!(windows.contains("icacls") && !windows.contains("New-LocalUser"), "{windows}");
+    }
+
+    /// Run again on a user that exists, every Mac step carries that user's id, never the next free one: a new id would
+    /// move the user off the home it owns.
+    #[test]
+    fn a_mac_user_that_exists_keeps_its_id() {
+        let (users, groups) = ("root 0\nunbrowse-agent 401\n", "wheel 0\nunbrowse-agent 401\n");
+        assert_eq!(mac_id(Some("401\n"), users, groups), Some(401));
+        assert_eq!(mac_id(None, users, groups), Some(402), "a new user takes a free one");
+        assert_eq!(mac_id(Some("no such user"), users, groups), None, "and nothing is guessed");
+    }
+
+    /// Each try of an install used to leave another live key. The agent user's own key is used again, unless its token
+    /// is in the owner's files.
+    #[test]
+    fn an_install_run_again_uses_the_key_it_made() {
+        let name = key_name();
+        let live = || [(1, "my laptop"), (4, name.as_str()), (7, name.as_str())].into_iter();
+        assert_eq!(own_key(live(), &[]), Some(4));
+        assert_eq!(own_key(live(), &[4]), Some(7), "not one the owner's programs can read");
+        assert_eq!(own_key(live(), &[4, 7]), None);
+        assert_eq!(own_key([(1, "my laptop")].into_iter(), &[]), None);
     }
 
     /// External security review round 3, 2026-11-04. The agent user has no login shell (an install from before this
