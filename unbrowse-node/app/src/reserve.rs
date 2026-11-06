@@ -102,8 +102,19 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
     if !identity {
         return Err("the reserve's poster takes leaves only from a sender with an ERC-8004 identity".into());
     }
+    take_leaf(&book_path(&d), s)
+}
+
+/// The poster's book as the file at `path` holds it. Strict: its roots' leaf lists exist nowhere else, and contributors
+/// adopt from them, so a file that doesn't read is an error and is left for the owner, never written over as empty.
+fn book_at(path: &std::path::Path) -> Result<Book, String> {
+    store::read_json_strict(path, &unbrowse_files::RESERVE_ROOTS)
+}
+
+/// Keeps `s` for the next root in the book at `path`, once, and at most `PER_SENDER` from a sender.
+fn take_leaf(path: &std::path::Path, s: &Sent) -> Result<(), String> {
     let _one = BOOK.locked();
-    let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
+    let mut b = book_at(path)?;
     if b.pending.iter().any(|(l, _, _)| *l == s.leaf) || b.posted.iter().any(|p| p.leaves.contains(&s.leaf)) {
         return Ok(());
     }
@@ -111,7 +122,7 @@ pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
         return Err(format!("at most {PER_SENDER} leaves a sender in a root"));
     }
     b.pending.push((s.leaf, s.from, store::now()));
-    store::write_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS, &b)
+    store::write_json(path, &unbrowse_files::RESERVE_ROOTS, &b)
 }
 
 /// The roots the poster posted from `since` (a block) on, each with its leaf list.
@@ -127,7 +138,7 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     let d = chain.deployed()?;
     let leaves: Vec<FixedBytes<32>> = {
         let _one = BOOK.locked();
-        let b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
+        let b = book_at(&book_path(&d))?;
         if b.pending.is_empty() || store::now() < b.last.saturating_add(interval()) {
             return Ok(None);
         }
@@ -137,7 +148,7 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     let (tx, block) = chain::post_root(chain, keys, root).await?;
     let posted = Posted { root, leaves: leaves.clone(), block, tx };
     let _one = BOOK.locked();
-    let mut b: Book = store::read_json(&book_path(&d), &unbrowse_files::RESERVE_ROOTS);
+    let mut b = book_at(&book_path(&d))?;
     b.pending.retain(|(l, _, _)| !leaves.contains(l));
     b.posted.push(posted.clone());
     b.last = store::now();
@@ -157,7 +168,9 @@ pub async fn post_due(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Res
     Ok(Some(posted))
 }
 
-/// Sends the poster at `endpoint` each of `leaves`, signed by this node's owner key.
+/// Sends the poster at `endpoint` each of `leaves`, signed by this node's owner key. A poster's refusal is about one
+/// leaf (its sender's limit for the root, say), so it is said and the rest still go, and a pass goes on to read the
+/// roots that hold the leaves it took. Only a poster that can't be reached is an error.
 pub async fn send(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), endpoint: &str, leaves: &[FixedBytes<32>]) -> Result<(), String> {
     let d = chain.deployed()?;
     let key = chain::owner_signer(keys)?;
@@ -173,7 +186,7 @@ pub async fn send(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), endpoint: 
             .await
             .map_err(|e| format!("sending a leaf to the reserve's poster: {e}"))?;
         if !r.status().is_success() {
-            return Err(format!("the reserve's poster refused a leaf: {}", r.text().await.unwrap_or_default()));
+            eprintln!("listing: the reserve's poster refused leaf {leaf:#x}, sent again next pass: {}", r.text().await.unwrap_or_default());
         }
     }
     Ok(())
@@ -220,6 +233,44 @@ pub async fn tick(node: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The book holds the only copy of its roots' leaf lists: one that doesn't read is left as it is, and no leaf is
+    /// taken over it.
+    #[test]
+    fn a_book_that_wont_read_is_never_written_over() {
+        let home = store::scratch_home("reserve-book");
+        let path = home.join("reserve-roots.json");
+        std::fs::write(&path, "{ not a book").unwrap();
+        let s = Sent { leaf: FixedBytes::repeat_byte(7), from: Address::repeat_byte(1), sig: String::new() };
+        assert!(take_leaf(&path, &s).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not a book");
+    }
+
+    /// A poster that refuses one leaf doesn't keep the node from sending the next, or from reading the roots after.
+    #[tokio::test]
+    async fn a_refused_leaf_holds_up_no_other() {
+        use std::io::{Read, Write};
+        let _home = store::scratch_home("reserve-refused");
+        let poster = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", poster.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut seen = 0;
+            for answer in ["403 Forbidden", "200 OK"] {
+                let Ok((mut c, _)) = poster.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                seen += 1;
+                let _ = write!(c, "HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+            seen
+        });
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let chain = chain::Chain::default();
+        *chain.deployment.locked() = Some(chain::Deployment::default());
+        send(&chain, &keys, &at, &[FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2)]).await.expect("a refusal is about one leaf");
+        assert_eq!(served.join().unwrap(), 2, "the second leaf went");
+    }
 
     /// A sender signs each leaf for one deployment: the signature recovers to it there, and to no one on another
     /// chain or deployment, so a leaf can't be sent under another's key or replayed to another poster.
