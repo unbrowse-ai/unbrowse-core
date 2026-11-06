@@ -496,6 +496,30 @@ impl Drop for Answering {
     }
 }
 
+/// A body answer being made, on the same terms as [`Answering`]: however it ends, the slot is given back and the asker
+/// is told. A `Bodies` that panics would otherwise take a slot with it, and a few of them leave none.
+struct ServingBody {
+    itx: mpsc::UnboundedSender<Inner>,
+    channel: Option<ResponseChannel<BodyAnswer>>,
+    slot: Slot,
+}
+
+impl ServingBody {
+    fn answer(mut self, answer: BodyAnswer) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Body(c, self.slot, answer));
+        }
+    }
+}
+
+impl Drop for ServingBody {
+    fn drop(&mut self) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Body(c, self.slot, BodyAnswer::of(Err("the node failed making this answer".into()))));
+        }
+    }
+}
+
 /// The node's handle on its network.
 #[derive(Clone)]
 pub struct Net {
@@ -1978,12 +2002,12 @@ fn answer_listings<L: Listings>(itx: &mpsc::UnboundedSender<Inner>, listings: &A
 
 /// Makes a body answer in `slot`, from what the node's store says of the ask.
 fn answer_body<B: Bodies>(itx: &mpsc::UnboundedSender<Inner>, bodies: &Arc<B>, slot: Slot, channel: ResponseChannel<BodyAnswer>, ask: BodyAsk) {
-    let (bodies, itx) = (bodies.clone(), itx.clone());
+    let (bodies, serving) = (bodies.clone(), ServingBody { itx: itx.clone(), channel: Some(channel), slot });
     tokio::spawn(async move {
         let served = tokio::time::timeout(SERVE_TIMEOUT, bodies.serve(slot.peer, &ask.content_id, &ask.payment))
             .await
             .unwrap_or_else(|_| Err("the node didn't find the body in time".into()));
-        let _ = itx.send(Inner::Body(channel, slot, BodyAnswer::of(served)));
+        serving.answer(BodyAnswer::of(served));
     });
 }
 
