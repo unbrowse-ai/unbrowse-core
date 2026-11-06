@@ -1713,6 +1713,25 @@ async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A node set to a network whose RPC isn't answering waits on that network: its lines, its folder and its RPC are that
+/// network's, never the devnet's, while it waits.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "sets the process's chain, which the tests beside it read"]
+async fn a_node_waiting_on_its_network_reads_that_networks_folder() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("rpc-down");
+    let rpc = format!("http://127.0.0.1:{}", crate::testchain::free_port());
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", rpc.clone())]);
+    forget_live();
+    let chain = Chain::default();
+    assert!(chain.start().await.is_err(), "nothing answers there");
+    let (folder, at) = (dir(), url());
+    forget_live();
+    assert_eq!(folder, home.join(arc::ARC_TESTNET.name));
+    assert_eq!(at.as_str(), format!("{rpc}/"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
 /// once worth sending.
 async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {
