@@ -984,6 +984,7 @@ pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
 /// Reads the chain for a held route's entry: one delisted is released and no longer held, one still live takes the fee
 /// the chain shows. A chain that can't be read leaves it as it is.
 async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
+    let _one = peers::HOLDS.lock().await;
     let held = store::load_held();
     let Some(h) = held.iter().find(|h| h.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry)).cloned() else { return };
     let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { return };

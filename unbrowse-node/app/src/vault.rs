@@ -125,6 +125,7 @@ impl Keep {
         };
         let name = sealed_name(slot, site, account);
         let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
+        let _held = store::hold_file(&sealed_file(dir))?;
         let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
         store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all)
@@ -161,6 +162,7 @@ impl Keep {
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
         if let Some((_, dir)) = &self.sealed {
+            let _held = store::hold_file(&sealed_file(dir));
             let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
             if all.remove(&sealed_name(slot, site, account)).is_some() {
                 let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
@@ -198,6 +200,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
     if account.is_empty() {
         return Err("enter the account name".into());
     }
+    let _held = store::hold_file(&path())?;
     let mut all = list();
     if all.iter().any(|l| l.site == site && l.account == account) {
         return Err(format!("{account} on {site} is already in the vault"));
@@ -229,6 +232,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
 }
 
 pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
+    let _held = store::hold_file(&path())?;
     let mut all = list();
     let before = all.len();
     all.retain(|l| !(l.site == site && l.account == account));
@@ -244,6 +248,7 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
 /// sign-in was turned on. Read before it is kept, so a key that makes no codes is refused here, not at sign-in.
 pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) -> Result<Login, String> {
     unbrowse_core::CodeKey::parse(key).ok_or("that isn't a one-time code key: paste the otpauth:// address or the secret the site showed")?;
+    let _held = store::hold_file(&path())?;
     let mut all = list();
     let l = all.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     keep.put(Slot::Code, site, account, key.trim())?;
@@ -277,6 +282,7 @@ pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Re
 
 /// Rotates a derived password: the counter goes up, so the next one is new and the old one is gone.
 pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
+    let _held = store::hold_file(&path())?;
     let mut all = list();
     let l = all.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     if l.kind != "derived" {
@@ -1049,6 +1055,8 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
 /// login saved in an app comes in under the site `apps` says the app's logins belong to.
 pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported, String> {
     let (logins, mut skipped) = read_export_with(text, apps)?;
+    // From here to the write: the list is the file as it stands now, and a login added meanwhile waits rather than goes.
+    let _held = store::hold_file(&path())?;
     let mut all = list();
     let mut done = Imported::default();
     for l in logins {
@@ -1479,6 +1487,32 @@ mod tests {
         let bound = route_sending_pw(&["https://example.com/api"], Some("vault:card:visa:cvv"));
         assert_eq!(cards_in(&bound, &Default::default()).len(), 1);
         assert!(fill_inputs(&keep, &keys, &bound, &Default::default(), false).is_err());
+    }
+
+    /// Each process keeps the whole file, so a write that isn't held takes back what another just added: a login the
+    /// owner saved is gone from the index, or its sealed password is (TRUST-12.2).
+    #[test]
+    fn two_writers_of_the_vault_lose_nothing() {
+        let keys = with_login();
+        let home = store::home();
+        std::thread::scope(|t| {
+            for w in 0..4 {
+                let (keys, home) = (&keys, &home);
+                t.spawn(move || {
+                    store::use_home(home);
+                    let keep = Keep::sealed(true, keys, home).unwrap();
+                    for i in 0..10 {
+                        add(&keep, "two-writers.example", &format!("user{w}-{i}"), "stored", Some("kept"), "You").unwrap();
+                    }
+                });
+            }
+        });
+        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        let saved: Vec<Login> = list().into_iter().filter(|l| l.site == "two-writers.example").collect();
+        assert_eq!(saved.len(), 40, "every login is in the index");
+        for l in saved {
+            assert_eq!(keep.get(Slot::Password, &l.site, &l.account).unwrap(), "kept", "and its password was kept");
+        }
     }
 
     /// A login goes to its own site and its subdomains, never a lookalike.

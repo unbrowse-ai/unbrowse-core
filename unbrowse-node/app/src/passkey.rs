@@ -320,6 +320,7 @@ fn open(sealer: &Sealer, p: &Passkey) -> Result<Secret, String> {
 
 /// Keeps a credential in `dir`'s vault, sealed. The same credential again replaces its entry.
 fn keep(dir: &Path, sealer: &Sealer, s: &Secret, how: How) -> Result<Passkey, String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let id = short_id(&s.credential_id);
     let mut p = Passkey { id: id.clone(), site: s.rp_id.clone(), account: s.user_name.clone(), created: store::now(), used: None, how, sealed: String::new() };
@@ -337,6 +338,7 @@ fn secrets_for(dir: &Path, sealer: &Sealer, site: &str) -> Vec<(Passkey, Secret)
 
 /// Writes a passkey's new signature counter back, sealed, and when it was used.
 fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64>) -> Result<(), String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let p = all.iter_mut().find(|p| p.id == id).ok_or("no such passkey")?;
     let mut s = open(sealer, p)?;
@@ -352,6 +354,7 @@ fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64
 
 /// Removes a passkey from `dir`'s vault.
 pub fn remove_in(dir: &Path, id: &str) -> Result<View, String> {
+    let _held = store::hold_file(&file(dir))?;
     let mut all = list_in(dir);
     let i = all.iter().position(|p| p.id == id.trim()).ok_or("no such passkey: `unbrowse-node passkey list` names them")?;
     let gone = all.remove(i);
@@ -1446,6 +1449,28 @@ mod tests {
         assert!(refused.contains("script ran"), "{refused}");
         assert!(no_script_left_behind("scripted-pk.example", &Browser::At("9222".into())).is_ok(), "a browser the owner named is theirs");
         assert!(no_script_left_behind("clean-pk.example", &Browser::Node).is_ok());
+    }
+
+    /// A site's credential exists only here, so a write that takes back another's loses it for good, and a removal put
+    /// back by a counter brings a passkey the owner deleted back to life (TRUST-08.1).
+    #[test]
+    fn two_writers_of_the_passkeys_lose_nothing() {
+        let (dir, keys) = (temp("two-writers"), root());
+        let sealer = sealer(&keys).unwrap();
+        std::thread::scope(|t| {
+            for w in 0..4 {
+                let (dir, sealer) = (&dir, &sealer);
+                t.spawn(move || {
+                    for i in 0..10 {
+                        let mut c = credential();
+                        c["credentialId"] = json!(format!("{}{w}{i}", c["credentialId"].as_str().unwrap()));
+                        keep(dir, sealer, &Secret::from_cdp(&c).unwrap(), How::Manual).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(list_in(&dir).len(), 40, "every passkey kept is there");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
