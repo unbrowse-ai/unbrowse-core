@@ -89,10 +89,12 @@ impl Registry for Registries {
 }
 
 /// What this node answers when a seeker asks for a site's listings: its own signed listings for that site, each with
-/// its leaf, root and proof, whose entries are live on the chain; and, when the owner has turned on holding (§6 serving
+/// its leaf, root and proof, whose entries are live on the chain; when the owner has turned on holding (§6 serving
 /// role) and the node isn't in light mode, the signed listings of the other contributors' routes it holds for that
-/// site. A light node serves nothing for others (R1.11). Its own come first, then those it holds, each newest first:
-/// an answer carries what fits of them in that order (`unbrowse_net` bounds it).
+/// site; and, by default, the listings of the routes it fetched and keeps (R7.21, spec §103): a route stays findable
+/// while its contributor is offline, by whoever kept its body. A light node serves nothing for others (R1.11). Its own
+/// come first, then those it holds, then those it keeps: an answer carries what fits of them in that order
+/// (`unbrowse_net` bounds it).
 struct ServedListings(Arc<Node>);
 
 /// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.
@@ -109,6 +111,22 @@ static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Counts the node's listings changing (`listings_changed`): a reading that began before a change doesn't land after it.
 static OWN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long the listings of kept routes answer seekers before the chain is read again: as `OWN_LISTINGS_FOR`, so a flood
+/// of asks is a read a minute, and a route its contributor delisted stops being served within that.
+const KEPT_LISTINGS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Each node's kept routes' listings, as last checked against the chain, by its owner's wallet.
+static KEPT: std::sync::Mutex<Option<std::collections::HashMap<Address, (std::time::Instant, Vec<Listing>)>>> = std::sync::Mutex::new(None);
+
+/// Held while the chain is read for `KEPT`.
+static READING_KEPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whether a kept route's listing is one to serve: never in light mode (R1.11), never one its contributor withdrew,
+/// only with its body on disk to back it, and never this node's own, which are served as its own.
+fn serves_kept(light: bool, withdrawn: bool, has_body: bool, own: bool) -> bool {
+    !light && !withdrawn && has_body && !own
+}
 
 /// The most bytes one signed listing may take in an answer: a provider's answer carries many, within the network's
 /// bound on an answer.
@@ -192,6 +210,42 @@ impl ServedListings {
     }
 }
 
+impl ServedListings {
+    /// The signed listings of the routes this node fetched and keeps, each checked against the chain. A keeper holds the
+    /// listing it paid under (`listing::held_listing`), on disk, so a restart keeps serving it. A seeker checks every
+    /// listing itself, so a keeper can neither change one nor make one up.
+    async fn kept(&self, me: Address) -> Vec<Listing> {
+        let cached = KEPT.locked().get_or_insert_with(Default::default).get(&me).cloned();
+        if let Some((at, ls)) = &cached {
+            if at.elapsed() < KEPT_LISTINGS_FOR {
+                return ls.clone();
+            }
+        }
+        // One reading at a time: anyone else is answered from what was read last.
+        let Ok(_one) = READING_KEPT.try_lock() else { return cached.map(|(_, ls)| ls).unwrap_or_default() };
+        let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok();
+        let light = store::load_settings().light;
+        let mut out = Vec::new();
+        for r in store::load_routes() {
+            let Some(f) = r.fetched else { continue };
+            let Ok(id) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
+            if !serves_kept(light, self.0.share.withdrawn(id), crate::recipe::load_body(&f.content_id).is_some(), false) {
+                continue;
+            }
+            let Some(p) = listing::held_listing(&self.0.chain, id) else { continue };
+            let Ok(v) = listing::verify(&self.0.chain, &p).await else { continue };
+            if !serves_kept(light, false, true, v.contributor == me || Some(v.contributor) == wallet) {
+                continue;
+            }
+            let Some(signed) = serde_json::to_value(&p).ok().filter(|s| s.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
+            let Some(site) = unbrowse_net::site_of(&p.listing.site) else { continue };
+            out.push(Listing { entry_id: format!("{id:#x}"), site, description: p.listing.terms.description.clone(), contributor: format!("{:#x}", v.contributor), fee: v.fee, signed: Some(signed) });
+        }
+        KEPT.locked().get_or_insert_with(Default::default).insert(me, (std::time::Instant::now(), out.clone()));
+        out
+    }
+}
+
 impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
@@ -212,6 +266,11 @@ impl Listings for ServedListings {
                 let Some(p) = h.entry_id.parse::<FixedBytes<32>>().ok().and_then(|id| self.0.share.known_as(id, &h.description)) else { continue };
                 let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
                 out.push(Listing { entry_id: h.entry_id, site: site.to_string(), description: h.description, contributor: h.contributor, fee: h.fee, signed: Some(signed) });
+            }
+        }
+        for l in self.kept(me).await.into_iter().filter(|l| l.site == site) {
+            if !out.iter().any(|o| o.entry_id == l.entry_id && o.description == l.description) {
+                out.push(l);
             }
         }
         out
@@ -450,9 +509,11 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
     // chain, which learns of a listing only at its first claim (R2.18).
     let _: Address = me.parse().map_err(|e| format!("{e}"))?;
+    // And of the routes it keeps, so a seeker finds them while their contributor is offline (spec §103).
+    let light = store::load_settings().light;
     let sites: std::collections::BTreeSet<String> = store::load_routes()
         .iter()
-        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || (r.fetched.is_some() && !light))
         .filter_map(|r| unbrowse_net::site_of(&r.site))
         .collect();
     tokio::spawn(async move {
@@ -494,6 +555,7 @@ pub async fn leave(node: &Node) {
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
 pub async fn listings_changed() {
+    KEPT.locked().take();
     OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *OWN.locked() = None;
 }
@@ -925,6 +987,16 @@ mod tests {
         assert!(!holds(entry(3)).await);
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A keeper serves what it can back: a body on disk, a listing still standing, and nothing in light mode.
+    #[test]
+    fn a_keeper_serves_only_what_it_can_back() {
+        assert!(serves_kept(false, false, true, false), "by default, a kept route is served");
+        assert!(!serves_kept(true, false, true, false), "a light node serves nothing for others (R1.11)");
+        assert!(!serves_kept(false, true, true, false), "one its contributor withdrew");
+        assert!(!serves_kept(false, false, false, false), "one whose body the store let go of");
+        assert!(!serves_kept(false, false, true, true), "this node's own is served as its own");
     }
 
     /// Two nodes on one Anvil chain, in a scratch folder: one lists a route for a site, the other names the site and
