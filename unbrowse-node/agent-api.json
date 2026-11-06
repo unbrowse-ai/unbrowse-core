@@ -7760,6 +7760,23 @@
       }
     },
     {
+      "command": "share_approve",
+      "description": "The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8).",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "shareApprove",
+        "py": "share_approve"
+      }
+    },
+    {
       "command": "share_route",
       "description": "Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route.",
       "input": {

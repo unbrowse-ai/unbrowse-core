@@ -180,7 +180,7 @@ class Node:
         (self.data / "networks/arc-testnet.json").write_text(json.dumps(network_file, indent=2))
         (self.data / "settings.json").write_text(json.dumps({
             "map_while_browsing": False, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": self.api,
-            "storage_gb": 1.0, "excluded": [], "share_routes": "all", "share_notice_seen": True, "private_network": True,
+            "storage_gb": 1.0, "excluded": [], "share_routes": "all", "share_notice_seen": True, "share_previewed": True, "private_network": True,
             "peer_network": True, "light": False, "auto_update": False, "passkeys": False,
             "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5}))
         # The node holds off the network until its terms are acknowledged; a node with no window does it from a shell.
