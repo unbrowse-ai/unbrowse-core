@@ -762,7 +762,7 @@ mod tests {
         let site = "DUMMY-SITE-WORDS Dear John Smith, account 4111";
         let errors = [
             E::Failed { step: 2, url: "https://bank.example/acct/42?session=DUMMY-TOKEN-1".into(), status: 403, body: site.into() },
-            E::NotAnAnswer { status: 200, why: site.into() },
+            E::NotAnAnswer { status: 200, why: site.into(), challenge: false },
             E::MissingInput("john_smith_email".into()),
             E::MissingMinted("DUMMY-COOKIE".into()),
             E::Refused(format!("bank.example: {site}")),
