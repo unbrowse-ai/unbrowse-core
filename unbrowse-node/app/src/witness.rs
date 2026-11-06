@@ -178,6 +178,35 @@ const WAITING: u8 = 1;
 const DRAWN: u8 = 2;
 const DONE: u8 = 3;
 
+/// One duty at a time on a wallet's file: a pass reads it, works through its rounds and writes it back, so a request
+/// the owner sends during a pass would otherwise be written over and its round never tracked.
+static DUTY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What a node does next with a drawn round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Commit,
+    Reveal,
+    Settle,
+    Wait,
+}
+
+/// A drawn round's next step for a node: `bit` is its witness bit, zero when it wasn't drawn; `mine` whether it asked
+/// for the round. A witness past its commit window has no answer left to give, so nothing of its own holds the round up:
+/// it settles a stalled round like any other witness, and a round with a silent seat doesn't stay drawn for good.
+fn turn(bit: u8, committed: u8, revealed: u8, mine: bool, now: u64, commit_end: u64, reveal_end: u64) -> Turn {
+    if bit != 0 && committed & bit == 0 && now < commit_end {
+        return Turn::Commit;
+    }
+    if committed & bit != 0 && revealed & bit == 0 && (now >= commit_end || committed == ALL) && now < reveal_end {
+        return Turn::Reveal;
+    }
+    if (mine && (now >= reveal_end || revealed == ALL)) || now >= reveal_end + STALLED_SECS {
+        return Turn::Settle;
+    }
+    Turn::Wait
+}
+
 /// One pass of the witness duty for the wallet `keys` holds (see the module's notes): enlisting or leaving the list as
 /// `on` says, then every open round it can move. The writes it made.
 pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Result<u32, String> {
@@ -201,11 +230,14 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     if on {
         let b = s.bondOf(me).call().await.map_err(e)?;
         let counted = dm.ownCounted(me, routes.clone()).call().await.map_err(e)?;
-        let epoch = dm.epoch().call().await.map_err(e)?;
-        if !b.left && repledge(w.on, w.pledge, w.until, counted, epoch)
+        if !b.left && repledge(w.on, w.pledge, counted)
             && try_send!(dm.enlist(counted, routes.clone()), "enlisting as a domain witness")
         {
             enlisted = true;
+            writes += 1;
+        } else if w.on && counted.is_zero() && try_send!(dm.unenlist(), "leaving the domain witnesses") {
+            // Nothing of its own counts now, so a commit would be refused: it comes off the list until something does.
+            enlisted = false;
             writes += 1;
         }
     } else if enlisted && try_send!(dm.unenlist(), "leaving the domain witnesses") {
@@ -217,6 +249,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     if on && (enlisted || writes > 0) {
         chain::approve(&p, d.domains, d.unb, me, U256::MAX).await?;
     }
+    let _one = DUTY.lock().await;
     let mut duty = load(me);
     let total = dm.rounds().call().await.map_err(e)?;
     // A node that starts watching late doesn't read the whole history: rounds older than a pass's worth are others'.
@@ -233,7 +266,8 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     let (number, now) = (head.header.number, head.header.timestamp);
     let mut fetched = BTreeSet::new();
     let mut still = Vec::new();
-    for id in std::mem::take(&mut duty.open) {
+    // `duty.open` stands until the pass is over: an answer is written to the file mid-pass, with every round still in it.
+    for id in duty.open.clone() {
         let r = dm.roundOf(U256::from(id)).call().await.map_err(e)?;
         let state: u8 = r.state;
         let k = r.witnesses.iter().position(|w| *w == me);
@@ -252,29 +286,46 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                 if k.is_none() && !mine {
                     continue;
                 }
-                if bit != 0 && r.committed & bit == 0 {
-                    if now < r.commitEnd && fetched.len() < FETCHES_PER_PASS && fetched.insert(r.domain.clone()) {
-                        match fetch(&r.domain).await {
-                            Ok(found) => {
-                                let c = dm.commitment(rid, me, found.unwrap_or_default(), salt(&signer, d.domains, id)?).call().await.map_err(e)?;
-                                if try_send!(dm.commit(rid, c, routes.clone()), "committing a domain witness's answer") {
-                                    duty.answers.insert(id, found.unwrap_or_default());
-                                    writes += 1;
+                match turn(bit, r.committed, r.revealed, mine, now, r.commitEnd, r.revealEnd) {
+                    Turn::Commit => {
+                        // An answer already kept may be on the chain from a commit whose receipt never came: it is the
+                        // only one that can be revealed, so it is sent again and never fetched anew.
+                        let kept = duty.answers.get(&id).copied();
+                        let answer = match kept {
+                            Some(a) => Some(a),
+                            None if fetched.len() < FETCHES_PER_PASS && fetched.insert(r.domain.clone()) => match fetch(&r.domain).await {
+                                Ok(found) => Some(found.unwrap_or_default()),
+                                Err(why) => {
+                                    eprintln!("witness: {} gave no answer: {why}", r.domain);
+                                    None
                                 }
+                            },
+                            None => None,
+                        };
+                        if let Some(found) = answer {
+                            let c = dm.commitment(rid, me, found, salt(&signer, d.domains, id)?).call().await.map_err(e)?;
+                            // On the file before the write goes out: a commit that lands with no answer kept can never be
+                            // revealed, which loses the fee and, a majority short, burns the requester's deposit.
+                            duty.answers.insert(id, found);
+                            keep(me, &duty)?;
+                            if try_send!(dm.commit(rid, c, routes.clone()), "committing a domain witness's answer") {
+                                writes += 1;
                             }
-                            Err(why) => eprintln!("witness: {} gave no answer: {why}", r.domain),
                         }
                     }
-                } else if bit != 0 && r.revealed & bit == 0 && (now >= r.commitEnd || r.committed == ALL) && now < r.revealEnd {
-                    if let Some(found) = duty.answers.get(&id).copied() {
-                        if try_send!(dm.reveal(rid, found, salt(&signer, d.domains, id)?), "revealing a domain witness's answer") {
+                    Turn::Reveal => {
+                        if let Some(found) = duty.answers.get(&id).copied() {
+                            if try_send!(dm.reveal(rid, found, salt(&signer, d.domains, id)?), "revealing a domain witness's answer") {
+                                writes += 1;
+                            }
+                        }
+                    }
+                    Turn::Settle => {
+                        if try_send!(dm.settle(rid), "settling a domain request") {
                             writes += 1;
                         }
                     }
-                } else if ((mine && (now >= r.revealEnd || r.revealed == ALL)) || now >= r.revealEnd + STALLED_SECS)
-                    && try_send!(dm.settle(rid), "settling a domain request")
-                {
-                    writes += 1;
+                    Turn::Wait => {}
                 }
                 still.push(id);
             }
@@ -300,15 +351,15 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
 }
 
 /// Whether the duty enlists again, pledging `counted`, its own stake that counts now: when it isn't on the list; when
-/// its pledge is more than counts, since a draw would pass over it and it couldn't commit; when the stake it enlisted
-/// with lapses within an epoch and its checks have renewed it; or when what counts has doubled. Each enlisting passes
-/// the wallet over for requests already made (R4.15 item 2), so the duty doesn't re-pledge on every change. A client
+/// its pledge is more than counts, since a draw would pass over it and it couldn't commit; or when what counts has
+/// doubled. Each enlisting passes the wallet over for requests already made (R4.15 item 2), so the duty doesn't re-pledge
+/// on every change. Checked stake counts until it is taken off (spec §91), so an enlistment never lapses. A client
 /// choice, as every node's duty is.
-pub(crate) fn repledge(on: bool, pledge: U256, until: u64, counted: U256, epoch: u64) -> bool {
+pub(crate) fn repledge(on: bool, pledge: U256, counted: U256) -> bool {
     if counted.is_zero() {
         return false;
     }
-    !on || counted < pledge || (until <= epoch + 1 && counted >= pledge) || counted >= pledge * U256::from(2u8)
+    !on || counted < pledge || counted >= pledge * U256::from(2u8)
 }
 
 /// The routes `me`'s own stake counts on now (R6.27), ascending: every route it ever staked on whose stake counts.
@@ -372,6 +423,7 @@ pub async fn request(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain
     }
     let tx = format!("{:#x}", r.transaction_hash);
     let id = dm.openOf(keccak256(domain.as_bytes())).call().await.map_err(|e| e.to_string())?;
+    let _one = DUTY.lock().await;
     let mut duty = load(me);
     duty.own.push(id);
     duty.open.push(id);
@@ -634,12 +686,30 @@ pub(crate) mod tests {
     #[test]
     fn the_duty_repledges_only_when_it_must_or_gains_much() {
         let u = |x: u64| U256::from(x);
-        assert!(repledge(false, u(0), 0, u(10), 5), "off the list, with stake that counts");
-        assert!(!repledge(false, u(0), 0, u(0), 5), "nothing counts: no witness");
-        assert!(repledge(true, u(10), 9, u(8), 5), "pledged more than counts");
-        assert!(!repledge(true, u(10), 9, u(12), 5), "a little more counts: kept, the draws already made still find it");
-        assert!(repledge(true, u(10), 9, u(20), 5), "doubled");
-        assert!(repledge(true, u(10), 6, u(10), 5), "about to lapse, and its checks renewed it");
+        assert!(repledge(false, u(0), u(10)), "off the list, with stake that counts");
+        assert!(!repledge(false, u(0), u(0)), "nothing counts: no witness");
+        assert!(repledge(true, u(10), u(8)), "pledged more than counts");
+        assert!(!repledge(true, u(10), u(12)), "a little more counts: kept, the draws already made still find it");
+        assert!(repledge(true, u(10), u(20)), "doubled");
+    }
+
+    /// A witness that gave no answer in time can still settle: it isn't held at its own missed commit (MONEY-04). Each
+    /// duty falls in its own window, and a round nobody drew it for is only ever settled.
+    #[test]
+    fn each_turn_of_a_drawn_round_falls_in_its_window() {
+        let (ce, re) = (100, 200);
+        let turn_at = |bit, committed, revealed, mine, now| turn(bit, committed, revealed, mine, now, ce, re);
+        assert_eq!(turn_at(1, 0, 0, false, 50), Turn::Commit, "drawn, in the commit window");
+        assert_eq!(turn_at(1, 1, 0, false, 50), Turn::Wait, "committed, others still may");
+        assert_eq!(turn_at(1, ALL, 0, false, 50), Turn::Reveal, "everyone committed: the reveal opens early");
+        assert_eq!(turn_at(1, 1, 0, false, 150), Turn::Reveal, "the commit window is over");
+        assert_eq!(turn_at(1, 1, 1, false, 150), Turn::Wait, "revealed");
+        assert_eq!(turn_at(1, 0, 0, false, 150), Turn::Wait, "missed its commit, the reveal window runs");
+        assert_eq!(turn_at(1, 0, 0, false, 200 + STALLED_SECS), Turn::Settle, "missed its commit and the round stalled");
+        assert_eq!(turn_at(1, 1, 0, false, 200 + STALLED_SECS), Turn::Settle, "committed, never revealed, stalled");
+        assert_eq!(turn_at(0, 0, 0, true, 200), Turn::Settle, "the requester settles at the window's end");
+        assert_eq!(turn_at(0, ALL, ALL, true, 150), Turn::Settle, "the requester settles once all have revealed");
+        assert_eq!(turn_at(0, ALL, 0, false, 150), Turn::Wait, "not its round");
     }
 
     /// Makes the own stake of `n` witnesses count (R6.27): a fresh payer pays one counting line on each witness's entry,
