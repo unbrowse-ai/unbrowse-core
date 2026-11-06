@@ -267,7 +267,7 @@ pub fn types() -> Map<String, Value> {
                 json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "root": s(), "inputs": list(r("KeptRouteInput")),
                     "steps": int(), "browser_assisted": yes(), "write": yes(), "provisional": yes(), "learned_at": int(),
                     "stats": all(json!({ "calls": int(), "passed": int(), "last_ms": int_null(), "last_at": int_null(), "last_error": s_null(),
-                        "pass_days": int(), "last_pass_day": int() })),
+                        "pass_days": int(), "last_pass_day": int(), "fields_rule": int() })),
                     "listing": or_null(all(json!({ "entry_id": s(), "tx": s(), "listed_at": int(), "live": yes() }))),
                     "yours": yes(),
                     // The socket a route opens, and the learner's graph of its steps: the node's own records, read back
