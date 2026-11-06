@@ -17,7 +17,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins, import_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, open_link, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
 pub const Text = live.Text;
@@ -76,6 +76,8 @@ pub const App = struct {
     phrase: ?[]u8 = null,
     /// What the last password import did, as the node answered (counts only, no passwords).
     imported: ?[]u8 = null,
+    /// What the link being shown names, as the node answered.
+    link: ?[]u8 = null,
 
     activity_tab: usize = 0,
     exclude: ui.TextBuffer = .{},
@@ -117,6 +119,7 @@ pub const App = struct {
         a.forgetSecrets();
         a.clearRun();
         a.wipe(&a.imported);
+        a.wipe(&a.link);
         a.eye.deinit();
         a.picture.deinit();
         a.hands_pic.deinit();
@@ -247,7 +250,20 @@ pub const App = struct {
         a.err.len = 0;
         a.clearRun();
         a.wipe(&a.imported);
+        a.wipe(&a.link);
         for (&a.fields) |*f| f.clear();
+    }
+
+    pub fn wipeLink(a: *App) void {
+        a.wipe(&a.link);
+    }
+
+    /// Shows what an `unbrowse://` link names. A link can come from any page, so this only ever asks the node what's
+    /// there: nothing here calls a route or pays, and what the dialog shows offers neither.
+    pub fn openLink(a: *App, link: []const u8) void {
+        a.open(.open_link);
+        a.target.set(link);
+        a.store.actWith(.open_link, "link", "open_link", .{ .link = link });
     }
 
     pub fn close(a: *App) void {
@@ -405,6 +421,10 @@ pub const App = struct {
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
+            },
+            .open_link => {
+                a.wipe(&a.link);
+                a.link = a.gpa.dupe(u8, d.text) catch null;
             },
             .vault_import => {
                 a.wipe(&a.imported);

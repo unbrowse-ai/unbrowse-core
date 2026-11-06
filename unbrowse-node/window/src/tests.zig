@@ -9,6 +9,7 @@ const shell = @import("shell.zig");
 
 test {
     _ = @import("types.zig");
+    _ = @import("links.zig");
     _ = @import("fmt.zig");
     _ = @import("api.zig");
     _ = @import("door.zig");
@@ -734,6 +735,40 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is a network fee"));
     try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
     try std.testing.expect(!t.containsText("UNB a fetch"));
+}
+
+test "a link shows what it names in its lister's words, and offers nothing but Close" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.openLink("unbrowse://example.com/0xab");
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "open_link") != null);
+    t.settle(1);
+    try std.testing.expect(t.containsText("Nothing has been called or paid."));
+    try std.testing.expect(t.containsText("Looking on the network"));
+
+    a.link = try a.gpa.dupe(u8,
+        \\{"link":"unbrowse://example.com/0xab","site":"example.com","routes":[{"id":"0xab","remote":true,"fee":0.5,"contributor":"0xc0ffee",
+        \\"listed_as":{"site":"example.com","what":"Search flights"}}],"next":"Nothing was called or paid."}
+    );
+    t.settle(1);
+    try std.testing.expect(t.containsText("Search flights"));
+    try std.testing.expect(t.containsText("unchecked"));
+    try std.testing.expect(t.containsText("Close"));
+    try std.testing.expect(!t.containsText("Call the route"));
+    // It stays until the owner closes it: nothing in the view takes it down.
+    t.settle(600);
+    try std.testing.expect(a.dialog_open and t.containsText("Search flights"));
+
+    a.wipeLink();
+    a.link = try a.gpa.dupe(u8,
+        \\{"link":"unbrowse://example.com","site":"example.com","routes":[],"unavailable":"Settlement isn't deployed here","next":""}
+    );
+    t.settle(1);
+    try std.testing.expect(t.containsText("can't prove other nodes' routes"));
+    try std.testing.expect(!t.containsText("No route on the network"));
+    a.close();
 }
 
 test "a payment ask shows the card and the site it goes to, and Approve answers it" {

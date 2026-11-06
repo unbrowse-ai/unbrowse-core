@@ -368,6 +368,25 @@ pub const Res = enum {
     }
 };
 
+/// One route an `unbrowse://` link names: this node's own, or another's (`listed_as`, in its lister's words).
+pub const LinkRoute = struct {
+    pub const Listed = struct { site: []const u8 = "", what: []const u8 = "" };
+    id: []const u8 = "",
+    what: []const u8 = "",
+    remote: bool = false,
+    fee: f64 = 0,
+    contributor: []const u8 = "",
+    listed_as: Listed = .{},
+};
+
+/// What the node answers for a link.
+pub const LinkPreview = struct {
+    link: []const u8 = "",
+    site: []const u8 = "",
+    routes: []const LinkRoute = &.{},
+    unavailable: ?[]const u8 = null,
+};
+
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 
 test "parse a route and an eye event" {

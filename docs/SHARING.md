@@ -399,3 +399,20 @@ Tests (`rank/reputation.rs`, `api.rs`, `chain/`):
 - `the_switch_test_is_monotone_and_ties_keep_the_incumbent`
 - `a_routes_entries_reach_an_agent_default_first_and_tagged`
 - `the_chain_shows_each_use_key_and_send_reputation_reads` (Anvil, ignored)
+
+## 8. Links
+
+Every listed route has an address you can share. `unbrowse_search` and `unb search` show it as `link`:
+
+```text
+unbrowse://example.com             the routes the network lists for a site
+unbrowse://example.com/0x<entry>   one route, by its entry id
+```
+
+The entry id comes from the route's body, so a link keeps naming the same body. A route only your node holds has no link.
+
+Open a link with `unb open <link>`, `unbrowse_open` or `open(link)` in the SDKs. On a Mac, clicking one opens Unbrowse.app, which shows what the link names. The node reads the listings from the network, checks them against the chain (spec §102) and says so when it can't.
+
+Any page can fire a link at your machine, so opening one calls nothing and pays nothing. A link can name a site and one entry. The node refuses anything else, such as a port, a login, a query or a non-ASCII host. To use a route, call it by its id: the key's cap and your per-fetch maximum apply as usual.
+
+Linux and Windows builds take a link as an argument to the window, but no installer registers the scheme there yet.
