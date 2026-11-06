@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+unbrowse-files = { path = "../files" }
 data-encoding = "2"
 hex = "0.4"
 hmac = "0.12"
