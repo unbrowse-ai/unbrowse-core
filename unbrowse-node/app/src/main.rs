@@ -212,6 +212,12 @@ impl Node {
         matches!(*self.identity.reading(), Some(Ok(_)))
     }
 
+    /// The peer network, while the node is on it. `net` stays set once it has joined, and a restart that couldn't go
+    /// through leaves it set and stopped: nothing asked of a stopped network says anything about the peers it reached.
+    pub fn peers(&self) -> Option<&unbrowse_net::Net> {
+        self.net.get().filter(|n| !n.stopped())
+    }
+
     /// The key store, once reading it can't stop on a dialog.
     pub fn key(&self) -> Result<&(dyn KeyStore + Send + Sync), String> {
         if self.unlocked() { Ok(self.keys.as_ref()) } else { Err(WAITING_FOR_KEY.into()) }

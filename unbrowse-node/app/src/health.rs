@@ -76,14 +76,22 @@ fn network(n: &Node) -> Result<String, String> {
     if update::below_minimum() {
         return Err(format!("this node is older than the network takes ({}): it joins once it has updated", update::min_version().unwrap_or_default()));
     }
-    if n.net.get().is_some() {
+    if n.peers().is_some() {
         return Ok("joined".into());
+    }
+    if n.net.get().is_some() {
+        return Err("left the peer network to restart, and didn't start again: restart the node to rejoin".into());
     }
     to_join(n)?;
     Err(match JOIN_ERROR.locked().clone() {
         Some(e) => format!("joining: {e}"),
         None => "joining".into(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn network_said(n: &Node) -> Result<String, String> {
+    network(n)
 }
 
 /// What a node the owner keeps off the network is: local, and ready as that (R1.35).
