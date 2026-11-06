@@ -536,6 +536,25 @@ impl Runner {
 
 }
 
+impl Runner {
+    /// The cookies an answer from the jar's own host sets join the jar, as a browser keeps them: a sign-in's session
+    /// (set on its redirect too, which the transport hands on), or a session the site renewed, is the one the calls
+    /// after this one send. A cookie set empty is taken out. Another host's cookies never join the jar.
+    fn keep_set_cookies(&mut self, ex: &Exchange) {
+        let Some((_, home)) = self.home.as_ref() else { return };
+        if !ex.url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(home)) {
+            return;
+        }
+        for (name, value) in ex.set_cookies() {
+            if value.is_empty() {
+                self.jar.remove(&name);
+            } else {
+                self.jar.insert(name, value);
+            }
+        }
+    }
+}
+
 impl Fetch for Runner {
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.transport.allows(req)
@@ -580,6 +599,7 @@ impl Fetch for Runner {
         let with_cookies = self.with_session_cookies(req);
         let req = &with_cookies;
         let plain = self.transport.fetch(req)?;
+        self.keep_set_cookies(&plain);
         if plain.status != 403 {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} ({} bytes sent)",
@@ -832,6 +852,48 @@ mod tests {
             Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
             Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] },
         ]
+    }
+
+    /// A session the site sets in an answer is the one the next call sends, as a browser keeps it: a demo bank's
+    /// sign-in route signed in, and the calls after it still went out with the old session and were refused
+    /// ("User login required", 2026-11-06).
+    #[test]
+    fn a_session_an_answer_sets_goes_with_the_next_call() {
+        use crate::trace::{Exchange, Trace};
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let app = axum::Router::new().route(
+                    "/api/me",
+                    axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                        let signed_in = headers.get("cookie").and_then(|c| c.to_str().ok()).is_some_and(|c| c.contains("sid=fresh"));
+                        let body = if signed_in { r#"{"me":"ada"}"# } else { r#"{"me":"guest"}"# };
+                        ([("set-cookie", "sid=fresh; Path=/; HttpOnly"), ("content-type", "application/json")], body)
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        let base = format!("http://{}", rx.recv().unwrap());
+        let me = Exchange {
+            method: "GET".into(),
+            url: format!("{base}/api/me").parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(r#"{"me":"ada"}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let g = build(&[Trace { exchanges: vec![me], inputs: vec![] }], |e| e.url.path() == "/api/me").unwrap();
+        let mut client = RouteClient::new(g);
+        assert_eq!(client.call(&HashMap::new()).unwrap()["me"], "guest", "the first call has no session yet");
+        assert_eq!(client.call(&HashMap::new()).unwrap()["me"], "ada", "the second sends the session the first was given");
     }
 
     /// A route whose target answers with a piece of HTML (a results list a script drops into its page, served as
