@@ -32,6 +32,9 @@ pub struct RouteClient {
     browser: Option<BrowserMint>,
     /// Loaded minted values, by name (cookie or header).
     jar: HashMap<String, String>,
+    /// The jar as this client last read or wrote it, None when there was no file: what a save measures its changes
+    /// against, so it writes what this client changed and not everything it remembers.
+    loaded: Option<HashMap<String, String>>,
     /// Chrome-shaped transport for the plain side of every call.
     chrome: bool,
     /// The page where the flow starts. When a call fails because the site has
@@ -56,7 +59,7 @@ pub struct RouteClient {
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
+        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -189,23 +192,35 @@ impl RouteClient {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
             let path = dir.join(format!("{host}.json"));
             if let Ok(Some(jar)) = unbrowse_files::JAR.read_at(&path) {
-                self.jar = jar;
+                self.loaded = Some(jar);
+                self.jar = self.loaded.clone().unwrap_or_default();
             }
         }
     }
 
-    fn save_jar(&self) {
-        if let (Some(dir), Some(host)) = (&self.store, self.host()) {
-            // A jar a newer node saved is never written over.
-            let path = dir.join(format!("{host}.json"));
-            if unbrowse_files::JAR.writable(&path).is_err() {
-                return;
-            }
-            if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&self.jar) {
-                let _ = unbrowse_files::private::write(&path, &json);
-                let _ = unbrowse_files::private::narrow(dir);
-            }
+    /// Writes what this run changed onto the jar as it stands now ([`jar_after`]): calls and sign-outs run beside each
+    /// other, and one that read the jar earlier never puts back what another took out.
+    fn save_jar(&mut self) {
+        let (Some(dir), Some(host)) = (self.store.clone(), self.host()) else { return };
+        // A jar a newer node saved is never written over.
+        let path = dir.join(format!("{host}.json"));
+        let _held = JAR_WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unbrowse_files::JAR.writable(&path).is_err() {
+            return;
         }
+        let Ok(on_disk) = unbrowse_files::JAR.read_at(&path) else { return };
+        let Some(jar) = jar_after(on_disk, self.loaded.as_ref(), &self.jar) else {
+            eprintln!("   [call] the session for {host} was dropped during the call; it stays dropped");
+            self.jar.clear();
+            self.loaded = None;
+            return;
+        };
+        if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&jar) {
+            let _ = unbrowse_files::private::write(&path, &json);
+            let _ = unbrowse_files::private::narrow(&dir);
+        }
+        self.jar = jar.clone();
+        self.loaded = Some(jar);
     }
 
     fn host(&self) -> Option<String> {
@@ -321,7 +336,7 @@ impl RouteClient {
         };
         // The fresh walk's session values join the jar: the recomputed chain's Minted fields draw from the session
         // that just minted them.
-        merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session);
+        merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph));
         // The route's target is on its own origin: the fresh chain's target must be the same origin's call, so a heal
         // never moves the route, and its session, onto another host the root page also called.
         let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
@@ -408,15 +423,7 @@ impl RouteClient {
             walled: HashSet::new(),
             cache: HashMap::new(),
             home: self.home(),
-            not_cookies: graph
-                .steps
-                .iter()
-                .flat_map(|s| &s.fields)
-                .filter_map(|f| match &f.class {
-                    crate::graph::Class::Minted { name } if !matches!(f.loc, Loc::Cookie(_)) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
+            not_cookies: minted_tokens(graph),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
         // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
@@ -551,18 +558,17 @@ impl Runner {
 impl Runner {
     /// The cookies an answer from the jar's own host sets join the jar, as a browser keeps them: a sign-in's session
     /// (set on its redirect too, which the transport hands on), or a session the site renewed, is the one the calls
-    /// after this one send. A cookie set empty is taken out. Another host's cookies never join the jar.
+    /// after this one send. A cookie set empty, or set to expire, is taken out. Another host's cookies never join the jar.
     fn keep_set_cookies(&mut self, ex: &Exchange) {
         let Some((_, home)) = self.home.as_ref() else { return };
         if !ex.url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(home)) {
             return;
         }
-        for (name, value) in ex.set_cookies() {
-            if value.is_empty() {
-                self.jar.remove(&name);
-            } else {
-                self.jar.insert(name, value);
-            }
+        for (name, value) in ex.cookie_changes() {
+            match value {
+                Some(value) => self.jar.insert(name, value),
+                None => self.jar.remove(&name),
+            };
         }
     }
 }
@@ -647,12 +653,49 @@ impl Fetch for Runner {
 /// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
 /// walked root's host, so they are this jar's only when the root is the jar's own host: another host's cookies never
 /// enter it, and so are never sent where the jar's are.
-fn merge_sighting(jar: &mut HashMap<String, String>, jar_host: Option<&str>, root: &str, session: crate::mint::MintedSession) {
+///
+/// The walk's cookies are all the browser holds for the host, so a cookie it no longer holds leaves the jar, as
+/// `mint::jar_with` has it: the route's own tokens (`not_cookies`) aren't cookies and stay. A walk that reports no
+/// cookie at all says nothing either way.
+fn merge_sighting(jar: &mut HashMap<String, String>, jar_host: Option<&str>, root: &str, session: crate::mint::MintedSession, not_cookies: &HashSet<String>) {
     let root_host = url::Url::parse(root).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    if root_host.is_some() && root_host.as_deref() == jar_host {
+    if root_host.is_some() && root_host.as_deref() == jar_host && !session.cookies.is_empty() {
+        jar.retain(|k, _| not_cookies.contains(k) || session.tokens.contains_key(k) || k.ends_with("-response"));
         jar.extend(session.cookies);
     }
     jar.extend(session.tokens);
+}
+
+/// One save at a time, process-wide: a save reads the jar, changes it and writes it back.
+static JAR_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The jar to write when a client that read `loaded` holds `now` and the file holds `on_disk`: what the client changed
+/// since it read, on top of the file. A session someone dropped since then (the file gone that was there) stays
+/// dropped: None, nothing is written.
+fn jar_after(on_disk: Option<HashMap<String, String>>, loaded: Option<&HashMap<String, String>>, now: &HashMap<String, String>) -> Option<HashMap<String, String>> {
+    if loaded.is_some() && on_disk.is_none() {
+        return None;
+    }
+    let mut jar = on_disk.unwrap_or_default();
+    let was = |k: &String| loaded.and_then(|l| l.get(k));
+    jar.extend(now.iter().filter(|(k, v)| was(k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())));
+    if let Some(l) = loaded {
+        jar.retain(|k, _| now.contains_key(k) || !l.contains_key(k));
+    }
+    Some(jar)
+}
+
+/// The route's own tokens: the jar entries its steps send anywhere but a cookie.
+fn minted_tokens(graph: &Graph) -> HashSet<String> {
+    graph
+        .steps
+        .iter()
+        .flat_map(|s| &s.fields)
+        .filter_map(|f| match &f.class {
+            crate::graph::Class::Minted { name } if !matches!(f.loc, Loc::Cookie(_)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The name a route's session jar is kept under: its target's host (and port, when it names one).
@@ -1076,6 +1119,84 @@ mod tests {
         assert_eq!(r.minted_cookie("sid", None), None, "a host built at call time");
     }
 
+    fn jar_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A save writes what its own run changed. What another call renewed since this one read stays, and what it took
+    /// out stays out.
+    #[test]
+    fn a_save_writes_its_own_changes_over_the_jar_as_it_stands() {
+        let loaded = jar_of(&[("sid", "old"), ("gone", "x"), ("kept", "1")]);
+        let on_disk = jar_of(&[("sid", "renewed-elsewhere"), ("kept", "1")]);
+        let now = jar_of(&[("sid", "old"), ("gone", "x"), ("kept", "1"), ("mine", "new")]);
+        let after = jar_after(Some(on_disk), Some(&loaded), &now).unwrap();
+        assert_eq!(after, jar_of(&[("sid", "renewed-elsewhere"), ("kept", "1"), ("mine", "new")]));
+        // A cookie this run's site deleted goes, whoever else kept it.
+        let now = jar_of(&[("sid", "old"), ("kept", "1")]);
+        let on_disk = jar_of(&[("sid", "old"), ("gone", "x"), ("kept", "1")]);
+        assert_eq!(jar_after(Some(on_disk), Some(&loaded), &now).unwrap(), jar_of(&[("sid", "old"), ("kept", "1")]));
+        // A first session has no file to measure against.
+        assert_eq!(jar_after(None, None, &jar_of(&[("sid", "first")])).unwrap(), jar_of(&[("sid", "first")]));
+    }
+
+    /// Dropping a session while a call runs is the owner signing out: the call's save doesn't bring it back.
+    #[test]
+    fn a_session_dropped_during_a_call_stays_dropped() {
+        let dir = std::env::temp_dir().join(format!("route-client-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shop.example.json");
+        std::fs::write(&path, r#"{"sid":"signed-in"}"#).unwrap();
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut client = RouteClient::new(g).with_session_store(&dir);
+        assert_eq!(client.jar.get("sid").map(String::as_str), Some("signed-in"));
+        std::fs::remove_file(&path).unwrap();
+        client.jar.insert("renewed".into(), "by-the-run".into());
+        client.save_jar();
+        assert!(!path.exists(), "the owner signed out");
+        assert!(client.jar.is_empty(), "the rest of the call doesn't send it either");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A site ends a cookie by setting it to expire, whatever value it leaves there: the jar lets it go.
+    #[test]
+    fn a_cookie_set_to_expire_leaves_the_jar() {
+        let mut r = runner("https://www.shop.example/");
+        let answer = |line: &str| Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/signout".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), line.into())],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: None,
+            main_frame: None,
+        };
+        r.keep_set_cookies(&answer("sid=deleted; Max-Age=0; Path=/"));
+        assert!(!r.jar.contains_key("sid"), "Max-Age=0");
+        r.jar.insert("sid".into(), "x".into());
+        r.keep_set_cookies(&answer("sid=deleted; expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+        assert!(!r.jar.contains_key("sid"), "an Expires already past");
+        r.keep_set_cookies(&answer("sid=fresh; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+        assert_eq!(r.jar.get("sid").map(String::as_str), Some("fresh"), "Max-Age wins over Expires");
+    }
+
+    /// A walk says everything the browser holds for the host: a cookie it no longer holds is gone from the jar, as it
+    /// is from the mint's. The route's tokens aren't cookies, and a walk that reports no cookie says nothing.
+    #[test]
+    fn a_heal_lets_go_of_a_cookie_the_browser_no_longer_holds() {
+        let session = |cookies: &[(&str, &str)]| crate::mint::MintedSession { cookies: jar_of(cookies), tokens: HashMap::new() };
+        let tokens = HashSet::from(["x-csrf-token".to_string()]);
+        let mut jar = jar_of(&[("old_sid", "stale"), ("x-csrf-token", "t")]);
+        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[("sid", "new")]), &tokens);
+        assert_eq!(jar, jar_of(&[("sid", "new"), ("x-csrf-token", "t")]));
+        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[]), &tokens);
+        assert_eq!(jar, jar_of(&[("sid", "new"), ("x-csrf-token", "t")]), "a walk with no cookies takes nothing out");
+    }
+
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
     /// walked root are another host's when the root is on another host, and stay out.
     #[test]
@@ -1085,11 +1206,11 @@ mod tests {
             tokens: HashMap::from([("x-csrf-token".to_string(), "t2".to_string())]),
         };
         let mut jar = HashMap::new();
-        merge_sighting(&mut jar, Some("api.other.example"), "https://www.shop.example/", session());
+        merge_sighting(&mut jar, Some("api.other.example"), "https://www.shop.example/", session(), &HashSet::new());
         assert!(!jar.contains_key("root_sid"), "{jar:?}");
         assert_eq!(jar.get("x-csrf-token").map(String::as_str), Some("t2"));
         let mut jar = HashMap::new();
-        merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session());
+        merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session(), &HashSet::new());
         assert_eq!(jar.get("root_sid").map(String::as_str), Some("dummy_a"));
     }
 
