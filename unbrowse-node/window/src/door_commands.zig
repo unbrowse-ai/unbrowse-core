@@ -8,6 +8,7 @@
 /// The node itself asks the owner before those that hand out a secret, put
 /// a new key in its place or let an agent spend more.
 pub const sent = [_][]const u8{
+    "accept_terms",
     "activity",
     "add_funds",
     "advance_day",
@@ -82,6 +83,7 @@ pub const sent = [_][]const u8{
     "share_status",
     "sites",
     "stake_route",
+    "terms_text",
     "unbond",
     "unlink",
     "unstake_route",

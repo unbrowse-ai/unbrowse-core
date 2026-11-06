@@ -267,6 +267,9 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if let Some(said) = http.get(format!("{base}/v1/health")).send().and_then(|r| r.json::<Value>()).ok().as_ref().and_then(waiting_on_owner) {
+        eprintln!("{said}");
+    }
     let status = std::process::Command::new("claude")
         .args(["mcp", "add", "--scope", "user", "--transport", "http", "unbrowse", &format!("{base}/mcp"), "--header"])
         .arg(format!("Authorization: Bearer {token}"))
@@ -279,6 +282,12 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What a node's health says it waits on its owner for, if it does: a machine set up with `unbrowse connect` alone may
+/// never open the window that would ask them.
+fn waiting_on_owner(health: &Value) -> Option<&str> {
+    health["checks"]["network"]["detail"].as_str()?.strip_prefix("waiting: ")
 }
 
 /// `unbrowse-node`: beside this program (the app bundle and the npm platform package keep them together), else on PATH.
@@ -412,6 +421,14 @@ mod tests {
         let Some(Req::Post(_, body)) = request(&["judge", "r1", "wrong", "--intent", "0xab"].map(String::from)) else { panic!("a judgment is a POST") };
         assert_eq!(body, json!({ "verdict": "wrong", "intent": "0xab" }));
         assert!(request(&["judge", "r1", "right", "--bounty", "four"].map(String::from)).is_none());
+    }
+
+    #[test]
+    fn connect_says_what_the_node_waits_on_its_owner_for() {
+        let health = |detail: &str| json!({ "checks": { "network": { "ok": true, "detail": detail } } });
+        assert_eq!(waiting_on_owner(&health("waiting: this node stays off the peer network")), Some("this node stays off the peer network"));
+        assert_eq!(waiting_on_owner(&health("joined")), None);
+        assert_eq!(waiting_on_owner(&json!({})), None);
     }
 
     #[test]
