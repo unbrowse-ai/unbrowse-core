@@ -226,6 +226,20 @@ fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, au
     Ok((agent, setup))
 }
 
+/// After a new root key went in: each key's address is what the new key makes, and nothing it was granted under the old
+/// one stands (its transaction, the wallet it paid from). Its token follows the root key by itself (`token_of`).
+pub fn rekey(keys: &dyn KeyStore) -> Result<(), String> {
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    let _held = Held::take()?;
+    let mut all = list_strict()?;
+    for a in &mut all {
+        a.address = root.agent(a.index).address.to_checksum();
+        a.tx = None;
+        a.payers.clear();
+    }
+    save(&all)
+}
+
 /// On the node's first run, its first agent key, so `unb connect`, the MCP server and the SDK work at once, with no key
 /// for the owner to make (R1.20, R1.35). It is local: nothing is written to the chain, and a node that never signs in
 /// never grants it there. Made only when no key was ever made: a node whose owner revoked every key gets none back.
@@ -467,6 +481,23 @@ mod tests {
 
     /// A key's cap reads under its name and under its old one (`cap_unb`, from before fees were USDC), and is written
     /// under both, so a file or a client from before the rename still finds it.
+    #[test]
+    fn a_new_root_key_leaves_no_key_naming_the_old_one() {
+        store::scratch_home("agents-rekey");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let a = ensure_first(&keys, 7788).unwrap().unwrap();
+        set_tx(a.index, "0xold");
+        set_payer(a.index, 1, Some("0x00000000000000000000000000000000000000a1".parse().unwrap())).unwrap();
+        let other = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&other).unwrap();
+        rekey(&other).unwrap();
+        let now = list().remove(0);
+        assert_ne!(now.address, a.address);
+        assert_eq!(now.address, RootKey::load(&other).unwrap().agent(a.index).address.to_checksum());
+        assert_eq!((now.tx.clone(), now.pays_from()), (None, None));
+    }
+
     #[test]
     fn a_keys_cap_reads_under_either_name_and_is_written_under_both() {
         let old: Agent = serde_json::from_value(serde_json::json!({ "index": 1, "name": "a", "address": "0x1", "cap_unb": 5.0, "expires": 9, "created": 1, "revoked": false })).unwrap();

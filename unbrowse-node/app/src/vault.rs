@@ -190,6 +190,11 @@ fn sealed_file(dir: &Path) -> PathBuf {
     dir.join("vault.sealed.json")
 }
 
+/// How many secrets are sealed under the root key in this home: none where the system's keystore keeps them.
+pub fn sealed_count() -> usize {
+    store::read_json::<BTreeMap<String, String>>(&sealed_file(&store::home()), &unbrowse_files::VAULT_SEALED).len()
+}
+
 /// A sealed secret's name in `vault.sealed.json`: which secret, of which login.
 fn sealed_name(slot: Slot, site: &str, account: &str) -> String {
     format!("{}|{site}|{account}", slot.label())
