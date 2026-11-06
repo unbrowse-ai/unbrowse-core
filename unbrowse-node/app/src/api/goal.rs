@@ -640,12 +640,23 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
         if !fits {
             continue;
         }
-        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), segments[*k].clone())).collect();
+        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]))).collect();
         if !read.is_empty() {
             return read;
         }
     }
     page_inputs(route, url, &segments)
+}
+
+/// A piece of the url's path, `now`, as the value of input `name`, whose piece on the route's own page was `was`: read
+/// as a form writes it (`ramen+tokyo` is "ramen tokyo") where the route learned that piece so, its value the piece
+/// with spaces for its pluses (`slots::plus_spaced`). Else as it is.
+fn as_value(route: &store::Route, name: &str, was: Option<&String>, now: &str) -> String {
+    let default = route.inputs.iter().find(|i| i.name == name).and_then(|i| i.default.as_deref());
+    match (was, default) {
+        (Some(w), Some(d)) if !w.eq_ignore_ascii_case(d) && unbrowse_learn::slots::piece_holds(w, d) => unbrowse_learn::slots::plus_spaced(now).unwrap_or_else(|| now.to_string()),
+        _ => now.to_string(),
+    }
 }
 
 /// The inputs `url`'s path sets on the route's own page: the same host, as many pieces, and every piece the page's
@@ -659,17 +670,20 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
         return HashMap::new();
     }
     let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
-    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(v))).collect::<Vec<_>>();
+    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| unbrowse_learn::slots::piece_holds(v, d))).collect::<Vec<_>>();
     let mut read: HashMap<String, String> = HashMap::new();
     for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
         let before = mine[..k].iter().filter(|p| p.eq_ignore_ascii_case(was)).count();
         match holding(was).get(before) {
-            Some(i) => match read.get(&i.name) {
-                Some(v) if v != now => return HashMap::new(),
-                _ => {
-                    read.insert(i.name.clone(), now.clone());
+            Some(i) => {
+                let now = as_value(route, &i.name, Some(was), now);
+                match read.get(&i.name) {
+                    Some(v) if *v != now => return HashMap::new(),
+                    _ => {
+                        read.insert(i.name.clone(), now);
+                    }
                 }
-            },
+            }
             None if was != now => return HashMap::new(),
             None => {}
         }

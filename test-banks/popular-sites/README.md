@@ -55,6 +55,9 @@ does not infer the visitor's location or the site's legal domicile.
   [50-site batch of 2026-11-06](mcp-runs/2026-11-06-popular-sites-expanded.md) ran on a
   scratch node: 13 pass, 3 pass after judging, 13 ok_but_wrong, 1 false failure, 3 fail,
   12 blocked, 1 not applicable, 4 not tested.
+  A later [run on four sites](mcp-runs/2026-11-06-script-drawn.md) fixes what that batch left on ASOS, Kubernetes and
+  Target, and verifies Pinterest's input on a real replay.
+  [Pinterest, read through](mcp-runs/2026-11-07-pinterest.md) takes its default fields and its nonsense value to the end.
 - `mcp-auth.example.json`: an MCP auth fixture outline using a Vault reference,
   with no password or session material.
 - `mcp-runs/2026-10-28-newlife-wp-auth.md`: a separate, site-specific WordPress
