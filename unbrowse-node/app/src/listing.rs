@@ -403,12 +403,16 @@ pub enum Mend {
     Delist,
     /// The chain took it out of the live set: the route stops reading as listed.
     MarkDelisted,
+    /// The credit moved to another contributor's earlier listing (`Listings.Credited`), so a use of the entry pays them
+    /// and this node's lines for it are refused: the route stops reading as listed, and the owner is told who holds it.
+    Moved(Address),
 }
 
 pub fn mend(local_live: bool, on_chain: Option<(Address, bool)>, me: Address, wallet: Address) -> Mend {
     match on_chain {
         Some((by, true)) if !local_live && by == me => Mend::Delist,
         Some((by, false)) if local_live && (by == me || by == wallet) => Mend::MarkDelisted,
+        Some((by, true)) if local_live && by != me && by != wallet => Mend::Moved(by),
         _ => Mend::Nothing,
     }
 }
@@ -847,6 +851,8 @@ mod tests {
         assert_eq!(mend(true, Some((me, false)), me, wallet), Mend::MarkDelisted);
         assert_eq!(mend(true, Some((wallet, false)), me, wallet), Mend::MarkDelisted);
         assert_eq!(mend(true, Some((other, false)), me, wallet), Mend::Nothing);
+        assert_eq!(mend(true, Some((other, true)), me, wallet), Mend::Moved(other), "an earlier listing took the credit");
+        assert_eq!(mend(false, Some((other, true)), me, wallet), Mend::Nothing, "already reads as not listed");
         assert_eq!(mend(true, Some((me, true)), me, wallet), Mend::Nothing);
         assert_eq!(mend(true, None, me, wallet), Mend::Nothing, "no claim credited it yet");
     }

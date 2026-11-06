@@ -1542,7 +1542,21 @@ async fn mend_listings(node: St<'_>) {
                 }
                 Err(e) => eprintln!("listings: delisting {} again: {e}", r.id),
             },
-            listing::Mend::MarkDelisted => {
+            step @ (listing::Mend::MarkDelisted | listing::Mend::Moved(_)) => {
+                if let listing::Mend::Moved(by) = step {
+                    store::log_activity(&store::Activity {
+                        at: store::now(),
+                        who: "This node".into(),
+                        site: r.site.clone(),
+                        what: format!("{} is no longer this node's listing", r.what),
+                        kind: "list".into(),
+                        result: "refused".into(),
+                        ms: None,
+                        unb: None,
+                        tx: None,
+                        note: Some(format!("Its entry is credited to {by:#x}, under an earlier listing of the same body")),
+                    });
+                }
                 let _ = store::update_route(&r.id, |r| {
                     if let Some(l) = r.listing.as_mut() {
                         l.live = false;
