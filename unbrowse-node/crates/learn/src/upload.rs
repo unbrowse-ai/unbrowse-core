@@ -479,6 +479,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The chunks a site took stay taken: a later chunk it refuses never says nothing was sent, so the upload isn't
+    /// run again as it was.
+    #[test]
+    fn a_chunk_refused_part_way_never_says_the_upload_was_not_sent() {
+        let g = build(&[rupload_walk()], |e| e.url.path().contains("configure")).unwrap();
+        let dir = root("rupload-part");
+        std::fs::write(dir.join("root/new-reel.mp4"), bytes(23456, 7)).unwrap();
+        std::fs::write(dir.join("root/new-cover.jpg"), bytes(1234, 99)).unwrap();
+        let mut site = Site {
+            root: dir.clone(),
+            seen: vec![],
+            answer: |req: &Request| match header(req, "offset").as_deref() {
+                Some("0") => (206, vec![], "{}".to_string()),
+                _ => (400, vec![], "{}".to_string()),
+            },
+        };
+        let inputs: HashMap<String, String> = [("file", "new-reel.mp4"), ("file_2", "new-cover.jpg"), ("caption", "a dog at dawn")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let mut ledger = crate::ledger::Ledger::of(&g);
+        assert!(crate::replay::replay_ledgered(&g, &inputs, &mut site, &mut ledger).is_err());
+        assert_eq!(site.seen.len(), 2, "the first chunk taken, the second refused");
+        assert!(ledger.possible_commit(), "{:?}", ledger.marks);
+        assert_ne!(ledger.retry(true), crate::ledger::Retry::AsIs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_replay_opens_a_new_session_and_uploads_where_its_answer_says() {
         let g = build(&[resumable_walk()], |e| e.url.path().ends_with("createvideo")).unwrap();
