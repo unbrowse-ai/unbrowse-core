@@ -27,8 +27,9 @@ pub struct CallResult {
     /// `never` (the write landed).
     #[serde(default)]
     pub retry: Option<unbrowse_learn::Retry>,
-    /// The rule the call ran under refused one of its requests before it was sent, and why (R2.28): the call was never
-    /// made, so it makes no line. Said to the caller in `error`; this is the node's own mark of it.
+    /// The rule the call ran under refused one of its requests before it was sent, or the redirect a request led to,
+    /// and why (R2.28): the call never got where it was going, so it makes no line. Said to the caller in `error`;
+    /// this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
     /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
@@ -247,7 +248,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
-        if let Err(unbrowse_learn::ReplayError::Refused(why)) = &answer {
+        if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
             refused = Some(why.clone());
         }
         let steps = route.graph.steps.len();
@@ -396,6 +397,7 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         // The caller named the file, so where the node looked is theirs to see: never what the file holds.
         E::File { input, reason } => format!("file input `{input}`: {reason}"),
         E::Refused(why) => format!("the call wasn't made: {why}"),
+        E::RefusedHop(why) => format!("the site answered, and where it sent the call was refused: {why}"),
     }
 }
 
@@ -418,6 +420,7 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
         E::Transport(_) => "Transport".into(),
         E::BadUrl(_) => "BadUrl".into(),
         E::Refused(_) => "Refused".into(),
+        E::RefusedHop(_) => "RefusedHop".into(),
         E::File { .. } => "File".into(),
     }
 }
