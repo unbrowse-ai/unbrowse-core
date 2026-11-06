@@ -303,7 +303,7 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
   from each session's record which web tool it reached for first. Run it by hand with
   `python3 .github/qa/tool_choice.py --mcp-config <file> --out <folder>`.
 - Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
-  (`scratch-node.sh`) and compares with the sites that passed (`run_bank.py compare`), then Claude works through
+  (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
   `.github/qa/writes.md`. It never gates a pull request: live sites change on their own.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
