@@ -756,7 +756,51 @@ test "routes say whether each is shared and why one waits; a route can be kept o
     try std.testing.expect(t.hasText("Not yet"));
     try std.testing.expect(t.containsText("Shared once used on 3 days or 5 times"));
     try t.clickText("Keep off the network");
-    try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
+    try std.testing.expectEqualStrings("share_route {\"id\":\"r2\",\"on\":false}", a.store.lastLog());
+}
+
+test "a listed route offers its delist and promises no other way off the network" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // A route of the owner's own browsing, listed by the node by itself.
+    a.store.put(.routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"yours\":true,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}]");
+    a.store.put(.routes_on_chain, "[{\"id\":\"r1\",\"listed\":true,\"live\":true,\"fee\":0.02}]");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null}");
+    a.store.put(.share_status, "{\"mode\":\"used\",\"routes\":[{\"id\":\"r1\",\"share\":false,\"why\":\"listed\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Keep off the network"));
+    try std.testing.expect(t.containsText("until you delist it"));
+    try t.clickText("Manage");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Delist"));
+}
+
+test "routes waiting to be shared say so, and only pressing lets them go" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.share_status, "{\"mode\":\"used\",\"routes\":[{\"id\":\"r1\",\"why\":\"preview\"},{\"id\":\"r2\",\"why\":\"local\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Will be shared"));
+    try std.testing.expect(t.hasText("On this computer"));
+    try std.testing.expect(!t.containsText("Can't be shared"));
+    try std.testing.expect(t.containsText("1 route will be shared within a day"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Share them now");
+    try std.testing.expectEqualStrings("share_approve {}", a.store.lastLog());
 }
 
 test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
