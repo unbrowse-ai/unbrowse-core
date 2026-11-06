@@ -214,6 +214,10 @@ class Node:
     def agent(self, method, path, body=None, timeout=120):
         return self.http(method, path, self.token, body, timeout)
 
+    def own_token(self):
+        out = run(self.binary, "agent", "token", env=self.env(), ok=False, timeout=20).strip().splitlines()
+        return out[-1].strip() if out and len(out[-1].strip()) > 20 and " " not in out[-1].strip() else None
+
     def health(self):
         return self.http("GET", "/v1/health", None, timeout=5)[1]
 
@@ -333,6 +337,8 @@ class World:
     relay = None
     paid_units = 0
     paid_soak = []
+    delisted_payers = []
+    gone = {}
     entries = {}
     callers = []
     contributors = []
@@ -352,11 +358,9 @@ def s_setup(a, chain, network, nodes):
         st, v = n.own("list_route", {"id": r["id"]})
         if check(f"list: {n.name} lists {r['id']} on {site}", st == 200 and v.get("listing", {}).get("entry_id"), v):
             W.entries[site] = {"entry": v["listing"]["entry_id"], "node": n, "route": r}
+    # The key each node makes for itself: asking for another opens the owner's dialog, which a test must never do.
     for n in nodes:
-        st, v = n.own("agent_create", {"name": "sim", "cap_usdc": 5, "days": 365})
-        m = re.search(r"UNBROWSE_AGENT_TOKEN=(\S+)", (v or {}).get("setup", ""))
-        if m:
-            n.token = m.group(1)
+        n.token = wait(n.name, lambda n=n: n.own_token(), 30, 1)
     check("setup: every node has an agent key", all(n.token for n in nodes), [n.name for n in nodes if not n.token])
     for n in W.callers:
         st, v = n.own("deposit", {"amount": 20})
@@ -495,11 +499,8 @@ def s_chain_outage(a, chain, network, nodes):
 
 
 def s_hold(a, chain, network, nodes):
-    """With its contributor offline, can a node that never saw a route still find and fetch it?
-
-    Bodies are seeded by whoever keeps them, but a listing is served only by its contributor or by a node with holding on,
-    which is off by default. So this measures what a stranger sees in both cases, before any claim has put the route on
-    chain."""
+    """With its contributor offline, a node that never saw a route still finds and fetches it from whoever kept it (spec
+    §103): by default, with nobody holding, before any claim has put the route on chain; and after a keeper restarts."""
     W = World
     site, e = next(iter(W.entries.items()))
     inp = e["route"]["inputs"][0]["name"]
@@ -514,7 +515,19 @@ def s_hold(a, chain, network, nodes):
     st, v = fresh.agent("GET", link)
     W.dark_no_holder = len(routes_of(v))
     log(f"contributor offline, nobody holding, {len(paid)} nodes keep the body: a stranger sees {W.dark_no_holder} route(s)")
-    check("hold: measured what a stranger sees with holding off (default)", True, f"{W.dark_no_holder} route(s), {len(paid)} keepers")
+    check("hold: a stranger finds a route its keepers serve, with the contributor offline", W.dark_no_holder == 1, f"{W.dark_no_holder} route(s), {len(paid)} keepers")
+    keeper = paid[0]
+    keeper.kill(signal.SIGTERM)
+    keeper.start()
+    wait(keeper.name, lambda: keeper.health().get("ready"), 60, 2)
+    for k in paid[1:]:
+        k.kill(signal.SIGKILL)
+    got = wait("after restart", lambda: routes_of(fresh.agent("GET", link)[1]), 60, 3)
+    check("hold: a keeper still serves it after a restart, with nobody else left", got, got)
+    for k in paid[1:]:
+        k.start()
+    for k in paid[1:]:
+        wait(k.name, lambda k=k: k.health().get("ready"), 60, 2)
     src.start()
     wait(src.name, lambda: src.health().get("ready"), 90, 2)
     # Turn holding on for one node, on a site it touches, the way an owner does.
@@ -578,8 +591,19 @@ def s_mixed(a, chain, network, nodes):
     time.sleep(8)
     h = n.health().get("checks") or {}
     log("older build says:", json.dumps(h.get("settlement"))[:200])
-    check("mixed: the older build refuses contracts it doesn't know, and says to update", not (h.get("settlement") or {}).get("ok") and "update" in (h.get("settlement") or {}).get("detail", ""), h.get("settlement"))
     site = next(iter(World.entries))
+    if (h.get("settlement") or {}).get("ok"):
+        # The same contracts, an older client: it reads what newer nodes serve, keepers included.
+        n.token = wait(n.name, lambda: n.own_token(), 30, 1)
+        check("mixed: the older build joins the same contracts", wait("oldready", lambda: n.health().get("ready"), 90, 2), n.health().get("checks"))
+        src = World.entries[site]["node"]
+        src.kill(signal.SIGKILL)
+        got = wait("oldfind", lambda: remote(search(n, site), site), 60, 3)
+        check("mixed: the older build finds a route from newer keepers, with the contributor offline", got, got)
+        src.start()
+        wait(src.name, lambda: src.health().get("ready"), 90, 2)
+    else:
+        check("mixed: the older build refuses contracts it doesn't know, and says to update", "update" in (h.get("settlement") or {}).get("detail", ""), h.get("settlement"))
     st, v = World.callers[0].agent("GET", "/v1/routes?q=" + urllib.parse.quote(site), timeout=40)
     check("mixed: the new nodes are unaffected", st == 200 and remote(v, site), v)
     n.kill(signal.SIGTERM)
@@ -640,10 +664,11 @@ def solvency(chain, network, nodes, W):
     wallets = [n.address for n in nodes] + [chain.address(chain.key(0))]
     deposits = sum(num(call(S, "account(address)(uint256,uint256,uint256)", w)[0]) for w in wallets)
     vest = sum(num(call(S, "vestingOf(address)(uint256)", w)[0]) + num(call(S, "vestedOf(address)(uint256)", w)[0]) for w in wallets)
-    hosts = {e["route"]["site"] for e in W.entries.values()} | set(W.entries)
+    every = {**W.entries, **W.gone}
+    hosts = {e["route"]["site"] for e in every.values()} | set(every)
     escrow = {h: num(call(S, "escrow(bytes32)(uint256)", chain.cast("keccak", h))[0]) for h in hosts}
     stakes = call(S, "stakes()(address)")[0]
-    pooled = sum(num(call(stakes, "routePool(bytes32)(uint256,uint256,uint256,uint256)", call(S, "entryRoute(bytes32)(bytes32)", e["entry"])[0])[3]) for e in W.entries.values())
+    pooled = sum(num(call(stakes, "routePool(bytes32)(uint256,uint256,uint256,uint256)", call(S, "entryRoute(bytes32)(bytes32)", e["entry"])[0])[3]) for e in every.values())
     burn, held = num(call(S, "burnBuffer()(uint256)")[0]), num(call(S, "heldBuffer()(uint256)")[0])
     platform = num(call(S, "platformOwed()(uint256)")[0])
     usdc = chain.usdc_of(S)
@@ -652,7 +677,8 @@ def solvency(chain, network, nodes, W):
 
 
 def s_dark(a, chain, network, nodes):
-    """After a claim has put the route on chain: contributor offline, nobody holding, a stranger who never fetched it."""
+    """After a claim has put the route on chain: contributor offline, nobody holding, a stranger who never fetched it
+    finds it from a keeper and runs it."""
     W = World
     site = "openlibrary.org"
     e = W.entries[site]
@@ -673,7 +699,7 @@ def s_dark(a, chain, network, nodes):
     st2, v2 = n.agent("GET", "/v1/routes?q=" + urllib.parse.quote(f"Search books on {site}"), timeout=60)
     found = remote(v2, site)
     log(f"after a claim, contributor and holders offline: the link shows {seen}, a search shows {len(found)}")
-    check("dark: measured what a stranger sees once the route is on chain", True, f"link {seen}, search {len(found)}")
+    check("dark: a stranger finds it by link and by search, from a keeper", seen == 1 and len(found) == 1, f"link {seen}, search {len(found)}")
     if seen or found:
         st, c = n.agent("POST", f"/v1/routes/{e['entry']}/call", {"inputs": {inp: "ubik"}}, timeout=90)
         log("and calling it:", {k: c.get(k) for k in ("ok", "error", "paid_usdc")} if isinstance(c, dict) else c)
@@ -708,7 +734,7 @@ def s_money(a, chain, network, nodes):
         n.start()
     for n in nodes:
         wait(n.name, lambda n=n: n.health().get("ready"), 90, 2)
-    for n in list(dict.fromkeys(list(paid) + list(W.paid_soak))):
+    for n in list(dict.fromkeys(list(paid) + list(W.paid_soak) + list(W.delisted_payers))):
         st, v = n.own("claim_now", timeout=120)
         log(n.name, "claim_now", st, str(v)[:160])
     time.sleep(6)
@@ -742,13 +768,23 @@ def s_delist(a, chain, network, nodes):
     n = W.callers[0]
     link = "/v1/open?q=" + urllib.parse.quote(f"unbrowse://{site}/{e['entry']}", safe="")
     check("delist: the route shows before it's withdrawn", len(routes_of(n.agent("GET", link)[1])) == 1)
+    # A keeper must let it go too, or it would go on being served.
+    inp = e["route"]["inputs"][0]["name"]
+    keeper = W.callers[1]
+    search(keeper, site)
+    st, kept = keeper.agent("POST", f"/v1/routes/{e['entry']}/call", {"inputs": {inp: "graphs"}})
+    check(f"delist: {keeper.name} keeps a copy first", st == 200 and isinstance(kept, dict) and kept.get("ok"), {k: kept.get(k) for k in ("ok", "error")} if isinstance(kept, dict) else kept)
     st, v = e["node"].own("delist_route", {"id": e["route"]["id"]})
     check(f"delist: {e['node'].name} delists it", st == 200, v)
     t0 = time.time()
     gone = wait("gone", lambda: all(not routes_of(c.agent("GET", link)[1]) for c in W.callers), 90, 2)
-    check("delist: no caller is offered it any more", gone, f"{time.time() - t0:.0f}s")
+    check("delist: no caller is offered it any more, keepers included", gone, f"{time.time() - t0:.0f}s")
     log(f"delist reached every caller in {time.time() - t0:.0f} s")
-    del W.entries[site]
+    if isinstance(kept, dict) and kept.get("paid_usdc"):
+        W.paid_units += round(kept["paid_usdc"] * 1e6)
+        W.delisted_payers.append(keeper)
+    # The money it earned stays owed: solvency still counts it.
+    W.gone[site] = W.entries.pop(site)
 
 
 def s_soak(a, chain, network, nodes):

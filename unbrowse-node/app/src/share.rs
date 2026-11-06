@@ -605,6 +605,7 @@ async fn evict(node: &Node, content_id: &str) {
     if let Some(net) = node.net.get() {
         let _ = net.stop_providing_body(content_id).await;
     }
+    peers::listings_changed().await;
 }
 
 // ---- fetching ----
@@ -628,6 +629,7 @@ pub fn cached(entry: &str) -> Option<store::Route> {
 pub async fn drop_cached(node: &Node, route: &store::Route) {
     let Some(f) = &route.fetched else { return };
     let _ = store::delete_route(&route.id);
+    peers::listings_changed().await;
     if !held(&node.chain, &f.content_id).is_empty() {
         return;
     }
@@ -814,8 +816,13 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
-    // A copy kept is a route whose delist this node must hear of.
-    watch(node).await;
+    // A route kept is found here too while its contributor is offline (spec §103). `provide` also watches the site, and
+    // a copy kept is a route whose delist this node must hear of.
+    if store::load_settings().light {
+        watch(node).await;
+    } else {
+        peers::provide(node, &route.site).await;
+    }
     Ok(())
 }
 
