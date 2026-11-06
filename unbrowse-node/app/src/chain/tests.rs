@@ -1977,6 +1977,77 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A new deployment restarts the chain's ids and counts, so what a node remembers of the last one mustn't read as this
+/// one's: a report id of the old bounties would match a new report, and the node would decline one it never judged,
+/// final and public. Lines signed for the old contracts leave the sums too. What was kept is set aside, not lost, and
+/// the keys of the chain itself stay. `cargo test -p unbrowse-node-app a_new_deployment_inherits -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_new_deployment_inherits_nothing_from_the_last() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("redeploy", 0.01, 1).await;
+    let me = owner_address(&keys).unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_receipt(0, epoch, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    let said = serde_json::json!({"reports": {"1:1": {"does": false, "by": "an agent", "at": 1}}});
+    let memory = dir().join(format!("bounty-auto-{me:#x}.json"));
+    store::write_json(&memory, &unbrowse_files::BOUNTY_AUTO, &said).unwrap();
+    assert!(!crate::autobounty::load(me).unwrap().reports.is_empty(), "the old deployment's word on report 1 of bounty 1");
+
+    // The contracts change, and the next start deploys them.
+    let path = dir().join("deployment.json");
+    let mut old: Deployment = store::read_json_opt(&path, &unbrowse_files::DEPLOYMENT).unwrap();
+    old.code = "older contracts".into();
+    store::write_json(&path, &unbrowse_files::DEPLOYMENT, &old).unwrap();
+    let next = Chain::default();
+    let d = next.start().await.unwrap().unwrap();
+    assert_ne!(d.settlement, old.settlement, "a new Settlement");
+
+    assert!(crate::autobounty::load(me).unwrap().reports.is_empty(), "no word on a report this deployment never showed");
+    assert!(receipts(0, epoch).unwrap().is_empty(), "no line of the old contracts in the sums");
+    assert!(dir().join("deployer.key").exists() && dir().join("state.json").exists(), "the chain's own files stay");
+    let aside = std::fs::read_dir(dir()).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("before-")).expect("the old files are kept");
+    assert!(aside.path().join(memory.file_name().unwrap()).exists(), "set aside, not lost");
+
+    // Starting again on the same deployment moves nothing.
+    add_receipt(0, epoch, "route-a", 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    Chain::default().start().await.unwrap();
+    assert_eq!(receipts(0, epoch).unwrap().len(), 1, "this deployment's lines stay");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A live network's file naming another Settlement moves the folder on, as a devnet's deploying does. A folder with no
+/// record yet can't say what it holds, so it is only stamped, and the same Settlement moves nothing.
+#[test]
+fn a_folder_moves_on_when_its_settlement_changes() {
+    let _home = store::scratch_home("own-folder");
+    std::fs::create_dir_all(dir()).unwrap();
+    let on = |byte: u8| Deployment { settlement: Address::repeat_byte(byte), ..Deployment::default() };
+    let kept = dir().join("owed.json");
+    std::fs::write(&kept, "[]").unwrap();
+    own_folder(&on(1), false).unwrap();
+    assert!(kept.exists(), "nothing says this is another deployment's");
+    own_folder(&on(1), false).unwrap();
+    assert!(kept.exists(), "the same Settlement");
+    own_folder(&on(2), false).unwrap();
+    assert!(!kept.exists(), "another Settlement");
+    let record: Deployment = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT).unwrap();
+    assert_eq!(record.settlement, Address::repeat_byte(2), "and the folder says whose it is now");
+}
+
+/// What stays in a chain's folder over a deployment is what belongs to the chain, whatever new file a deployment's
+/// state comes to be kept in.
+#[test]
+fn only_the_chains_own_files_outlast_a_deployment() {
+    for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1"] {
+        assert!(outlasts_a_deployment(f), "{f}");
+    }
+    for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "witness-0xab.json", "bounty-auto-0xab.json", "anything-new.json"] {
+        assert!(!outlasts_a_deployment(f), "{f}");
+    }
+}
+
 /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
 /// once worth sending.
 async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {
