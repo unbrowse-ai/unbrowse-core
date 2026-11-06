@@ -411,6 +411,23 @@ fn is_active_iframe_network_event(
         && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
 }
 
+/// Unbrowse fork: whether this is a network event from a worker of a page being recorded: the active page, or any of them
+/// while capture is on (`every_tab`), which records every tab.
+fn is_recorded_worker_network_event(
+    method: &str,
+    session_id: Option<&str>,
+    tracking_enabled: bool,
+    worker_sessions: &HashMap<String, String>,
+    active_page: Option<&str>,
+    every_tab: bool,
+) -> bool {
+    tracking_enabled
+        && method.starts_with("Network.")
+        && session_id
+            .and_then(|sid| worker_sessions.get(sid))
+            .is_some_and(|page| every_tab || active_page == Some(page.as_str()))
+}
+
 fn active_frame_scope_may_have_changed(drained: &DrainedEvents) -> bool {
     !drained.attached_iframe_sessions.is_empty()
         || !drained.detached_iframe_sessions.is_empty()
@@ -752,6 +769,9 @@ pub struct PerBrowser {
     /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
     /// a popup is its session's ([`session_page`]).
     opened_from: HashMap<String, String>,
+    /// Unbrowse fork: each worker's CDP session and the page session it attached under. A worker's requests are reported on
+    /// its own session, so this is how they are told from another tab's.
+    worker_sessions: HashMap<String, String>,
     /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
     /// page found by event no longer becomes the active one by itself.
     tabs_by_session: bool,
@@ -1273,6 +1293,11 @@ impl DaemonState {
                         let target_needs_controls = target_info
                             .as_ref()
                             .is_some_and(target_supports_network_controls);
+                        // A worker is paused until the resume below, and its first request is often its first line.
+                        // Not waited on: a paused service worker doesn't answer, and this task answers every Fetch pause.
+                        if target_info.as_ref().is_some_and(target_is_worker_like) {
+                            let _ = client.send_command_no_wait("Network.enable", None, Some(&sid)).await;
+                        }
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
@@ -2224,6 +2249,10 @@ impl DaemonState {
                                         attached_page_sessions.push((target_info, sid.to_string()));
                                     }
                                     Ok(target_info) if target_is_worker_like(&target_info) => {
+                                        self.per_browser.worker_sessions.insert(
+                                            sid.to_string(),
+                                            event.session_id.clone().unwrap_or_default(),
+                                        );
                                         attached_worker_sessions
                                             .push((target_info, sid.to_string()));
                                     }
@@ -2240,6 +2269,7 @@ impl DaemonState {
                             {
                                 // Chrome says no more about a dialog on a page that has gone.
                                 self.per_browser.pending_dialogs.retain(|d| d.session_id.as_deref() != Some(sid));
+                                self.per_browser.worker_sessions.remove(sid);
                                 if let Some(frame_id) =
                                     self.per_browser.iframe_sessions
                                         .iter()
@@ -2315,7 +2345,17 @@ impl DaemonState {
                                 || self.per_browser.iframe_sessions.values().any(|known| known == sid)
                         });
 
-                    if !session_matches && !iframe_network_event && !webmcp_event && !dialog_event {
+                    let worker_network_event = !session_matches
+                        && is_recorded_worker_network_event(
+                            &event.method,
+                            event.session_id.as_deref(),
+                            self.har_recording || self.request_tracking,
+                            &self.per_browser.worker_sessions,
+                            self.browser.as_ref().and_then(|browser| browser.active_session_id().ok()),
+                            self.capture.is_some(),
+                        );
+
+                    if !session_matches && !iframe_network_event && !worker_network_event && !webmcp_event && !dialog_event {
                         continue;
                     }
 
@@ -18420,6 +18460,22 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(error.contains("current agent-browser-managed Chrome"));
         assert!(error.contains("without --no-webmcp"));
         assert!(error.contains("active backend is lightpanda"));
+    }
+
+    /// A worker's requests are recorded with its page's: the active page's for a HAR, any tab's for capture, and nothing
+    /// that isn't a known worker.
+    #[test]
+    fn a_workers_requests_count_as_its_pages() {
+        let workers = HashMap::from([("W".to_string(), "PAGE".to_string())]);
+        let event = |method, sid, tracking, active, every_tab| {
+            super::is_recorded_worker_network_event(method, sid, tracking, &workers, active, every_tab)
+        };
+        assert!(event("Network.requestWillBeSent", Some("W"), true, Some("PAGE"), false));
+        assert!(!event("Network.requestWillBeSent", Some("W"), true, Some("OTHER"), false), "a background tab's worker");
+        assert!(event("Network.requestWillBeSent", Some("W"), true, Some("OTHER"), true), "capture records every tab");
+        assert!(!event("Network.requestWillBeSent", Some("W"), false, Some("PAGE"), false), "nothing is recording");
+        assert!(!event("Runtime.consoleAPICalled", Some("W"), true, Some("PAGE"), false));
+        assert!(!event("Network.requestWillBeSent", Some("STRANGER"), true, Some("PAGE"), true));
     }
 
     #[tokio::test]
