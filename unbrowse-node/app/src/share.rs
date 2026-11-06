@@ -1921,6 +1921,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A listing sent to a poster that has since gone doesn't wait for good: the node posts its own root over it.
+    /// `cargo test -p unbrowse-node-app a_listing_whose_poster -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_listing_whose_poster_is_gone_goes_under_the_nodes_own_root() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("poster-gone");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("poster-gone");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        // A poster that took the node's word and went: the listing is kept, signed and under no root.
+        {
+            let _poster = crate::testchain::Env::set(&[("UNBROWSE_RESERVE_URL", format!("http://127.0.0.1:{}", crate::testchain::free_port()))]);
+            assert!(listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body, 0.01).await.is_err(), "the poster doesn't answer");
+        }
+        assert!(listing::load_book(&n.chain).latest("route-items").unwrap().root.is_none());
+        let spread = listing::adopt_reserve_roots(&n.chain, keys).await.unwrap();
+        assert_eq!(spread.len(), 1, "with no poster left the node posts its own root");
+        assert!(listing::load_book(&n.chain).latest("route-items").unwrap().root.is_some());
+        assert!(listing::adopt_reserve_roots(&n.chain, keys).await.unwrap().is_empty(), "and only once");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Two listings of byte-identical bodies name one content id, and so one entry (`Listings.entryIdOf`, spec
     /// §76.1): the node that lists them serves the body to a voucher for that entry, and refuses a voucher that names
     /// another body's entry, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
