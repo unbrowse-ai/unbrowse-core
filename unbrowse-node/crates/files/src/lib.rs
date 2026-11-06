@@ -331,6 +331,8 @@ pub const DEPLOYING: Format = fields("deploying", "networks/<network>.deploying.
 pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>.json");
 pub const OWED: Format = items("owed", "<chain>/owed.json");
 pub const COURT: Format = fields("court", "<chain>/court.json");
+/// The bodies a server released and has no line for yet (`app/src/network.rs`).
+pub const SERVED: Format = items("served", "<chain>/served.json");
 /// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
 /// backstop claim (spec §76.2 items 5 and 9).
 pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-payers.json");
@@ -396,6 +398,7 @@ pub const ALL: &[&Format] = &[
     &RECEIPTS,
     &OWED,
     &COURT,
+    &SERVED,
     &REFUSED_PAYERS,
     &WATCHING,
     &SENDING,

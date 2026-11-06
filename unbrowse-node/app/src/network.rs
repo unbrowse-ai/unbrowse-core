@@ -335,12 +335,19 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     let now = chain::current_epoch(chain).await?;
     // A payer this server stopped serving (R3.22, R4.21, spec §76.2 items 5 and 9). *(client)*: a server isn't paid for
     // a free failure, nor by a payer that skips its backstop, so it gains by refusing.
-    if let Some(why) = refused(v.payer, now) {
-        return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
+    if let Some(r) = refusal(v.payer, now) {
+        let paid = match r.line {
+            Some(key) => chain::line_spent(chain, key).await?,
+            None => false,
+        };
+        if stands(&r, now, paid) {
+            return Err(format!("this server doesn't serve {:#x}: {}", v.payer, r.why));
+        }
+        lift(v.payer);
     }
-    if let Some(why) = chain::backstop_overdue(chain, v.payer).await? {
+    if let Some((why, line)) = chain::backstop_overdue(chain, v.payer).await? {
         let why = format!("its backstop claim is overdue: {why}");
-        refuse(v.payer, &why, now);
+        refuse_until_paid(v.payer, &why, now, line);
         return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
     }
     chain::check_agent(chain, v.payer, v.agent).await?;
@@ -355,29 +362,47 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     spend(v, epoch, room)
 }
 
-/// The bodies this process released and that a line may yet pay for, by the serving node, the payer, its agent and
-/// the entry, with the epoch each voucher was for. A line a payer's agent sends is kept only against one of these, so
-/// the lines a node keeps to claim never outnumber the bodies it served, and each comes from a voucher already
-/// checked against the payer's deposit.
-static SERVED: Mutex<Vec<(Address, Address, Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
+/// A body released that a line may yet pay for: the serving node, the payer, its agent and the entry, with the epoch
+/// the voucher was for. A line a payer's agent sends is kept only against one of these, so the lines a node keeps to
+/// claim never outnumber the bodies it served, and each comes from a voucher already checked against the payer's
+/// deposit. Kept on disk (`<chain>/served.json`): the line follows its body by as long as the use takes, and a node
+/// that restarts in between has still served the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Served {
+    server: Address,
+    payer: Address,
+    agent: Address,
+    entry: FixedBytes<32>,
+    epoch: u64,
+}
 
-/// Notes that `server` released a body under `v`. Notes for epochs no longer claimable are dropped.
+fn served_path() -> PathBuf {
+    chain::dir().join("served.json")
+}
+
+static SERVED: Mutex<()> = Mutex::new(());
+
+/// Notes that `server` released a body under `v`. Notes for epochs no longer claimable are dropped. A note that can't
+/// be kept is said, and costs the line: the payer's own claim still pays it (R3.22).
 pub fn served(server: Address, v: &BodyVoucher, epoch: u64) {
-    let mut all = SERVED.locked();
-    all.retain(|(_, _, _, _, e)| e + 1 >= epoch);
-    all.push((server, v.payer, v.agent, v.entry_id, v.epoch));
+    let _one = SERVED.locked();
+    let kept = store::read_json_strict::<Vec<Served>>(&served_path(), &unbrowse_files::SERVED).and_then(|mut all| {
+        all.retain(|n| n.epoch + 1 >= epoch);
+        all.push(Served { server, payer: v.payer, agent: v.agent, entry: v.entry_id, epoch: v.epoch });
+        store::write_json(&served_path(), &unbrowse_files::SERVED, &all)
+    });
+    if let Err(e) = kept {
+        store::tell_once(&served_path(), &format!("a body's served note wasn't kept, so its line won't be taken: {e}"));
+    }
 }
 
 /// Takes one of `server`'s served notes for a line paying `entry` from `payer`'s `agent`, if one is waiting.
 fn take_served(server: Address, payer: Address, agent: Address, entry: FixedBytes<32>) -> bool {
-    let mut all = SERVED.locked();
-    match all.iter().position(|(s, p, a, e, _)| *s == server && *p == payer && *a == agent && *e == entry) {
-        Some(i) => {
-            all.remove(i);
-            true
-        }
-        None => false,
-    }
+    let _one = SERVED.locked();
+    let Ok(mut all) = store::read_json_strict::<Vec<Served>>(&served_path(), &unbrowse_files::SERVED) else { return false };
+    let Some(i) = all.iter().position(|n| n.server == server && n.payer == payer && n.agent == agent && n.entry == entry) else { return false };
+    all.remove(i);
+    store::write_json(&served_path(), &unbrowse_files::SERVED, &all).is_ok()
 }
 
 // ---- receipts for served calls ----
@@ -456,6 +481,18 @@ pub const REFUSED_FOR: u64 = 30;
 pub(crate) struct Refused {
     why: String,
     until: u64,
+    /// The line whose overdue backstop this refusal is for, by its spent key (`chain::spent_key`). None for a refusal
+    /// nothing later can cure: counts that contradict, or a line whose window closed unpaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<FixedBytes<32>>,
+}
+
+/// Whether a refusal holds in epoch `now`, with `paid` whether the line it names has been spent. A server stops waiting
+/// on an overdue backstop before the line's window closes, and a watchtower claims in the last quarter of it
+/// (`watchtower::TOWER_LEAD`): once the line is paid the server has lost nothing, so nothing is left to refuse the
+/// payer for. Spec §76.2 item 9 stops a payer that skips its backstop, and one whose lines all get paid hasn't.
+pub(crate) fn stands(r: &Refused, now: u64, paid: bool) -> bool {
+    now < r.until && !(paid && r.line.is_some())
 }
 
 fn refused_path() -> PathBuf {
@@ -466,9 +503,18 @@ static REFUSED: Mutex<()> = Mutex::new(());
 
 /// Stops serving `payer` for `REFUSED_FOR` epochs from `now`, saying why.
 pub fn refuse(payer: Address, why: &str, now: u64) {
+    keep_refusal(payer, why, now, None);
+}
+
+/// The same for a backstop overdue on `line`, a line's spent key: it ends early if the line is paid (`stands`).
+fn refuse_until_paid(payer: Address, why: &str, now: u64, line: FixedBytes<32>) {
+    keep_refusal(payer, why, now, Some(line));
+}
+
+fn keep_refusal(payer: Address, why: &str, now: u64, line: Option<FixedBytes<32>>) {
     let _one = REFUSED.locked();
     let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
+    all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR, line });
     let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
     store::log_activity(&store::Activity {
         at: store::now(),
@@ -484,10 +530,19 @@ pub fn refuse(payer: Address, why: &str, now: u64) {
     });
 }
 
-/// Why this server refuses `payer` in epoch `now`, while it does.
-pub fn refused(payer: Address, now: u64) -> Option<String> {
+/// This server's refusal of `payer` in epoch `now`, while one runs.
+fn refusal(payer: Address, now: u64) -> Option<Refused> {
     let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
-    all.get(&format!("{payer:#x}")).filter(|r| now < r.until).map(|r| r.why.clone())
+    all.get(&format!("{payer:#x}")).filter(|r| now < r.until).cloned()
+}
+
+/// Ends the refusal of `payer`, whose line was paid after all.
+fn lift(payer: Address) {
+    let _one = REFUSED.locked();
+    let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+    if all.remove(&format!("{payer:#x}")).is_some() {
+        let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
+    }
 }
 
 /// Whether the counts `paid`'s voucher signs contradict the lines of the same stream this server already holds
@@ -683,8 +738,24 @@ mod tests {
         assert!(spend(&mine(at(1, 40)), 41, U256::ZERO).unwrap_err().contains("past its cap"), "a cap already claimed in full pays nothing more");
     }
 
+    /// A note left by the process before this one still lets its line in: the body went out, so a restart between the
+    /// body and its line must not cost the server the line.
+    #[test]
+    fn a_body_served_before_a_restart_still_takes_its_line() {
+        let _home = crate::store::scratch_home("served-restart");
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        let me = Address::repeat_byte(0x0a);
+        let left = serde_json::json!({"v": 1, "items": [{"server": me, "payer": v.payer, "agent": v.agent, "entry": v.entry_id, "epoch": 3}]});
+        std::fs::create_dir_all(chain::dir()).unwrap();
+        std::fs::write(chain::dir().join("served.json"), left.to_string()).unwrap();
+        assert!(take_served(me, v.payer, v.agent, v.entry_id));
+        assert!(!take_served(me, v.payer, v.agent, v.entry_id), "and only one line for it");
+    }
+
     #[test]
     fn a_line_is_kept_only_for_a_body_this_node_served() {
+        let _home = crate::store::scratch_home("served-note");
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
         let (me, other) = (Address::repeat_byte(0x0a), Address::repeat_byte(0x0b));
@@ -695,6 +766,17 @@ mod tests {
         assert!(!take_served(other, v.payer, v.agent, v.entry_id), "another node served it");
         assert!(take_served(me, v.payer, v.agent, v.entry_id));
         assert!(!take_served(me, v.payer, v.agent, v.entry_id), "one line per served body");
+    }
+
+    /// A refusal ends with its epochs, and early only when it named a line and that line was paid.
+    #[test]
+    fn only_a_paid_line_ends_a_refusal_early() {
+        let curable = Refused { why: "late".into(), until: 40, line: Some(FixedBytes::repeat_byte(1)) };
+        let flat = Refused { why: "its counts contradict".into(), until: 40, line: None };
+        assert!(stands(&curable, 39, false), "the line is still unpaid");
+        assert!(!stands(&curable, 39, true), "the line was paid");
+        assert!(stands(&flat, 39, true), "nothing a claim does cures counts that contradict");
+        assert!(!stands(&flat, 40, false), "and the refusal ends with its epochs");
     }
 
     /// A server catches a payer whose signed failure counts contradict the lines it holds (R4.21, spec §76.2 item 5):
