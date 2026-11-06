@@ -687,6 +687,7 @@ fn is_challenge(status: u16, body: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     /// The browser program, as a script: it logs what it was told, and answers with `page` for everything.
     fn a_program(dir: &std::path::Path, page: &str) -> (String, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -697,6 +698,7 @@ mod tests {
         (program.to_string_lossy().into_owned(), log)
     }
 
+    #[cfg(unix)]
     fn a_mint(browser: String, dir: &std::path::Path) -> BrowserMint {
         BrowserMint {
             browser,
@@ -711,6 +713,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// One test holds the switch at a time: it is the whole process's.
     static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -725,6 +728,7 @@ mod tests {
         assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 3, "one in `opening`, one in the assert above: no other place names a window");
     }
 
+    #[cfg(unix)]
     /// A door that never opens costs the walk its tries, and with windows off none of them shows one.
     #[test]
     fn a_walk_through_the_browser_program_opens_no_window_when_windows_are_off() {
@@ -741,6 +745,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     /// A walk through the browser program leaves no browser behind, landed or not: its session is its own, nothing
     /// returns to it, and a browser left open holds the site's profile against the next.
     #[test]
