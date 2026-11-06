@@ -2263,14 +2263,32 @@ fn send_command_with_respawn(
     session: &str,
     daemon_opts: &DaemonOptions,
 ) -> Result<connection::Response, String> {
+    // A close returns once the daemon is gone, not when it answers: the next
+    // command would otherwise reach a daemon on its way out.
+    let closing = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    let pid = if closing { connection::daemon_pid(session) } else { None };
     let first_attempt = send_command(cmd.clone(), session);
-    match first_attempt {
+    let result = match first_attempt {
         Err(ref e) if daemon_unreachable(e) => match ensure_daemon(session, daemon_opts) {
             Ok(_) => send_command(cmd, session),
             Err(_) => first_attempt,
         },
         other => other,
+    };
+    if closing {
+        if let Ok(resp) = &result {
+            if resp.success && closed_the_browser(resp) {
+                connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5));
+            }
+        }
     }
+    result
+}
+
+/// A close that shut the daemon's browser down (`{"closed": true}`), not one
+/// that only asked for confirmation.
+fn closed_the_browser(resp: &connection::Response) -> bool {
+    resp.data.as_ref().and_then(|d| d.get("closed")).and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// Read batch commands given on stdin as a JSON array of string arrays.
