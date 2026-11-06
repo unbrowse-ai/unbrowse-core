@@ -408,6 +408,7 @@ export type KeptRoute = {
     last_error: string | null;
     pass_days: number;
     last_pass_day: number;
+    fields_rule: number;
   };
   listing: { entry_id: string; tx: string; listed_at: number; live: boolean } | null;
   yours: boolean;
