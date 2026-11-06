@@ -2016,6 +2016,7 @@ mod tests {
         let (_rt, node) = scratch_node(&home);
         let root = unbrowse_core::RootKey::load(node.key().unwrap()).unwrap();
         let record = unbrowse_core::owner_pass::Record::new_with(&root, "the owner's own words", 10).unwrap();
+        crate::owner_dialog::keep_passphrase(&record).unwrap();
         for _ in 1..crate::owner_dialog::TRIES_BEFORE_LOCK {
             assert_eq!(crate::owner_dialog::check(&record, "a guess at them"), Ok(false));
         }
