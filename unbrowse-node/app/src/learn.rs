@@ -795,7 +795,7 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // The value the owner asked the page for shows up in the call that answers it.
         for v in query_values {
             let v = v.to_lowercase();
-            if e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v) {
+            if sends_value(e, &v) {
                 score += 6.0;
                 reasons.push(format!("it sends the page's \"{v}\""));
             }
@@ -828,12 +828,25 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
 /// is the page loading, not an answer: a goal that needs clicks or typing gets nothing from it. The goal's short
 /// words are left out, since any path or key may hold them (`for` in `/forms`).
 fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]) -> bool {
-    let sent = |v: &String| {
-        let v = v.to_lowercase();
-        e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v)
-    };
+    let sent = |v: &String| sends_value(e, v);
     let (path, keys) = (path_words(&bare(&c.path)), c.keys.iter().flat_map(|k| goal::key_words(k)).collect::<Vec<_>>());
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
+}
+
+/// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
+/// `apollo%2011` are both "apollo 11"), and its body as sent and form-decoded.
+fn sends_value(e: &Exchange, value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    if v.is_empty() {
+        return false;
+    }
+    let has = |t: &str| t.to_lowercase().contains(&v);
+    let body = e.request_body.as_deref().unwrap_or_default();
+    has(e.url.as_str())
+        || has(&percent_encoding::percent_decode_str(e.url.path()).decode_utf8_lossy())
+        || e.url.query_pairs().any(|(_, q)| has(&q))
+        || has(body)
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
 }
 
 /// The words of a call's path: each piece split at its punctuation and its case changes (`/api/v1/getMarket_v2` is
@@ -2617,6 +2630,47 @@ mod tests {
         assert!(!answers(&page, "sign up for the newsletter", &[]));
         let config = ex("https://shop.example/api/config", r#"{"theme":"dark","forms":true}"#, false);
         assert!(!answers(&config, "sign up for the newsletter", &[]), "short words in a path or key are no sign");
+    }
+
+    /// A value the page was asked for is the same value however a call writes it: `apollo+11`, `apollo%2011` and a
+    /// form body's `q=apollo+11` all send "apollo 11", so the call that sends it is the one that answers the page.
+    #[test]
+    fn a_value_is_sent_however_the_call_encodes_it() {
+        let ex = |url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![("content-type".into(), if doc { "text/html" } else { "application/json" }.into())],
+            response_body: Some(answer.into()),
+            response_mime: if doc { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let v = "apollo 11";
+        assert!(sends_value(&ex("https://lib.example/search?user_query=apollo+11", None, "{}", false), v));
+        assert!(sends_value(&ex("https://lib.example/search?user_query=apollo%2011", None, "{}", false), v));
+        assert!(sends_value(&ex("https://lib.example/find/apollo%2011", None, "{}", false), v));
+        assert!(sends_value(&ex("https://lib.example/search", Some("q=apollo+11&page=1"), "{}", false), v));
+        assert!(sends_value(&ex("https://lib.example/search", Some(r#"{"q":"Apollo 11"}"#), "{}", false), v));
+        assert!(!sends_value(&ex("https://lib.example/search?user_query=gemini+7", None, "{}", false), v));
+        // The walk: the page, a call whose name is the goal's, and the call that sends what the page was asked.
+        let page = "https://lib.example/search?query=apollo+11";
+        let hits: String = (0..8).map(|i| format!(r#"{{"title":"Apollo 11 reel {i}","identifier":"apollo-11-{i}","date":"1969-07-2{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let trace = Trace {
+            exchanges: vec![
+                ex(page, None, "<html><body><div id=app></div></body></html>", true),
+                ex("https://lib.example/services/search/v1/collections?tab=all", None, &format!(r#"{{"collections":[{}]}}"#, (0..8).map(|i| format!(r#"{{"title":"Collection {i}","identifier":"c{i}","date":"2001-01-0{i}"}}"#)).collect::<Vec<_>>().join(",")), false),
+                ex("https://lib.example/services/page_production/?user_query=apollo+11&page_type=collection", None, &format!(r#"{{"response":{{"hits":[{hits}]}}}}"#), false),
+            ],
+            inputs: Vec::new(),
+        };
+        let view = view_of("t", page, "lib.example", &trace, 0);
+        let goal = "search items by title";
+        let asked = vec![v.to_string()];
+        let scores = rule_scores(&trace, &view, goal, &asked, &[]);
+        assert_eq!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(2));
     }
 
     /// Without Clef the walk finds the caller's values in the path: a piece with a space, or one the page hands on to
