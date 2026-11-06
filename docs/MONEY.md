@@ -471,6 +471,20 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
+- **A payer's line counts are its own word, and a server can't bound them from above.** The free-failure cap reads
+  `lines` and `passedLines` from the vouchers (R4.21). One voucher of nothing saying a billion lines makes a quarter of
+  a billion failures free for 30 epochs, and a voucher with `passedLines` equal to `lines` says nothing failed. Either
+  way a failed line reverts `LineFailed`, so the servers and contributors behind it are paid nothing for a body they
+  served. A server holds only its own lines, so `network::contradicts` catches a count that is too low for them and
+  never one that is too high. What a server can lose this way is what it served on failed lines, within its payers'
+  windows; a passed line is untouched. Open: issue #180.
+- **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
+  server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
+  or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own
+  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. A server's
+  exposure is its unclaimed lines: it claims them only late in the window (`chain::claim_owed`), and
+  `verify_body_voucher` checks the deposit against one fee, not against what the payer has outstanding. Open: issue
+  #181.
 
 ---
 
