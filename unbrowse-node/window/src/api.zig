@@ -5,9 +5,25 @@
 const std = @import("std");
 
 pub const Reply = struct {
-    /// 0 when the node could not be reached.
+    /// 0 when the node could not be reached, or its answer couldn't be read.
     status: u16,
     body: []u8,
+    /// Status 0 with the node reached: it took the request and something went wrong after. Says nothing of the line.
+    unread: bool = false,
+};
+
+/// How a try at the node's event line ended.
+pub const Line = enum {
+    /// It opened, and has dropped.
+    ended,
+    /// Something answered and turned the window away: a token from before a restart, most often. A node is up there, and
+    /// another started now would only fight it for the port.
+    refused,
+    unreached,
+
+    pub fn startsNode(l: Line) bool {
+        return l == .unreached;
+    }
 };
 
 pub const Net = struct {
@@ -83,7 +99,7 @@ pub const Net = struct {
                     n.io.sleep(.fromMilliseconds(250), .awake) catch {};
                     continue;
                 },
-                error.Failed => return .{ .status = 0, .body = @constCast("The node's answer couldn't be read.") },
+                error.Failed => return .{ .status = 0, .unread = true, .body = @constCast("The node's answer couldn't be read.") },
             };
             n.up();
             return r;
@@ -182,21 +198,22 @@ pub const Net = struct {
         var backoff: i64 = 250;
         while (true) {
             n.readPort();
-            const opened = n.stream(ctx, on) catch false;
-            if (opened) {
+            const line = n.stream(ctx, on) catch Line.unreached;
+            if (line == .ended) {
                 on(ctx, "closed", "");
                 backoff = 250;
-            } else n.startNode();
+            }
+            if (line.startsNode()) n.startNode();
             n.io.sleep(.fromMilliseconds(backoff), .awake) catch {};
             backoff = @min(backoff * 2, 5000);
         }
     }
 
-    fn stream(n: *Net, ctx: *anyopaque, on: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8) void) !bool {
+    fn stream(n: *Net, ctx: *anyopaque, on: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8) void) !Line {
         var ubuf: [256]u8 = undefined;
         var abuf: [300]u8 = undefined;
         defer std.crypto.secureZero(u8, &abuf);
-        const auth = n.bearer(&abuf) orelse return false;
+        const auth = n.bearer(&abuf) orelse return .unreached;
         const uri = try std.Uri.parse(n.url(&ubuf, "/owner/events"));
         var req = try n.client.request(.GET, uri, .{
             .keep_alive = false,
@@ -207,7 +224,7 @@ pub const Net = struct {
         defer req.deinit();
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
-        if (response.head.status != .ok) return false;
+        if (response.head.status != .ok) return .refused;
         n.up();
         on(ctx, "open", "");
         var tbuf: [64 * 1024]u8 = undefined;
@@ -233,7 +250,7 @@ pub const Net = struct {
                 data.appendSlice(n.gpa, v) catch {};
             }
         }
-        return true;
+        return .ended;
     }
 };
 
@@ -264,6 +281,12 @@ pub fn errorText(a: std.mem.Allocator, r: Reply) []const u8 {
     } else |_| {}
     if (r.body.len > 0) return r.body;
     return std.fmt.allocPrint(a, "The node answered {d}.", .{r.status}) catch "The node refused.";
+}
+
+test "a node that turned the window away is never joined by a second" {
+    try std.testing.expect(!Line.refused.startsNode());
+    try std.testing.expect(!Line.ended.startsNode());
+    try std.testing.expect(Line.unreached.startsNode());
 }
 
 test "a node the window found running is never started by it" {
