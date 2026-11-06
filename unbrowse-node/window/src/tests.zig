@@ -393,6 +393,12 @@ test "a grant running out is said on Money without opening Advanced" {
     try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
 }
 
+test "a cash-out with nothing vested doesn't read as sent" {
+    const cashedOut = @import("app.zig").cashedOut;
+    try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
+    try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
