@@ -1540,7 +1540,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"call_route">>("call_route", { id, inputs });
   }
 
-  /** Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again. */
+  /** Sets what agents may pay with a card on one site's checkout pages without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks, and a route call that pays by card always asks. A per_payment of 0 takes the limit away, so every payment asks again. */
   setCardLimit(card: string, site: string, perPayment: number, perDay: number): Promise<CardLimit | null> {
     return this.command<OwnerResult<"card_limit">>("card_limit", { card, site, per_payment: perPayment, per_day: perDay });
   }

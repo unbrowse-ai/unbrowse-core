@@ -290,9 +290,11 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
 
 // ---- limits on card payments ----
 
-/// What the owner lets agents pay with a card on one site without asking them (spec §103). Cards are the one payment the
-/// node asks about, and it asks only for what is more than expected: past a limit, past the day's total, or with no
-/// amount stated. With no limit set it asks every time. The amounts are in whatever currency the site charges.
+/// What the owner lets agents pay with a card on one site's checkout pages without asking them (spec §103). Cards are the
+/// one payment the node asks about, and on a page it asks only for what is more than expected: past a limit, past the
+/// day's total, with no amount stated, or one the page doesn't show. With no limit set it asks every time, and a route
+/// call, with no page to hold its amount to, always asks (`api::call`). The amounts are in whatever currency the site
+/// charges.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardLimit {
     pub card: String,

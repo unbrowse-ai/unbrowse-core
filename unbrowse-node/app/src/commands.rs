@@ -132,7 +132,7 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         // Taking a limit away only makes the node ask more.
         "card_limit" if a.get("per_payment").and_then(Value::as_f64) == Some(0.0) => None,
         "card_limit" => Some(format!(
-            "Something on this computer is asking Unbrowse to let agents pay up to {} a payment and {} a day with the card {} on {} without asking you. The node can't see what a checkout really charges, so it goes by what the agent says. {only}",
+            "Something on this computer is asking Unbrowse to let agents pay up to {} a payment and {} a day with the card {} on {} checkout pages without asking you. The node can't see what a checkout really charges, so it goes by what the agent says and the page shows. {only}",
             number("per_payment"), number("per_day"), said("card"), said("site"))),
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
         "agent_create" => Some(format!(
@@ -514,7 +514,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "card_limit",
-        description: "Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again.",
+        description: "Sets what agents may pay with a card on one site's checkout pages without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks, and a route call that pays by card always asks. A per_payment of 0 takes the limit away, so every payment asks again.",
         input: || args(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num() }), &["card", "site", "per_payment", "per_day"]),
         returns: || apischema::or_null(r("CardLimit")),
         web: Web::Asked,

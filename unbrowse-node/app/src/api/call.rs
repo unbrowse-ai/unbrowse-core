@@ -287,9 +287,8 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
         vault::check_cards(&route, &inputs).map_err(|e| (StatusCode::FORBIDDEN, e))?;
-        // A call that pays with a card waits for the owner unless it fits their limit (spec §103); no approval carries
-        // over to the next call.
-        approve_route_payment(node, a, &route, &inputs, &cards, &keep).await?;
+        // A call that pays with a card always waits for the owner; no approval carries over to the next call.
+        approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
     // The vault's passwords for the route's site, so an answer that shows one says its name (`run::call_with`).
     crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -426,26 +425,24 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
-/// The input a call names what a card payment costs by (spec §103). A route that sends one of its own sends that.
+/// The input a call may say what a card payment costs in, for the owner to read. A route that sends one of its own sends
+/// that.
 const CARD_AMOUNT: &str = "card_amount";
 
-/// A route call that pays with a card waits for the owner unless it pays with one card, states what it costs in
-/// `card_amount`, and that fits the owner's limit on that card and site. Otherwise the window shows the card, the site,
-/// what the route does and the other values the call sends. No approval carries over to the next call.
-async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef], keep: &vault::Keep) -> Result<(), Fail> {
+/// What the owner is told about the amount of a route call's card payment: only what the agent said, as what it is.
+fn stated_amount(inputs: &HashMap<String, String>) -> Option<String> {
+    let amount = inputs.get(CARD_AMOUNT)?.trim().parse::<f64>().ok()?;
+    Some(format!("the agent says this costs {amount}; a route call has no page to check that against"))
+}
+
+/// A route call that pays with a card always waits for the owner, whatever limit they set (issue #183). A limit lets a
+/// payment go by what it costs, and on a page the node holds the agent to the amount the page shows; a route call has
+/// no page, so all there is to go by is the agent's word, and an agent that lies charges more than it states. The window
+/// shows the card, the site, what the route does and the other values the call sends. No approval carries over to the
+/// next call.
+async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
     let shown = cards.iter().map(|c| c.shown()).collect::<Result<Vec<_>, _>>().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let on = unbrowse_learn::identity::site_of(&route.site);
-    let amount = inputs.get(CARD_AMOUNT).and_then(|v| v.trim().parse::<f64>().ok());
-    let over = match cards {
-        [card] => match vault::take_from_limit(keep, &card.label, &on, amount, store::now()) {
-            Ok(()) => {
-                super::browse::paid_within_limit(node, a, &shown[0], &on, amount);
-                return Ok(());
-            }
-            Err(why) => why,
-        },
-        _ => None,
-    };
+    let over = stated_amount(inputs);
     let mut sent: Vec<String> = route
         .inputs
         .iter()

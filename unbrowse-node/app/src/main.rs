@@ -2874,7 +2874,7 @@ fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&st
         shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
     }
     match vault::set_card_limit(&cli_vault_keep()?, card, site, one, day, "You")? {
-        Some(l) => println!("agents may pay up to {} a payment and {} a day with {} on {} without asking; past that they ask", l.per_payment, l.per_day, l.card, l.site),
+        Some(l) => println!("agents may pay up to {} a payment and {} a day with {} on {} checkout pages without asking; past that they ask, and a route call always asks", l.per_payment, l.per_day, l.card, l.site),
         None => println!("every payment with {card} on {site} asks again"),
     }
     Ok(())

@@ -249,7 +249,7 @@ password is the window's alone.
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
 | `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app, once the owner allows the app-to-site list the node shows (a site claims an app on its own). Prints counts and what it left out; says to delete the export |
 | `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
-| `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site without asking; asks you first. A `<per payment>` of 0 takes the limit away |
+| `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site's checkout pages without asking; asks you first. A route call that pays by card always asks. A `<per payment>` of 0 takes the limit away |
 | `vault card limits` | Each limit, and what went out today |
 | `vault card remove <label>` | Removes the card |
 

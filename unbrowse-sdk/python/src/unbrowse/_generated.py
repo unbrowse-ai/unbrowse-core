@@ -1821,7 +1821,7 @@ class OwnerCommands:
         return self.command("call_route", _args({"id": id}, inputs=inputs))
 
     def card_limit(self, card: str, site: str, per_payment: float, per_day: float) -> Optional[CardLimit]:
-        """Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again."""
+        """Sets what agents may pay with a card on one site's checkout pages without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks, and a route call that pays by card always asks. A per_payment of 0 takes the limit away, so every payment asks again."""
         return self.command("card_limit", {"card": card, "site": site, "per_payment": per_payment, "per_day": per_day})
 
     def card_limits(self) -> List[CardLimit]:
