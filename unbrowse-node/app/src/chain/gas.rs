@@ -107,6 +107,14 @@ pub struct GasShort {
     pub chain_id: u64,
 }
 
+/// The words of `needs_gas` that say so, kept here so its message and whoever reads it can't drift apart.
+const FOR_GAS: &str = "USDC for gas on";
+
+/// Whether `error` is a write the node stopped itself because its key can't pay the gas (`needs_gas`): nothing was sent.
+pub fn stopped_for_gas(error: &str) -> bool {
+    error.contains(FOR_GAS)
+}
+
 /// What an address that can't pay a write's gas on a live network is told: how much it has, about how much the write
 /// needs, and where it gets more. Arc's gas is USDC, 18 decimals at the native level.
 pub(crate) fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
@@ -114,7 +122,7 @@ pub(crate) fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256
         Some(f) => format!("get {} USDC (its gas) for {who:#x} from {f}", net.name),
         None => format!("send USDC (its gas) to {who:#x} on {}", net.name),
     };
-    format!("{who:#x} has {} USDC for gas on {} and a write needs about {}: {get}", gas_f(have), net.name, gas_f(need).max(0.000001))
+    format!("{who:#x} has {} {FOR_GAS} {} and a write needs about {}: {get}", gas_f(have), net.name, gas_f(need).max(0.000001))
 }
 
 /// The most blocks one `eth_getLogs` may span: Arc's RPC refuses a wider range, so a history longer than this is
