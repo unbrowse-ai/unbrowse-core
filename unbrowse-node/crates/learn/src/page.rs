@@ -16,6 +16,14 @@ pub fn is_html(body: &str) -> bool {
     head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<head")
 }
 
+/// Whether an answer is markup to read as a page: a whole document, or a piece of one the site serves as HTML (a
+/// results list a script drops into the page). Learning and calling read an answer by this same test, so a call kept
+/// for what its HTML holds is read the same way when it is called.
+pub fn is_markup(content_type: &str, body: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    is_html(body) || (matches!(ct.as_str(), "text/html" | "application/xhtml+xml") && body.trim_start().starts_with('<'))
+}
+
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
 /// scripts, or null when it embeds none or the one it embeds doesn't hold what the page shows (`holds_the_page`):
 /// then the page's answer is what it renders, its text and its links.
@@ -137,6 +145,24 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>) -> (Value,
         Some(state) if like_it(&state) || holds_the_page(&state, page["text"].as_str().unwrap_or_default()) => (state, false),
         _ => (page, true),
     }
+}
+
+/// The most a page read can say and still be a check rather than a page (`a_check_not_the_page`).
+const A_CHECK_SAYS_AT_MOST: usize = 600;
+
+/// Why a page read (`read`) is a check or a wall rather than the page a route answers with, if it is: it links
+/// nowhere, says a few lines at most, and says none of what was asked (no value of `asked`, nor a word of one). A
+/// page with results links to them; a page with none says back what found nothing ("No results for …"); a bot check
+/// or an outage page does neither. Values under three characters say nothing either way and are passed over.
+pub fn a_check_not_the_page(page: &Value, asked: &[&str]) -> Option<String> {
+    let links = page["links"].as_array().map_or(0, Vec::len);
+    let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default()).to_lowercase();
+    let asked: Vec<String> = asked.iter().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 3).collect();
+    let says_it = |v: &String| said.contains(v.as_str()) || v.split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() >= 3 && said.contains(w));
+    if links > 0 || said.chars().count() > A_CHECK_SAYS_AT_MOST || asked.is_empty() || asked.iter().any(says_it) {
+        return None;
+    }
+    Some(format!("the site answered with a page that links nowhere and says nothing of what was asked ({} characters: {}): a check or a wall, not the page", said.chars().count(), said.trim().chars().take(80).collect::<String>().replace('\n', " ")))
 }
 
 /// The fewest bytes a value must take to count as state a page handed its scripts, rather than a small setting.
@@ -358,4 +384,20 @@ mod tests {
     fn json_is_not_a_page() {
         assert!(!is_html(r#"{"hits":[]}"#));
     }
+    /// A replayed search that comes back as a check (a short page, no links, none of what was asked) is no answer;
+    /// a page of results, and a page saying the value found nothing, are answers. The pages that exposed it: a
+    /// journal's search answered its third value with "Client Challenge" and a line about a part that couldn't load.
+    #[test]
+    fn a_short_page_that_says_nothing_asked_is_a_check() {
+        let base = url::Url::parse("https://journal.example/search?q=coral").unwrap();
+        let check = read("<html><head><title>Client Challenge</title></head><body><p>A required part of this site couldn\u{2019}t load. This may be due to a browser extension, network issues, or browser settings.</p><script src='/x.js'></script></body></html>", &base);
+        assert!(a_check_not_the_page(&check, &["coral reef bleaching"]).is_some_and(|w| w.contains("Client Challenge".to_lowercase().as_str())));
+        let none = read("<html><head><title>Search</title></head><body><p>No results for zqxjvbnmqw</p></body></html>", &base);
+        assert!(a_check_not_the_page(&none, &["zqxjvbnmqw"]).is_none(), "a page saying the value found nothing answers it");
+        let results = read("<html><body><a href='/a/1'>Reef study one</a><a href='/a/2'>Reef study two</a></body></html>", &base);
+        assert!(a_check_not_the_page(&results, &["coral reef bleaching"]).is_none());
+        // A route asked nothing worth looking for is never judged by it.
+        assert!(a_check_not_the_page(&check, &["ab"]).is_none() && a_check_not_the_page(&check, &[]).is_none());
+    }
+
 }
