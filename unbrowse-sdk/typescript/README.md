@@ -45,7 +45,9 @@ await node.close(); // stops the node it started; one that was running already k
 
 `Unbrowse.start({ home, port, program, token, readyTimeoutMs, env, output })` finds the `unbrowse-node` the package
 brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
-how to install one when there's none. `new Unbrowse({ autoStart: true })` does the same on the first request. Node.js
+how to install one when there's none. `new Unbrowse({ autoStart: true })` does the same on the first request. Either
+client brings the node back when it goes: one it started and that died, before the next request; one another client
+stopped, after the request that found it gone fails. Node.js
 only; a page in a browser talks to a node that's running.
 
 The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
