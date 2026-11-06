@@ -8,6 +8,7 @@ import { chatModelAtom, availableModelsAtom } from "@/store/chat";
 import { chatFor, clearChatFor, loadChatFor, saveChatFor } from "@/store/chat-book";
 import { activeSessionNameAtom } from "@/store/sessions";
 import { ModelSelector } from "@/components/model-selector";
+import { compactMessages, isCompactionMessage } from "@/lib/chat-compaction";
 import { shikiTheme } from "@/lib/shiki-theme";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
@@ -417,34 +418,10 @@ export function ChatPanel() {
     [input, isLoading, sendMessage, pendingImages, selectedModel],
   );
 
-  const lastCompactedId = useRef<string | null>(null);
   useEffect(() => {
-    if (isLoading || messages.length === 0) return;
-    const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistant) return;
-    if (lastAssistant.id === lastCompactedId.current) return;
-    const meta = (lastAssistant as any).metadata as
-      | { compacted?: boolean; summary?: string; keepLastN?: number }
-      | undefined;
-    if (!meta?.compacted || typeof meta.keepLastN !== "number") return;
-
-    lastCompactedId.current = lastAssistant.id;
-    const keep = meta.keepLastN;
-    if (keep >= messages.length) return;
-
-    const summaryMsg = {
-      id: `compaction-${Date.now()}`,
-      role: "assistant" as const,
-      parts: [
-        {
-          type: "text" as const,
-          text: `*Earlier messages were summarized to stay within the context window.*`,
-        },
-      ],
-    };
-
-    const kept = messages.slice(messages.length - keep);
-    setMessages([summaryMsg as any, ...kept]);
+    if (isLoading) return;
+    const compacted = compactMessages(messages);
+    if (compacted) setMessages(compacted);
   }, [isLoading, messages, setMessages]);
 
   const handleClear = useCallback(() => {
@@ -535,7 +512,7 @@ export function ChatPanel() {
           )}
 
           {messages.map((message) => {
-            if (message.id.startsWith("compaction-")) {
+            if (isCompactionMessage(message)) {
               return (
                 <div key={message.id} className="flex items-center gap-2 text-[10px] text-muted-foreground/60">
                   <div className="flex-1 border-t border-border/40" />
