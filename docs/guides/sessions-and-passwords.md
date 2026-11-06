@@ -30,6 +30,31 @@ derived password is made from the root key when it is typed and never stored, so
 a new machine. Agents fill `vault:<site>:<account>` and the node types the value, only into a field whose page and
 own frame are on that login's site.
 
+## Steps the node runs again
+
+Some state only hands on a page can make, so a route can't carry it as calls. The node keeps those steps, per site, in
+`~/.unbrowse/setups/<site>.json`, and runs them in the site's browser when they're needed (`crates/learn/src/setup.rs`,
+`app/src/setups.rs`). The file is never shared.
+
+- **A sign-in:** the steps that typed a vault login, up to the one that sent it, and through a provider's pages back to
+  the site. A call that finds its session gone signs in before it re-walks the page, and a walk sent to the sign-in's page
+  signs in and walks again. The login stays a vault reference, typed by the same checked fill an agent uses. Other typed
+  text, such as an email address, is kept as typed, in a file only the owner can read, as the jar is.
+- **A choice:** a click that led to another page and a cookie the browser hadn't sent before, such as picking a country.
+  The page that asked is kept by its title. When a call or a walk gets that page again, the node answers it the same way.
+- **A quiet choice:** a store or location picked with the page staying put. Its own call must carry what was typed, or be
+  small and sent at once, and must set a cookie later calls send. When the jar loses that cookie, the node makes the
+  choice again before the call.
+
+A read that lands on another page asking for a password has lost its session: it fails rather than answering with the
+sign-in page, whether or not the node has steps for the site.
+
+The node keeps no sign-in with a secret the vault can't type, a step with no selector that lasts, or a first page on
+another site (an address a provider made for one visit can't be opened again). Such a sign-in stays the owner's. The node
+watches for the sign-in's page to go, for up to 20 seconds. If the login is still asked for, it doesn't try again for an
+hour, so repeated calls can't lock the account. A route from another contributor never runs these steps. Choices that
+only change state on the server, with no cookie, can't be told from any other click, and aren't kept.
+
 ## A site's session
 
 `session import <host>` (`app/src/import.rs` `session`):

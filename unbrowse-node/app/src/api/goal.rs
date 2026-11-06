@@ -728,7 +728,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
             learn::Eye::Frame(note) => events.emit("frame", note),
             _ => events.tell("eye", &e),
         };
-        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
+        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye, Some(&n));
         if let Ok((route, _)) = &r {
             store::log_activity(&store::Activity {
                 at: store::now(),

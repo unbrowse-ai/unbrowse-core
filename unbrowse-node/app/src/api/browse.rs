@@ -91,6 +91,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 crate::passkey::signed_in(crate::passkey::SignIn::Agent, &on, keys);
             }
         }
+        // Closing writes the calls the page never read the answers of: what the browsing made is read once more with them.
+        if learning && closes && done.is_ok() {
+            learn::note_setups(&on);
+        }
         if learning && acts && done.is_ok() {
             // The browser logs a finished request only once it has settled (most of a second, and the next event
             // after): a click that may send what was typed waits long enough to see it, a fill less.

@@ -351,6 +351,8 @@ pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.jso
 pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 // The learner's session store (`crates/learn`), beside the node's records.
 pub const JAR: Format = items("jar", "jars/<host>.json");
+/// What a site needs done by hand before it answers (`unbrowse_learn::setup`): the owner's, never shared.
+pub const SETUPS: Format = items("setups", "setups/<site>.json");
 pub const GRAPH: Format = fields("graph", "jars/<host>.graph.json");
 
 /// Every format, one entry per file.
@@ -401,6 +403,7 @@ pub const ALL: &[&Format] = &[
     &DARK_ENTRIES,
     &NODE_AD,
     &JAR,
+    &SETUPS,
     &GRAPH,
 ];
 
