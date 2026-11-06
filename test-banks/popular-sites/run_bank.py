@@ -448,10 +448,11 @@ def looks_like_a_write(route):
 
 def step_that_writes(steps):
     """A step of a route that reads as a write: `path` shows only the route's last call, and a route replays them all
-    (Pinterest's search POSTs to ActivateExperimentResource/create/ on the way)."""
+    (Pinterest's search POSTs to ActivateExperimentResource/create/ on the way). The node lists them in the route's
+    `also_sends`; a route file has them as `url`."""
     for step in steps:
         method = str(step.get("method", "GET")).upper()
-        path = urllib.parse.urlsplit(str(step.get("url", ""))).path
+        path = step.get("path") or urllib.parse.urlsplit(str(step.get("url", ""))).path
         if method != "GET" and WRITE_WORDS.search(path):
             return f"{method} {path}"
     return None
@@ -606,7 +607,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             stop = "safety_stop"
             check["outcome"] = "safety_stop"
             break
-        held = got and (looks_like_a_write(got) and f"{got.get('method')} {got.get('path')}" or step_that_writes(files.steps(got.get("id"))))
+        held = got and (looks_like_a_write(got) and f"{got.get('method')} {got.get('path')}" or step_that_writes(got.get("also_sends") or files.steps(got.get("id"))))
         if held:
             stop = "safety_stop"
             check["outcome"] = "safety_stop"
