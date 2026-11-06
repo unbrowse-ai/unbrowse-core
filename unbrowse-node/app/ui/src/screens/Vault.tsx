@@ -19,6 +19,7 @@ export function Vault() {
   const [importing, setImporting] = useState(false);
   const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
   const [removing, setRemoving] = useState<Login | null>(null);
+  const [rotating, setRotating] = useState<Login | null>(null);
   const [coding, setCoding] = useState<Login | null>(null);
 
   async function reveal(l: Login) {
@@ -70,7 +71,7 @@ export function Vault() {
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
                       <Button size="xs" variant="secondary" aria-label={`${shown?.key === key ? "Hide" : "Show"} the password for ${l.account} on ${l.site}`} onClick={() => reveal(l)}>{shown?.key === key ? "Hide" : "Show"}</Button>
-                      {l.kind === "derived" && <Button size="xs" variant="ghost" aria-label={`Rotate the password for ${l.account} on ${l.site}`} onClick={async () => { await act.run("rotate", "vault_rotate", { site: l.site, account: l.account }); setShown(null); logins.reload(); }}>Rotate</Button>}
+                      {l.kind === "derived" && <Button size="xs" variant="ghost" aria-label={`Rotate the password for ${l.account} on ${l.site}`} onClick={() => setRotating(l)}>Rotate</Button>}
                       <Button size="xs" variant="ghost" aria-label={`${l.code ? "Replace code key" : "Add code key"} for ${l.account} on ${l.site}`} onClick={() => setCoding(l)}>{l.code ? "Replace code key" : "Add code key"}</Button>
                       <Button size="xs" variant="ghost" aria-label={`Remove ${l.account} on ${l.site}`} onClick={() => setRemoving(l)}>Remove</Button>
                     </div>
@@ -123,6 +124,29 @@ export function Vault() {
             <Button variant="secondary" onClick={() => setLeaving(null)}>Keep session</Button>
             <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { await act.run("forget", "forget_session", { host: leaving }); setLeaving(null); sessions.reload(); }}>
               Sign out of {leaving}
+            </Button>
+          </>
+        }
+      />
+      <Dialog
+        open={rotating != null}
+        onOpenChange={(o) => !o && setRotating(null)}
+        title={`Rotate the password for ${rotating?.account} on ${rotating?.site}?`}
+        description="The vault makes a new password for this login. The site isn't told: it keeps the old one until you change it there, and agents signing in fail until you do. The old password can't be brought back, so show it and keep it until the site has the new one."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRotating(null)}>Keep this password</Button>
+            <Button
+              variant="destructive"
+              pending={act.busy === "rotate"}
+              onClick={async () => {
+                if ((await act.run("rotate", "vault_rotate", { site: rotating!.site, account: rotating!.account })) === undefined) return;
+                setShown(null);
+                setRotating(null);
+                logins.reload();
+              }}
+            >
+              Rotate password
             </Button>
           </>
         }

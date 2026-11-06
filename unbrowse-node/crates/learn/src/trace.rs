@@ -136,6 +136,19 @@ impl Exchange {
         mime.contains("javascript") || mime.contains("ecmascript") || mime.starts_with("text/css")
     }
 
+    /// What the response did to each cookie it named, in order: its new value, or None for one taken out (set empty,
+    /// or set to expire, whatever value the line leaves).
+    pub fn cookie_changes(&self) -> Vec<(String, Option<String>)> {
+        self.response_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, line)| {
+                let (k, v) = line.split(';').next()?.trim().split_once('=')?;
+                Some((k.to_string(), (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string())))
+            })
+            .collect()
+    }
+
     /// Cookies the response set: the name and value of each `Set-Cookie`.
     pub fn set_cookies(&self) -> Vec<(String, String)> {
         self.response_headers

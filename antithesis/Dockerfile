@@ -23,6 +23,8 @@ RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
 WORKDIR /src
 COPY unbrowse-browser/core unbrowse-browser/core
 COPY unbrowse-node unbrowse-node
+# The node carries the terms it asks its owner about (terms.rs).
+COPY TERMS.md PRIVACY.md ./
 WORKDIR /src/unbrowse-node
 # The vendored BoringSSL with Chrome's extensions, as CI makes it (vendor/ isn't committed).
 RUN --mount=type=cache,id=unbrowse-antithesis-cargo-registry,target=/usr/local/cargo/registry \

@@ -17,7 +17,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, rotate_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
 pub const Text = live.Text;
@@ -99,6 +99,11 @@ pub const App = struct {
     money_seen: f64 = -1,
     money_arrived: f64 = 0,
     money_arrived_at: f64 = 0,
+    /// The first-run screen: which document it shows, whether it has asked the node for them, and the owner's choice
+    /// on the network, none until they make one.
+    terms_tab: usize = 0,
+    terms_asked: bool = false,
+    keep_off: ?bool = null,
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -333,6 +338,7 @@ pub const App = struct {
         a.refresh();
         // Asks made while the window was away.
         a.store.fetch(.hands);
+        a.terms_asked = false;
     }
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
@@ -509,6 +515,25 @@ pub const App = struct {
         if (a.paused()) return "Paused";
         if (a.chainError() != null) return "Payments offline";
         return "Online";
+    }
+
+    /// Whether the owner has yet to answer for the terms this node carries: the first-run screen stands in front of
+    /// everything until they have. Not before both answers are in, and never on a node older than the question.
+    pub fn termsDue(a: *App) bool {
+        const current = (a.store.get(.node_info) orelse return false).terms_version;
+        const s = a.store.get(.settings) orelse return false;
+        return current.len > 0 and !std.mem.eql(u8, s.terms_accepted orelse "", current);
+    }
+
+    /// The choice the first-run screen shows: the owner's, else what they chose before, so an owner already off the
+    /// network is never put back on it by a new version of the terms.
+    pub fn keepOff(a: *App) bool {
+        if (a.keep_off) |k| return k;
+        return if (a.store.get(.settings)) |s| !s.peer_network else false;
+    }
+
+    pub fn acceptTerms(a: *App) void {
+        a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
     /// Saves one setting by patching the node's own settings object, so

@@ -11108,6 +11108,61 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
     let _ = std::fs::remove_file(&state_path);
 }
 
+/// A page that says `body`, for as long as the test runs.
+async fn start_page_server(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// A restore check is about the page the session opens. A command run before that, on the blank page a launch starts
+/// on, used to spend the check there, fail it, and stop every save for the session.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_restore_check_waits_for_the_page_the_session_opens() {
+    let restore_key = format!("e2e-check-waits-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let (base_url, server) = start_page_server("<!doctype html><title>t</title><h1>Dashboard</h1>").await;
+    {
+        let mut state = DaemonState::new();
+        for command in [
+            json!({ "id": "1", "action": "launch", "headless": true, "restoreKey": restore_key }),
+            json!({ "id": "2", "action": "navigate", "url": base_url }),
+            json!({ "id": "3", "action": "evaluate", "script": "document.cookie = 'kept=1; path=/'" }),
+        ] {
+            assert_success(&execute_command(&command, &mut state).await);
+        }
+        let closed = execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await;
+        assert_eq!(get_data(&closed)["saveStatus"], "saved");
+    }
+
+    let path = super::state::find_auto_state_file(&restore_key, "default").expect("the first close saved");
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "5", "action": "launch", "headless": true, "restoreKey": restore_key, "restoreCheckText": "Dashboard" });
+    assert_success(&execute_command(&launch, &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "tab_list" }), &mut state).await);
+    assert_eq!(state.restore_status, "loaded", "{:?}", state.restore_status_detail);
+    assert!(state.restore_validation_pending, "still waiting for a page");
+
+    assert_success(&execute_command(&json!({ "id": "7", "action": "navigate", "url": base_url }), &mut state).await);
+    assert_eq!(state.restore_status, "loaded", "{:?}", state.restore_status_detail);
+    assert!(!state.restore_validation_pending);
+    let closed = execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await;
+    assert_eq!(get_data(&closed)["saveStatus"], "saved");
+    server.abort();
+    let _ = std::fs::remove_file(path);
+}
+
 /// Verify that --session-name auto-restores cookies saved from a prior
 /// session with the same name.
 #[tokio::test]
@@ -11266,7 +11321,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
         assert_eq!(get_data(&resp)["saveStatus"], "saved");
     }
 
-    let path = super::state::find_auto_state_file(&restore_key)
+    let path = super::state::find_auto_state_file(&restore_key, "default")
         .expect("first close should create restore state");
 
     {
@@ -11376,7 +11431,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
         maybe_autosave_restore_state(&mut state, 30_000).await;
         assert_eq!(state.restore_save_status, "not_attempted");
         assert!(
-            super::state::find_auto_state_file(&restore_key).is_none(),
+            super::state::find_auto_state_file(&restore_key, "default").is_none(),
             "autosave must not fire inside the post-command quiet period"
         );
 
@@ -11390,7 +11445,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
             "successful save should reset the periodic interval"
         );
         assert!(
-            super::state::find_auto_state_file(&restore_key).is_some(),
+            super::state::find_auto_state_file(&restore_key, "default").is_some(),
             "periodic autosave should write the session state file"
         );
 
@@ -11428,7 +11483,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
         let _ = close_current_browser(&mut state).await;
     }
 
-    let path = super::state::find_auto_state_file(&restore_key)
+    let path = super::state::find_auto_state_file(&restore_key, "default")
         .expect("autosaved state should survive the abrupt browser exit");
 
     {
@@ -11572,7 +11627,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         assert_eq!(get_data(&resp)["saveStatus"], "saved");
     }
 
-    let path = super::state::find_auto_state_file(&restore_key)
+    let path = super::state::find_auto_state_file(&restore_key, "default")
         .expect("close should save cookie-backed restore state");
 
     {
@@ -11656,7 +11711,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
         assert_eq!(get_data(&resp)["saveStatus"], "saved");
     }
 
-    let path = super::state::find_auto_state_file(&restore_key)
+    let path = super::state::find_auto_state_file(&restore_key, "default")
         .expect("first close should create restore state");
     let before = std::fs::read_to_string(&path).expect("state file should be readable");
 
@@ -11720,9 +11775,9 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
     create_restore_state_with_cookie(&restore_key_a, cookie_name, "value-a").await;
     create_restore_state_with_cookie(&restore_key_b, cookie_name, "value-b").await;
 
-    let path_a = super::state::find_auto_state_file(&restore_key_a)
+    let path_a = super::state::find_auto_state_file(&restore_key_a, "default")
         .expect("first restore key should have saved state");
-    let path_b = super::state::find_auto_state_file(&restore_key_b)
+    let path_b = super::state::find_auto_state_file(&restore_key_b, "default")
         .expect("second restore key should have saved state");
 
     let mut state = DaemonState::new();

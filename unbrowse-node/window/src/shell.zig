@@ -22,6 +22,7 @@ const settings = @import("screens/settings.zig");
 const board = @import("screens/board.zig");
 const live_screen = @import("screens/live.zig");
 const hands_screen = @import("screens/hands.zig");
+const first_run = @import("screens/first_run.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     look.apply(c);
@@ -29,6 +30,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         const t = std.Io.Clock.real.now(io);
         a.now = @floatFromInt(t.toSeconds());
         a.now_ms = @floatFromInt(t.toMilliseconds());
+    }
+    if (a.termsDue()) {
+        first_run.view(a, c);
+        a.toaster.view(c);
+        return;
     }
     const x = look.x(c);
     const root = ui.div(c).row().sizeFull().bg(x.canvas);

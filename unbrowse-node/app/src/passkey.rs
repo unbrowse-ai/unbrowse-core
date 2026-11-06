@@ -9,7 +9,9 @@
 //! vault. A site that never offers one gets nothing, and the node never goes looking for a site's settings page. The
 //! owner can also enrol one by hand (`passkey enrol <site>`). From then on, whenever the node's browser is on that
 //! site, the node attaches the authenticator with the credential loaded, so the site's passkey prompt completes with
-//! no one there, and the signature counter goes back into the vault.
+//! no one there, and the signature counter goes back into the vault. A site the vault has a login for and no passkey
+//! gets no authenticator, only a guard in its pages that refuses a passkey prompt at once, so the site offers its
+//! other ways in: the headless browser has no one to answer, and a sign-in that asks for a passkey first would wait for good.
 //!
 //! What is kept, and where: `passkeys.json` lists each passkey by site, account and a short name. The credential
 //! itself (its id, user handle, private key and counter) is sealed (`unbrowse_core::Sealer`, under a key derived from
@@ -639,6 +641,9 @@ struct Guard {
     /// owner asked for.
     armed: Mutex<Option<(u64, How)>>,
     alive: AtomicBool,
+    /// Only refuses passkey prompts, with no authenticator: a site the vault has a login for and no passkey. Nothing
+    /// can be made or signed here, and a guard with the authenticator takes over when one is wanted.
+    bare: bool,
 }
 
 static GUARDS: Mutex<Vec<Arc<Guard>>> = Mutex::new(Vec::new());
@@ -699,14 +704,24 @@ fn no_script_left_behind(site: &str, browser: &Browser) -> Result<(), String> {
 /// Has a guard hold `site`'s passkeys in `browser`, once it is up: the one already watching, or a new one on its own
 /// thread for as long as the browser answers.
 fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
+    watch_as(site, browser, ws, sealer, dir, false)
+}
+
+/// [`watch`], or with `bare` a guard that only refuses passkey prompts. A bare guard gives way to one that holds
+/// passkeys: it ends on its next tick, and it never had an authenticator to leave behind.
+fn watch_as(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf, bare: bool) -> Result<Arc<Guard>, String> {
     let g = {
         // Registered before it is up, so two browse commands at once start one guard, not two authenticators.
         let mut all = GUARDS.locked();
         all.retain(|g| g.alive.load(Ordering::SeqCst));
         if let Some(g) = all.iter().find(|g| g.site == site && g.at == browser.name()) {
-            return Ok(g.clone());
+            if bare || !g.bare {
+                return Ok(g.clone());
+            }
+            g.alive.store(false, Ordering::SeqCst);
+            all.retain(|g| g.alive.load(Ordering::SeqCst));
         }
-        let g = Arc::new(Guard { site: site.to_string(), at: browser.name(), armed: Mutex::new(None), alive: AtomicBool::new(true) });
+        let g = Arc::new(Guard { site: site.to_string(), at: browser.name(), armed: Mutex::new(None), alive: AtomicBool::new(true), bare });
         all.push(g.clone());
         g
     };
@@ -738,20 +753,36 @@ fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir:
 }
 
 /// Signs in with stored passkeys in the node's browser for `site`, if the vault holds any for it: called around every
-/// browse command. Quiet and cheap when passkeys are off, the site has none, or the browser is already watched.
+/// browse command. A site the vault holds a login for and no passkey gets a bare guard: a site can ask for a passkey
+/// before any password (Google does), and the browser has no one to answer, so the sign-in would wait for good. Other
+/// sites are left as they are: the guard changes what a page can read of `navigator.credentials`, and only a sign-in
+/// needs it. Quiet and cheap when passkeys are off, the site has neither, or the browser is already watched.
 pub fn on_browse(site: &str, keys: &dyn KeyStore) {
     let home = store::home();
-    if guard_of(site, "node").is_some() || !list_in(&home).iter().any(|p| fits(&p.site, site)) || allowed_in(&home, site).is_err() {
+    if allowed_in(&home, site).is_err() {
         return;
     }
-    if let Err(e) = no_script_left_behind(site, &Browser::Node) {
-        return eprintln!("passkeys: {e}");
+    let holds = list_in(&home).iter().any(|p| fits(&p.site, site));
+    match guard_of(site, "node") {
+        Some(g) if !(g.bare && holds) => return,
+        None if !holds && !has_login(site) => return,
+        _ => {}
+    }
+    if holds {
+        if let Err(e) = no_script_left_behind(site, &Browser::Node) {
+            return eprintln!("passkeys: {e}");
+        }
     }
     let Some(ws) = crate::browse::cdp_of(site) else { return };
     let Ok(sealer) = sealer(keys) else { return };
-    if let Err(e) = watch(site, &Browser::Node, Some(ws), sealer, store::home()) {
+    if let Err(e) = watch_as(site, &Browser::Node, Some(ws), sealer, home, !holds) {
         eprintln!("passkeys: {site}: {e}");
     }
+}
+
+/// Whether the vault holds a login for `site`.
+fn has_login(site: &str) -> bool {
+    crate::vault::list().into_iter().any(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false }.fits(site))
 }
 
 /// Whose sign-in a page just saw: the owner's own act on it, or a vault login an agent filled.
@@ -912,9 +943,9 @@ static LOSE_NEXT_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 #[cfg(test)]
 static LOSE_NEXT_BINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Runs in every page that has the authenticator, before the site's own scripts. Chrome's virtual authenticator never
-/// answers a passkey sign-in it holds no credential for: with no UI there is no one to pick another way, so the
-/// site's "Verifying it's you" waits for good and its "Try another way" never comes. With none held, such a request
+/// Runs in every page a guard watches, before the site's own scripts. Neither Chrome's virtual authenticator with no
+/// credential nor a headless Chrome with no authenticator ever answers a passkey sign-in: with no UI there is no one
+/// to pick another way, so the site's "Verifying it's you" waits for good and its "Try another way" does nothing. With none held, such a request
 /// fails at once as a person's "cancel" would, and the site offers its other ways in. A passkey the site offers to
 /// make, and the autofill kind of sign-in (`mediation: "conditional"`), still go to the authenticator. Each request
 /// is reported (its shape, never a secret), so a site that refuses a passkey says what it asked for.
@@ -1017,7 +1048,7 @@ impl Watcher<'_> {
     async fn attach(&self, target: &str) -> Result<Page, String> {
         let s = self.cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
         let session = s["sessionId"].as_str().ok_or("no session")?.to_string();
-        let authenticator = self.arm(&session).await?;
+        let authenticator = if self.guard.bare { String::new() } else { self.arm(&session).await? };
         // The page script reports through a binding. A binding is delivered
         // without the runtime domain being enabled — a live test in the browser
         // engine covers exactly that — and that domain is readable from the
@@ -1156,6 +1187,9 @@ impl Watcher<'_> {
     /// a passkey the owner removed leaves the pages, and a kept one the pages lack (or hold at an older counter) is
     /// loaded. Fails only when the browser has gone.
     async fn reconcile(&mut self) -> Result<(), String> {
+        if !self.guard.alive.load(Ordering::SeqCst) {
+            return Err("a guard with the authenticator took over".into());
+        }
         // Passkeys turned off, or the site said never to: the authenticators leave every page, and the watch ends.
         if let Err(e) = allowed_in(self.dir, self.site()) {
             for page in self.pages.values() {
@@ -1172,6 +1206,10 @@ impl Watcher<'_> {
         self.pages.retain(|id, _| live.contains(id));
         for t in &infos {
             self.consider(t).await;
+        }
+        // No authenticator, so nothing to bring in line: the pages have their guard, and `reassert` keeps it there.
+        if self.guard.bare {
+            return Ok(());
         }
         let kept: HashSet<String> = list_in(self.dir).into_iter().filter(|p| fits(&p.site, self.site())).map(|p| p.id).collect();
 
@@ -1383,7 +1421,7 @@ mod tests {
         // Enrolment windows, with no passkey kept yet.
         let empty = temp("scripts-empty");
         let guard = |site: &str, how: How| {
-            let g = Arc::new(Guard { site: site.into(), at: Browser::Node.name(), armed: Mutex::new(Some((now_ms() + 60_000, how))), alive: AtomicBool::new(true) });
+            let g = Arc::new(Guard { site: site.into(), at: Browser::Node.name(), armed: Mutex::new(Some((now_ms() + 60_000, how))), alive: AtomicBool::new(true), bare: false });
             GUARDS.locked().push(g.clone());
             g
         };
@@ -1745,6 +1783,28 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert!(!LOSE_NEXT_GUARD.load(std::sync::atomic::Ordering::SeqCst) && !LOSE_NEXT_BINDING.load(std::sync::atomic::Ordering::SeqCst), "the first sends were lost");
         assert!(guarded, "the node puts the guard and its way of reporting back");
         rt.block_on(cdp.close());
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A site that asks for a passkey before any password, on a page with no authenticator at all: the bare guard refuses
+    /// at once, so the site can offer its other ways in, and nothing can be made. Enrolling later takes the guard over.
+    #[test]
+    fn a_bare_guard_refuses_a_sign_in_at_once_and_gives_way_to_an_enrolment() {
+        let (dir, keys) = (temp("e2e-bare"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-bare");
+        let browser = Browser::At(chrome.ws.clone());
+        let bare = watch_as("localhost", &browser, None, sealer(&keys).unwrap(), dir.clone(), true).unwrap();
+        let ask = "(async () => { for (let i = 0; i < 150 && !navigator.credentials.__unbrowse; i++) await new Promise(r => setTimeout(r, 100)); \
+            return Promise.race([navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), userVerification: 'required' } }).then(() => 'signed', e => e.name), new Promise(r => setTimeout(() => r('waiting'), 5000))]); })()";
+        assert_eq!(run_on_page(&rt, &chrome.ws, &page, ask).unwrap(), "NotAllowedError", "refused at once, not left waiting");
+
+        enrol_in("localhost", &browser, 5, &keys, dir.clone()).unwrap();
+        assert!(!bare.alive.load(Ordering::SeqCst), "the bare guard gave way");
+        run_on_page(&rt, &chrome.ws, &page, "register()").expect("the site registers a passkey on the authenticator");
+        wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
         drop(chrome);
         let _ = std::fs::remove_dir_all(&dir);
     }
