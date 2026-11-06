@@ -274,6 +274,8 @@ class RunTests(unittest.TestCase):
         steps = [{"method": "GET", "url": "https://shop.test/s"}, {"method": "POST", "url": "https://shop.test/resource/ActivateExperimentResource/create/"}]
         self.assertEqual(step_that_writes(steps), "POST /resource/ActivateExperimentResource/create/")
         self.assertIsNone(step_that_writes([{"method": "POST", "url": "https://shop.test/_ajax/search/details"}]))
+        # What the node says in a route's also_sends reads the same.
+        self.assertEqual(step_that_writes([{"method": "POST", "host": "shop.test", "path": "/resource/Visit/create/"}]), "POST /resource/Visit/create/")
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "routes").mkdir()
             Path(tmp, "routes", "r1.json").write_text(json.dumps({"graph": {"steps": steps}}))

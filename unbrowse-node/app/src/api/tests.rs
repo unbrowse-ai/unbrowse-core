@@ -213,6 +213,53 @@ fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
     .unwrap()
 }
 
+fn step_of(method: &str, url: &str, fields: Value) -> Value {
+    json!({ "exchange": 0, "method": method, "status": 200, "url": url, "fields": fields, "needs_browser": false })
+}
+
+/// A route's `method` and `path` speak for its last call, and every step runs on every call. What isn't a plain read is
+/// said, wherever a route is shown, so an agent can see it before a call: `write` stays what the rule says, so nothing
+/// here lets a read goal run a write it wouldn't have.
+#[test]
+fn a_routes_steps_that_are_not_plain_reads_are_said() {
+    let mut r = route("steps", "shop.example", "search shop", &["q"]);
+    let steps = json!([
+        step_of("GET", "https://www.shop.example/search?q={q}", json!([])),
+        step_of("POST", "https://events.metrics.example/?id={id}", json!([])),
+        step_of("POST", "https://www.shop.example/resource/Visit/create/", json!([])),
+        step_of("OPTIONS", "https://api.shop.example/v1", json!([])),
+        step_of("POST", "https://api.shop.example/v1", json!([])),
+    ]);
+    r.graph = serde_json::from_value(json!({ "steps": steps, "provisional": false })).unwrap();
+    let said = route_json(&r);
+    assert_eq!(said["also_sends"], json!([
+        { "method": "POST", "host": "events.metrics.example", "path": "/" },
+        { "method": "POST", "host": "www.shop.example", "path": "/resource/Visit/create/" },
+    ]), "the target isn't its own step, and a preflight is the browser's: {said}");
+    crate::apischema::check(&crate::apischema::types()["Route"], &said, &crate::apischema::types()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(said["write"], false, "said, not relabelled");
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://www.shop.example/s", json!([]))], "provisional": false })).unwrap();
+    assert!(route_json(&r).get("also_sends").is_none(), "a route of reads says nothing extra");
+}
+
+/// A value with a space in a piece of the address finds nothing on a site that writes such pieces another way: the
+/// caller hears so, and how the site wrote the one the walk saw.
+#[test]
+fn a_space_in_a_piece_of_the_address_is_said() {
+    let input = |default: &str| json!([{ "loc": { "in": "path", "key": 1 }, "class": "input", "name": "q", "secret": false, "default": default }]);
+    let mut r = route("sp", "shop.example", "search shop", &["q"]);
+    let given = HashMap::from([("q".to_string(), "gluten free".to_string())]);
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search/{path[1]}", input("sour-dough"))], "provisional": false })).unwrap();
+    let notes = input_notes(&r, &given);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("`sour-dough`"), "{notes:?}");
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search/{path[1]}", input("bread"))], "provisional": false })).unwrap();
+    assert!(!input_notes(&r, &given)[0].contains('`'), "one word says nothing of how the site writes two");
+    assert!(input_notes(&r, &HashMap::from([("q".to_string(), "bread".to_string())])).is_empty());
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search?q={q}", json!([{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "bread" }]))], "provisional": false })).unwrap();
+    assert!(input_notes(&r, &given).is_empty(), "a query carries a space");
+}
+
 #[test]
 fn a_route_is_found_by_its_page_site_when_the_api_is_on_another(/* #21 */) {
     // Learned on hn.algolia.com, but the call it kept targets algolia.net. Both the page and the API host find it.
