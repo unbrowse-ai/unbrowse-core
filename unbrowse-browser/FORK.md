@@ -13,7 +13,7 @@ The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is
 | `launch.mutate` plugins | How stealth and captcha plugins attach | `plugins.rs` |
 | `human` input mode | Moves the pointer along eased curves to look like a person | `native/actions.rs` `execute_command` |
 
-Engines allowed: Chrome (default) and Lightpanda. Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`native/cdp/lightpanda.rs`).
+Engines allowed: Chrome (default) and Lightpanda. Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`core/src/cdp/lightpanda.rs`).
 
 Why: browsing stays on the user's machine (Node app PRD FR-4), and the
 fork ships only Chrome's own settings, never third-party stealth engines.
