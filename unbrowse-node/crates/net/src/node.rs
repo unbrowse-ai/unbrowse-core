@@ -1331,15 +1331,17 @@ fn serve_as(swarm: &mut Swarm<Behaviour>, st: &State) {
 }
 
 /// Whether the node should hold relay reservations: AutoNAT tried and nobody could dial it, and no address it has is
-/// otherwise taken as reachable.
-fn needs_relay(st: &State) -> bool {
-    st.nat == Nat::Private && !st.reachable()
+/// otherwise taken as reachable. AutoNAT goes back to not knowing when its probes find nobody to ask, which says
+/// nothing new about the node, so reservations already held are kept through that: dropping them would leave a node
+/// nobody can dial with no address at all until the next verdict.
+fn needs_relay(nat: Nat, reachable: bool, holding: bool) -> bool {
+    !reachable && (nat == Nat::Private || (nat == Nat::Unknown && holding))
 }
 
 /// Takes reservations on admitted peers that relay, up to `MAX_RELAYS`, while the node needs them; drops them once it
 /// doesn't. A relay is reached at an address another machine could dial, so the relayed address it gives is too.
 fn relay_through(swarm: &mut Swarm<Behaviour>, st: &mut State) {
-    if !needs_relay(st) {
+    if !needs_relay(st.nat, st.reachable(), !st.relays.is_empty()) {
         for (_, l) in st.relays.drain() {
             swarm.remove_listener(l);
         }
@@ -2172,6 +2174,11 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         }
         SwarmEvent::ListenerClosed { listener_id, .. } => {
             st.relays.retain(|_, l| *l != listener_id);
+            // A reservation that ended (its relay went, or stopped holding it) is replaced now: nothing else may happen
+            // to ask for a while, and the relayed address went with it.
+            if !st.stopping {
+                relay_through(swarm, st);
+            }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::Message { peer, message, .. })) => match message {
             request_response::Message::Request { channel, .. } => {
@@ -2368,6 +2375,17 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node nobody can dial holds reservations, and AutoNAT losing its answer doesn't end them. Only a node reachable
+    /// without them, or one that never needed any, goes without.
+    #[test]
+    fn a_reservation_outlasts_autonat_not_knowing() {
+        assert!(needs_relay(Nat::Private, false, false), "found unreachable");
+        assert!(needs_relay(Nat::Unknown, false, true), "no new answer: what it holds stays");
+        assert!(!needs_relay(Nat::Unknown, false, false), "no answer yet and nothing held: none is taken");
+        assert!(!needs_relay(Nat::Public, true, true), "reachable by itself");
+        assert!(!needs_relay(Nat::Private, true, true), "an address the owner named");
+    }
 
     fn listing(id: &str, site: &str) -> Listing {
         Listing { entry_id: id.into(), site: site.into(), description: String::new(), contributor: "0xc".into(), fee: 1.0, signed: None }
