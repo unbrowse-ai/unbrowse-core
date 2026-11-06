@@ -227,7 +227,7 @@ fn plist(path: &Path) -> Option<Value> {
 }
 
 /// The app says it opens `http` and `https` links: a web browser.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn opens_web_links(info: &Value) -> bool {
     let schemes: Vec<&str> = info
         .get("CFBundleURLTypes")
@@ -242,7 +242,7 @@ fn opens_web_links(info: &Value) -> bool {
 }
 
 /// Chromium's renderer helper is somewhere in the app's frameworks (in Chromium's own framework, or beside it).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn has_renderer_helper(frameworks: &Path) -> bool {
     fn walk(dir: &Path, depth: usize) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else { return false };
@@ -786,6 +786,7 @@ mod addon_tests {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     fn app(dir: &Path, name: &str, schemes: &[&str], helper: Option<&str>) -> PathBuf {
         let bundle = dir.join(format!("{name}.app"));
         std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
