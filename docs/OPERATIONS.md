@@ -98,7 +98,8 @@ So to cut a release:
 
 1. Set the repository variables (§1) for the network the release is for.
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in the same change if older nodes
-   must leave the network: it goes into the signed manifest and the update targets as `min_version`.
+   must leave the network: it goes into the signed manifest and, once stable runs that version, into the update
+   targets as `min_version` (below).
 3. Merge to `main` with the right `Release:` trailer on the commits. When CI on that push passes, Release runs.
 4. Or force one of `main`'s head:
 
@@ -125,7 +126,7 @@ nothing is published.
 | File | Says | Signed by | Lasts |
 |---|---|---|---|
 | `root/<N>.root.json` | the keys of each role and how many must sign | enough keys of root N-1 and of its own; offline | a year, or what the owner sets |
-| `targets.json` | each release a channel names (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
+| `targets.json` | each release a channel names or will (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
 | `timestamp.json` | the targets current now, by version and sha256 | the timestamp key | a week, signed again daily |
 
 A released node reads `{UNBROWSE_REGISTRY or https://registry.npmjs.org}/@unbrowse%2fupdates/latest` at start, every 6
@@ -136,11 +137,17 @@ channel runs, checks its sha512 against the targets, unpacks it under `~/.unbrow
 into it once nothing is in flight. It never moves to an older release. A node older than `min_version` stays off the
 peer network.
 
-**Channels and the rollout.** Each release goes to canary; stable keeps the release it ran. A node runs the channel its
-owner picks (`unbrowse update channel stable|canary|auto`), else canary when a hash of its identity and the release
-falls within the canary share (10% to start), so the same nodes stay on one release's canary at every check and no
-server decides. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and canary promoted to
-stable once it has run two days unhalted. By hand:
+**Channels and the rollout.** A node runs the channel its owner picks (`unbrowse update channel stable|canary|auto`),
+else canary when a hash of its identity and the release falls within the canary share (10% to start), so the same nodes
+stay on one release's canary at every check and no server decides.
+
+Canary runs one release at a time. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and
+once canary's release has run two days unhalted it goes to stable. A release made while canary soaks doesn't restart
+that clock: it waits (`waiting` in the targets, the newest only), takes canary when stable takes the one before it, and
+starts a clock of its own. So stable moves every two or three days however often `main` releases, the releases between
+are skipped, and whatever reaches stable ran on canary for two unhalted days. Replaying the first 52 tags
+(`.github/scripts/test/fixtures/release-tags.txt`) that way gives four promotions in nine days, where restarting the
+clock gave none. By hand:
 
 ```sh
 gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=halt -f value="13.6.0 loses calls"
@@ -149,8 +156,17 @@ gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f actio
 gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=share -f value=50
 ```
 
-A halt stops every node fetching a release, on both channels, until it is lifted; a release made meanwhile stays
-halted. `npm install -g unbrowse` always installs the newest release: the rollout governs nodes updating themselves.
+A halt stops every node fetching a release, on both channels, until it is lifted, and it stops the two-day clock: the
+time halted doesn't count, so a release halted after an hour has an hour run when it is resumed. While halted, the
+newest release takes canary at once (one waiting when the halt came, or one made during it) with its clock at zero,
+and the release it replaces never reaches stable: that is how a fix goes out. To put a waiting release on canary
+when nothing is wrong, halt and resume: `promote` takes only what canary runs. `npm install -g unbrowse` always
+installs the newest release: the rollout governs nodes updating themselves.
+
+**`min_version` follows stable.** The minimum holds for every node, and most run stable, so a minimum above stable's
+release would hold them off the network with nothing to update to. A release's `MIN_VERSION` above what stable runs
+waits in the targets (`min_wanted`) and applies when stable reaches it, by the daily refresh or by `promote`. Until
+then nodes on canary still meet older nodes.
 The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
 the metadata update into one that reads it.
 

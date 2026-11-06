@@ -55,8 +55,9 @@ is refused.
 
 ## Channels and staged rollouts
 
-Each release goes to canary first; stable keeps the release it ran until the canary release is promoted, by hand or
-by the daily refresh once it has run two days unhalted. A node runs:
+Canary runs one release at a time; stable keeps the release it ran until canary's is promoted, by hand or by the daily
+refresh once it has run two days unhalted. A release made in those two days waits, the newest only, and takes canary
+when the one before it goes to stable. A node runs:
 
 - the channel its owner picked (`unbrowse update channel stable|canary`);
 - else canary when a hash of its identity and the release falls within the canary share (`update::bucket`, 10% to
@@ -64,13 +65,15 @@ by the daily refresh once it has run two days unhalted. A node runs:
   nodes, and the nodes on one release's canary aren't every release's. No server decides. A node whose key isn't
   open yet is on stable.
 
-A halt in the targets stops every node fetching a release, on both channels, until it is lifted. A canary node runs
-the newer of canary's and stable's releases.
+A halt in the targets stops every node fetching a release, on both channels, until it is lifted. Time halted doesn't
+count towards the two days, and while halted the newest release takes canary at once, so a fix doesn't wait. A canary
+node runs the newer of canary's and stable's releases.
 
 ## The network's minimum version
 
-The targets carry `min_version`, from [`unbrowse-node/MIN_VERSION`](../../unbrowse-node/MIN_VERSION) (13.0.0 now).
-Raising it is how a change older nodes can't mix with reaches all of them:
+The targets carry `min_version`, from [`unbrowse-node/MIN_VERSION`](../../unbrowse-node/MIN_VERSION) (13.0.0 now), once
+stable runs that version: a minimum above stable's release would leave most nodes off the network with nothing to
+update to. Raising it is how a change older nodes can't mix with reaches all of them:
 
 - a release node older than it stays off the peer network until it updates;
 - peers tell each other their release over Identify (`unbrowse/<version>`), and a peer older than the minimum, or one
