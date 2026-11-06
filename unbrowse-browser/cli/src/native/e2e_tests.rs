@@ -12837,6 +12837,72 @@ async fn e2e_removeinitscript_roundtrip() {
 
 /// Environment guard for binding tests: isolated socket dir (so binding
 /// files cannot leak between test runs) plus per-session env vars.
+/// A forward proxy that asks nothing itself, for a site behind it that asks for a login: what `Authorization` it was sent.
+async fn start_site_asking_for_login_behind_a_proxy() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = request.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")) {
+                    seen.lock().unwrap().push(line.to_string());
+                }
+                let body = "<!doctype html><title>asks</title>";
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"site\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (proxy, sent, handle)
+}
+
+/// A proxy's credentials are for the proxy. A site's own login prompt is the same event with another `source`, and any
+/// site could raise one to read them.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_sites_login_prompt_never_gets_the_proxys_credentials() {
+    let (proxy, sent, server) = start_site_asking_for_login_behind_a_proxy().await;
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true,
+        "proxy": { "server": proxy, "username": "proxy-user", "password": "proxy-pass" } });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let open = json!({ "id": "2", "action": "navigate", "url": "http://site.example/" });
+    let _ = execute_command(&open, &mut state).await;
+    let _ = execute_command(&json!({ "id": "3", "action": "close" }), &mut state).await;
+    server.abort();
+    let sent = sent.lock().unwrap();
+    assert!(sent.is_empty(), "the site was sent the proxy's login: {sent:?}");
+}
+
+/// A browser that dies comes back as the one that was launched: a session carrying on without its proxy, profile or
+/// identity would send its traffic somewhere the owner never chose.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_browser_that_died_comes_back_as_it_was_launched() {
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true, "userAgent": "as-launched/1.0" });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let client = state.browser.as_ref().unwrap().client.clone();
+    let _ = client.send_command_no_params("Browser.close", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let open = json!({ "id": "2", "action": "navigate", "url": "data:text/html,<h1>back</h1>" });
+    assert_success(&execute_command(&open, &mut state).await);
+    assert_evaluate(&mut state, "3", "navigator.userAgent", json!("as-launched/1.0")).await;
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+}
+
 fn binding_test_env() -> (EnvGuard<'static>, tempfile::TempDir) {
     let guard = EnvGuard::new(&[
         "AGENT_BROWSER_SOCKET_DIR",
