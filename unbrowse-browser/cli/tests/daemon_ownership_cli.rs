@@ -1,0 +1,110 @@
+//! A session's files belong to the daemon that owns the session: no other process may take them or remove them.
+#![cfg(unix)]
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
+const SESSION: &str = "owned";
+
+/// A daemon this test started; it goes with the test, whatever the test found.
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn isolated(cmd: &mut Command, tmp: &TempDir) {
+    cmd.env("AGENT_BROWSER_SOCKET_DIR", tmp.path())
+        .env("HOME", tmp.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("AGENT_BROWSER_NAMESPACE")
+        .env_remove("AGENT_BROWSER_DEBUG");
+}
+
+fn start_daemon(tmp: &TempDir) -> Daemon {
+    let mut cmd = Command::new(BIN);
+    isolated(&mut cmd, tmp);
+    Daemon(
+        cmd.env("AGENT_BROWSER_DAEMON", "1")
+            .env("AGENT_BROWSER_SESSION", SESSION)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn file(tmp: &TempDir, extension: &str) -> PathBuf {
+    tmp.path().join(format!("{SESSION}.{extension}"))
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn listening(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
+fn exited(daemon: &mut Daemon) -> bool {
+    matches!(daemon.0.try_wait(), Ok(Some(_)))
+}
+
+fn start_ready_daemon(tmp: &TempDir) -> Daemon {
+    let daemon = start_daemon(tmp);
+    wait_for("the daemon's socket", || listening(&file(tmp, "sock")));
+    daemon
+}
+
+/// A daemon that starts for a session already owned goes away, and says why on the stderr its CLI is reading: that is
+/// how the CLI knows to use the winner. On the way out it touches nothing.
+#[test]
+fn a_second_daemon_for_a_session_leaves_the_owners_files_alone() {
+    let tmp = TempDir::new().unwrap();
+    let owner = start_ready_daemon(&tmp);
+    let owner_pid = owner.0.id().to_string();
+    let stream = std::fs::read_to_string(file(&tmp, "stream")).unwrap();
+
+    let mut second = start_daemon(&tmp);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exited(&mut second) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(exited(&mut second), "the second daemon stayed, holding a session it doesn't own");
+    assert_eq!(std::fs::read_to_string(file(&tmp, "pid")).unwrap(), owner_pid);
+    assert_eq!(std::fs::read_to_string(file(&tmp, "stream")).unwrap(), stream);
+    assert!(listening(&file(&tmp, "sock")));
+    let mut said = String::new();
+    std::io::Read::read_to_string(second.0.stderr.as_mut().unwrap(), &mut said).unwrap();
+    assert!(said.contains("Failed to bind"), "{said:?}");
+}
+
+/// A daemon nobody can reach (its socket was removed) still owns its session. The next command stops it instead of
+/// leaving it running beside a new one, where its exit would later remove the new one's files.
+#[test]
+fn a_daemon_nobody_can_reach_is_stopped_before_a_new_one_starts() {
+    let tmp = TempDir::new().unwrap();
+    let mut unreachable = start_ready_daemon(&tmp);
+    std::fs::remove_file(file(&tmp, "sock")).unwrap();
+
+    let mut close = Command::new(BIN);
+    isolated(&mut close, &tmp);
+    let done = close.args(["--session", SESSION, "close"]).output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+
+    wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
+}
