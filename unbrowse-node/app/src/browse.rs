@@ -451,17 +451,17 @@ pub(crate) enum Scope<'a> {
 }
 
 /// Whether an agent's script may have run where `scope` names on `site`, as far as the node can say. Fails closed:
-/// holds the last run left that couldn't be read (`restore_holds`) count as a script everywhere, and so does a page a
-/// scripted tab opened (a popup, which no tab names). Otherwise a tab counts when a script ran in it since it opened,
+/// holds the last run left that couldn't be read (`restore_holds`) count as a script in every browser that lived through
+/// it, and so does a page a scripted tab opened (a popup, which no tab names). Otherwise a tab counts when a script ran in it since it opened,
 /// and a page when a scripted tab of the site is that page, or is one whose page the node can't name.
 pub(crate) fn script_may_have_run(site: &str, scope: Scope) -> bool {
     let marks: Vec<String> = SCRIPTED.locked().iter().filter(|(a, _)| a == site).map(|(_, t)| t.clone()).collect();
-    may_have_run(UNSURE.load(std::sync::atomic::Ordering::Relaxed), &marks, scope, |tab| target_of(site, tab))
+    may_have_run(in_doubt(site), &marks, scope, |tab| target_of(site, tab))
 }
 
 /// [`script_may_have_run`] on any site `covers` takes (a passkey's site and the hosts under it), anywhere on it.
 pub(crate) fn script_may_have_run_on_any(covers: impl Fn(&str) -> bool) -> bool {
-    UNSURE.load(std::sync::atomic::Ordering::Relaxed) || scripted_sites().iter().any(|s| covers(s))
+    !DOUBTED.locked().is_empty() || scripted_sites().iter().any(|s| covers(s))
 }
 
 /// The rule [`script_may_have_run`] reads, over the marks of one site and what each marked tab's page is.
@@ -510,6 +510,9 @@ fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> 
             s.retain(|(a, _)| a != site);
             drop(s);
             PLACES.locked().retain(|p| p.site != site);
+            UNHEARD.locked().retain(|p| p.site != site);
+            let gone = door_name(site);
+            DOUBTED.locked().retain(|d| *d != gone);
         }
         Some(t) => {
             let was = s.iter().any(|(a, b)| a == site && b == t);
@@ -543,7 +546,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     if !held_near_a_secret(args) {
         return Ok(());
     }
-    if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !UNSURE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !in_doubt(site) {
         return Ok(());
     }
     let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -556,6 +559,49 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
     }
     Ok(())
+}
+
+/// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
+/// GET leaves a value in. A count, a box or a style says nothing a field holds, and the node's own replay of a sign-in
+/// reads a count.
+fn says_the_page(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("snapshot" | "find") => true,
+        Some("get") => !matches!(args.get(1).map(String::as_str), Some("count" | "box" | "styles")),
+        _ => false,
+    }
+}
+
+/// Refuses a read of a page holding a secret the node no longer knows: what comes back is scrubbed from memory
+/// (`unsaid`), and a restart empties that while the browser keeps the page. A hold that outlives its scrubbing would
+/// hand the field's value to the first `get value`, so the page says nothing until it is left.
+fn no_read_where_nothing_hides(site: &str, tab: &str, args: &[String]) -> Result<(), String> {
+    if !says_the_page(args) || !(in_doubt(site) || UNHEARD.locked().iter().any(|p| p.site == site)) {
+        return Ok(());
+    }
+    let now = run(site, Some(tab), &["get", "url"]).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let places: Vec<Place> = UNHEARD.locked().iter().filter(|p| p.site == site).cloned().collect();
+    let known = KNOWN.locked();
+    if unhidden_at(in_doubt(site), &places, &|name| known.iter().any(|(s, _, n)| s == site && n == name), document_of(site, tab).as_deref(), &now) {
+        return Err("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. Close it (close) and open the page again, or open another page".into());
+    }
+    Ok(())
+}
+
+/// The rule [`no_read_where_nothing_hides`] reads: whether a page may show a secret nothing can hide. `places` are the
+/// holds the last run left on the site; one the vault's logins still name (`known`) can be hidden after all. Fails
+/// closed as [`holds_at`] does: a browser in doubt holds every page, a page the browser can't name holds what the site
+/// held, and a page at a held address holds it too, though it is another document.
+fn unhidden_at(doubted: bool, places: &[Place], known: &dyn Fn(&str) -> bool, document: Option<&str>, now: &str) -> bool {
+    if doubted {
+        return true;
+    }
+    let mut lost = places.iter().filter(|p| !known(&p.name)).peekable();
+    if lost.peek().is_none() {
+        return false;
+    }
+    let Some(d) = document else { return true };
+    lost.any(|p| now.is_empty() || place_of(&p.page) == place_of(d) || place_of(&p.page) == place_of(now) || place_of(&p.at) == place_of(now))
 }
 
 /// Whether a command waits while a page may hold a secret: one that runs the agent's script (it could read the
@@ -578,11 +624,11 @@ fn holds_a_secret(site: &str, now: &str) -> bool {
 /// document the browser can't name; and a page at the address a held document was at holds too, though it is another
 /// document (going back in history may give the fields what was typed back, with or without the old document).
 fn holds_at(site: &str, document: Option<&str>, now: &str) -> bool {
-    let any = FILLED.locked().iter().any(|(s, ..)| s == site) || PLACES.locked().iter().any(|p| p.site == site) || UNSURE.load(std::sync::atomic::Ordering::Relaxed);
+    let any = FILLED.locked().iter().any(|(s, ..)| s == site) || PLACES.locked().iter().any(|p| p.site == site) || in_doubt(site);
     if !any {
         return false;
     }
-    let Some(d) = document.filter(|_| !UNSURE.load(std::sync::atomic::Ordering::Relaxed)) else {
+    let Some(d) = document.filter(|_| !in_doubt(site)) else {
         return true;
     };
     holds_a_secret(site, d) || holds_a_secret(site, now) || PLACES.locked().iter().filter(|p| p.site == site).any(|p| !now.is_empty() && place_of(&p.at) == place_of(now))
@@ -600,6 +646,35 @@ struct Place {
 }
 
 static PLACES: Mutex<Vec<Place>> = Mutex::new(Vec::new());
+
+/// The holds the last run left: a secret went into these pages, and what it was went with the run, so nothing the page
+/// says can be scrubbed of it (`no_read_where_nothing_hides`). A whole browser closing forgets its own.
+static UNHEARD: Mutex<Vec<Place>> = Mutex::new(Vec::new());
+
+/// The owner's hands are typing into these pages, (site, address), and the typing hasn't ended: what they typed is
+/// only read when it does (`hands::end_typing`), and a restart in between would leave no hold at all. On disk with the
+/// holds, so the next run holds the page, without knowing whether the field was a secret.
+static TYPING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Notes that the owner started typing on `site`'s page at `page`.
+pub fn owner_typing(site: &str, page: &str) {
+    let mut typing = TYPING.locked();
+    if !typing.iter().any(|(s, p)| s == site && p == page) {
+        typing.push((site.to_string(), page.to_string()));
+        drop(typing);
+        save_holds();
+    }
+}
+
+/// The owner's typing on `site` ended, and what it held was read.
+pub fn owner_done_typing(site: &str) {
+    let mut typing = TYPING.locked();
+    if typing.iter().any(|(s, _)| s == site) {
+        typing.retain(|(s, _)| s != site);
+        drop(typing);
+        save_holds();
+    }
+}
 
 /// Holds `secret`, the vault's `name`, on `site`'s page `page` (a document's name or an address) at address `at`:
 /// what comes back from the browser says the name instead, and no agent script runs there while it may hold it.
@@ -651,6 +726,11 @@ fn keep_place(site: &str, name: &str, page: &str, at: &str) {
 struct Holds {
     places: Vec<Place>,
     scripted: Vec<(String, String)>,
+    #[serde(default)]
+    typing: Vec<(String, String)>,
+    /// The browsers in doubt (`DOUBTED`): a file rewritten after a bad one still says what the bad one couldn't.
+    #[serde(default)]
+    doubted: Vec<String>,
 }
 
 fn holds_file() -> std::path::PathBuf {
@@ -666,7 +746,7 @@ fn save_holds() {
     // one, or interleave into a file that doesn't read.
     static SAVING: Mutex<()> = Mutex::new(());
     let _one = SAVING.locked();
-    let h = Holds { places: PLACES.locked().clone(), scripted: SCRIPTED.locked().clone() };
+    let h = Holds { places: PLACES.locked().clone(), scripted: SCRIPTED.locked().clone(), typing: TYPING.locked().clone(), doubted: DOUBTED.locked().clone() };
     let path = holds_file();
     let Ok(text) = serde_json::to_string(&h) else { return };
     let part = path.with_extension("json.part");
@@ -682,35 +762,68 @@ fn save_holds() {
     }
 }
 
-/// Set when the holds the last run kept couldn't be read: every page then holds, as though a secret were in it.
-static UNSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The browsers, by their door's file name, that lived through a run whose holds couldn't be read: nothing says what
+/// their pages hold, so every page of theirs holds, as though a secret were in it. A browser that starts later has
+/// nothing of that run in it. Kept in the holds' file, so the next start stays in doubt until the browser has gone.
+static DOUBTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn door_name(site: &str) -> String {
+    door(site).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Whether `site`'s browser is one the node has lost track of.
+fn in_doubt(site: &str) -> bool {
+    let doubted = DOUBTED.locked();
+    !doubted.is_empty() && doubted.contains(&door_name(site))
+}
+
+/// The browsers in doubt, given what the last run kept (`None` when it couldn't be read) and the `doors` of the browsers
+/// running now: every one after a file that doesn't read, else those the file already doubted that are still here.
+fn still_doubted(kept: Option<&Holds>, doors: Vec<String>) -> Vec<String> {
+    match kept {
+        None => doors,
+        Some(h) => h.doubted.iter().filter(|d| doors.contains(d)).cloned().collect(),
+    }
+}
+
+/// The doors of the browsers running now.
+fn doors() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(sockets()) else { return Vec::new() };
+    dir.flatten()
+        .filter(|f| f.path().extension().is_some_and(|x| x == "sock" || x == "port"))
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .collect()
+}
 
 /// At the node's start: the holds the last run kept, for the sites whose browser kept running. A file that is there
-/// but can't be read holds every page, as though each had a secret in it, until the node restarts with a good one.
+/// but can't be read puts every running browser in doubt.
 pub fn restore_holds() {
     let path = holds_file();
-    let h: Holds = match std::fs::read_to_string(&path) {
+    let read = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            eprintln!("{} can't be read ({e}): every page of the node's browsers is held as holding a secret until it restarts", path.display());
-            UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        Ok(t) => match serde_json::from_str(&t) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{} isn't readable ({e}): every page of the node's browsers is held as holding a secret until it restarts", path.display());
-                UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-        },
+        Err(e) => Err(e.to_string()),
+        Ok(t) => serde_json::from_str::<Holds>(&t).map_err(|e| e.to_string()),
+    };
+    if let Err(e) = &read {
+        eprintln!("{} can't be read ({e}): every page of the browsers still running is held as holding a secret until they close", path.display());
+    }
+    *DOUBTED.locked() = still_doubted(read.as_ref().ok(), doors());
+    let Ok(h) = read else {
+        save_holds();
+        return;
     };
     let mut places = PLACES.locked();
-    for p in h.places.into_iter().filter(|p| door(&p.site).exists()) {
+    let mut unheard = UNHEARD.locked();
+    let typed = h.typing.into_iter().map(|(site, page)| Place { site, name: crate::hands::BY_OWNER.to_string(), at: place_of(&page), page });
+    for p in h.places.into_iter().chain(typed).filter(|p| door(&p.site).exists()) {
+        if !unheard.contains(&p) {
+            unheard.push(p.clone());
+        }
         if !places.contains(&p) {
             places.push(p);
         }
     }
+    drop(unheard);
     drop(places);
     let mut scripted = SCRIPTED.locked();
     for m in h.scripted.into_iter().filter(|(site, _)| door(site).exists()) {
@@ -1096,7 +1209,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
     // beside a secret typed after its check (external security review round 4, on #223).
     let marked = runs_script(args) && mark_scripted(&site, &tab);
-    if let Err(e) = no_script_near_a_login(&site, &tab, args).and_then(|_| no_script_near_a_passkey(&site, args)) {
+    if let Err(e) = no_script_near_a_login(&site, &tab, args).and_then(|_| no_script_near_a_passkey(&site, args)).and_then(|_| no_read_where_nothing_hides(&site, &tab, args)) {
         if marked {
             unmark_scripted(&site, &tab);
         }
@@ -2657,6 +2770,66 @@ mod tests {
         assert!(holds_a_secret("restart.example", "document:R1"), "held again");
         assert!(no_secret_after_a_script("restart.example", "t-71").is_err(), "the scripted tab is still marked");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A hold outlives a restart and what it scrubbed with doesn't: a page whose secret the node no longer knows says
+    /// nothing a field could hold, wherever that secret came from, until it is left.
+    #[test]
+    fn a_page_holding_a_secret_the_node_forgot_says_nothing() {
+        let place = |name: &str| Place { site: "s.example".into(), name: name.into(), page: "document:P1".into(), at: "https://s.example/pay".into() };
+        let nothing = |_: &str| false;
+        for read in [&["get", "value", "#card"][..], &["get", "html", "body"], &["get", "text", "#card"], &["get", "attr", "#card", "value"], &["get", "url"], &["snapshot"], &["find", "label", "Card"]] {
+            assert!(says_the_page(&args(read)), "{read:?}");
+        }
+        for quiet in [&["get", "count", "#card"][..], &["get", "box", "#card"], &["click", "#pay"], &["open", "https://s.example/"], &["is", "visible", "#card"]] {
+            assert!(!says_the_page(&args(quiet)), "{quiet:?}");
+        }
+        let card = [place("vault:card:visa:number")];
+        assert!(unhidden_at(false, &card, &nothing, Some("document:P1"), "https://s.example/pay"), "the document it went into");
+        assert!(unhidden_at(false, &card, &nothing, Some("document:P2"), "https://s.example/pay"), "going back may fill the field again");
+        assert!(unhidden_at(false, &card, &nothing, None, "https://s.example/other"), "a page the browser can't name");
+        assert!(!unhidden_at(false, &card, &nothing, Some("document:P2"), "https://s.example/done"), "left: another page holds nothing");
+        // A vault login the node can read again is said as its name, as it always was.
+        let login = [place("vault:s.example:me")];
+        assert!(!unhidden_at(false, &login, &|n| n == "vault:s.example:me", Some("document:P1"), "https://s.example/pay"));
+        assert!(unhidden_at(true, &[], &nothing, Some("document:P9"), "https://s.example/done"), "a browser in doubt holds every page");
+        assert!(!unhidden_at(false, &[], &nothing, Some("document:P1"), "https://s.example/pay"));
+    }
+
+    /// The restart that empties the scrubbing: a page held before it is one no read gets past, and one the owner was
+    /// still typing into is held though nothing ever read the field.
+    #[test]
+    fn a_restart_leaves_a_page_held_with_nothing_to_hide_it() {
+        let home = store::scratch_home("holds-unheard");
+        std::fs::create_dir_all(sockets()).unwrap();
+        std::fs::write(door("unheard.example"), "").unwrap();
+        hold_secret("unheard.example", "Unheard-Pass-61", "vault:card:visa:number", "document:U1", "https://unheard.example/pay");
+        owner_typing("unheard.example", "https://unheard.example/code");
+        FILLED.locked().retain(|(s, ..)| s != "unheard.example");
+        PLACES.locked().retain(|p| p.site != "unheard.example");
+        TYPING.locked().retain(|(s, _)| s != "unheard.example");
+        restore_holds();
+        let places: Vec<Place> = UNHEARD.locked().iter().filter(|p| p.site == "unheard.example").cloned().collect();
+        assert!(unhidden_at(false, &places, &|_| false, Some("document:U1"), "https://unheard.example/pay"));
+        assert!(unhidden_at(false, &places, &|_| false, Some("document:U2"), "https://unheard.example/code"), "typing a restart cut short");
+        assert!(holds_at("unheard.example", Some("document:U2"), "https://unheard.example/code"), "and scripts stay away from it too");
+        scripts_closed_with("unheard.example", None, || Some(0));
+        assert!(!UNHEARD.locked().iter().any(|p| p.site == "unheard.example"), "a browser closed takes its pages with it");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A bad file used to be overwritten by the next mark with only that mark, and the next start read a good file: the
+    /// doubt it raised was gone with the browsers still running. It now stays in the file for as long as they do.
+    #[test]
+    fn a_holds_file_that_didnt_read_stays_in_doubt_while_its_browsers_run() {
+        let doors = || vec!["a.sock".to_string(), "b.sock".to_string()];
+        assert_eq!(still_doubted(None, doors()), doors(), "every browser running");
+        let rewritten: Holds = serde_json::from_str(&serde_json::to_string(&Holds { doubted: doors(), ..Holds::default() }).unwrap()).unwrap();
+        assert_eq!(still_doubted(Some(&rewritten), doors()), doors(), "the start after it reads a good file that remembers");
+        assert_eq!(still_doubted(Some(&rewritten), vec!["b.sock".to_string(), "new.sock".to_string()]), ["b.sock"], "one that has gone, and one started since");
+        assert!(still_doubted(Some(&Holds::default()), doors()).is_empty());
+        let older: Holds = serde_json::from_str(r#"{"places":[],"scripted":[]}"#).unwrap();
+        assert!(older.doubted.is_empty() && older.typing.is_empty(), "a file from before reads");
     }
 
     /// External security review round 3, 2026-11-04 (closing a scripted tab clears its mark while popups it opened stay
