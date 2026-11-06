@@ -21,7 +21,8 @@ def outputs():
     """Each function name to the output lists it has across the embedded ABIs (one name can be in several)."""
     out = {}
     for f in sorted(CONTRACTS.glob("*.json")):
-        for item in json.loads(f.read_text())["abi"]:
+        # Only artifacts carry an ABI; runtime.json (the deployed code each contract must hold) is no contract.
+        for item in json.loads(f.read_text()).get("abi", []):
             if item.get("type") == "function":
                 out.setdefault(item["name"], []).append((f.stem, [o.get("name", "") for o in item["outputs"]]))
     return out
