@@ -11,7 +11,8 @@
 //! with the contract's arithmetic, and a pool collection is all verifying. A vesting tranche is withdrawable once
 //! `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes everything
 //! vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the wallet's
-//! `vestingOf` and `vestedOf`. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
+//! `vestingOf` and `vestedOf`. A tranche still vesting when a fraud proof forfeited the wallet (`Forfeited` with a
+//! reporter, R6.16) is in none of them: it is gone. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
 //! earning, so it isn't read here.
 
 use std::collections::{BTreeMap, HashMap};
@@ -134,10 +135,13 @@ pub async fn takes(p: &impl Provider, d: &chain::Deployment) -> Result<Vec<Take>
     Ok(out)
 }
 
-/// A tranche's state at epoch `now`, with withdrawals made at epochs `outs` (sorted): vesting, withdrawable or
-/// withdrawn.
-pub fn tranche(e: u64, vest: u64, now: u64, outs: &[u64]) -> u8 {
-    if e + vest > now {
+/// A tranche's state at epoch `now`, with withdrawals made at epochs `outs` (sorted) and fraud proofs against the wallet
+/// at epochs `forfeits`: vesting, withdrawable, withdrawn, or forfeited (3), which a proof took while it was vesting, as
+/// `forfeit` walks the wallet's ring.
+pub fn tranche(e: u64, vest: u64, now: u64, outs: &[u64], forfeits: &[u64]) -> u8 {
+    if forfeits.iter().any(|f| e <= *f && e + vest > *f) {
+        3
+    } else if e + vest > now {
         0
     } else if outs.iter().any(|w| *w >= e + vest) {
         2
@@ -194,6 +198,16 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
         }
     }
     outs.sort();
+    // Fraud proofs against this wallet: a backer's forfeit has no reporter, and takes only stake.
+    let mut forfeits = Vec::new();
+    for l in chain::logs(&p, mine(LeanSettlement::Forfeited::SIGNATURE_HASH), from, None).await? {
+        let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) else { continue };
+        if let (false, Some(n)) = (ev.reporter.is_zero(), l.block_number) {
+            if let Ok(Some(b)) = p.get_block_by_number(n.into()).await {
+                forfeits.push(b.header.timestamp / length);
+            }
+        }
+    }
 
     let mut out = Earnings::default();
     let txs: std::collections::BTreeSet<FixedBytes<32>> = vested.keys().chain(withheld.keys()).copied().collect();
@@ -226,10 +240,11 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
             line.earned += d.usdc_f(part);
             line.to_bond += share(held_back);
             for (ep, amount) in &tranches {
-                match tranche(*ep, vest_epochs, now, &outs) {
+                match tranche(*ep, vest_epochs, now, &outs, &forfeits) {
                     0 => line.vesting += share(*amount),
                     1 => line.withdrawable += share(*amount),
-                    _ => line.withdrawn += share(*amount),
+                    2 => line.withdrawn += share(*amount),
+                    _ => {}
                 }
             }
         }
@@ -283,9 +298,14 @@ mod tests {
     /// A tranche vests for VEST_EPOCHS, and a withdrawal at or after it matured takes it.
     #[test]
     fn a_tranche_is_vesting_withdrawable_or_withdrawn() {
-        assert_eq!(tranche(10, 14, 23, &[]), 0);
-        assert_eq!(tranche(10, 14, 24, &[]), 1);
-        assert_eq!(tranche(10, 14, 30, &[20]), 1, "a withdrawal before it matured didn't take it");
-        assert_eq!(tranche(10, 14, 30, &[24]), 2);
+        assert_eq!(tranche(10, 14, 23, &[], &[]), 0);
+        assert_eq!(tranche(10, 14, 24, &[], &[]), 1);
+        assert_eq!(tranche(10, 14, 30, &[20], &[]), 1, "a withdrawal before it matured didn't take it");
+        assert_eq!(tranche(10, 14, 30, &[24], &[]), 2);
+        // A fraud proof takes what is still vesting when it lands, as `forfeit` walks the ring, and nothing else.
+        assert_eq!(tranche(10, 14, 12, &[], &[11]), 3, "forfeited, not vesting");
+        assert_eq!(tranche(10, 14, 30, &[], &[23]), 3, "and it never turns withdrawable");
+        assert_eq!(tranche(10, 14, 30, &[], &[24]), 1, "vested by then: a proof doesn't claw it back");
+        assert_eq!(tranche(10, 14, 30, &[], &[9]), 1, "a claim made after the proof is the wallet's");
     }
 }
