@@ -120,10 +120,32 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &unbrowse_files::private::user_home()).then_some(keychain);
+        let migrate = takes_keychain_key(&store::home(), &account_home()).then_some(keychain);
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
     Ok(Box::new(keychain))
+}
+
+/// This user's home as the system has it, not as `$HOME` says: anything can set `$HOME`, and a process that points it at a
+/// scratch folder is not the owner's node.
+#[cfg(unix)]
+fn account_home() -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; 16_384];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: `pw` and `buf` outlive the call, and `dir` points into `buf`, read before either goes.
+    let ok = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr().cast(), buf.len(), &mut found) } == 0 && !found.is_null() && !pw.pw_dir.is_null();
+    if !ok {
+        return unbrowse_files::private::user_home();
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()))
+}
+
+#[cfg(not(unix))]
+fn account_home() -> std::path::PathBuf {
+    unbrowse_files::private::user_home()
 }
 
 /// Whether a file-kept root key starts from the Keychain's: only in the owner's own data folder. The Keychain item is
@@ -3612,6 +3634,17 @@ mod tests {
 
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch
     /// folder makes its own, so it never runs as the owner's node.
+    /// A scratch node that sets `$HOME` to its own folder isn't the owner's node, so it doesn't take the owner's key.
+    #[cfg(unix)]
+    #[test]
+    fn the_owners_home_is_the_systems_word_not_homes() {
+        let real = account_home();
+        assert!(real.is_absolute() && real.as_os_str().len() > 1, "{real:?}");
+        let scratch = std::path::Path::new("/tmp/not-the-owner");
+        assert!(!takes_keychain_key(&scratch.join(".unbrowse"), &account_home()), "a home under a scratch $HOME");
+        assert!(takes_keychain_key(&real.join(".unbrowse"), &account_home()));
+    }
+
     #[test]
     fn only_the_owners_folder_takes_the_keychains_key() {
         let user = std::path::Path::new("/Users/someone");
