@@ -322,6 +322,7 @@ pub const Res = enum {
     routes_on_chain,
     sessions,
     vault_list,
+    card_limits,
     board,
     entries,
     browsers,
@@ -349,6 +350,7 @@ pub const Res = enum {
             .routes_on_chain => []const RouteChain,
             .sessions => []const Session,
             .vault_list => []const Login,
+            .card_limits => []const CardLimit,
             .board => []const BoardRow,
             .entries => []const RouteEntries,
             .browsers => Browsers,
@@ -366,6 +368,15 @@ pub const Res = enum {
     pub fn body(r: Res) []const u8 {
         return if (r == .activity) "{\"limit\":500}" else "{}";
     }
+};
+
+/// What agents may pay with a card on a site without asking the owner (spec §103).
+pub const CardLimit = struct {
+    card: []const u8 = "",
+    site: []const u8 = "",
+    per_payment: f64 = 0,
+    per_day: f64 = 0,
+    spent: f64 = 0,
 };
 
 /// One route an `unbrowse://` link names: this node's own, or another's (`listed_as`, in its lister's words).

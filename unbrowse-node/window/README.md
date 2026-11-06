@@ -5,7 +5,7 @@ with the owner's token, starts the node if nothing answers, and leaves it runnin
 without the window.
 
 Screens (`src/screens/`): overview, routes, the live walk, the browser (a site's page to click and type on when it
-needs the owner, `hands.zig`), activity, access (agent keys), the vault and settings (the per-fetch maximum among them).
+needs the owner, `hands.zig`), activity, access (agent keys), the vault (logins, card limits) and settings (the per-fetch maximum among them).
 
 ## Build and run
 

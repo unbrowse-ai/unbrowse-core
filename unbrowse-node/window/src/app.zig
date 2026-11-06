@@ -17,7 +17,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, open_link, pricing, code_key, restore_key, import_logins, import_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, open_link, card_limit, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw };
 
 pub const Text = live.Text;
@@ -142,7 +142,7 @@ pub const App = struct {
             .activity => &.{.activity},
             .access => &.{.agents_list},
             .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
-            .vault => &.{ .sessions, .vault_list },
+            .vault => &.{ .sessions, .vault_list, .card_limits },
             .board => &.{ .board, .entries, .wallet },
             .settings => &.{ .browsers, .update_status, .link_status },
         };
@@ -395,6 +395,10 @@ pub const App = struct {
         switch (d.tag) {
             .generic, .settings => {},
             .close => a.close(),
+            .card_limit => {
+                a.close();
+                a.store.fetch(.card_limits);
+            },
             .call_route => {
                 const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
                     a.fail("The node's answer couldn't be read.");
