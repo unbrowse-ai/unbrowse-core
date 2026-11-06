@@ -100,7 +100,7 @@ fn request(args: &[String]) -> Option<Req> {
             Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
-        Some("open") if args.len() >= 2 => Req::Post("/v1/open".into(), json!({ "link": args[1] })),
+        Some("open") if args.len() >= 2 => Req::Get("/v1/open".into(), Some(args[1].clone())),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs, fields) = parts(&args[1..]);
             Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session(), "fields": fields }))

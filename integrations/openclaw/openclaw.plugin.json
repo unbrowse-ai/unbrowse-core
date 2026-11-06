@@ -44,7 +44,7 @@
       "replaySafe": true
     },
     "unbrowse_open": {
-      "sideEffecting": true
+      "replaySafe": true
     },
     "unbrowse_call": {
       "sideEffecting": true
