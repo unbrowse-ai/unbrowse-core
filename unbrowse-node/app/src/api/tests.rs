@@ -1273,8 +1273,8 @@ fn only_a_payer_within_its_free_failures_explores() {
     assert!(!goal::explores(true, true), "a write");
 }
 
-/// An agent's call of a route that pays with a card from the vault waits for the owner, every time: the window is
-/// asked, showing the card, the site and what the route does, and a refusal comes back as the call's error with
+/// An agent's call of a route that pays with a card from the vault waits for the owner unless it fits their limit: the
+/// window is asked, showing the card, the site and what the route does, and a refusal comes back as the call's error with
 /// nothing filled or sent. Any agent key can name a card; only the owner can let it go.
 #[test]
 fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
@@ -1324,6 +1324,42 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let (status, why) = rt.block_on(calling).unwrap().expect_err("a declined payment never runs");
     assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
     assert!(why.contains("declined") && !why.contains("4242424242424242"), "{why}");
+
+    // The owner sets a limit (spec §103): only what is more than expected asks.
+    let on = unbrowse_learn::identity::site_of(&route.site);
+    vault::set_card_limit(&keep, "visa", &on, 20.0, 30.0, "You").unwrap();
+    let asks = |amount: Option<&str>| -> Option<crate::hands::Pay> {
+        let mut inputs = HashMap::from([("card".to_string(), "vault:card:visa:number".to_string())]);
+        if let Some(x) = amount {
+            inputs.insert("card_amount".to_string(), x.to_string());
+        }
+        let (n, ag, r, site) = (node.clone(), a.clone(), route.clone(), route.site.clone());
+        let calling = rt.spawn(async move { call::run_route(&n, &ag, r, inputs, None, vec![]).await });
+        rt.block_on(async {
+            for _ in 0..1500 {
+                if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == site) {
+                    crate::hands::answer(&ask.site, crate::hands::Answer::Declined);
+                    let _ = calling.await;
+                    return ask.pay;
+                }
+                if calling.is_finished() {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the call neither asked nor ended");
+        })
+    };
+    assert!(asks(Some("12.50")).is_none(), "within the limit, nothing asks");
+    assert_eq!(vault::card_limits(&keep)[0].spent, 12.5, "and what went out is counted");
+    assert!(store::read_activity(50).iter().any(|x| x.what.contains("within your limit")), "and the owner can read that it went");
+    let over = asks(Some("20.01")).expect("past the limit asks");
+    assert!(over.over.as_deref().is_some_and(|w| w.contains("a payment")), "{over:?}");
+    let unsaid = asks(None).expect("no amount stated asks");
+    assert!(unsaid.over.as_deref().is_some_and(|w| w.contains("didn't say")), "{unsaid:?}");
+    let day = asks(Some("18")).expect("past the day's limit asks");
+    assert!(day.over.as_deref().is_some_and(|w| w.contains("a day")), "{day:?}");
+    assert_eq!(vault::card_limits(&keep)[0].spent, 12.5, "what asked wasn't counted");
     drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
