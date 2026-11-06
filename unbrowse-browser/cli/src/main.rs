@@ -1005,8 +1005,9 @@ fn remove_dashboard_sidecars() {
 
 /// The daemon's stderr sink: `~/.agent-browser/logs/daemon-<date>.log`,
 /// created on demand. Panics from a daemon that dies without cleanup land here
-/// so the crash cause is triageable after the fact.
-fn daemon_stderr_log() -> std::fs::File {
+/// so the crash cause is triageable after the fact. Only its owner can read it: what a daemon says can name the pages
+/// it was on.
+fn open_daemon_log() -> std::io::Result<std::fs::File> {
     use std::io::Write;
     let dir = dirs::home_dir()
         .map(|h| h.join(".agent-browser").join("logs"))
@@ -1017,13 +1018,22 @@ fn daemon_stderr_log() -> std::fs::File {
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0);
     let path = dir.join(format!("daemon-{date}.log"));
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink"));
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
     let _ = writeln!(file, "--- daemon spawn {} ---", std::process::id());
-    file
+    Ok(file)
+}
+
+fn daemon_stderr_log() -> std::fs::File {
+    open_daemon_log().unwrap_or_else(|_| {
+        std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink")
+    })
 }
 
 fn write_dashboard_config(config: &DashboardConfig) -> std::io::Result<()> {
