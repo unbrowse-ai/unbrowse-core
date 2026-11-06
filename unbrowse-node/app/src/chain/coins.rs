@@ -227,10 +227,6 @@ pub struct CoinStatus {
     /// passed (R8.2).
     pub checked: bool,
     pub latest_passed: bool,
-    /// The first epoch in which this wallet's check stops counting toward security unless a paid call that passes
-    /// renews it (`CoinStakes.CHECK_EPOCHS`); the node re-checks a staked entry before then (`checks_due`). 0 if never
-    /// checked.
-    pub checked_until: u64,
     /// Coins staked in all, and the part whose wallets checked the entry.
     pub total_staked: f64,
     pub earning_staked: f64,
@@ -252,7 +248,6 @@ pub async fn coin_status(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: &st
     let e = |x: alloy::contract::Error| x.to_string();
     let coin = rc.coinOf(id).call().await.map_err(e)?;
     let st = cs.standing(id, me).call().await.map_err(e)?;
-    let checked_until = cs.checkedUntil(id, me).call().await.map_err(e)?;
     let sec = cs.security(id).call().await.map_err(e)?;
     if coin == Address::ZERO {
         let at = rc.predict(id).call().await.map_err(e)?;
@@ -275,7 +270,6 @@ pub async fn coin_status(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: &st
             earned_coins: 0.0,
             checked: st.checked,
             latest_passed: st.latestPassed,
-            checked_until,
             total_staked: 0.0,
             earning_staked: 0.0,
             security: 0.0,
@@ -312,7 +306,6 @@ pub async fn coin_status(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: &st
         earned_coins: unb_f(earned[2]),
         checked: st.checked,
         latest_passed: st.latestPassed,
-        checked_until,
         total_staked: unb_f(total),
         earning_staked: unb_f(earning),
         security: unb_f(sec.s),
@@ -818,20 +811,6 @@ pub struct CoinBook {
     /// (agent, voucher epoch, line index) of each free failure noted (`note_failures`).
     #[serde(default)]
     pub noted: Vec<(u32, u64, u64)>,
-    /// By entry (lowercase hex): the inputs of this wallet's last passed call of the entry's fetched route, which a
-    /// re-check calls with when the route has no defaults (`api::recheck_pass`). Never a secret or a file.
-    #[serde(default)]
-    pub check_inputs: HashMap<String, HashMap<String, String>>,
-}
-
-/// Remembers `inputs` as what a re-check of `entry` calls with (`CoinBook::check_inputs`).
-pub fn keep_check_inputs(me: Address, entry: &str, inputs: &HashMap<String, String>) {
-    let mut book = coin_book(me);
-    let key = entry.to_ascii_lowercase();
-    if book.check_inputs.get(&key) != Some(inputs) {
-        book.check_inputs.insert(key, inputs.clone());
-        let _ = keep_coin_book(me, &book);
-    }
 }
 
 fn book_path(me: Address) -> PathBuf {
@@ -885,38 +864,6 @@ pub async fn coin_seeds(chain: &Chain, wallet: Address) -> Result<Vec<FixedBytes
         }
     }
     Ok(out)
-}
-
-/// How many epochs before its check lapses the node re-checks a staked entry: room for the paid line to be claimed (the
-/// claim window is one epoch) before the check stops counting.
-pub const RECHECK_LEAD: u64 = 2;
-
-/// Epochs a check counts toward security after the passed line that made it, as `CoinStakes.CHECK_EPOCHS`.
-pub const CHECK_EPOCHS: u64 = 7;
-
-/// The entries whose coin `wallet` has staked and whose check of the entry lapses within `RECHECK_LEAD` epochs
-/// (`CoinStakes.checkedUntil`): the node makes a paid call to each, so a working route keeps its stakers counted in its
-/// security and a broken one, whose call can't pass, drops them (R8.2). Empty on the stake economy.
-pub async fn checks_due(chain: &Chain, wallet: Address) -> Result<Vec<FixedBytes<32>>, String> {
-    let d = chain.deployed()?;
-    if !d.is_coins() {
-        return Ok(Vec::new());
-    }
-    let c = d.coin_set()?;
-    let now = current_epoch(chain).await?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let cs = CoinStakes::new(c.stakes, &p);
-    let mut due = Vec::new();
-    for (entry, coin) in launched_coins(&p, &d, &c).await? {
-        if cs.position(coin, wallet).call().await.map_err(|e| e.to_string())?.staked.is_zero() {
-            continue;
-        }
-        let until = cs.checkedUntil(entry, wallet).call().await.map_err(|e| e.to_string())?;
-        if until != 0 && until <= now + RECHECK_LEAD {
-            due.push(entry);
-        }
-    }
-    Ok(due)
 }
 
 /// Whether `wallet` has coins of `entry`'s coin staked.
