@@ -103,6 +103,11 @@ static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// The sites whose page the owner holds: they took it, and haven't given it back.
 static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether the owner holds a page or is asked for something: a restart would cut either short.
+pub fn owner_busy() -> bool {
+    !ASKS.locked().is_empty() || !HELD.locked().is_empty()
+}
+
 /// The asks waiting on the owner, oldest first.
 pub fn asks() -> Vec<Ask> {
     ASKS.locked().iter().map(|(a, _)| a.clone()).collect()

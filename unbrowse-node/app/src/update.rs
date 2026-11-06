@@ -500,41 +500,198 @@ pub fn program(dir: &Path) -> Option<PathBuf> {
     [dir.join("Unbrowse.app/Contents/MacOS").join(&exe), dir.join("bin").join(&exe)].into_iter().find(|p| p.is_file())
 }
 
+/// The file saying which version a start runs, what a release on trial is called, the release that stayed up, and the
+/// release that didn't, all in `versions`.
+const CURRENT: &str = "current";
+const TRIAL: &str = "trial.json";
+const PROVED: &str = "proved";
+const GAVE_UP: &str = "gave-up";
+
+/// How many times a release that hasn't stayed up is started before the node stays on the one it has: a start can be
+/// cut short by something else (a power cut, a restart of the machine), so one isn't enough to give up on it.
+const STARTS_ALLOWED: u32 = 2;
+
+/// How long a release has to stay up to have proved itself.
+const PROVEN_AFTER: Duration = Duration::from_secs(120);
+
+/// How long a release gets to answer `--help` before the node goes through with leaving the network for it.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
+
+/// A release being tried, and how many times it was started without yet staying up.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Trial {
+    version: String,
+    starts: u32,
+}
+
+/// What a start does with release `v`, given what stayed up here and what is on trial.
+#[derive(Debug, PartialEq)]
+enum Turn {
+    /// It has stayed up here: it runs, and nothing is counted.
+    Proved,
+    /// It runs, as this many starts of it.
+    Try(u32),
+    /// It was started as often as a release is: this node stays on what it has.
+    GiveUp,
+}
+
+fn turn_of(v: &str, proved: Option<&str>, trial: &Trial) -> Turn {
+    if proved == Some(v) {
+        return Turn::Proved;
+    }
+    let starts = if trial.version == v { trial.starts } else { 0 };
+    if starts >= STARTS_ALLOWED {
+        Turn::GiveUp
+    } else {
+        Turn::Try(starts + 1)
+    }
+}
+
+/// A one-line file in `versions`, or `None`.
+fn word_in(dir: &Path, file: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(file)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Puts `text` at `path` whole: a start that reads it never finds half of it (a crash during a plain write would leave
+/// `current` empty or cut short).
+fn put_whole(path: &Path, text: &str) -> Result<(), String> {
+    let part = path.with_extension("part");
+    std::fs::write(&part, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, path).map_err(|e| e.to_string())
+}
+
+/// Notes that release `v` is being started, in `dir`. False when it has had its starts: `give_up` has run, and it isn't
+/// to be started.
+fn about_to_start(dir: &Path, v: &str) -> bool {
+    let trial: Trial = word_in(dir, TRIAL).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    match turn_of(v, word_in(dir, PROVED).as_deref(), &trial) {
+        Turn::Proved => true,
+        Turn::Try(starts) => {
+            let trial = serde_json::to_string(&Trial { version: v.to_string(), starts }).unwrap_or_default();
+            if let Err(e) = put_whole(&dir.join(TRIAL), &trial) {
+                eprintln!("update: couldn't note the start of {v}: {e}");
+            }
+            true
+        }
+        Turn::GiveUp => {
+            give_up(dir, v);
+            false
+        }
+    }
+}
+
+/// This node stays off release `v`: no start runs it and no check fetches it again, until a newer one comes.
+fn give_up(dir: &Path, v: &str) {
+    if let Err(e) = put_whole(&dir.join(GAVE_UP), v) {
+        eprintln!("update: couldn't note that {v} is given up on: {e}");
+    }
+    let _ = std::fs::remove_file(dir.join(TRIAL));
+    if word_in(dir, CURRENT).as_deref() == Some(v) {
+        let _ = std::fs::remove_file(dir.join(CURRENT));
+    }
+}
+
+/// The node has stayed up as `running`: a release on trial has proved itself.
+fn prove(dir: &Path, running: &str) {
+    let trial: Option<Trial> = word_in(dir, TRIAL).and_then(|t| serde_json::from_str(&t).ok());
+    if trial.is_some_and(|t| t.version == running) {
+        if let Err(e) = put_whole(&dir.join(PROVED), running) {
+            eprintln!("update: couldn't note that {running} stayed up: {e}");
+        }
+        let _ = std::fs::remove_file(dir.join(TRIAL));
+    }
+}
+
+/// Whether the metadata still takes this node to `v`, unpacked and not yet run: not while the rollout is halted, and not
+/// past what its channel runs now (a channel moved back, or the owner picked another). Before the key is open a node's
+/// place in the rollout isn't known, so the canary may be its release.
+fn still_wanted(v: &str, t: &Targets, place: &Place) -> bool {
+    let (_, want) = choose(t, place);
+    let Some(want) = want else { return false };
+    let most = match (place.chosen, &place.seed, &t.channels.canary) {
+        (None, None, Some(canary)) if newer(canary, &want) => canary.clone(),
+        _ => want,
+    };
+    !newer(v, &most)
+}
+
 /// The newest version unpacked here, if it is newer than this program.
 fn waiting() -> Option<(String, PathBuf)> {
-    let v = std::fs::read_to_string(versions().join("current")).ok()?.trim().to_string();
+    let v = word_in(&versions(), CURRENT)?;
     if !newer(&v, RUNNING) {
         return None;
     }
     Some((v.clone(), program(&versions().join(&v))?))
 }
 
-/// At start: a newer version unpacked here runs instead of this one.
+/// At start: a newer version unpacked here runs instead of this one, if what this node last read of the metadata still
+/// takes it there and the release has starts left. One that dies as it starts ends here, not in a loop: nothing it
+/// runs can stop it, so this program, the one that starts it, keeps the count.
 pub fn run_newest() {
     if !enabled() || std::env::var_os(HANDED_OVER).is_some() {
         return;
     }
-    if let Some((v, exe)) = waiting() {
-        eprintln!("update: running {v}, the newest here");
-        hand_over(&exe);
+    let Some((v, exe)) = waiting() else { return };
+    let dir = versions();
+    if let Some(t) = trusted_in(&builtin_root(), &dir).targets {
+        if !still_wanted(&v, &t, &place(None)) {
+            eprintln!("update: {v} is unpacked here, and the update metadata no longer takes this node to it");
+            let _ = std::fs::remove_file(dir.join(CURRENT));
+            return;
+        }
+    }
+    if !about_to_start(&dir, &v) {
+        eprintln!("update: {v} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING}");
+        return;
+    }
+    eprintln!("update: running {v}, the newest here");
+    if let Err(e) = hand_over(&exe) {
+        eprintln!("{e}");
+        give_up(&dir, &v);
     }
 }
 
 /// Becomes the node at `exe`, with this one's arguments. On Unix it takes this process's place; on Windows it starts
-/// on its own and this one ends, and it waits for the port this one leaves.
-fn hand_over(exe: &Path) {
+/// on its own and this one ends, and it waits for the port this one leaves. Comes back only when it couldn't.
+fn hand_over(exe: &Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1)).env(HANDED_OVER, "1");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let e = cmd.exec();
-        eprintln!("update: couldn't start {}: {e}", exe.display());
+        Err(format!("update: couldn't start {}: {e}", exe.display()))
     }
     #[cfg(windows)]
-    match cmd.spawn() {
-        Ok(_) => std::process::exit(0),
-        Err(e) => eprintln!("update: couldn't start {}: {e}", exe.display()),
+    {
+        match cmd.spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => Err(format!("update: couldn't start {}: {e}", exe.display())),
+        }
+    }
+}
+
+/// Whether the program at `exe` starts here at all: a release built for another system, one the system won't run or one
+/// that can't find its libraries fails this, while the node is still on the network to stay on.
+fn answers(exe: &Path) -> Result<(), String> {
+    let mut child = std::process::Command::new(exe)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{} doesn't start: {e}", exe.display()))?;
+    let until = std::time::Instant::now() + ANSWERS_WITHIN;
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) if s.success() => return Ok(()),
+            Some(s) => return Err(format!("{} ended with {s}", exe.display())),
+            None if std::time::Instant::now() > until => {
+                let _ = child.kill();
+                return Err(format!("{} didn't answer", exe.display()));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -562,19 +719,57 @@ impl Drop for Busy {
     }
 }
 
-/// Waits for what's in flight, an hour at most, then becomes the node at `exe`.
+/// How long a restart waits for calls in flight, and for the owner: an ask or a page in their hands is cut by a restart
+/// as a call is, and takes as long as they take.
+const CALLS_WAIT: Duration = Duration::from_secs(3600);
+const OWNER_WAIT: Duration = Duration::from_secs(4 * 3600);
+
+/// Whether a restart goes on waiting, after `waited`, with `in_flight` calls under way and with the owner asked or
+/// holding a page or not.
+fn waits_on(in_flight: usize, owner_busy: bool, waited: Duration) -> bool {
+    (in_flight > 0 && waited < CALLS_WAIT) || (owner_busy && waited < OWNER_WAIT)
+}
+
+/// Says what a restart that didn't happen left the node as: `ready` no longer promises it.
+fn say_stayed(why: String) {
+    eprintln!("update: {why}");
+    set(|s| {
+        s.ready = None;
+        s.error = Some(why);
+    });
+}
+
+/// Waits for what's in flight, then becomes the node at `exe`.
 /// A restart is a clean stop: the node leaves the peer network first (`peers::leave`, on `rt`, the runtime that runs
-/// it), so its peers hear it is going and the program it becomes is admitted afresh when it connects.
+/// it), so its peers hear it is going and the program it becomes is admitted afresh when it connects. Leaving can't be
+/// undone in a running process, so a release is checked before the node leaves; if starting it still fails, the node
+/// starts this same program over, which joins again. Only when that fails too does it stay up off the network, saying so.
 fn restart_when_idle(node: &crate::Node, rt: &tokio::runtime::Handle, exe: PathBuf, into: String) {
-    for _ in 0..720 {
-        if IN_FLIGHT.load(Ordering::SeqCst) == 0 {
-            break;
-        }
+    let started = std::time::Instant::now();
+    while waits_on(IN_FLIGHT.load(Ordering::SeqCst), crate::hands::owner_busy(), started.elapsed()) {
         std::thread::sleep(Duration::from_secs(5));
+    }
+    let (dir, updating) = (versions(), into != RUNNING);
+    if updating {
+        if let Err(e) = answers(&exe) {
+            give_up(&dir, &into);
+            say_stayed(format!("{into} wasn't started, so this node stays on {RUNNING}: {e}"));
+            return;
+        }
+        if !about_to_start(&dir, &into) {
+            say_stayed(format!("{into} didn't stay up in {STARTS_ALLOWED} starts, so this node stays on {RUNNING}"));
+            return;
+        }
     }
     eprintln!("update: restarting into {into}");
     rt.block_on(crate::peers::leave(node));
-    hand_over(&exe);
+    let Err(failed) = hand_over(&exe) else { return };
+    eprintln!("{failed}");
+    if updating {
+        give_up(&dir, &into);
+    }
+    let stayed = std::env::current_exe().map_err(|e| e.to_string()).and_then(|me| hand_over(&at_its_path(me))).err().unwrap_or_default();
+    say_stayed(format!("the node left the network to restart and couldn't start again ({failed}; {stayed}): restart it to rejoin"));
 }
 
 /// This program as it is named on disk now. A program replaced while it runs (a new build copied over it) is named
@@ -804,14 +999,21 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     let pkg = tarball(&client, reg, METADATA_PACKAGE, &v, None)?;
     let targets = check_metadata(builtin, &|p| find_file(&pkg, p), versions, place.now)?;
     let (channel, want) = choose(&targets, place);
-    // Never an older release than this one: a channel moved back is a rollback, and isn't followed.
-    let Some(next) = want.clone().filter(|w| newer(w, running)) else { return Ok(Checked { targets, channel, want, unpacked: None }) };
+    forget_unwanted(versions, &targets, place, running);
+    // Never an older release than this one: a channel moved back is a rollback, and isn't followed. Nor one that didn't
+    // stay up here: it is fetched again only when a newer one comes.
+    let gave_up = word_in(versions, GAVE_UP);
+    let Some(next) = want.clone().filter(|w| newer(w, running) && gave_up.as_deref() != Some(w.as_str())) else { return Ok(Checked { targets, channel, want, unpacked: None }) };
     let want_now = want;
     let want = next;
     let release = targets.releases.get(&want).ok_or_else(|| format!("the update metadata names {want} for {} but has no release of it", channel.name()))?;
     let p = release.platforms.get(machine).ok_or_else(|| format!("{want} has nothing for {machine}"))?;
     let bytes = tarball(&client, reg, &p.name, &want, Some(&p.integrity))?;
     let dir = versions.join(&want);
+    // Fetched and checked already, waiting on a restart that didn't come: it isn't fetched again.
+    if word_in(versions, CURRENT).as_deref() == Some(want.as_str()) && program(&dir).is_some() {
+        return Ok(Checked { targets, channel, want: want_now, unpacked: Some((want, dir)) });
+    }
     let part = versions.join(format!("{want}.partial"));
     let _ = std::fs::remove_dir_all(&part);
     unpack(&bytes, &part)?;
@@ -820,8 +1022,15 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&part, &dir).map_err(|e| e.to_string())?;
-    std::fs::write(versions.join("current"), &want).map_err(|e| e.to_string())?;
+    put_whole(&versions.join(CURRENT), &want)?;
     Ok(Checked { targets, channel, want: want_now, unpacked: Some((want, dir)) })
+}
+
+/// A version unpacked and not yet run that the metadata no longer takes this node to isn't what the next start runs.
+fn forget_unwanted(versions: &Path, targets: &Targets, place: &Place, running: &str) {
+    if word_in(versions, CURRENT).is_some_and(|v| newer(&v, running) && !still_wanted(&v, targets, place)) {
+        let _ = std::fs::remove_file(versions.join(CURRENT));
+    }
 }
 
 /// The browser add-on's package for `machine` in release `version`, fetched and checked: the package the update metadata
@@ -906,19 +1115,36 @@ fn place(node: Option<&crate::Node>) -> Place {
     Place { chosen, seed, now: now() }
 }
 
+/// A check under way, said in the status for as long as it lasts, a panic in it included.
+struct Checking;
+
+impl Checking {
+    fn started() -> Checking {
+        set(|s| s.checking = true);
+        Checking
+    }
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        set(|s| s.checking = false);
+    }
+}
+
 /// One check, its result said in the status: the version unpacked, if there was a newer one for this node.
 pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>, String> {
     let machine = platform().ok_or("this machine has no released package")?;
-    set(|s| s.checking = true);
+    let checking = Checking::started();
     let r = check(&registry(), &builtin_root(), RUNNING, machine, &versions(), &place(node));
     if let Ok(Checked { unpacked: Some((v, dir)), targets, .. }) = &r {
         carry_browser(&registry(), targets, v, machine, dir);
     }
+    drop(checking);
+    let gave_up = word_in(&versions(), GAVE_UP);
     set(|s| {
-        s.checking = false;
         match &r {
             Ok(c) => {
-                s.error = None;
+                s.error = c.want.as_ref().filter(|w| gave_up.as_ref() == Some(*w) && newer(w, RUNNING)).map(|w| format!("{w} didn't start here, so this node stays on {RUNNING} until a newer release"));
                 s.ready = c.unpacked.as_ref().map(|(v, _)| v.clone()).or(s.ready.take());
                 s.latest = c.want.clone().or(s.latest.take());
                 s.min_version = Some(c.targets.min_version.clone());
@@ -954,20 +1180,31 @@ pub fn run(node: Arc<crate::Node>) {
         return;
     }
     let rt = tokio::runtime::Handle::current();
+    // A release this node was started into proves itself by staying up.
+    std::thread::spawn(|| {
+        std::thread::sleep(PROVEN_AFTER);
+        prove(&versions(), RUNNING);
+    });
     std::thread::spawn(move || loop {
         if enabled() {
-            node.events.emit("update", ());
-            match check_now(Some(&node)) {
-                Ok(Some((v, dir))) => {
-                    node.events.emit("update", ());
-                    if let Some(exe) = program(&dir) {
-                        restart_when_idle(&node, &rt, exe, v);
+            // A panic in one pass ends that pass, not the node's updates for as long as it runs.
+            let pass = std::panic::AssertUnwindSafe(|| {
+                node.events.emit("update", ());
+                match check_now(Some(&node)) {
+                    Ok(Some((v, dir))) => {
+                        node.events.emit("update", ());
+                        if let Some(exe) = program(&dir) {
+                            restart_when_idle(&node, &rt, exe, v);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("update: {e}"),
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("update: {e}"),
+                node.events.emit("update", ());
+            });
+            if std::panic::catch_unwind(pass).is_err() {
+                eprintln!("update: a check panicked; the next one runs as usual");
             }
-            node.events.emit("update", ());
         }
         std::thread::sleep(Duration::from_secs(6 * 3600));
     });
@@ -978,6 +1215,107 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
+
+    fn tried(name: &str, current: &str) -> PathBuf {
+        let dir = scratch(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CURRENT), current).unwrap();
+        dir
+    }
+
+    /// A release that dies as it starts gets its starts and no more: then nothing runs it, `current` no longer names it,
+    /// and the node stays on what it has. Nothing the bad release could do would have ended the loop.
+    #[test]
+    fn a_release_that_never_stays_up_is_given_up_on() {
+        let dir = tried("gives-up", "2.0.0");
+        assert!(about_to_start(&dir, "2.0.0") && about_to_start(&dir, "2.0.0"));
+        assert!(!about_to_start(&dir, "2.0.0"), "the third start is the one that doesn't happen");
+        assert_eq!(word_in(&dir, CURRENT), None);
+        assert_eq!(word_in(&dir, GAVE_UP).as_deref(), Some("2.0.0"));
+        assert!(about_to_start(&dir, "2.0.1"), "a newer release starts on a count of its own");
+    }
+
+    /// Staying up ends the trial: a proved release is started as often as a machine restarts, and counts nothing.
+    #[test]
+    fn a_release_that_stayed_up_is_never_counted_again() {
+        let dir = tried("proved", "2.0.0");
+        assert!(about_to_start(&dir, "2.0.0"));
+        prove(&dir, "1.9.0");
+        assert_eq!(word_in(&dir, PROVED), None, "what runs now isn't the release on trial");
+        prove(&dir, "2.0.0");
+        assert_eq!(word_in(&dir, PROVED).as_deref(), Some("2.0.0"));
+        for _ in 0..5 {
+            assert!(about_to_start(&dir, "2.0.0"));
+        }
+        assert_eq!(turn_of("2.0.0", Some("2.0.0"), &Trial::default()), Turn::Proved);
+        assert_eq!(turn_of("2.0.1", Some("2.0.0"), &Trial { version: "2.0.0".into(), starts: 9 }), Turn::Try(1));
+    }
+
+    /// `current` is what every start reads: halted, or with the channel moved back past it or the owner on another,
+    /// it stops naming a release this node hasn't run, whichever comes first, a check or a start.
+    #[test]
+    fn a_release_the_metadata_took_back_is_no_longer_started() {
+        let targets = |stable: &str, canary: Option<&str>, halt: Option<&str>| -> Targets {
+            serde_json::from_value(json!({ "_type": "targets", "version": 1, "expires": 9, "min_version": "1.0.0", "channels": { "stable": stable, "canary": canary }, "canary_share": 10, "halt": halt, "releases": {} })).unwrap()
+        };
+        let knows = |chosen| Place { chosen, seed: Some("0xabc".into()), now: 1 };
+        let at_start = Place { chosen: None, seed: None, now: 1 };
+        assert!(still_wanted("2.0.0", &targets("2.0.0", None, None), &knows(None)));
+        assert!(still_wanted("2.0.0", &targets("2.1.0", None, None), &knows(None)), "the channel went past it: still on the way there");
+        assert!(!still_wanted("2.0.0", &targets("1.9.0", None, None), &knows(None)), "moved back");
+        assert!(!still_wanted("2.0.0", &targets("2.0.0", None, Some("a bad release")), &knows(None)), "halted");
+        assert!(!still_wanted("2.1.0", &targets("2.0.0", Some("2.1.0"), None), &knows(Some(Channel::Stable))), "the owner picked stable");
+        assert!(still_wanted("2.1.0", &targets("2.0.0", Some("2.1.0"), None), &at_start), "its place in the rollout isn't known yet");
+        assert!(!still_wanted("2.2.0", &targets("2.0.0", Some("2.1.0"), None), &at_start));
+        let dir = tried("took-back", "2.0.0");
+        forget_unwanted(&dir, &targets("2.0.0", None, None), &knows(None), "1.0.0");
+        assert_eq!(word_in(&dir, CURRENT).as_deref(), Some("2.0.0"));
+        forget_unwanted(&dir, &targets("1.9.0", None, None), &knows(None), "1.0.0");
+        assert_eq!(word_in(&dir, CURRENT), None);
+    }
+
+    /// The node doesn't leave the network for a program that can't start: this is the check it makes while it still can
+    /// stay. A program it can't start is said, and so is one that starts and fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_that_cant_start_is_found_before_the_node_leaves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("answers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = |name: &str, body: &str, mode: u32| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        assert!(answers(&program("fine", "#!/bin/sh\nexit 0\n", 0o755)).is_ok());
+        assert!(answers(&program("dies", "#!/bin/sh\nexit 3\n", 0o755)).is_err());
+        assert!(answers(&program("not-runnable", "#!/bin/sh\nexit 0\n", 0o644)).is_err());
+        assert!(answers(&dir.join("not-there")).is_err());
+        assert!(hand_over(&dir.join("not-there")).unwrap_err().contains("couldn't start"), "and a hand-over that fails says so to its caller");
+    }
+
+    /// A restart waits on the owner past where it stops waiting on a call: a call stuck for an hour doesn't hold updates
+    /// back for good, while a page in the owner's hands is theirs to finish.
+    #[test]
+    fn a_restart_waits_for_the_owner_longer_than_for_a_call() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(!waits_on(0, false, min(0)));
+        assert!(waits_on(1, false, min(59)));
+        assert!(!waits_on(1, false, min(60)), "a stuck call doesn't stop updates");
+        assert!(waits_on(0, true, min(61)) && waits_on(1, true, min(61)), "an ask or a held page goes on being waited for");
+        assert!(!waits_on(0, true, min(240)));
+    }
+
+    /// A panic in a check used to leave `checking` said for as long as the node ran, with no check ever coming.
+    #[test]
+    fn a_check_that_panics_doesnt_stay_checking() {
+        let _ = std::panic::catch_unwind(|| {
+            let _checking = Checking::started();
+            panic!("a pass panics");
+        });
+        assert!(!status().checking);
+    }
 
     /// A restart after a new build was copied over the running program starts the new build at the program's path:
     /// Linux names the replaced program `<path> (deleted)`, a file that isn't there.
