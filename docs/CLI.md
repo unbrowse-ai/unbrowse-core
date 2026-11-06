@@ -134,6 +134,7 @@ The browser add-on ([guides/the-browser.md](guides/the-browser.md)). None of the
 | `browser install [--from <path>]` | Fetches what the browser lacks: the program, from the node's own release checked against its signature (or the program or package tarball at `<path>`), then Chrome for Testing when there's no Chromium. Prints each step |
 | `browser remove [--chromium]` | Removes the program the node installed (`~/.unbrowse/addons/browser`), and with `--chromium` the Chrome for Testing it downloaded; says what stays |
 | `browser fetch [on\|off]` | Whether the node fetches the browser itself the first time a goal needs it (`fetch_browser`, on by default) |
+| `browser headless [on\|off]` | Whether the node's browser stays headless whatever a site does (`headless_only`, off by default). On, nothing opens a window, and a walk that would need one answers `how: browse` or says why it can't. `UNBROWSE_HEADLESS=1` or `0` overrides it |
 
 ### update and restart
 

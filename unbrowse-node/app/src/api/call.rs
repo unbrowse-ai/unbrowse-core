@@ -261,7 +261,11 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
-    let (inputs, ignored) = bind_inputs(&route, inputs);
+    let (inputs, mut ignored) = bind_inputs(&route, inputs);
+    // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
+    ignored.extend(unreached(&route, &inputs));
+    ignored.sort();
+    ignored.dedup();
     // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
     // checked live on the way in.
     if paying.is_none() {
@@ -274,6 +278,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
     }
+    let notes = input_notes(&route, &inputs);
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
     share::bound(&route).map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -365,6 +370,13 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         out["ignored_inputs"] = json!(ignored);
         out["inputs"] = json!(route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
     }
+    let sends = also_sends(&route);
+    if !sends.is_empty() {
+        out["also_sends"] = json!(sends);
+    }
+    if !notes.is_empty() {
+        out["notes"] = json!(notes);
+    }
     if let Some(f) = &route.fetched {
         out["network"] = json!({
             "entry_id": f.entry_id,
@@ -377,6 +389,24 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         });
     }
     Ok(out)
+}
+
+/// What the caller should know of how its values went out. A value with a space in a piece of the address reaches the
+/// site as `%20`, and a site that writes such pieces its own way (`gluten-free`) finds nothing, with nothing to say why.
+pub(super) fn input_notes(route: &store::Route, given: &HashMap<String, String>) -> Vec<String> {
+    use unbrowse_learn::{slots::Loc, Class};
+    let in_path = |name: &str| route.graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.loc, &f.class) {
+        (Loc::Path(_), Class::Input { name: n, default, .. }) if n == name => Some(default.clone()),
+        _ => None,
+    });
+    let mut notes = Vec::new();
+    for name in given.iter().filter(|(_, v)| v.contains(char::is_whitespace)).map(|(k, _)| k) {
+        let Some(walked) = in_path(name) else { continue };
+        let form = walked.filter(|w| w.contains(['-', '_', '+'])).map(|w| format!(": this site wrote it as `{w}`, so write the words the same way")).unwrap_or_default();
+        notes.push(format!("{name} goes into the address as a piece of its path, and a site may find nothing for a space there{form}"));
+    }
+    notes.sort();
+    notes
 }
 
 /// What an agent hears when a route made from another contributor's body didn't run from the kept copy: a delisted

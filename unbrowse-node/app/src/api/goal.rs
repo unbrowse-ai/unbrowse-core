@@ -47,7 +47,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
     // afresh or opened for the agent's hands.
-    let mut failed = found.iter().find_map(|r| r.judged.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
+    let mut failed = found.iter().find_map(|r| r.wrong_for(&url).map(|w| json!({ "route_id": r.id, "error": format!("an agent judged its answer wrong for this page: {}", w.why) })));
     // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
     let mut tried = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
@@ -57,16 +57,29 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
     let tries: Vec<store::Route> = found
         .iter()
-        .filter(|r| route_can_reuse_for_url(r, &url) && !(unbrowse_learn::goal::opens_with_a_read(&goal) && r.write) && r.judged.wrong_for(&url).is_none())
+        .filter(|r| route_can_reuse_for_url(r, &url) && !(unbrowse_learn::goal::opens_with_a_read(&goal) && r.write) && r.wrong_for(&url).is_none())
         .map(|r| (*r).clone())
         .collect();
     for (n, route) in tries.into_iter().enumerate() {
         if n > 0 && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
             break;
         }
+        // A route that needs a value this ask doesn't give can't be called for it. With a page to go to, the page is what
+        // the agent gets: a sign-in learned once takes a username and a password, and asking for it again names neither.
+        if let Some(name) = lacks_value(&route, &inputs_for(&route, &url, body.inputs.clone())).filter(|_| !url.is_empty()) {
+            let why = format!("it needs a value for {name}, which this ask doesn't give: give it in inputs, or drive the page");
+            failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
+            continue;
+        }
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let fail = |e: Value| Some(json!({ "route_id": route.id, "error": e }));
+        // A route whose answer never hears a value this page asks for would answer the walk's: the page is learned.
+        let deaf = unreached(&route, &inputs);
+        if !route.write && !url.is_empty() && !deaf.is_empty() {
+            failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
+            continue;
+        }
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
         // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
         // page is walked again.
@@ -165,8 +178,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         // Loading the page found the very call an agent judged wrong for it: what the agent wants takes clicks or
         // typing (another tab, a filter), so the page is handed over rather than answered with that call again.
-        Ok((route, _)) if route.judged.wrong_for(&url).is_some() => {
-            let why = route.judged.wrong_for(&url).map(|w| w.why.clone()).unwrap_or_default();
+        Ok((route, _)) if route.wrong_for(&url).is_some() => {
+            let why = route.wrong_for(&url).map(|w| w.why.clone()).unwrap_or_default();
             Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route"))
         }
         // Or a call an agent renamed to say it does something else: it isn't this goal's answer on any page.
@@ -663,6 +676,18 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
     read
 }
 
+/// The inputs `given` sets to something other than the route's own value that can't change what it answers
+/// (`reaches_the_answer`). A value that goes nowhere near the answer must never look as if it was asked.
+pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -> Vec<String> {
+    route
+        .inputs
+        .iter()
+        .filter(|i| given.get(&i.name).is_some_and(|v| Some(v) != i.default.as_ref()))
+        .filter(|i| !unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
+        .map(|i| i.name.clone())
+        .collect()
+}
+
 /// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
 /// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
 /// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
@@ -694,6 +719,12 @@ pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) 
     }
     ignored.sort();
     (bound, ignored)
+}
+
+/// The first input `route` must have that neither `given` nor the route itself holds a value for.
+pub(super) fn lacks_value(route: &store::Route, given: &HashMap<String, String>) -> Option<String> {
+    let (bound, _) = bind_inputs(route, given.clone());
+    route.inputs.iter().find(|i| !i.optional && i.default.is_none() && !bound.contains_key(&i.name)).map(|i| i.name.clone())
 }
 
 /// The routes in `found` that take every input in `given`, by name or by the name one of their calls sends it under;

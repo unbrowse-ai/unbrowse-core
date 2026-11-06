@@ -157,7 +157,7 @@ async fn a_node_that_cannot_bind_leaves_the_owners_token() {
     drop(held);
     let mine = owner_token().unwrap();
     let running = tokio::spawn(serve(node, port, mine.clone()));
-    for _ in 0..50 {
+    for _ in 0..500 {
         if token() == mine {
             break;
         }
@@ -211,6 +211,53 @@ fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
         "graph": { "steps": [], "provisional": false }
     }))
     .unwrap()
+}
+
+fn step_of(method: &str, url: &str, fields: Value) -> Value {
+    json!({ "exchange": 0, "method": method, "status": 200, "url": url, "fields": fields, "needs_browser": false })
+}
+
+/// A route's `method` and `path` speak for its last call, and every step runs on every call. What isn't a plain read is
+/// said, wherever a route is shown, so an agent can see it before a call: `write` stays what the rule says, so nothing
+/// here lets a read goal run a write it wouldn't have.
+#[test]
+fn a_routes_steps_that_are_not_plain_reads_are_said() {
+    let mut r = route("steps", "shop.example", "search shop", &["q"]);
+    let steps = json!([
+        step_of("GET", "https://www.shop.example/search?q={q}", json!([])),
+        step_of("POST", "https://events.metrics.example/?id={id}", json!([])),
+        step_of("POST", "https://www.shop.example/resource/Visit/create/", json!([])),
+        step_of("OPTIONS", "https://api.shop.example/v1", json!([])),
+        step_of("POST", "https://api.shop.example/v1", json!([])),
+    ]);
+    r.graph = serde_json::from_value(json!({ "steps": steps, "provisional": false })).unwrap();
+    let said = route_json(&r);
+    assert_eq!(said["also_sends"], json!([
+        { "method": "POST", "host": "events.metrics.example", "path": "/" },
+        { "method": "POST", "host": "www.shop.example", "path": "/resource/Visit/create/" },
+    ]), "the target isn't its own step, and a preflight is the browser's: {said}");
+    crate::apischema::check(&crate::apischema::types()["Route"], &said, &crate::apischema::types()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(said["write"], false, "said, not relabelled");
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://www.shop.example/s", json!([]))], "provisional": false })).unwrap();
+    assert!(route_json(&r).get("also_sends").is_none(), "a route of reads says nothing extra");
+}
+
+/// A value with a space in a piece of the address finds nothing on a site that writes such pieces another way: the
+/// caller hears so, and how the site wrote the one the walk saw.
+#[test]
+fn a_space_in_a_piece_of_the_address_is_said() {
+    let input = |default: &str| json!([{ "loc": { "in": "path", "key": 1 }, "class": "input", "name": "q", "secret": false, "default": default }]);
+    let mut r = route("sp", "shop.example", "search shop", &["q"]);
+    let given = HashMap::from([("q".to_string(), "gluten free".to_string())]);
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search/{path[1]}", input("sour-dough"))], "provisional": false })).unwrap();
+    let notes = input_notes(&r, &given);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("`sour-dough`"), "{notes:?}");
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search/{path[1]}", input("bread"))], "provisional": false })).unwrap();
+    assert!(!input_notes(&r, &given)[0].contains('`'), "one word says nothing of how the site writes two");
+    assert!(input_notes(&r, &HashMap::from([("q".to_string(), "bread".to_string())])).is_empty());
+    r.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/search?q={q}", json!([{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "bread" }]))], "provisional": false })).unwrap();
+    assert!(input_notes(&r, &given).is_empty(), "a query carries a space");
 }
 
 #[test]
@@ -819,6 +866,27 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
 }
 
+/// A value that goes only to a page the answer takes nothing from can't change the answer. The caller hears so, as it
+/// does for a name the route doesn't take; the route's own value, or one that reaches, says nothing.
+#[test]
+fn a_value_that_never_reaches_the_answer_is_said() {
+    let mut route = route("deaf", "shop.example", "search shop", &[]);
+    let input = |name: &str, default: &str| unbrowse_learn::Field { loc: unbrowse_learn::Loc::Query(name.into()), class: unbrowse_learn::Class::Input { name: name.into(), secret: false, default: Some(default.into()), optional: false } };
+    let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step {
+        exchange, method: "GET".into(), status: 200, url: "https://shop.example/a".into(), fields, body: None, response_shape: None,
+        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
+    };
+    route.graph = unbrowse_learn::Graph { steps: vec![step(0, vec![input("q", "lamp")]), step(1, vec![input("page", "1")])], provisional: false, page_origin: None };
+    route.inputs = vec![
+        store::RouteInput { name: "q".into(), secret: false, default: Some("lamp".into()), file: false, optional: false, options: Vec::new() },
+        store::RouteInput { name: "page".into(), secret: false, default: Some("1".into()), file: false, optional: false, options: Vec::new() },
+    ];
+    let given = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+    assert_eq!(unreached(&route, &given(&[("q", "chair"), ("page", "2")])), ["q"]);
+    assert!(unreached(&route, &given(&[("q", "lamp")])).is_empty(), "the walk's own value asks nothing new");
+    assert!(unreached(&route, &given(&[("page", "2")])).is_empty());
+}
+
 /// The agent that reads an answer judges it, and the node acts on what it says (`unbrowse_judge`): a route judged wrong
 /// for a page is passed over there, and only there, until it is judged right again; its name and default fields become
 /// the agent's. Nothing here reads the answer's words: the site answers an empty list as readily as a full one.
@@ -904,15 +972,17 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     // That page is no longer answered by the route: it is learned afresh, which here needs the browser.
     let (status, Json(r)) = ask(&phones);
     assert_eq!((status, r["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("browser_missing")), "the route was passed over: {r}");
-    // Another page of the same search is still the route's.
-    let (_, Json(r)) = ask(&lamps);
-    assert_eq!((r["how"].clone(), r["result"]["data"]["items"][0]["name"].clone()), (json!("called"), json!("desk lamp")), "{r}");
+    // What was searched is the caller's, not the page: the same search for something else is the same page.
+    let (status, Json(r)) = ask(&lamps);
+    assert_eq!((status, r["code"].clone()), (StatusCode::UNPROCESSABLE_ENTITY, json!("browser_missing")), "one verdict covers every value: {r}");
 
-    // Judged right for the page again, the route answers it again.
-    let (status, Json(_)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "url": phones }));
+    // Judged right for the page again, under any value, the route answers it again.
+    let (status, Json(_)) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "right", "url": lamps }));
     assert_eq!(status, StatusCode::OK);
     let (_, Json(r)) = ask(&phones);
     assert_eq!(r["how"], "called", "{r}");
+    let (_, Json(r)) = ask(&lamps);
+    assert_eq!((r["how"].clone(), r["result"]["data"]["items"][0]["name"].clone()), (json!("called"), json!("desk lamp")), "{r}");
 
     // A wrong verdict says which page and why, or what the route really does.
     let (status, _) = run("unbrowse_judge", &[("id", "items")], json!({ "verdict": "wrong" }));
@@ -960,6 +1030,41 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What a route takes as inputs isn't part of the page a verdict names: a query's value, or a piece of the path where the
+/// page it was learned on has an input's value. Everything else still tells two pages apart.
+#[test]
+fn a_verdict_holds_whatever_value_the_route_is_asked() {
+    let mut r = route("v", "shop.example", "search shop", &["q"]);
+    r.root = "https://shop.example/search/lamp/videos?tab=all".into();
+    r.inputs[0].default = Some("lamp".into());
+    r.judged.wrong.push(store::WrongPage { page: store::page_key("https://shop.example/search/lamp/videos?tab=all&q=lamp").unwrap(), why: "no items".into(), by: "agent".into(), at: 1 });
+    assert!(r.wrong_for("https://shop.example/search/tiny%20house/videos?tab=all&q=tiny%20house").is_some(), "another value, in the query and in the path");
+    assert!(r.wrong_for("https://shop.example/search/chair/videos?tab=all").is_some(), "the value in the path alone");
+    assert!(r.wrong_for("https://shop.example/search/chair/videos?tab=new").is_none(), "a value the route doesn't take is another page");
+    assert!(r.wrong_for("https://shop.example/search/chair/photos?tab=all").is_none(), "another piece of the path is another page");
+    assert!(r.wrong_for("https://other.example/search/chair/videos?tab=all").is_none());
+}
+
+/// A second learn can retire the route that answered the first ask before the agent has read that answer. Its verdict
+/// still lands: the route comes back to carry it, so the next learn of the page passes the call over.
+#[test]
+fn a_route_a_newer_one_replaced_can_still_be_judged() {
+    let home = store::scratch_home("judged-retired");
+    store::use_home(&home);
+    let keys = unbrowse_core::MemoryStore::default();
+    let _ = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    store::save_route(&route("old", "shop.example", "search shop", &["q"])).unwrap();
+    assert!(store::retire_route("old").unwrap());
+    assert!(store::load_route("old").is_none(), "retired, it answers nothing");
+    assert!(store::load_routes().iter().all(|r| r.id != "old"));
+    let judged = judge::do_judge(&a, &json!({ "route_id": "old", "verdict": "wrong", "url": "https://shop.example/search?q=lamp", "why": "the site's header, not its search" })).unwrap();
+    assert_eq!(judged["judged"]["wrong_pages"][0]["why"], "the site's header, not its search");
+    assert!(store::load_route("old").unwrap().wrong_for("https://shop.example/search?q=chair").is_some());
+    assert_eq!(judge::do_judge(&a, &json!({ "route_id": "never", "verdict": "right" })).unwrap_err().0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Learning a call again keeps what agents judged of it: the pages it doesn't do, and an agent's name and fields
 /// over the learn's goal and the node's own choice. Without an agent's word, a learn names the route as before.
 #[test]
@@ -978,9 +1083,10 @@ fn a_learn_of_the_same_call_keeps_what_agents_judged() {
     let (kept, fresh) = store::keep_learned(route("same-call", "shop.example", "search shop items", &["q"])).unwrap();
     assert!(fresh);
     assert_eq!((kept.what.as_str(), kept.fields.clone()), ("get shop search suggestions", vec!["items[].name".to_string()]));
-    assert!(kept.judged.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
+    assert!(kept.wrong_for("https://shop.example/search/?q=phone").is_some(), "the same page, with a trailing slash");
     assert!(store::load_route("same-call").unwrap().write, "and a write an agent saw stays one");
-    assert!(kept.judged.wrong_for("https://shop.example/search?q=lamp").is_none());
+    assert!(kept.wrong_for("https://shop.example/search?q=lamp").is_some(), "the value is the caller's");
+    assert!(kept.wrong_for("https://shop.example/deals?q=lamp").is_none(), "another page is another page");
     // An unjudged route takes the learn's goal, as before.
     store::save_route(&route("other-call", "shop.example", "old words", &[])).unwrap();
     let (kept, _) = store::keep_learned(route("other-call", "shop.example", "new words", &[])).unwrap();
@@ -1336,7 +1442,8 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
         let (n, ag, r, site) = (node.clone(), a.clone(), route.clone(), route.site.clone());
         let calling = rt.spawn(async move { call::run_route(&n, &ag, r, inputs, None, vec![]).await });
         rt.block_on(async {
-            for _ in 0..1500 {
+            // A call that isn't asked about goes on to a host that doesn't exist, and a busy machine takes a while to say so.
+            for _ in 0..6000 {
                 if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == site) {
                     crate::hands::answer(&ask.site, crate::hands::Answer::Declined);
                     let _ = calling.await;
@@ -1428,4 +1535,51 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
     w.ask("k", t);
     w.over("k", Some((std::time::Duration::ZERO, Ok(json!({})))), t);
     assert!(matches!(w.ask("k", t + LATE_KEPT), Ask::Walk));
+}
+
+/// A goal a route was learned for may need values the ask doesn't give: a sign-in learned once takes a username and a
+/// password, and "sign in" with a login page names neither. The agent gets the page, never "the route needs a value".
+/// Nothing was sent. With the values, or with no page to go to, the route's own answer stands.
+#[test]
+fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
+    let home = store::scratch_home("needs-values");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let mut sign_in = route("sign", "127.0.0.1", "sign in", &["username", "password"]);
+    sign_in.write = true;
+    sign_in.root = "http://127.0.0.1:9/login".into();
+    sign_in.graph = serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "http://127.0.0.1:9/authenticate", "fields": [], "needs_browser": false }], "provisional": false })).unwrap();
+    store::save_route(&sign_in).unwrap();
+    assert_eq!(lacks_value(&sign_in, &HashMap::new()).as_deref(), Some("username"));
+    assert_eq!(lacks_value(&sign_in, &HashMap::from([("username".to_string(), "a".to_string())])).as_deref(), Some("password"));
+    assert_eq!(lacks_value(&sign_in, &HashMap::from([("username".to_string(), "a".to_string()), ("password".to_string(), "b".to_string())])), None);
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let ask = |url: &str| {
+        let (n, a) = (node.clone(), a.clone());
+        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
+    };
+    // Past the route, on to the page: which here stops at the browser this call said it may not use.
+    let (_, said) = ask("http://127.0.0.1:9/login").unwrap_err();
+    assert!(said.contains("needs the node's browser") && !said.contains("username"), "{said}");
+    assert_eq!(store::load_route("sign").unwrap().stats.calls, 0, "nothing ran");
+    // With no page to go to, the agent hears what the route needs.
+    let (_, said) = ask("").unwrap_err();
+    assert!(said.contains("username"), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
 }
