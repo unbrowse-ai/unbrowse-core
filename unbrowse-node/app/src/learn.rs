@@ -263,7 +263,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         let _ = store::write_json(&store::jar_scope_path(&host), &unbrowse_files::JAR, &jar.domains);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
-    let site = site_of(&host);
+    let site = walked_site(&trace.exchanges, &host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {
         at: store::now(),
@@ -380,15 +380,28 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
             return false;
         }
     }
-    let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']));
-    document || (json && e.response_body.as_ref().is_some_and(|b| b.len() > 64))
+    // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), or one
+    // read back inside the name its own address gave it, answers with them as much as one that sends them at once.
+    let json = e.response_mime.contains("json")
+        || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']) || unbrowse_learn::trace::event_stream_json(b).is_some())
+        || e.padded_json().is_some();
+    // And it answers in a form the route's call can read back (`RouteClient`): JSON, events of it, a page's state, or text
+    // the site serves as data. One read as none of them (chunks of markup joined by a separator) would answer every
+    // call with nothing it can read, however big it was on the walk.
+    let body = e.response_body.as_deref().unwrap_or_default();
+    let readable = || e.json_body().is_some() || unbrowse_learn::answer::text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), body).is_some();
+    document || (json && body.len() > 64 && readable())
 }
 
 /// The values the owner asked the page for: the walked URL's query (`?q=rust` makes `q` an input), plus any the
 /// owner names. Everything else the call sends is traced to its source, or kept as a constant.
+///
+/// However short: a guest count (`adults=2`) is asked for as much as a city is, and kept as a constant it would make
+/// every other count a page the route can't do. A value that short binds only where a call sends it under the same
+/// key (`slots::bound_by_key`), so another call's `version=2` is never taken for it.
 pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
     let mut out: Vec<Input> = url::Url::parse(url)
-        .map(|u| u.query_pairs().filter(|(k, v)| !k.is_empty() && v.len() >= 2).map(|(k, v)| Input::new(&k, &v)).collect())
+        .map(|u| u.query_pairs().filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| Input::new(&k, &v)).collect())
         .unwrap_or_default();
     for (k, v) in extra {
         if !k.trim().is_empty() && !v.is_empty() && !out.iter().any(|i| i.name == *k) {
@@ -396,6 +409,13 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
         }
     }
     out
+}
+
+/// The values of `walk_inputs` a call can be judged by: what the page was asked for, less a value too short to say
+/// anything by itself (`slots::bound_by_key`). Any call may send a `2` or a `true`; sending one says nothing of whether
+/// it answers the page, though the route still binds it where a call sends it under its own key.
+fn asked_values(url: &str, extra: &[(String, String)]) -> Vec<String> {
+    walk_inputs(url, extra).into_iter().map(|i| i.value).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect()
 }
 
 /// The caller's values that live in the URL's path rather than its query (`/search/iphone%2015/` searches for
@@ -406,17 +426,31 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
 /// the path word before it, or for its place when that word is a caller's value too.
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
-    let segs: Vec<String> = u
+    let mut segs: Vec<String> = u
         .path_segments()
         .map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())
         .unwrap_or_default();
-    let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
-    let site = u.host_str().map(site_of).unwrap_or_default();
+    let site = walked_site(&trace.exchanges, u.host_str().unwrap_or_default());
     let address = page_address(url).unwrap_or_default();
     // The calls that answer the page with data: an ack (`{}`), a beacon or a call reporting the page itself (its
     // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
     let answering: Vec<&Exchange> =
         trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect();
+    // A piece written the way a form writes (`coffee+shops`) is what was asked, spaces and all, where a call the page
+    // made sends it so (`q=coffee shops`): the caller's value is the spaced one, which the call sends.
+    let sent_as_a_value = |v: &str| {
+        answering.iter().any(|e| {
+            unbrowse_learn::slots::slots(e)
+                .iter()
+                .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_)) && s.value.eq_ignore_ascii_case(v))
+        })
+    };
+    for s in segs.iter_mut() {
+        if let Some(spaced) = unbrowse_learn::slots::plus_spaced(s).filter(|p| sent_as_a_value(p)) {
+            *s = spaced;
+        }
+    }
+    let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
     let said = said_back(&segs, &answering);
     let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
         at.iter()
@@ -536,7 +570,7 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
             differ.extend((0..segs.len()).filter(|&i| segs[i].len() >= 2 && segs[i] != theirs[i]));
         }
     }
-    let mut at: std::collections::BTreeSet<usize> = (0..segs.len()).filter(|&i| found.iter().any(|(_, v)| *v == segs[i])).collect();
+    let mut at: std::collections::BTreeSet<usize> = (0..segs.len()).filter(|&i| found.iter().any(|(_, v)| *v == segs[i] || unbrowse_learn::slots::piece_holds(&segs[i], v))).collect();
     if differ.is_subset(&at) {
         return found;
     }
@@ -766,7 +800,9 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     // once) isn't the call, whatever it sent: the copy that answered is.
     let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
     let any_answered = answered(picked);
-    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
+    // A value too short to say anything (`slots::bound_by_key`) never tells one repeat from another: `page=2` is the
+    // reader's next page, whatever `adults=2` asked.
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty() && !unbrowse_learn::slots::bound_by_key(v)).collect();
     let repeats: Vec<&unbrowse_learn::Exchange> = trace
         .exchanges
         .iter()
@@ -817,9 +853,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
-        // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call and its
-        // answer says back what was asked: a search API that passes the page along (`client_url=`) answers the page.
-        let answers_the_ask = unbrowse_learn::identity::on_site(&c.host, &view.site)
+        // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call, or one
+        // that sends what was asked as a value of its own, and its answer says that back: a search API that passes the
+        // page along (`client_url=`) answers the page, on the site's host or the search provider's.
+        let answers_the_ask = (unbrowse_learn::identity::on_site(&c.host, &view.site) || query_values.iter().any(|v| sends_as_its_own(e, v)))
             && e.response_body.as_deref().is_some_and(|b| query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(b, v)) && answer_of(e).len() > 2);
         if !c.page && !answers_the_ask && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
             out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
@@ -900,14 +937,14 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
 }
 
-/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole.
+/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole, or a string
+/// of the JSON a query or a form value holds (`data={"options":{"query":"cats"}}`).
 fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
     let v = value.trim().to_lowercase();
     if v.chars().count() < 2 {
         return false;
     }
     let same = |s: &str| s.trim().to_lowercase() == v;
-    let body = e.request_body.as_deref().unwrap_or_default();
     fn walk<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match v {
             serde_json::Value::String(s) => out.push(s),
@@ -916,16 +953,24 @@ fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
             _ => {}
         }
     }
-    let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
-    let mut strings = Vec::new();
-    walk(&json, &mut strings);
-    e.url.query_pairs().any(|(_, q)| same(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b)) || strings.iter().any(|s| same(s))
+    let holds = |text: &str| {
+        let json = serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null);
+        let mut strings = Vec::new();
+        walk(&json, &mut strings);
+        strings.iter().any(|s| same(s))
+    };
+    let body = e.request_body.as_deref().unwrap_or_default();
+    e.url.query_pairs().any(|(_, q)| same(&q) || holds(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b) || holds(&b)) || holds(body)
 }
 
-/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body.
+/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body, as sent or form-encoded.
 fn carries_the_path(e: &Exchange, path: &str) -> bool {
-    let body = e.request_body.as_deref().unwrap_or_default().to_lowercase();
-    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path)) || body.contains(path) || body.contains(&path.replace('/', "\\/"))
+    let body = e.request_body.as_deref().unwrap_or_default();
+    let lower = body.to_lowercase();
+    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path))
+        || lower.contains(path)
+        || lower.contains(&path.replace('/', "\\/"))
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| b.to_lowercase().contains(path))
 }
 
 /// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
@@ -999,9 +1044,29 @@ fn names_it(text: &str, thing: &str) -> bool {
 /// What the walked page `url` showed in `trace`: its own documents as the site served them (on its site, answered
 /// 2xx), and `read`, what the agent read off it.
 fn page_shown<'e>(pages: impl IntoIterator<Item = &'e Exchange>, url: &str, read: &[String]) -> unbrowse_learn::shown::Shown {
-    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+    let pages: Vec<&Exchange> = pages.into_iter().collect();
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let site = walked_site(pages.iter().copied(), &host);
     let own = |e: &&Exchange| e.is_main_document() && (200..300).contains(&e.status) && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), &site);
     unbrowse_learn::shown::Shown::of(pages.into_iter().filter(own), read, url)
+}
+
+/// The site a walk of a page on `host` was let through to: the page's own site, unless the walk ended on a page of
+/// another site that answered, and is a page rather than a door (`page::a_door`: a script that waits, linking nowhere)
+/// and isn't a page sending the reader back (`answer::detour`): the site moved itself there (a country's own domain,
+/// `airbnb.com` serving `airbnb.com.sg`), and the walk is judged on the site it is now. A waiting room on another
+/// host is a door, so the asked site stays.
+fn walked_site<'e>(exchanges: impl IntoIterator<Item = &'e Exchange>, host: &str) -> String {
+    let asked = site_of(host);
+    let landed = exchanges.into_iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https")).last();
+    let Some(e) = landed.filter(|e| (200..300).contains(&e.status)) else { return asked };
+    let there = e.url.host_str().unwrap_or_default();
+    let body = e.response_body.as_deref().unwrap_or_default();
+    let sends_back = url::Url::parse(&format!("https://{host}/")).is_ok_and(|a| unbrowse_learn::answer::detour(&a, &e.url));
+    if unbrowse_learn::identity::on_site(there, &asked) || body.trim().is_empty() || unbrowse_learn::page::a_door(e.status, body, &e.url) || sends_back {
+        return asked;
+    }
+    site_of(there)
 }
 
 /// Why a call isn't the page's answer by what the page showed (`unbrowse_learn::shown`), or None when it may be. A
@@ -1047,8 +1112,8 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // it anywhere, for all it links to, is a shell whose script draws the answer: it answers every value the same.
     if e.is_main_document() {
         let body = e.response_body.as_deref().unwrap_or_default();
-        let (read, is_read) = unbrowse_learn::page::answer(body, &e.url);
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
+        let (read, is_read) = unbrowse_learn::page::answer_asked(body, &e.url, &values);
         if let Some(why) = is_read.then(|| unbrowse_learn::page::a_check_not_the_page(&read, &values)).flatten() {
             return Some(why);
         }
@@ -1071,6 +1136,10 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         if !says || (list && !fed_by_the_ask(trace, e, asked)) {
             return Some(format!("it never sends \"{}\"", asked.join("\" or \"")));
         }
+    }
+    // Records the call sent are what the page reported, whatever they say of what was asked: the site found none of them.
+    if !e.is_main_document() && e.records_are_what_it_sent() {
+        return Some("its records are the ones it sent: it reports them, and answers nothing".into());
     }
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
@@ -1186,7 +1255,8 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::H
     let body = e.response_body.as_deref().unwrap_or_default();
     let content_type = e.response_header("content-type").unwrap_or(&e.response_mime);
     if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
-        return match unbrowse_learn::page::answer(body, &e.url) {
+        let values: Vec<&str> = asked.iter().map(String::as_str).collect();
+        return match unbrowse_learn::page::answer_asked(body, &e.url, &values) {
             (page, true) => goal::page_holding(&page, fields, asked),
             (state, false) => goal::holding(&state, fields, asked),
         };
@@ -1246,6 +1316,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let last = e.url.path_segments().and_then(|mut p| p.rfind(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()));
         let asks = |v: &String| {
             last.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(v))
+                || sends_as_its_own(e, v)
                 || unbrowse_learn::slots::slots(e).iter().any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Cookie(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(v))
         };
         !e.is_main_document() && !markup(e) && query_values.iter().any(|v| v.chars().count() >= 3 && asks(v) && says_back(e, v))
@@ -1324,7 +1395,7 @@ fn says_its_name(e: &Exchange, subject: &[String]) -> bool {
 fn document_answer(trace: &Trace) -> Option<usize> {
     (0..trace.exchanges.len()).rev().find(|&i| {
         let e = &trace.exchanges[i];
-        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) {
+        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) || its_data_failed(trace, i) {
             return false;
         }
         let Some(body) = e.response_body.as_deref() else { return false };
@@ -1335,6 +1406,20 @@ fn document_answer(trace: &Trace) -> Option<usize> {
         let links = page["links"].as_array().map(|a| a.len()).unwrap_or(0);
         let text = page["text"].as_str().map(str::len).unwrap_or(0);
         links >= 5 || text >= 1000
+    })
+}
+
+/// Whether the page at `i` sent its own site a call for data while it loaded and the call failed. Such a page, as
+/// served, shows what it shows when its data doesn't come: an empty table, and the error it keeps hidden until then.
+/// The walk that exposed it: a demo bank's accounts overview, walked signed out, whose accounts call failed, kept as a
+/// route that read "An internal error has occurred" on every call. Loading such a page answers nothing; a person
+/// signed in, or the call itself, does.
+fn its_data_failed(trace: &Trace, i: usize) -> bool {
+    let Some(host) = trace.exchanges[i].url.host_str() else { return false };
+    trace.exchanges[i + 1..].iter().take_while(|x| !x.is_main_document()).any(|x| {
+        matches!(x.resource_type.as_deref(), Some("XHR" | "Fetch"))
+            && x.status >= 400
+            && x.url.host_str().is_some_and(|h| unbrowse_learn::identity::same_site(h, host))
     })
 }
 
@@ -1354,15 +1439,32 @@ fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
 }
 
 /// The decision model's pick (TypeSafe System One), when a key is configured and it is confident.
-fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
-    use unbrowse_learn::judge::{ExchangeRow, Judge, Judgment};
+fn model_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Option<usize> {
+    use unbrowse_learn::judge::{Judge, Judgment};
+    // Nothing to choose from is no question.
+    if view.candidates.is_empty() {
+        return None;
+    }
     let judge = clef()?;
-    let rows: Vec<ExchangeRow> = view
-        .candidates
+    let rows = model_rows(trace, view, goal, query_values);
+    let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
+    let picked = a.picked?;
+    // Only a candidate the model was shown can be its pick: any other index names no call of this walk's.
+    let offered = view.candidates.iter().any(|c| c.index == picked && c.index < trace.exchanges.len());
+    (offered && a.trusted(judge.probability_bar, judge.confidence_bar)).then_some(picked)
+}
+
+/// The walk's candidates as the decision model sees them: each call's names (`judge::ExchangeRow`), and what the node
+/// read of its answer, said as facts: its size, its records, the goal's field words they hold, and whether it says back
+/// what the page was asked for. Names alone can't tell a GraphQL call that lists hotels from one that lists menu links.
+fn model_rows(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Vec<unbrowse_learn::judge::ExchangeRow> {
+    let fields = goal::fields(goal);
+    view.candidates
         .iter()
         .map(|c| {
             let e = &trace.exchanges[c.index];
-            ExchangeRow {
+            let h = holding_of(e, &fields, query_values);
+            unbrowse_learn::judge::ExchangeRow {
                 index: c.index,
                 method: c.method.clone(),
                 host: c.host.clone(),
@@ -1372,14 +1474,13 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
                 status: c.status,
                 carries: e.url.query_pairs().map(|(k, _)| k.to_string()).take(12).collect(),
                 answers: c.keys.clone(),
+                bytes: c.bytes,
+                records: h.records,
+                holds: h.covered,
+                says_back: query_values.iter().any(|v| v.chars().count() >= 2 && says_back(e, v)),
             }
         })
-        .collect();
-    let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
-    let picked = a.picked?;
-    // Only a candidate the model was shown can be its pick: any other index names no call of this walk's.
-    let offered = view.candidates.iter().any(|c| c.index == picked && c.index < trace.exchanges.len());
-    (offered && a.trusted(judge.probability_bar, judge.confidence_bar)).then_some(picked)
+        .collect()
 }
 
 /// What a plain request for the page an agent named says, before any browser opens.
@@ -1463,7 +1564,7 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink,
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node);
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
-    if r.as_ref().is_err_and(|e| e == NEEDS_HANDS) && unbrowse_learn::goal::only_reads(goal) && !walk_inputs(url, &[]).is_empty() {
+    if r.as_ref().is_err_and(|e| e == NEEDS_HANDS) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() {
         r = pick_and_keep(walks, url, goal, who, &id, eye, node);
     }
     if let Err(e) = &r {
@@ -1613,7 +1714,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     pass_over(&mut view, trace, &rejected);
     let (in_path, inputs_by) = path_inputs(url, goal, trace);
     let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
-    let query_values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
+    let query_values = asked_values(url, &in_path);
     let scores = rule_scores(trace, &view, goal, &query_values, &[]);
     let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
     eye(Eye::Scored {
@@ -1632,10 +1733,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let shown = page_shown(&trace.exchanges, url, &[]);
     let passes = |i: usize| {
         !is_rejected(&rejected, &trace.exchanges[i])
+            && !(trace.exchanges[i].is_main_document() && its_data_failed(trace, i))
             && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
             && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
     };
-    let (index, by, reasons) = match model_pick(trace, &view, goal).filter(|&i| passes(i)) {
+    let (index, by, reasons) = match model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i)) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => match rule_pick(trace, &view, goal, &query_values, scores) {
             Ok((i, reasons)) => (i, "the rule", reasons),
@@ -1770,9 +1872,36 @@ fn what_the_page_took(route: &mut Route, trace: &Trace) {
     use unbrowse_learn::{controls::Choice, paging::Reading, Class};
     let Some(step) = route.graph.steps.last_mut() else { return };
     let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return };
-    let repeats: Vec<&Exchange> = trace.exchanges.iter().filter(|e| e.method == step.method && e.url.host_str() == at.host_str() && e.url.path() == at.path()).filter(|e| (200..300).contains(&e.status)).collect();
+    // A repeat is the route's own call made again: at its address, sending every key its query sends, and the same
+    // name wherever its body names the operation (a GraphQL `operationName`), as `same_operation` reads two calls. The
+    // page at that address (`/tag/airpods/?q=` beside its `?ajax=true&q=` data call) is another call, and read as the
+    // first of them it would turn the data call's own keys into options nobody sends.
+    let sends_its_keys = |e: &Exchange| at.query_pairs().all(|(k, _)| e.url.query_pairs().any(|(q, _)| q == k));
+    let a_name = |v: &str| v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit());
+    let same_operation = |e: &Exchange| {
+        let body: Option<serde_json::Value> = e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+        step.fields.iter().all(|f| match (&f.loc, &f.class) {
+            (unbrowse_learn::Loc::Json(p), Class::Constant { value, .. } | Class::Unconfirmed { value }) if a_name(value) => {
+                body.as_ref().and_then(|b| b.pointer(p)).and_then(|v| v.as_str()).is_none_or(|v| v == value)
+            }
+            _ => true,
+        })
+    };
+    // Its address with each piece the route fills (`{path[1]}`, the search) taking whatever the page sent there.
+    let pieces = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default() };
+    let want = pieces(&at);
+    let at_its_address = |e: &Exchange| {
+        let got = pieces(&e.url);
+        e.url.host_str() == at.host_str() && got.len() == want.len() && want.iter().zip(&got).all(|(w, g)| (w.starts_with('{') && w.ends_with('}')) || w == g)
+    };
+    let repeats: Vec<&Exchange> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.method == step.method && at_its_address(e))
+        .filter(|e| (200..300).contains(&e.status) && sends_its_keys(e) && same_operation(e))
+        .collect();
     let Some((first, rest)) = repeats.split_first() else { return };
-    let asked: Vec<&str> = route.inputs.iter().filter(|i| !i.optional).filter_map(|i| i.default.as_deref()).collect();
+    let asked: Vec<&str> = route.inputs.iter().filter(|i| !i.optional).filter_map(|i| i.default.as_deref()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
     let taken = |r: &Reading, loc: &unbrowse_learn::Loc, name: &str| {
         let open = step.fields.iter().find(|f| f.loc == *loc).is_none_or(|f| matches!(f.class, Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Input { optional: true, .. }));
         let free = !route.inputs.iter().any(|i| i.name == name && !i.optional);
@@ -2473,7 +2602,7 @@ fn learn_from_session(
             )))
         }
         None => {
-            let values: Vec<String> = page_inputs.iter().map(|i| i.value.clone()).collect();
+            let values: Vec<String> = page_inputs.iter().map(|i| i.value.clone()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
             let mut view = view_of(id, &page, site, trace, 0);
             // Of the pages, only the one the flow opened was read: a page the site went to by itself meanwhile (a
             // chat it opened, a frame) answers nothing the agent read.
@@ -2509,7 +2638,7 @@ fn learn_from_session(
             // pieces of the page's address say nothing of it (a file name is no subject, and nothing to send): it is held
             // to what the goal asks, and to what the page's query asked.
             let fills = |i: usize| !trace.exchanges[i].is_main_document() && trace.exchanges[i].json_body().is_some() && shown.asks_for(&trace.exchanges[i]);
-            let queried: Vec<String> = walk_inputs(&page, &[]).into_iter().map(|i| i.value).collect();
+            let queried = asked_values(&page, &[]);
             let passes = |i: usize| {
                 goal.is_none_or(|g| {
                     let (about, asked) = if fills(i) { ("", &queried) } else { (page.as_str(), &values) };
@@ -2525,7 +2654,7 @@ fn learn_from_session(
                 (Some((i, _)), Some(call)) if trace.exchanges[i].is_main_document() => Some(call),
                 (ruled, _) => ruled,
             };
-            match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
+            match goal.and_then(|g| model_pick(trace, &view, g, &values)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
                 None => match ruled {
                     Some((i, reasons)) => (i, "the rule", reasons),
@@ -3051,6 +3180,110 @@ mod tests {
         assert_eq!(route.inputs.len(), before);
     }
 
+    /// A page and its data call can share an address (`/tag/lamp/?q=lamp`, and `/tag/lamp/?ajax=true&q=lamp` answering
+    /// its results): trying the page sees both, and the page is no repeat of the call. Read as the first of them, it
+    /// would turn the call's own `ajax=true` into an option nobody sends, and every call after into the page.
+    #[test]
+    fn trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
+        let url = "https://shop.example/tag/lamp/?q=lamp";
+        let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
+        let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
+        let learned = Trace { exchanges: vec![data("1")], inputs: walk_inputs(url, &[]) };
+        let mut route = route_of(&learned, 0, "search lamps", url, true).unwrap();
+        let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
+        what_the_page_took(&mut route, &tried);
+        let step = route.graph.steps.last().unwrap();
+        let ajax = step.fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("ajax".into())).unwrap();
+        assert!(matches!(&ajax.class, unbrowse_learn::Class::Constant { value, .. } if value == "true"), "{:?}", ajax.class);
+        assert!(route.inputs.iter().all(|i| i.name != "ajax"), "{:?}", route.inputs);
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }), "its own repeats still say what it does");
+    }
+
+    /// A site that moves its page to its own country's domain (`stayhere.com` answering from `stayhere.com.sg`) is
+    /// judged on the site it moved to: that page and its calls are the walk's, not a door. A waiting room on another
+    /// host, a page that only runs a script and links nowhere, is still the door, and the asked site stays.
+    #[test]
+    fn a_page_the_site_moved_to_its_own_country_domain_is_the_site() {
+        let listings: String = (0..30).map(|i| format!("<a href=\"/rooms/{i}\">Home {i} in Bangkok, S$ {i}0 a night</a>")).collect();
+        let mut moved = walked("GET", "https://www.stayhere.com/s/Bangkok/homes?adults=2", "", true);
+        moved.status = 301;
+        let mut there = walked("GET", "https://www.stayhere.com.sg/s/Bangkok/homes?adults=2", &format!("<html><body>{listings}</body></html>"), true);
+        there.main_frame = Some(true);
+        assert_eq!(walked_site([&moved, &there], "www.stayhere.com"), "stayhere.com.sg");
+        let mut room = walked("GET", "https://queue.gate.example/wait?c=stay", "<html><head><script>setTimeout(()=>location.reload(),5000)</script></head><body>Please wait</body></html>", true);
+        room.main_frame = Some(true);
+        assert_eq!(walked_site([&moved, &room], "www.stayhere.com"), "stayhere.com", "a waiting room is the door");
+        let trace = Trace { exchanges: vec![moved, there], inputs: Vec::new() };
+        let view = view_of("w", "https://www.stayhere.com/s/Bangkok/homes?adults=2", &walked_site(&trace.exchanges, "www.stayhere.com"), &trace, 0);
+        assert!(view.candidates.iter().any(|c| c.index == 1 && c.page), "the page it moved to is a candidate: {:?}", view.candidates.iter().map(|c| (c.index, c.page)).collect::<Vec<_>>());
+    }
+
+    /// A guest count is asked for as much as a city: `adults=2` is an input, so `adults=1` is the same route asked
+    /// again, not a page learned anew. Too short to say anything by itself, it never counts as a call sending what the
+    /// page was asked for.
+    #[test]
+    fn a_one_character_value_the_page_was_asked_is_an_input() {
+        let url = "https://stay.example/s/bangkok/homes?city=bangkok&adults=2";
+        assert!(walk_inputs(url, &[]).iter().any(|i| i.name == "adults" && i.value == "2"));
+        assert_eq!(asked_values(url, &[]), ["bangkok"]);
+        let page = format!("<html><body>{}</body></html>", (0..30).map(|i| format!("<a href=\"/rooms/{i}\">Home {i} in Bangkok, S$ {i}0 a night</a>")).collect::<String>());
+        let trace = Trace { exchanges: vec![walked("GET", url, &page, true)], inputs: walk_inputs(url, &[]) };
+        let route = route_of(&trace, 0, "search stays", url, true).unwrap();
+        assert!(route.inputs.iter().any(|i| i.name == "adults" && i.default.as_deref() == Some("2")), "{:?}", route.inputs);
+    }
+
+    /// Data is data however the site sends it: a search that streams its results as events of JSON is a call that
+    /// answers, as one that sends them at once is.
+    #[test]
+    fn a_search_streaming_its_results_is_a_candidate() {
+        let events = (0..3).map(|i| format!("data:{{\"flights\":[{{\"no\":\"SQ{i}\",\"price\":\"S$ 2{i}1\"}}]}}\n\n")).collect::<String>();
+        let mut stream = walked("POST", "https://air.example/restapi/FlightListSearchSSE", &events, false);
+        stream.response_mime = "text/event-stream".into();
+        assert!(is_candidate(&stream, "air.example"));
+        assert_eq!(candidate(0, &stream).keys, ["3 items"]);
+        let mut chatter = walked("POST", "https://air.example/restapi/notify", "event: ping\ndata: still here\n\n", false);
+        chatter.response_mime = "text/event-stream".into();
+        assert!(!is_candidate(&chatter, "air.example"), "a stream that holds no data answers nothing");
+        // Chunks of markup joined by a separator, typed as a JSON of the site's own: the route's call could never read
+        // it back, so it answers nothing. A script-safe JSON behind a prefix is text the site serves as data, and does.
+        let mut chunks = walked("POST", "https://air.example/s/query?k=lamp&page=2", &"[ \"dispatch\", \"slot-1\", {\"html\":\"<div>lamp</div>\"} ]&&&\n".repeat(4), false);
+        chunks.response_mime = "application/json-ui-streaming".into();
+        assert!(!is_candidate(&chunks, "air.example"));
+        let mut guarded = walked("GET", "https://air.example/search?q=lamp", &format!(")]}}'\n{}", serde_json::json!([["lamp", [[null, "Lamp shop", 4.5]]]])).repeat(2), false);
+        guarded.response_mime = "application/json".into();
+        assert!(is_candidate(&guarded, "air.example"));
+    }
+
+    /// A site that writes the search into its address the way a form does (`/maps/search/coffee+shops/`) asks its own
+    /// call for it with spaces (`q=coffee shops`): the piece is the caller's, as the call sends it. A plus the calls
+    /// send as it is (`c++`) is the piece's own.
+    #[test]
+    fn a_path_written_with_pluses_is_asked_with_spaces() {
+        let places = serde_json::json!({ "places": [{ "name": "Kopi Bar", "rating": 4.5 }, { "name": "Bean There", "rating": 4.2 }] }).to_string();
+        let url = "https://maps.example/maps/search/coffee+shops/";
+        let trace = Trace { exchanges: vec![walked("GET", url, "<html><body>coffee shops</body></html>", true), walked("GET", "https://maps.example/search?tbm=map&q=coffee+shops", &places, false)], inputs: vec![] };
+        assert_eq!(path_inputs(url, "search places", &trace).0, [("search".to_string(), "coffee shops".to_string())]);
+        let url = "https://code.example/tags/c++/";
+        let trace = Trace { exchanges: vec![walked("GET", url, "<html><body>c++</body></html>", true), walked("GET", "https://code.example/api/q?tag=c%2B%2B", &places, false)], inputs: vec![] };
+        assert_eq!(path_inputs(url, "search questions", &trace).0, [("tags".to_string(), "c++".to_string())]);
+    }
+
+    /// The decision model is told what each answer holds, as facts the node read: a list of records holding the goal's
+    /// fields that says back the search, beside a call whose top keys read the same and holds none of it.
+    #[test]
+    fn the_model_is_told_what_each_answer_holds() {
+        let url = "https://stay.example/searchresults?ss=bangkok";
+        let hotels = serde_json::json!({ "data": { "results": (0..5).map(|i| serde_json::json!({ "name": format!("Bangkok hotel {i}"), "price": format!("S$ {i}9") })).collect::<Vec<_>>() }, "extensions": {} }).to_string();
+        let menu = serde_json::json!({ "data": { "menu": { "links": ["Stays", "Flights", "Car rentals", "Attractions", "Airport taxis"] } }, "extensions": {} }).to_string();
+        let trace = Trace { exchanges: vec![walked("POST", "https://stay.example/dml/graphql", &hotels, false), walked("POST", "https://stay.example/dml/graphql", &menu, false)], inputs: walk_inputs(url, &[]) };
+        let view = view_of("w", url, "stay.example", &trace, 0);
+        let rows = model_rows(&trace, &view, "search hotels with prices", &asked_values(url, &[]));
+        let row = |i: usize| rows.iter().find(|r| r.index == i).unwrap();
+        assert!(row(0).records >= 5 && !row(0).holds.is_empty() && row(0).says_back, "{:?}", row(0));
+        assert!(!row(1).says_back && row(1).holds.is_empty(), "{:?}", row(1));
+        assert_eq!(row(0).answers, row(1).answers, "by their names alone the two read the same");
+    }
+
     #[test]
     fn a_call_an_agent_rejected_is_passed_over_for_the_next_pick() {
         let url = "https://shop.example/search?q=desk%20lamp";
@@ -3307,6 +3540,25 @@ mod tests {
         }
     }
 
+    /// A page that reads another host's search through a script tag: the browser logs a script, and the page is a shell
+    /// that answers every value the same. The call sends what was asked, names the page it fired on, and comes back
+    /// inside the name its own address gave it, so it is the page's data.
+    #[test]
+    fn a_page_reading_its_results_through_a_script_tag_is_learned_from_that_call() {
+        let page = "https://docs.example/search/?q=pod";
+        let links: String = (0..8).map(|n| format!(r#"<a href="/docs/{n}">Docs {n}</a>"#)).collect();
+        let shell = format!("<html><head><title>Search results for pod</title></head><body><h1>Search results</h1>{links}<p>{}</p></body></html>", "Read the docs and find what you need here. ".repeat(40));
+        let found = r#"{"cursor":{"resultCount":"20"},"results":[{"title":"Pods","url":"https://docs.example/pods/"},{"title":"Pod lifecycle","url":"https://docs.example/pods/life/"},{"title":"Pod overview","url":"https://docs.example/pods/all/"}]}"#;
+        let mut search = walked("GET", "https://find.vendor.example/element/v1?num=10&q=pod&tok=AbC123%3A1793&callback=find.api123&rurl=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3Dpod", &format!("/*O_o*/\nfind.api123({found});"), false);
+        search.resource_type = Some("Script".into());
+        search.response_mime = "application/javascript".into();
+        let mut code = walked("GET", "https://docs.example/js/main.js?v=9", "(function(){var q='pod';find.go(q,{results:[1,2,3]});})();", false);
+        code.resource_type = Some("Script".into());
+        code.response_mime = "application/javascript".into();
+        let got = picked_full(page, "search docs", vec![walked("GET", page, &shell, true), code, search]).unwrap();
+        assert_eq!(got, "GET /element/v1");
+    }
+
     /// A page that shows its data in what it serves stays the page: a call beside it that its script never spells isn't
     /// what fills it.
     #[test]
@@ -3325,6 +3577,26 @@ mod tests {
     fn with_no_goal_a_pages_address_holds_no_input() {
         let trace = Trace { exchanges: vec![walked("GET", "https://bank.example/bank/overview.htm", "<html><body>Overview</body></html>", true)], inputs: Vec::new() };
         assert_eq!(path_inputs("https://bank.example/bank/overview.htm", "", &trace).0, Vec::<(String, String)>::new());
+    }
+
+    /// A site's API that takes its arguments as JSON in one query value, beside a form POST that only says which page it
+    /// fired on. The search asks by a string inside that JSON, and that is the call that answers. The POST carries the
+    /// page's address under form encoding, which hides it from a plain look at the body, and sends nothing of its own.
+    #[test]
+    fn a_search_asking_inside_the_json_it_sends_beats_a_call_that_names_the_page() {
+        let page = "https://pins.example/search/pins/?q=kitchen";
+        let links: String = (0..8).map(|n| format!(r#"<a href="/p/{n}">Pin {n}</a>"#)).collect();
+        let shell = format!("<html><head><title>Pins</title></head><body>{links}<p>{}</p></body></html>", "Find ideas for every room in your home. ".repeat(40));
+        let data = url::form_urlencoded::byte_serialize(br#"{"options":{"query":"kitchen","scope":"pins"}}"#).collect::<String>();
+        let at = url::form_urlencoded::byte_serialize(b"/search/pins/?q=kitchen").collect::<String>();
+        let search = walked("GET", &format!("https://pins.example/resource/Search/get/?source_url={at}&data={data}"), r#"{"results":[{"title":"Oak kitchen"},{"title":"White kitchen"},{"title":"Small kitchen"}]}"#, false);
+        let mut report = walked("POST", "https://pins.example/resource/Print/create/", r#"{"status":"ok","context":{"search":"on","pins":"on","kitchen":"on"}}"#, false);
+        report.request_body = Some(format!("source_url={at}&data=%7B%22fingerprint%22%3A%22ea757d13%22%7D"));
+        report.request_headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        // A suggestion box asks by the word as a plain value, which set the search, asking only inside its JSON, aside.
+        let suggest = walked("GET", "https://pins.example/resource/Suggest/get/?term=kitchen", r#"{"items":[{"term":"kitchen ideas with a long tail of words"},{"term":"kitchen sink"}]}"#, false);
+        let got = picked_full(page, "search pins", vec![walked("GET", page, &shell, true), suggest, search, report]).unwrap();
+        assert_eq!(got, "GET /resource/Search/get/");
     }
 
     /// A path is read by its words: `read` names nothing in `unread-message-count`.
@@ -3586,6 +3858,25 @@ $(document).ready(function() {
         let accounts = walked("GET", "https://bank.example/parabank/services_proxy/bank/customers/29528/accounts", r#"[{"id":36210,"customerId":29528,"type":"CHECKING","balance":400.50},{"id":36321,"customerId":29528,"type":"SAVINGS","balance":115.00}]"#, false);
         let got = picked_full("https://bank.example/parabank/overview.htm", "list my account balances", vec![doc, accounts]);
         assert_eq!(got.as_deref(), Ok("GET /parabank/services_proxy/bank/customers/29528/accounts"), "{got:?}");
+    }
+
+    /// The same page walked signed out: its accounts call fails, so the page shows its hidden error and an empty table.
+    /// No route is kept from it, and the page is handed to hands. A page whose failing call went to another site (an ad,
+    /// a tracker) is still its own answer.
+    #[test]
+    fn a_page_whose_own_data_call_failed_is_no_answer() {
+        let doc = walked("GET", "https://bank.example/parabank/overview.htm", OVERVIEW, true);
+        let mut failed = walked("GET", "https://bank.example/parabank/services_proxy/bank/customers/NaN", r#"{"error":"Could not find customer"}"#, false);
+        failed.status = 400;
+        assert!(picked_full("https://bank.example/parabank/overview.htm", "list my account balances", vec![doc.clone(), failed.clone()]).is_err());
+        let stories: String = (0..30).map(|i| format!("<tr><td><a href='https://news.example/item?id={i}'>A deep dive into widget number {i}</a></td></tr>")).collect();
+        let news = walked("GET", "https://news.example/", &format!("<html><body><table>{stories}</table></body></html>"), true);
+        let mut ad = walked("GET", "https://ads.vendor.example/bid", r#"{"error":"no fill"}"#, false);
+        ad.status = 404;
+        assert_eq!(picked_full("https://news.example/", "top stories", vec![news.clone(), ad]).as_deref(), Ok("GET /"));
+        let mut own = walked("GET", "https://news.example/api/flags", r#"{"error":"down"}"#, false);
+        own.status = 503;
+        assert!(picked_full("https://news.example/", "top stories", vec![news, own]).is_err(), "its own data call failed");
     }
 
     /// A goal that asks for a change is never answered by loading the page: its form page, however much it shows, is
