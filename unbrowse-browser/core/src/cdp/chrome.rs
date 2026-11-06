@@ -916,6 +916,34 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     Err(last_err)
 }
 
+/// Turns Chrome's own password prompts off in the profile at `user_data_dir`, before it opens. After a sign-in with a
+/// password Chrome knows was leaked, its warning opens over the page: every click and key sent to the tab goes to it and
+/// reaches nothing, and the commands still answer done, while scripts run on. Nobody can dismiss it in a headless
+/// browser, so the tab stays dead whatever is done on it. It answers to the profile's preference alone: no switch turns
+/// it off. The node's vault keeps logins, so Chrome has none of its own to offer to save either. What else the profile's
+/// preferences hold stands.
+fn keep_password_prompts_off(user_data_dir: &Path) {
+    let file = user_data_dir.join("Default").join("Preferences");
+    let mut prefs = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(prefs) if prefs.is_object() => prefs,
+            // Preferences Chrome can't read either: it starts them over, and the next launch has one to set.
+            _ => return,
+        },
+        Err(_) => serde_json::json!({}),
+    };
+    prefs["credentials_enable_service"] = serde_json::json!(false);
+    if !prefs["profile"].is_object() {
+        prefs["profile"] = serde_json::json!({});
+    }
+    prefs["profile"]["password_manager_enabled"] = serde_json::json!(false);
+    prefs["profile"]["password_manager_leak_detection"] = serde_json::json!(false);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&file, prefs.to_string());
+}
+
 fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
@@ -926,6 +954,7 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
     // Puppeteer does similar cleanup before spawning.
     let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
+    keep_password_prompts_off(&user_data_dir);
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -2060,6 +2089,31 @@ mod reattach_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A new profile starts with the prompts off, an old one has them turned off with everything else it held left alone,
+    /// and preferences that don't read are left to Chrome.
+    #[test]
+    fn a_profile_opens_with_chromes_password_prompts_off() {
+        let dir = std::env::temp_dir().join(format!("prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let read = |d: &Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(d.join("Default/Preferences")).unwrap()).unwrap();
+
+        keep_password_prompts_off(&dir);
+        let new = read(&dir);
+        assert_eq!(new["credentials_enable_service"], false);
+        assert_eq!(new["profile"]["password_manager_leak_detection"], false);
+
+        std::fs::write(dir.join("Default/Preferences"), r#"{"profile":{"name":"Site","password_manager_leak_detection":true},"homepage":"x"}"#).unwrap();
+        keep_password_prompts_off(&dir);
+        let old = read(&dir);
+        assert_eq!(old["profile"]["password_manager_leak_detection"], false);
+        assert_eq!((&old["profile"]["name"], &old["homepage"]), (&serde_json::json!("Site"), &serde_json::json!("x")));
+
+        std::fs::write(dir.join("Default/Preferences"), "{not json").unwrap();
+        keep_password_prompts_off(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join("Default/Preferences")).unwrap(), "{not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::test_utils::EnvGuard;
 
