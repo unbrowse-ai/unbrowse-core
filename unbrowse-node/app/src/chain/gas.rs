@@ -47,6 +47,12 @@ pub(super) async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Pr
     Ok(p)
 }
 
+/// Run with each claim pass: a write of the owner's key that has held back every write after it is replaced
+/// (`rpc::unstick`). The replacement's hash when there was one.
+pub async fn unstick(keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    crate::rpc::unstick(&as_signer(owner_signer(keys)?).await?).await
+}
+
 /// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
 /// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused and the owner told where
 /// to get gas only when it is that write the node can't pay for. A write whose

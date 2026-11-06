@@ -37,6 +37,12 @@ pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a mined write is waited on for its block to be final. Arc finalizes each block as it commits it, so this
 /// bound is reached only on a chain that has stopped finalizing; the write is then reported as not final yet.
 pub const FINALITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a write's error says when the write left the node and what became of it isn't known: it may still land. A caller
+/// that would tell the owner the chain refused it asks `unsettled` first.
+const UNSETTLED: &str = "sent, and what became of it isn't known yet";
+/// How long the signer's mined count may sit below its pending one before the oldest of those writes is stuck (`stuck`).
+/// Far past a block on any chain the node runs on, so a write is never taken for stuck while it is only slow.
+pub const STUCK_AFTER: u64 = 300;
 /// How often a mined write's block is looked at while it isn't final yet: about half of Arc's testnet block time.
 const FINALITY_POLL: Duration = Duration::from_millis(250);
 /// The block a read is made at when what it reads decides that a write already happened: the chain's finalized block,
@@ -173,12 +179,38 @@ macro_rules! mined {
                 let payer = call.provider.default_signer_address();
                 let key = call.provider.wallet().key().clone();
                 let receipt = $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
-                $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| format!("{}: {}", $what, e))?
+                $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&$what.to_string(), e))?
             }
         }
     }};
 }
 pub(crate) use mined;
+
+/// `mined!` for a write the chain would take twice as two (`inflight`): `$key` says what it is for, `$amount` what it
+/// moves and `$book` who must count it. Kept before it goes, and until `inflight::done`, so nothing sends a second while
+/// the first may still land. The caller asks `inflight::settle` first. A write that reverted is let go here: it did
+/// nothing, and the caller reads that from the receipt.
+macro_rules! once {
+    ($call:expr, $key:expr, $amount:expr, $book:expr, $what:expr) => {{
+        let _writing = $crate::rpc::write_turn().await;
+        match &$call {
+            call => {
+                #[allow(unused_imports)]
+                use alloy::providers::WalletProvider as _;
+                let me = call.provider.default_signer_address();
+                let wallet = call.provider.wallet().clone();
+                let what = $what.to_string();
+                let receipt = $crate::inflight::send(call, me, &wallet, $key, $amount, $book, &what).await?;
+                let receipt = $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| $crate::rpc::unsettled_error(&what, e))?;
+                if !receipt.status() {
+                    $crate::inflight::done($key)?;
+                }
+                receipt
+            }
+        }
+    }};
+}
+pub(crate) use once;
 
 /// What `mined!` does once it is the node's turn to write: the signer's own, once it can pay for it.
 pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, _key: &PrivateKeySigner, what: &str) -> Result<TransactionReceipt, String>
@@ -189,7 +221,7 @@ where
     match crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
         None => {
             let pending = call.send().await.map_err(|e| not_sent(what, e.to_string()))?;
-            pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{what}: {e}"))
+            pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| unsettled_error(what, e))
         }
         Some(short) => Err(format!("{what}: {short}")),
     }
@@ -208,7 +240,7 @@ where
     let me = p.default_signer_address();
     // As one transaction where the chain runs it, through Arc's Multicall3From; else one write a call.
     if calls.len() > 1 {
-        if let Some((to, data)) = one_transaction(p, me, &calls).await {
+        if let Some((to, data)) = one_transaction(p, me, &calls).await.map_err(|e| format!("{what}: {e}"))? {
             let call = alloy::contract::CallBuilder::new_raw(p, data).to(to);
             return Ok(vec![mined!(call, what)]);
         }
@@ -227,17 +259,23 @@ where
 /// through Arc's CallFrom precompile; no call may fail. It takes calls from a key with no code only.
 ///
 /// `None` when it can't: the calls then go one write each. Either way each call's sender is the key, so what a contract
-/// records for it is the same.
-async fn one_transaction<P: Provider>(p: &P, me: Address, calls: &[(Address, alloy::primitives::Bytes)]) -> Option<(Address, alloy::primitives::Bytes)> {
-    if !p.get_code_at(me).await.ok()?.is_empty() || p.get_code_at(crate::arc::MULTICALL3_FROM).await.ok()?.is_empty() {
-        return None;
+/// records for it is the same. A read that didn't get an answer is an error, not a chain that can't: a batch sent as
+/// separate writes on a moment's RPC failure could stop halfway, where one transaction is all or nothing.
+async fn one_transaction<P: Provider>(p: &P, me: Address, calls: &[(Address, alloy::primitives::Bytes)]) -> Result<Option<(Address, alloy::primitives::Bytes)>, String> {
+    let code = |at: Address| async move { p.get_code_at(at).await.map_err(|e| e.to_string()) };
+    if !code(me).await?.is_empty() || code(crate::arc::MULTICALL3_FROM).await?.is_empty() {
+        return Ok(None);
     }
     // Multicall3From runs through Arc's CallFrom precompile, which a chain that only copied its code (a devnet forking
     // Arc) lacks: the batch is tried as a call first, and one that doesn't run there goes one write a call.
     let data = aggregate3(calls);
     let tx = alloy::rpc::types::TransactionRequest::default().from(me).to(crate::arc::MULTICALL3_FROM).input(data.clone().into());
-    p.call(tx).await.ok()?;
-    Some((crate::arc::MULTICALL3_FROM, data))
+    match p.call(tx).await {
+        Ok(_) => Ok(Some((crate::arc::MULTICALL3_FROM, data))),
+        // The chain's own answer: the batch doesn't run here.
+        Err(e) if e.as_error_resp().is_some() => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 alloy::sol! {
@@ -326,11 +364,75 @@ pub async fn finalized<P: Provider>(p: &P, mined: TransactionReceipt) -> Result<
 
 /// The error of a write the chain didn't take, prefixed with what the write was.
 pub fn not_sent(what: &str, said: String) -> String {
-    // With one write in flight at a time and the nonce read as each is sent, the chain never refuses one for its nonce.
-    if ["nonce too low", "replacement transaction underpriced", "already known", "already imported"].iter().any(|w| said.contains(w)) {
-        sut_unreachable!("an owner-key write was refused for its nonce", &serde_json::json!({ "what": what, "error": said }));
+    // One write is in flight at a time, but the nonce is the RPC's word, and a load-balanced RPC can answer from a node
+    // behind the one that took the last write. The write isn't sent, and whoever made it makes it again next pass.
+    if crate::inflight::holds_nonce(&said) {
+        sut_reachable!("an owner-key write was refused for its nonce", &serde_json::json!({ "what": what, "error": said }));
     }
     format!("{what}: {said}")
+}
+
+/// The error of a write that left the node and may still land: past `RECEIPT_TIMEOUT`, or mined and not final.
+pub fn unsettled_error(what: &str, said: impl std::fmt::Display) -> String {
+    format!("{what}: {UNSETTLED} ({said})")
+}
+
+/// Whether `error` is that of a write that may still land (`unsettled_error`), not one the chain refused.
+pub fn unsettled(error: &str) -> bool {
+    error.contains(UNSETTLED)
+}
+
+/// Whether the signer's writes are stuck: `since` is the mined count and when it was first seen there with `pending`
+/// above it, `now` the time. A chain that is only taking a block's time moves `mined` on, and `since` with it. What to
+/// remember for the next look, and whether to act on this one.
+pub fn stuck(since: Option<(u64, u64)>, mined: u64, pending: u64, now: u64) -> (Option<(u64, u64)>, bool) {
+    if pending <= mined {
+        return (None, false);
+    }
+    match since {
+        Some((n, at)) if n == mined => (since, now.saturating_sub(at) >= STUCK_AFTER),
+        _ => (Some((mined, now)), false),
+    }
+}
+
+/// Clears the way when a write sits unmined and holds back every write after it: the chain mines a signer's writes in
+/// nonce order, so one priced under the chain's fee stops them all, each timing out in turn. A no-op to the signer itself
+/// at that nonce, at twice the fee now, takes its place. Whatever it replaced comes to nothing, which is safe: every
+/// other write is made again by whoever made it, and a kept one reads as gone (`inflight::seen`) and is sent again.
+pub async fn unstick<P>(p: &P) -> Result<Option<String>, String>
+where
+    P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
+{
+    use crate::sync::Locked;
+    static BEHIND: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+    let me = p.default_signer_address();
+    let mined = p.get_transaction_count(me).latest().await.map_err(|e| e.to_string())?;
+    let pending = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
+    let act = {
+        let mut behind = BEHIND.locked();
+        let (next, act) = stuck(*behind, mined, pending, crate::store::now());
+        *behind = next;
+        act
+    };
+    if !act {
+        return Ok(None);
+    }
+    replace(p, mined).await.map(Some)
+}
+
+/// Takes the place of the write at `nonce` with the no-op `unstick` sends.
+pub async fn replace<P>(p: &P, nonce: u64) -> Result<String, String>
+where
+    P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
+{
+    let fees = p.estimate_eip1559_fees().await.map_err(|e| e.to_string())?;
+    let call = alloy::contract::CallBuilder::new_raw(p, alloy::primitives::Bytes::new())
+        .to(p.default_signer_address())
+        .nonce(nonce)
+        .max_fee_per_gas(fees.max_fee_per_gas.saturating_mul(2))
+        .max_priority_fee_per_gas(fees.max_priority_fee_per_gas.saturating_mul(2));
+    let receipt = mined!(call, "clearing a stuck write");
+    Ok(format!("{:#x}", receipt.transaction_hash))
 }
 
 #[cfg(test)]
@@ -374,6 +476,45 @@ pub(crate) mod tests {
             }
         });
         (url, taken)
+    }
+
+    /// A signer is stuck only when its mined count stays put with writes above it for `STUCK_AFTER`: a chain that mines
+    /// anything at all moves the count on and starts the wait again.
+    #[test]
+    fn a_signer_is_stuck_only_when_its_mined_count_stays_put() {
+        assert_eq!(stuck(None, 5, 5, 100), (None, false), "nothing pending");
+        let first = stuck(None, 5, 6, 100);
+        assert_eq!(first, (Some((5, 100)), false));
+        assert_eq!(stuck(first.0, 5, 6, 100 + STUCK_AFTER - 1), (first.0, false));
+        assert_eq!(stuck(first.0, 5, 6, 100 + STUCK_AFTER), (first.0, true));
+        assert_eq!(stuck(first.0, 6, 7, 100 + STUCK_AFTER), (Some((6, 100 + STUCK_AFTER)), false), "the chain mined one");
+        assert_eq!(stuck(first.0, 6, 6, 100 + STUCK_AFTER), (None, false), "everything went");
+    }
+
+    /// A write that left the node may still land, and says so, so nobody tells the owner the chain refused it.
+    #[test]
+    fn a_write_that_may_still_land_says_so() {
+        assert!(unsettled(&unsettled_error("claiming a line", "timed out")));
+        assert!(!unsettled(&not_sent("claiming a line", "execution reverted".into())));
+    }
+
+    /// A batch sent as separate writes can stop halfway, so a read that got no answer is an error: only the chain saying
+    /// the batch doesn't run sends it a write a call.
+    #[tokio::test]
+    async fn a_read_with_no_answer_is_not_a_chain_without_the_batch() {
+        let (url, _) = scripted_rpc(vec![(500, "no".to_string())]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert!(one_transaction(&p, Address::ZERO, &[]).await.is_err(), "no answer about the key's code");
+
+        let code = |hex: &str| format!(r#"{{"jsonrpc":"2.0","id":0,"result":"{hex}"}}"#);
+        let (url, _) = scripted_rpc(vec![(200, code("0x")), (200, code("0x60"))]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert!(one_transaction(&p, Address::ZERO, &[]).await.is_err(), "no answer to the trial call");
+
+        let reverted = r#"{"jsonrpc":"2.0","id":0,"error":{"code":3,"message":"execution reverted"}}"#.to_string();
+        let (url, _) = scripted_rpc(vec![(200, code("0x")), (200, code("0x60")), (200, reverted)]).await;
+        let p = ProviderBuilder::new().connect_http(url);
+        assert_eq!(one_transaction(&p, Address::ZERO, &[]).await, Ok(None), "the chain's own no");
     }
 
     /// A public RPC turns a caller away for its rate in bursts; the read waits and asks again rather than failing, so a

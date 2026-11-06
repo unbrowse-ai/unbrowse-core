@@ -147,6 +147,16 @@ pass claims them again. A line the chain shows spent in a block that isn't final
 until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
 The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
 
+**A write the chain would take twice.** Most writes are safe to make again: a line is spent once, a root posted once, a
+fee set to a value. A deposit, an identity's registration and a bounty stake aren't, and a write can leave the node's
+sight and still land, past its receipt timeout or across a restart. So each of these is signed first and kept in
+`<chain>/sending.json` before it goes (`rpc::once!`, `inflight`). Until the chain says what became of it, nothing sends
+that write again: a top-up, a registration or the owner asking twice reads the chain instead of a balance that hasn't
+moved (`inflight::settle`), and the kept bytes go out again in case the chain never had them, which can't make a second
+write. A kept write is let go once it lands and is written down, or once its nonce is taken or its bytes are refused and
+that has held for three minutes. A write that sits unmined for five minutes holds back every write after it, so a no-op
+at its nonce, at twice the fee, takes its place (`rpc::unstick`), and whoever made the write makes it again.
+
 Earnings vest for 14 epochs from the claim. Waiting moves that: a line is claimed up to one epoch after it is signed
 (a served line the payer left, up to an epoch and a half), so it starts vesting and shows in its contributor's demand
 for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less.

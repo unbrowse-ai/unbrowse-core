@@ -826,11 +826,20 @@ fn after_sign_in(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBu
     Ok(arm(&g, &site, AFTER_SIGN_IN_MINUTES, How::Auto))
 }
 
+/// The longest a site stays armed, whatever was asked.
+const MOST_ARMED_MINUTES: u64 = 30;
+
+/// How long `passkey enrol --wait` has anything to wait for: past this, nothing is armed and nothing can be kept, and the
+/// command would sit out the rest of what it was asked before saying so.
+pub fn enrol_wait_secs(asked: u64) -> u64 {
+    asked.min(MOST_ARMED_MINUTES * 60)
+}
+
 /// Has `g` keep the next passkey its site makes, for `minutes`. A wait already longer stays; one the owner asked for
 /// stays the owner's.
 fn arm(g: &Guard, site: &str, minutes: u64, how: How) -> Armed {
     let mut armed = g.armed.locked();
-    let mut until = now_ms() + minutes.clamp(1, 30) * 60_000;
+    let mut until = now_ms() + minutes.clamp(1, MOST_ARMED_MINUTES) * 60_000;
     let mut how = how;
     if let Some((was, was_how)) = *armed {
         if was > now_ms() {
@@ -977,6 +986,10 @@ struct Watcher<'a> {
     heard: HashMap<String, u64>,
     /// Credentials the site made with no enrolment asked for, already refused.
     refused: HashSet<String>,
+    /// Credentials an enrolment took that the vault couldn't write, and how each was enrolled. The site holds their
+    /// public key and nothing else holds their private key: a page's authenticator can go at any time (another DevTools
+    /// session leaving turns it off), so they wait here, off any page's say, and each pass tries again.
+    unkept: HashMap<String, (How, Secret)>,
 }
 
 const EVENTS: &[&str] =
@@ -991,7 +1004,7 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
     let cdp = CdpClient::connect(&ws).await.map_err(|e| format!("couldn't reach the browser's DevTools: {e}"))?;
     let mut events = cdp.subscribe_methods(EVENTS);
     cdp.send_command("Target.setDiscoverTargets", Some(json!({ "discover": true })), None).await?;
-    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new() };
+    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new(), unkept: HashMap::new() };
     w.reconcile().await?;
     let _ = ready.send(Ok(()));
     let mut tick = tokio::time::interval(Duration::from_millis(750));
@@ -1019,6 +1032,10 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
                 w.reassert().await;
             }
         }
+    }
+    // What the vault never took goes with this watch: the owner hears, since the site still lists it.
+    if !w.unkept.is_empty() {
+        note(dir, "Node", &g.site, "Lost a new passkey: the vault couldn't keep it before its browser went", Some("the site may list it: delete it on the site's account page, then enrol again".into()));
     }
     let _ = w.cdp.close().await;
     Ok(())
@@ -1192,7 +1209,9 @@ impl Watcher<'_> {
         }
         // Passkeys turned off, or the site said never to: the authenticators leave every page, and the watch ends.
         if let Err(e) = allowed_in(self.dir, self.site()) {
-            for page in self.pages.values() {
+            for (_, mut page) in std::mem::take(&mut self.pages) {
+                // A page left saying one holds a passkey sends the site's sign-in to nothing, which never answers.
+                self.tell(&mut page, 0).await;
                 let _ = self
                     .cdp
                     .send_command("WebAuthn.removeVirtualAuthenticator", Some(json!({ "authenticatorId": page.authenticator })), Some(&page.session))
@@ -1200,6 +1219,7 @@ impl Watcher<'_> {
             }
             return Err(e);
         }
+        self.keep_unkept();
         let targets = self.cdp.send_command("Target.getTargets", None, None).await?;
         let infos = targets["targetInfos"].as_array().cloned().unwrap_or_default();
         let live: HashSet<String> = infos.iter().filter_map(|t| t["targetId"].as_str().map(String::from)).collect();
@@ -1253,7 +1273,7 @@ impl Watcher<'_> {
         for (target, on) in &held {
             let page = &self.pages[target];
             for (id, (cid, _)) in on {
-                if !kept.contains(id) {
+                if !kept.contains(id) && !self.unkept.contains_key(id) {
                     self.drop_credential(page, cid).await;
                 }
             }
@@ -1304,8 +1324,9 @@ impl Watcher<'_> {
             }
         }
 
-        // Every page's script learns what the authenticator now holds (all kept passkeys are loaded above).
-        let n = kept.len();
+        // Every page's script learns what the authenticator now holds: the kept passkeys loaded above, so never one that
+        // won't open. A page told of that one sends a sign-in to an authenticator with nothing to answer it.
+        let n = secrets_for(self.dir, self.sealer, self.site()).len();
         let targets: Vec<String> = self.pages.keys().cloned().collect();
         for t in targets {
             if let Some(mut page) = self.pages.remove(&t) {
@@ -1316,28 +1337,54 @@ impl Watcher<'_> {
         Ok(())
     }
 
+    /// A passkey an enrolment made is in the vault.
+    fn enrolled(&mut self, p: &Passkey, count: u64, how: How) {
+        self.known.insert(p.id.clone(), count);
+        self.heard.insert(p.id.clone(), count);
+        match how {
+            // The site and when, no account: the list says whose it is.
+            How::Auto => note(self.dir, "Node", &p.site, "Enrolled a passkey the site offered after signing in", None),
+            How::Manual => {
+                let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
+                note(self.dir, "You", &p.site, &format!("Enrolled a passkey{account}"), None);
+            }
+        }
+    }
+
+    /// Tries the vault again with what it couldn't write. Once kept, a passkey loads onto the pages as any kept one does.
+    fn keep_unkept(&mut self) {
+        for (id, (how, s)) in std::mem::take(&mut self.unkept) {
+            match keep(self.dir, self.sealer, &s, how) {
+                Ok(p) => self.enrolled(&p, s.sign_count, how),
+                Err(_) => {
+                    self.unkept.insert(id, (how, s));
+                }
+            }
+        }
+    }
+
     /// A credential the site just made on the authenticator: kept when an enrolment for this site is waiting (a
     /// sign-in just now, or the owner's), else refused (it leaves the page on this pass, and the owner is told to
     /// delete it on the site).
     fn new_credential(&mut self, c: &Value, id: &str) {
+        if self.unkept.contains_key(id) {
+            return;
+        }
         let armed = self.guard.armed.locked().filter(|(until, _)| now_ms() < *until).map(|(_, how)| how);
         let secret = Secret::from_cdp(c);
         match (secret, armed) {
             (Some(s), Some(how)) if fits(&s.rp_id, self.site()) && allowed_in(self.dir, self.site()).is_ok() => match keep(self.dir, self.sealer, &s, how) {
                 Ok(p) => {
                     *self.guard.armed.locked() = None;
-                    self.known.insert(p.id.clone(), s.sign_count);
-                    self.heard.insert(p.id.clone(), s.sign_count);
-                    match how {
-                        // The site and when, no account: the list says whose it is.
-                        How::Auto => note(self.dir, "Node", &p.site, "Enrolled a passkey the site offered after signing in", None),
-                        How::Manual => {
-                            let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
-                            note(self.dir, "You", &p.site, &format!("Enrolled a passkey{account}"), None);
-                        }
-                    }
+                    self.enrolled(&p, s.sign_count, how);
                 }
-                Err(e) => eprintln!("passkeys: {}: couldn't keep the new passkey: {e}", self.site()),
+                // The enrolment is spent on this credential: the site already holds its public key.
+                Err(e) => {
+                    *self.guard.armed.locked() = None;
+                    eprintln!("passkeys: {}: couldn't keep the new passkey, and will try again while this browser is open: {e}", self.site());
+                    note(self.dir, "Node", self.site(), "Couldn't keep a new passkey yet", Some(format!("keep this browser open: the node is trying again ({e})")));
+                    self.unkept.insert(id.to_string(), (how, s));
+                }
             },
             _ => {
                 self.refused.insert(id.to_string());
@@ -1397,6 +1444,14 @@ mod tests {
     /// could call `navigator.credentials.get` with a challenge of its own (through the prototype, past any wrapper) and
     /// hand the assertion out: no agent script runs there, nor while the owner enrols one. A sign-in's automatic
     /// enrolment window is closed by the script instead, so nothing the script makes is kept.
+    /// Past what a site stays armed, a wait has nothing left to wait for.
+    #[test]
+    fn a_wait_past_what_a_site_stays_armed_is_cut_to_it() {
+        assert_eq!(enrol_wait_secs(600), 600);
+        assert_eq!(enrol_wait_secs(MOST_ARMED_MINUTES * 60), MOST_ARMED_MINUTES * 60);
+        assert_eq!(enrol_wait_secs(7_200), MOST_ARMED_MINUTES * 60);
+    }
+
     #[test]
     fn no_agent_script_runs_where_a_passkey_is_in_reach() {
         let (dir, keys) = (temp("scripts"), root());
@@ -1739,6 +1794,87 @@ const signin = (n = 5) => tries(n, async (signal) => {
         wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
         assert_eq!(list_in(&dir).len(), 1);
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page left open, as the node finds it when it arrives, and a way to read its state.
+    fn open_page(rt: &tokio::runtime::Runtime, ws: &str, url: &str) -> (CdpClient, String) {
+        rt.block_on(async {
+            let cdp = CdpClient::connect(ws).await.unwrap();
+            let t = cdp.send_command("Target.createTarget", Some(json!({ "url": url })), None).await.unwrap();
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": t["targetId"], "flatten": true })), None).await.unwrap();
+            (cdp, s["sessionId"].as_str().unwrap_or_default().to_string())
+        })
+    }
+
+    fn page_says(rt: &tokio::runtime::Runtime, cdp: &CdpClient, session: &str, expression: &str) -> Value {
+        rt.block_on(cdp.send_command("Runtime.evaluate", Some(json!({ "expression": expression, "returnByValue": true })), Some(session))).unwrap()["result"]["value"].clone()
+    }
+
+    /// The site has the credential's public key and the authenticator holds its only private key, so a vault that can't
+    /// write this moment must not cost the owner the credential: the node holds on to it and tries again. The page can't
+    /// be relied on for that: here the DevTools session that ran the site's script leaves, which turns its authenticator off.
+    #[test]
+    fn a_passkey_the_vault_cant_keep_yet_is_kept_once_it_can() {
+        let (dir, keys) = (temp("e2e-unkept"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-unkept");
+        // A folder where the vault's file goes: every write of it fails.
+        std::fs::create_dir(file(&dir)).unwrap();
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 1, &keys, dir.clone()).unwrap();
+        run_on_page(&rt, &chrome.ws, &page, "register()").expect("the site registers a passkey");
+        // Passes of the watch go by with the vault still shut.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(list_in(&dir).is_empty());
+        std::fs::remove_dir(file(&dir)).unwrap();
+        wait_for("the vault keeping the passkey once it can", || list_in(&dir).len() == 1);
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page is told what the authenticator can really answer with. A passkey that won't open never reaches it, and a
+    /// page told there is one sends the site's sign-in to an authenticator that holds nothing, which never answers.
+    #[test]
+    fn a_passkey_that_wont_open_isnt_counted_as_held() {
+        let (dir, keys) = (temp("e2e-damaged"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-damaged");
+        let mut c = credential();
+        c["rpId"] = json!("localhost");
+        keep(&dir, &sealer(&keys).unwrap(), &Secret::from_cdp(&c).unwrap(), How::Manual).unwrap();
+        let mut all = list_in(&dir);
+        all[0].sealed = "AAAA".into();
+        store::write_json(&file(&dir), &unbrowse_files::PASSKEYS, &all).unwrap();
+        let (cdp, session) = open_page(&rt, &chrome.ws, &page);
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        wait_for("the page's guard", || page_says(&rt, &cdp, &session, "navigator.credentials.__unbrowse === true") == json!(true));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(page_says(&rt, &cdp, &session, "window.__unbrowseHeld"), json!(0));
+        rt.block_on(cdp.close());
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner says never while a page is open: the authenticator leaves it, so the page must stop saying one holds a
+    /// passkey, or the site's next sign-in waits on nothing for good.
+    #[test]
+    fn a_page_hears_it_holds_nothing_once_the_owner_says_never() {
+        let (dir, keys) = (temp("e2e-never"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-never");
+        let mut c = credential();
+        c["rpId"] = json!("localhost");
+        keep(&dir, &sealer(&keys).unwrap(), &Secret::from_cdp(&c).unwrap(), How::Manual).unwrap();
+        let (cdp, session) = open_page(&rt, &chrome.ws, &page);
+        hold("localhost", &Browser::At(chrome.ws.clone()), &keys, dir.clone()).unwrap();
+        wait_for("the page hearing of the passkey", || page_says(&rt, &cdp, &session, "window.__unbrowseHeld") == json!(1));
+        set_never_in(&dir, "localhost", true).unwrap();
+        wait_for("the page hearing it holds nothing", || page_says(&rt, &cdp, &session, "window.__unbrowseHeld") == json!(0));
+        rt.block_on(cdp.close());
+        drop(chrome);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

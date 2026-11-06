@@ -714,7 +714,9 @@ fn daemon_config_status(session: &str, opts: &DaemonOptions) -> DaemonConfigStat
         Ok(actual) if actual.trim() == expected => DaemonConfigStatus::Matches,
         Ok(_) => DaemonConfigStatus::Different,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConfigStatus::Missing,
-        Err(_) => DaemonConfigStatus::Different,
+        // A file that can't be read says nothing about the daemon, and going on as it is costs nothing: a restart would
+        // cost the session its browser and pages.
+        Err(_) => DaemonConfigStatus::Matches,
     }
 }
 
@@ -1775,6 +1777,30 @@ mod tests {
             daemon_config_fingerprint(&domains_changed),
             "allowed domains are browser launch state, not daemon identity"
         );
+    }
+
+    /// A file nobody can read says nothing about the daemon. Reading it as different stops a healthy daemon, and its
+    /// browser and pages with it, for a fault in a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_nobody_can_read_leaves_the_daemon_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let session = "unread-config";
+        let opts = test_daemon_options(Some("1000"), false, None);
+
+        fs::create_dir_all(get_socket_dir()).unwrap();
+        write_daemon_config(session, &opts);
+        let path = get_config_path(session);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Nothing stops root reading it, and then this says nothing.
+        if fs::read_to_string(&path).is_err() {
+            assert_eq!(daemon_config_status(session, &opts), DaemonConfigStatus::Matches);
+        }
     }
 
     #[test]

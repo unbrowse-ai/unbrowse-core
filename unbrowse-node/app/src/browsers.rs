@@ -380,12 +380,25 @@ pub fn put_program(src: &Path, version: &str) -> Result<PathBuf, String> {
         std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     let to = addon_program();
-    if let Err(e) = std::fs::rename(&part, &to) {
+    if let Err(e) = swap_program(&part, &to, &dir.join("version"), version, |from, to| std::fs::rename(from, to)) {
         let _ = std::fs::remove_file(&part);
         return Err(format!("{}: {e}", to.display()));
     }
-    std::fs::write(dir.join("version"), format!("{version}\n")).map_err(|e| e.to_string())?;
     Ok(to)
+}
+
+/// Moves the program at `part` to `to`, with `version_file` saying so. The two can't change at once, so the file says
+/// nothing while the program changes: a node killed in between finds a program of no known release, and an update fetches
+/// it, never a release's name on another's program, which an update would take at its word and skip. The name goes in
+/// whole or not at all.
+fn swap_program(part: &Path, to: &Path, version_file: &Path, version: &str, put: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    match std::fs::remove_file(version_file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    put(part, to).map_err(|e| e.to_string())?;
+    let named = version_file.with_extension("partial");
+    std::fs::write(&named, format!("{version}\n")).and_then(|_| std::fs::rename(&named, version_file)).map_err(|e| e.to_string())
 }
 
 /// The same from a browser package (`@unbrowse/browser-<machine>`, a tarball as npm keeps it): its `bin/agent-browser`.
@@ -910,6 +923,30 @@ mod tests {
 #[cfg(test)]
 mod profile_tests {
 
+
+    /// A node killed between the program moving and its version being written must not leave a release's name on another
+    /// release's program: an update reads that name and skips the program it should fetch.
+    #[test]
+    fn no_version_stands_while_the_program_changes() {
+        let dir = crate::store::scratch_home("addon-swap");
+        let (part, to, version) = (dir.join("part"), dir.join("program"), dir.join("version"));
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        std::fs::write(&version, "13.7.0\n").unwrap();
+        crate::browsers::swap_program(&part, &to, &version, "13.8.0", |from, to| {
+            assert!(!version.exists(), "nothing names a release while it changes");
+            std::fs::rename(from, to)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&version).unwrap(), "13.8.0\n");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert!(!version.with_extension("partial").exists());
+        // A move that failed leaves the old program, of no named release: an update fetches it again, and that is safe.
+        let failed = crate::browsers::swap_program(&dir.join("gone"), &to, &version, "13.9.0", |_, _| Err(std::io::Error::other("no room")));
+        assert!(failed.is_err());
+        assert!(!version.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The vendor in the program's path names its folder; a family the node doesn't know has none.
     #[test]

@@ -916,16 +916,17 @@ async fn walk_tab(
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
 ) -> Result<MintedSession, String> {
-    let _ = client
+    // A walk with the network off would land with no calls and say nothing of why.
+    client
         .send_command(
             "Network.enable",
             Some(serde_json::json!({})),
             Some(&session_id),
         )
-        .await;
+        .await?;
     // Subscribe before navigating: the walk's first exchange is the page
     // itself, and a subscription made after the navigation misses it.
-    let mut events = client.subscribe_raw();
+    let mut events = client.relay();
     let mut missed: u64 = 0;
     client
         .send_command(
@@ -1006,7 +1007,7 @@ async fn walk_tab(
     let pass_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     loop {
-        if tokio::time::Instant::now() >= pass_deadline {
+        if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
         if page_state(&client, &session_id).await == "ready" {
@@ -1081,7 +1082,7 @@ async fn walk_tab(
             _ => deadline,
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
-            Ok(Ok(msg)) => {
+            Ok(Some(Ok(msg))) => {
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1103,6 +1104,12 @@ async fn walk_tab(
                             c.take(&client, &session_id, &v).await;
                         }
                         continue;
+                    }
+                }
+                // Before the log: these tokens are part of the session the walk hands back, log or no log.
+                if msg.text.contains("\"Network.requestWillBeSent\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        note_header_tokens(&v, &mut header_tokens);
                     }
                 }
                 if let Some(log) = log.as_mut() {
@@ -1144,20 +1151,6 @@ async fn walk_tab(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let to_host = req
-                                .get("url")
-                                .and_then(|u| u.as_str())
-                                .and_then(|u| url::Url::parse(u).ok())
-                                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                                .unwrap_or_default();
-                            for (k, v) in &headers {
-                                let name = k.to_ascii_lowercase();
-                                if name.contains("csrf") || name.contains("xsrf") {
-                                    if let Some(v) = v.as_str() {
-                                        header_tokens.push((name, v.to_string(), to_host.clone()));
-                                    }
-                                }
-                            }
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
@@ -1178,11 +1171,11 @@ async fn walk_tab(
             }
             // Events came faster than the walk read them: those are missed, and the walk goes on with the rest. Only
             // the line closing ends it.
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+            Ok(Some(Err(n))) => {
                 missed += n;
                 continue;
             }
-            Ok(Err(_)) => break,
+            Ok(None) => break,
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
@@ -1356,7 +1349,14 @@ async fn walk_tab(
         // walking in a profile at all.
         let _ = client.send_command_no_params("Browser.close", None).await;
         if let Some(c) = chrome.as_mut() {
-            c.wait_or_kill(std::time::Duration::from_secs(5));
+            // Waited for here, not in a blocking call: this runs on a worker other walks may share.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !c.has_exited() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if !c.has_exited() {
+                c.kill();
+            }
         }
     } else if let Some(c) = chrome.as_mut() {
         c.kill();
@@ -1371,6 +1371,26 @@ async fn walk_tab(
         }
     }
     Ok(session)
+}
+
+/// Keeps the anti-forgery tokens a request carries, with the host it went to, in the order sent.
+fn note_header_tokens(event: &serde_json::Value, tokens: &mut Vec<(String, String, String)>) {
+    let Some(request) = event.pointer("/params/request") else { return };
+    let Some(headers) = request.get("headers").and_then(|h| h.as_object()) else { return };
+    let to_host = request
+        .get("url")
+        .and_then(|u| u.as_str())
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        if name.contains("csrf") || name.contains("xsrf") {
+            if let Some(value) = value.as_str() {
+                tokens.push((name, value.to_string(), to_host.clone()));
+            }
+        }
+    }
 }
 
 /// The header tokens that are the walked host's: those its calls sent to the walked host itself, or to a host a
