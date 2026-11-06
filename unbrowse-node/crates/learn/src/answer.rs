@@ -21,7 +21,10 @@ pub fn site_said(body: &str) -> String {
     if crate::page::is_html(body) {
         let page = crate::page::read(body, &url::Url::parse("https://page.invalid/").expect("a static address"));
         let title = page["title"].as_str().unwrap_or_default();
+        // A page starts with its menus: its headings say what it is, and they go first, so what it said survives the cut.
+        let headings = crate::page::headings(body).join(" ");
         let text = page["text"].as_str().unwrap_or_default();
+        let text = if headings.is_empty() { text.to_string() } else { format!("{headings} {text}") };
         let said = match (title.is_empty(), text.is_empty()) {
             (false, false) if !text.starts_with(title) => format!("{title}: {text}"),
             (false, _) if text.is_empty() => title.to_string(),
@@ -295,6 +298,17 @@ mod tests {
         // A record whose own status is a failure, or that keeps an error field among its own, is the record.
         assert!(said_failure(&json!({ "id": 7, "status": "failed", "name": "nightly build" })).is_none());
         assert!(said_failure(&json!({ "id": 7, "error": "compile failed", "name": "nightly", "started": "2026-10-01", "ended": "2026-10-01" })).is_none());
+    }
+
+    /// A site's error page opens with its menus, far past where a message is cut. Its headings say what it is, so they
+    /// go first: an agent can tell a search with nothing to show from a broken call.
+    #[test]
+    fn a_page_says_its_headings_before_its_menus() {
+        let menu = "<a href=/a>Skip to content</a> ".to_string() + &"<a href=/b>Recipes</a> ".repeat(100);
+        let page = format!("<html><head><title>[zqx] Results</title></head><body><nav>{menu}</nav><main><h1>Search Results For</h1><h2>0 results found for your search.</h2></main></body></html>");
+        let said = site_said(&page);
+        assert!(said.contains("0 results found for your search."), "{said}");
+        assert!(said.chars().count() <= 301);
     }
 
     /// A refusal, a HEAD, a redirect, an empty body, a challenge and an error said in the site's words are never an
