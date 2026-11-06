@@ -379,7 +379,7 @@ pub const App = struct {
         }.f;
         if (is(name, "closed")) {
             a.eye.lineDropped();
-        } else if (is(name, "activity")) {
+        } else if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
