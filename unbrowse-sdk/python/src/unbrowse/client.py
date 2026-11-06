@@ -14,39 +14,23 @@ from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
 
-DEFAULT_NODE = "http://127.0.0.1:7788"
+DEFAULT_NODE = f"http://127.0.0.1:{wire.DEFAULT_PORT}"
 
 # do may walk a page, and a call may heal by walking it again: both can take minutes.
-DEFAULT_TIMEOUT = 330.0
+DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
-CODES = {
-    400: "bad_request",
-    401: "unauthorized",
-    402: "payment_required",
-    403: "forbidden",
-    404: "not_found",
-    409: "conflict",
-    422: "unprocessable",
-    502: "bad_gateway",
-    503: "unavailable",
-}
+# Each status the node answers with, as its code: the first ``ERRORS`` names for it (422 is ``unprocessable`` unless the
+# body names ``browser_missing``).
+CODES: Dict[int, str] = {}
+for _code, _status, _class, _means in wire.ERRORS:
+    if _status > 0:
+        CODES.setdefault(_status, _code)
 
 
 class UnbrowseError(Exception):
-    """Why a request failed. ``code`` is read from the HTTP status, since the node answers ``{"error": "<why>"}``:
-
-    - ``bad_request`` (400): a call the node couldn't run with these inputs
-    - ``unauthorized`` (401): no token, or a key that is unknown, revoked or expired
-    - ``payment_required`` (402): a paid route this key isn't authorised for, past its cap, or costing more to fetch
-      than the owner's per-fetch maximum (the message names both)
-    - ``forbidden`` (403): the owner turned learning off, or excluded the site
-    - ``not_found`` (404): no such route; or nothing does the goal yet and no ``url`` was given
-    - ``conflict`` (409): routes on more than one site do the goal: give ``url`` to say which
-    - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
-    - ``browser_missing`` (422, named by the node): the goal needs the node's browser and the node has none (or the
-      call said ``browser="never"``); ``BrowserMissingError`` says what's missing and how to get it
-    - ``unavailable`` (503): the node is paused by its owner, or waiting for Keychain access
-    - ``unreachable`` / ``timeout`` (status 0): the node isn't running, or didn't answer in time
+    """Why a request failed. ``code`` is read from the HTTP status, since the node answers ``{"error": "<why>"}``, or
+    from the code its body names. Each code, its status, its class and what it means are the node's: ``ERRORS``
+    (``unbrowse._generated``, from agent-api.json).
     """
 
     def __init__(self, message: str, status: int, code: str, body: Any = None):
@@ -137,19 +121,24 @@ class NodeTimeoutError(NodeConnectionError):
     """Status 0: the node didn't answer in time. Also a ``NodeConnectionError``."""
 
 
-_CLASSES = {
-    "bad_request": BadRequestError,
-    "unauthorized": AuthenticationError,
-    "payment_required": PaymentRequiredError,
-    "forbidden": PermissionDeniedError,
-    "not_found": NotFoundError,
-    "conflict": ConflictError,
-    "unprocessable": UnprocessableEntityError,
-    "browser_missing": BrowserMissingError,
-    "unavailable": NodeUnavailableError,
-    "unreachable": NodeConnectionError,
-    "timeout": NodeTimeoutError,
+# The classes by their names in ``ERRORS``, then by the code each is raised for.
+_BY_NAME = {
+    c.__name__: c
+    for c in (
+        BadRequestError,
+        AuthenticationError,
+        PaymentRequiredError,
+        PermissionDeniedError,
+        NotFoundError,
+        ConflictError,
+        UnprocessableEntityError,
+        BrowserMissingError,
+        NodeUnavailableError,
+        NodeConnectionError,
+        NodeTimeoutError,
+    )
 }
+_CLASSES = {code: _BY_NAME[name] for code, _status, name, _means in wire.ERRORS if name}
 
 
 def error_for(message: str, status: int, code: str, body: Any = None) -> UnbrowseError:

@@ -512,6 +512,10 @@ fn code_hash() -> String {
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
+    // Every contract a deployment makes: `deploy_as` deploys Bounties with every Settlement, and V4UnbPool where a v4
+    // pool backs it, so a change to either is a new devnet too.
+    all.extend_from_slice(&Bounties::BYTECODE);
+    all.extend_from_slice(&V4UnbPool::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 

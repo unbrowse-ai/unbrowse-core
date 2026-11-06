@@ -13,10 +13,10 @@ from ._generated import OwnerCommands
 from .client import DEFAULT_NODE, _send, error_for
 
 # A call the owner runs may heal by walking the site again: it can take minutes.
-DEFAULT_TIMEOUT = 330.0
+DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
 # ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
-BOUNTY_UNIT = 1000
+BOUNTY_UNIT = wire.BOUNTY_UNIT
 
 
 def check_bounty_amount(amount: float) -> None:

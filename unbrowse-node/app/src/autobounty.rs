@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use unbrowse_core::KeyStore;
 
 use crate::chain::{self, Board, Rep, Stake};
+use crate::sync::Locked;
 use crate::{agents::Agent, store, Node};
 
 /// How often a pass reads the bounties when nothing asked it to sooner: a respond window is 30 epochs of a day.
@@ -98,8 +99,10 @@ fn memory_path(me: Address) -> std::path::PathBuf {
     chain::dir().join(format!("bounty-auto-{me:#x}.json"))
 }
 
-pub fn load(me: Address) -> Memory {
-    store::read_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO)
+/// The owner's bounty memory, strictly: one that is there and can't be read is an error, never empty, which would lose
+/// what was named and asked.
+pub fn load(me: Address) -> Result<Memory, String> {
+    store::read_json_strict(&memory_path(me), &unbrowse_files::BOUNTY_AUTO)
 }
 
 /// One writer at a time: the agent's answers, the pass and the calls that write named lines all change the file.
@@ -108,7 +111,7 @@ static MEMORY: Mutex<()> = Mutex::new(());
 /// Changes the owner's memory as the file holds it now, and writes it back.
 fn edit<T>(me: Address, change: impl FnOnce(&mut Memory) -> T) -> Result<T, String> {
     let _one = MEMORY.lock().map_err(|e| e.to_string())?;
-    let mut m = load(me);
+    let mut m = load(me)?;
     let out = change(&mut m);
     store::write_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO, &m)?;
     Ok(out)
@@ -133,7 +136,7 @@ pub fn naming_for(me: Address, payer: Address, entry: FixedBytes<32>) -> Option<
         return None;
     }
     let _one = MEMORY.lock().ok()?;
-    load(me).named.values().filter(|n| n.entry == entry && n.line.is_none()).min_by_key(|n| (n.at, n.bounty, n.report)).map(|n| [n.bounty, n.report])
+    load(me).ok()?.named.values().filter(|n| n.entry == entry && n.line.is_none()).min_by_key(|n| (n.at, n.bounty, n.report)).map(|n| [n.bounty, n.report])
 }
 
 /// Whether a call by the owner's wallet to `entry` should be paid for, even from a body this node keeps, because it
@@ -397,7 +400,7 @@ pub struct Done {
 pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), listed: &[Listed], on: bool) -> Result<Option<(Board, Done)>, String> {
     let me = chain::owner_address(keys)?;
     let Some(board) = chain::bounty_board(chain_, me).await? else { return Ok(None) };
-    let memory = load(me);
+    let memory = load(me)?;
     let plan = plan(&board, listed, &memory, on, chain::ANSWER_LEAD);
     let mut done = Done { plan: plan.clone(), ..Default::default() };
     let mut errors = Vec::new();
@@ -618,7 +621,7 @@ pub fn attach(tool: &str, args: &Value, agent: u32, reply: &mut Value) {
 /// The owner's question for agent `a`'s answer on report `rid` of bounty `id`, once a reply asked `a` about it: what
 /// is released or declined, and the call it pays for. Err when nothing asked `a` about it.
 fn release_question(a: &Agent, id: u64, rid: u64, does: bool) -> Result<String, Fail> {
-    let asked = ASKED.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.contains(&(a.index, id, rid));
+    let asked = ASKED.locked().contains(&(a.index, id, rid));
     if !asked {
         return Err((
             StatusCode::NOT_FOUND,
@@ -676,7 +679,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     let rid = args.get("report").and_then(Value::as_u64);
     // A release or a decline is asked of this agent only, and is the owner's to allow: the stake is the owner's.
     if let (None, Some(id), Some(rid)) = (intent, id, rid) {
-        if let Some(at) = REFUSED.lock().ok().and_then(|r| r.get(&(id, rid)).copied()).filter(|at| store::now() < at + REFUSED_FOR) {
+        if let Some(at) = REFUSED.locked().get(&(id, rid)).copied().filter(|at| store::now() < at + REFUSED_FOR) {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("your owner said no to this answer on report {rid} of bounty {id} {} minutes ago: the node won't ask them again for a day, so nothing was kept", store::now().saturating_sub(at) / 60),
@@ -685,21 +688,17 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         let question = release_question(a, id, rid, does)?;
         if let Err(e) = crate::owner_dialog::ask(node.key().ok(), question).await {
             // A no, or no answer, holds for a day: an agent can't keep raising the question until the owner gives in.
-            if let Ok(mut r) = REFUSED.lock() {
-                r.insert((id, rid), store::now());
-            }
+            REFUSED.locked().insert((id, rid), store::now());
             return Err((StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e})")));
         }
-        if let Ok(mut asked) = ASKED.lock() {
-            asked.remove(&(a.index, id, rid));
-        }
+        ASKED.locked().remove(&(a.index, id, rid));
     }
     let mut now = NOW.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let Some(n) = now.as_mut() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet, or this network has none: answer once a reply asks you".into()));
     };
     let _one = MEMORY.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut memory = load(me);
+    let mut memory = load(me).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let mut named = None;
     let (what, next, answered) = match (intent, id, rid) {
         (Some(intent), None, None) => {

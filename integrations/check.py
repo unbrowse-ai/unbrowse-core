@@ -4,8 +4,8 @@
 - every JSON file parses: the marketplaces, each plugin's manifest and MCP config, the packages;
 - every path a marketplace or manifest names exists, and is the plugin it should be;
 - every symbolic link resolves, inside the repository;
-- the tools each plugin declares up front are the ones the node serves (unbrowse-node/agent-api.json);
-- the skill's copies match skills/unbrowse (integrations/sync-skills.py --check);
+- the tools each plugin declares up front, and the skill's copies, are what unbrowse-sdk/codegen/generate.py writes from
+  unbrowse-node/agent-api.json and skills/unbrowse (its --check);
 - every relative link in the integrations' READMEs points at a file that exists.
 
     python3 integrations/check.py
@@ -15,7 +15,6 @@ CI runs it. Python 3.9+, nothing else.
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import re
@@ -151,14 +150,7 @@ if not served:
     fail("unbrowse-node/agent-api.json lists no primitives")
 
 
-def same_tools(what: str, names) -> None:
-    if list(names) != served:
-        fail(f"{what} names {list(names)}; the node serves {served} (unbrowse-node/agent-api.json)")
-
-
 openclaw = load_json(HERE / "openclaw" / "openclaw.plugin.json") or {}
-same_tools("openclaw/openclaw.plugin.json contracts.tools", (openclaw.get("contracts") or {}).get("tools", []))
-same_tools("openclaw/openclaw.plugin.json toolMetadata", (openclaw.get("toolMetadata") or {}).keys())
 for d in openclaw.get("skills", []):
     must_exist(HERE / "openclaw" / d, "openclaw.plugin.json's skills")
 openclaw_pkg = load_json(HERE / "openclaw" / "package.json") or {}
@@ -166,22 +158,17 @@ for f in openclaw_pkg.get("files", []):
     if f != "dist":
         must_exist(HERE / "openclaw" / f, "openclaw/package.json's files")
 
-hermes_yaml = (HERE / "hermes" / "plugin.yaml").read_text(encoding="utf-8")
-provided = re.search(r"(?m)^provides_tools:\n((?:  - .+\n)+)", hermes_yaml)
-same_tools("hermes/plugin.yaml provides_tools", [l[4:].strip() for l in provided.group(1).splitlines()] if provided else [])
-tree = ast.parse((HERE / "hermes" / "tools.py").read_text(encoding="utf-8"))
-names = next((ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "TOOL_NAMES" for t in n.targets)), ())
-same_tools("hermes/tools.py TOOL_NAMES", names)
-
 # ---- the skill and its copies ----
 
 for skill in [REPO / "skills" / "unbrowse" / "SKILL.md", *HERE.glob("*/skills/unbrowse/SKILL.md"), *HERE.glob("*/plugins/*/skills/unbrowse/SKILL.md")]:
     text = skill.read_text(encoding="utf-8") if skill.exists() else ""
     if not re.match(r"---\nname: unbrowse\ndescription: .{80,}\n", text):
         fail(f"{rel(skill)}: front matter should open with name: unbrowse and a description")
-r = subprocess.run([sys.executable, "-I", str(HERE / "sync-skills.py"), "--check"], capture_output=True, text=True)
+# The plugins' tool lists and the skill's copies are written by the generator, from agent-api.json and skills/unbrowse:
+# the same check CI's SDK job runs.
+r = subprocess.run([sys.executable, "-I", str(REPO / "unbrowse-sdk" / "codegen" / "generate.py"), "--check"], capture_output=True, text=True)
 if r.returncode:
-    fail(r.stderr.strip() or "sync-skills.py --check failed")
+    fail(r.stderr.strip() or "generate.py --check failed")
 
 # ---- links in the READMEs, and words that are no longer true ----
 
