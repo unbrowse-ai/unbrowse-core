@@ -2898,8 +2898,8 @@ fn sign_in_cli(args: &[String]) -> i32 {
                     if let Some(e) = st["error"].as_str() {
                         return Err(e.to_string());
                     }
-                    if st["owner"].is_string() {
-                        println!("linked {} to this node", st["owner"].as_str().unwrap_or_default());
+                    if let Some(owner) = finished_link(&st) {
+                        println!("linked {owner} to this node");
                         linked = true;
                         break;
                     }
@@ -3361,9 +3361,9 @@ fn passkey_cli(args: &[String]) -> i32 {
             Ok(())
         }),
         "enrol" | "enroll" if args.len() >= 2 => {
-            let wait = passkey::enrol_wait_secs(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
+            let (minutes, wait) = enrol_span(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
-            let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": wait.div_ceil(60).max(1) });
+            let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": minutes });
             owner_call("passkey_enrol", body).and_then(|armed| {
                 println!("waiting up to {wait}s: {}", armed["how"].as_str().unwrap_or_default());
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
@@ -3395,6 +3395,18 @@ fn passkey_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// The wallet a sign-in under way has linked, once it has: until it ends, `owner` is the link from before.
+fn finished_link(status: &serde_json::Value) -> Option<&str> {
+    (status["waiting"] != true).then(|| status["owner"].as_str()).flatten()
+}
+
+/// How long `passkey enrol` arms the site, in whole minutes as the node takes it (1 to 30, `passkey::arm`), and how long
+/// the command waits, in seconds: the same span. A shorter wait would say nothing was kept while a passkey could still be.
+fn enrol_span(asked: u64) -> (u64, u64) {
+    let minutes = passkey::enrol_wait_secs(asked).div_ceil(60).max(1);
+    (minutes, minutes * 60)
 }
 
 /// One owner command on the running node, as the window sends it.
@@ -4146,6 +4158,28 @@ mod tests {
         assert!(store::load_route("live").is_some());
         delete_route("ended".into()).unwrap();
         delete_route("plain".into()).unwrap();
+    }
+
+    /// A sign-in started on a node already linked: the old wallet is in `owner` the whole time the new page is open, and
+    /// reading it as success said "linked" for a wallet the owner was replacing.
+    #[test]
+    fn a_link_from_before_is_not_the_sign_in_under_way() {
+        let status = |owner: Option<&str>, waiting: bool| serde_json::json!({ "owner": owner, "waiting": waiting, "error": null });
+        assert_eq!(finished_link(&status(Some("0xold"), true)), None);
+        assert_eq!(finished_link(&status(Some("0xnew"), false)), Some("0xnew"));
+        assert_eq!(finished_link(&status(None, true)), None);
+        assert_eq!(finished_link(&status(None, false)), None);
+    }
+
+    /// The command and the node's window on the site are one span, whatever is asked: the command never says nothing was
+    /// kept with a passkey still to come, or waits on past a window that closed.
+    #[test]
+    fn enrolling_waits_exactly_as_long_as_the_site_is_armed() {
+        assert_eq!(enrol_span(30), (1, 60));
+        assert_eq!(enrol_span(61), (2, 120));
+        assert_eq!(enrol_span(600), (10, 600));
+        assert_eq!(enrol_span(7200), (30, 1800));
+        assert_eq!(enrol_span(0), (1, 60));
     }
 
     use super::*;
