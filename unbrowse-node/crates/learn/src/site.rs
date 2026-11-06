@@ -217,11 +217,7 @@ impl Site {
         };
         let e = chrome.fetch(&req).ok()?;
         let body = e.response_body.clone().unwrap_or_default();
-        let refused = e.status >= 400
-            || body.contains("Just a moment")
-            || body.contains("Human Verification")
-            || body.contains("Performing security verification");
-        if refused {
+        if e.status >= 400 || crate::page::a_door(e.status, &body, &e.url) {
             return None;
         }
         Some(Page {
@@ -299,13 +295,7 @@ impl Site {
         let mut browserless = chrome.fetch(&req);
         for _ in 0..3 {
             let refused = match &browserless {
-                Ok(e) => {
-                    let body = e.response_body.as_deref().unwrap_or("");
-                    e.status >= 400
-                        || body.contains("Just a moment")
-                        || body.contains("Human Verification")
-                        || body.contains("Performing security verification")
-                }
+                Ok(e) => e.status >= 400 || crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or(""), &e.url),
                 Err(_) => true,
             };
             if !refused {
@@ -316,11 +306,7 @@ impl Site {
         }
         if let Ok(e) = &browserless {
             let body = e.response_body.clone().unwrap_or_default();
-            let refused = e.status >= 400
-                || body.contains("Just a moment")
-                || body.contains("Performing security verification")
-                || body.contains("Human Verification");
-            if !refused {
+            if e.status < 400 && !crate::page::a_door(e.status, &body, &e.url) {
                 // A browserless answer can still be a shell the page hydrates
                 // in JavaScript. When the walk's own page is far larger, it is
                 // the hydrated one: serve that, and say so.
