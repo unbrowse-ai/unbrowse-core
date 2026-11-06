@@ -818,6 +818,20 @@ pub struct CoinBook {
     /// (agent, voucher epoch, line index) of each free failure noted (`note_failures`).
     #[serde(default)]
     pub noted: Vec<(u32, u64, u64)>,
+    /// By entry (lowercase hex): the inputs of this wallet's last passed call of the entry's fetched route, which a
+    /// re-check calls with when the route has no defaults (`api::recheck_pass`). Never a secret or a file.
+    #[serde(default)]
+    pub check_inputs: HashMap<String, HashMap<String, String>>,
+}
+
+/// Remembers `inputs` as what a re-check of `entry` calls with (`CoinBook::check_inputs`).
+pub fn keep_check_inputs(me: Address, entry: &str, inputs: &HashMap<String, String>) {
+    let mut book = coin_book(me);
+    let key = entry.to_ascii_lowercase();
+    if book.check_inputs.get(&key) != Some(inputs) {
+        book.check_inputs.insert(key, inputs.clone());
+        let _ = keep_coin_book(me, &book);
+    }
 }
 
 fn book_path(me: Address) -> PathBuf {
