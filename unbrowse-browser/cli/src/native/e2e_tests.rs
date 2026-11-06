@@ -8985,6 +8985,38 @@ async fn seeded_stream_tabs(port: u64, iteration: usize) -> Vec<Value> {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_screencast_stop_leaves_what_stream_viewers_are_watching() {
+    let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-shared-cast");
+
+    let (base_url, server) = start_stream_navigation_server().await;
+    let mut state = DaemonState::new();
+    let resp = execute_command(&json!({ "id": "1", "action": "stream_enable", "port": 0 }), &mut state).await;
+    assert_success(&resp);
+    let port = get_data(&resp)["port"].as_u64().unwrap();
+    assert_success(
+        &execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{base_url}/") }), &mut state).await,
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
+        .await
+        .unwrap();
+    wait_for_stream_navigation_ready(&mut ws).await;
+
+    assert_success(&execute_command(&json!({ "id": "3", "action": "screencast_start" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "screencast_stop" }), &mut state).await);
+
+    let status = execute_command(&json!({ "id": "5", "action": "stream_status" }), &mut state).await;
+    assert_eq!(get_data(&status)["screencasting"], true, "the viewer is still watching: {status}");
+
+    drop(ws);
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_SESSION"]);
     let socket_dir = std::env::temp_dir().join(format!(
