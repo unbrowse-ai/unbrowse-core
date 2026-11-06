@@ -86,6 +86,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::SET_ASIDE, at: "set-aside.json", round: round::<Vec<Value>>, found: |v| v[0]["until"] == 9 },
         Check { format: &f::LEAKS, at: "leaks/leaks.json", round: round::<crate::leak::Leaks>, found: |v| v["findings"][0]["pattern"] == 5 && v["read_to"] == 42 && v["taken_down"][0].as_str().is_some_and(|c| c.starts_with("sha256:cd")) },
         Check { format: &f::DARK_ENTRIES, at: "dark-entries.json", round: round::<Vec<crate::share::KeptDark>>, found: |v| v[0]["count"] == 2 },
+        Check { format: &f::DEMOTED, at: "demoted.json", round: round::<Vec<crate::rank::reputation::KeptDemotion>>, found: |v| v[0]["at"] == 1762400000 },
         Check { format: &f::NODE_AD, at: "network/0x1111111111111111111111111111111111111111.json", round: round::<crate::network::NodeAd>, found: |v| v["name"] == "a-node" && v["peer_id"] == "" },
         // A cookie named `v` is a cookie, never the version.
         Check { format: &f::SETUPS, at: "setups/shop.example.json", round: round::<Vec<unbrowse_learn::setup::Setup>>, found: |v| v[0]["asks"] == "Choose your country" && v[0]["steps"][0]["at"] == "#us" },
