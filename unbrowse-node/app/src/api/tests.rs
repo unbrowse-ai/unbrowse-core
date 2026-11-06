@@ -1429,3 +1429,50 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
     w.over("k", Some((std::time::Duration::ZERO, Ok(json!({})))), t);
     assert!(matches!(w.ask("k", t + LATE_KEPT), Ask::Walk));
 }
+
+/// A goal a route was learned for may need values the ask doesn't give: a sign-in learned once takes a username and a
+/// password, and "sign in" with a login page names neither. The agent gets the page, never "the route needs a value".
+/// Nothing was sent. With the values, or with no page to go to, the route's own answer stands.
+#[test]
+fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
+    let home = store::scratch_home("needs-values");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let mut sign_in = route("sign", "127.0.0.1", "sign in", &["username", "password"]);
+    sign_in.write = true;
+    sign_in.root = "http://127.0.0.1:9/login".into();
+    sign_in.graph = serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "http://127.0.0.1:9/authenticate", "fields": [], "needs_browser": false }], "provisional": false })).unwrap();
+    store::save_route(&sign_in).unwrap();
+    assert_eq!(lacks_value(&sign_in, &HashMap::new()).as_deref(), Some("username"));
+    assert_eq!(lacks_value(&sign_in, &HashMap::from([("username".to_string(), "a".to_string())])).as_deref(), Some("password"));
+    assert_eq!(lacks_value(&sign_in, &HashMap::from([("username".to_string(), "a".to_string()), ("password".to_string(), "b".to_string())])), None);
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let ask = |url: &str| {
+        let (n, a) = (node.clone(), a.clone());
+        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
+    };
+    // Past the route, on to the page: which here stops at the browser this call said it may not use.
+    let (_, said) = ask("http://127.0.0.1:9/login").unwrap_err();
+    assert!(said.contains("needs the node's browser") && !said.contains("username"), "{said}");
+    assert_eq!(store::load_route("sign").unwrap().stats.calls, 0, "nothing ran");
+    // With no page to go to, the agent hears what the route needs.
+    let (_, said) = ask("").unwrap_err();
+    assert!(said.contains("username"), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+}
