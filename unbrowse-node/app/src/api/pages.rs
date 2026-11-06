@@ -249,6 +249,8 @@ where
         running += mine.len();
         let (tx, run) = (tx.clone(), run.clone());
         tokio::spawn(async move {
+            // Pages go on being walked after the call that asked has answered: a restart waits for them all the same.
+            let _busy = crate::update::Busy::enter();
             let rest = mine.split_off(1);
             let first = mine.pop().expect("a site has a page");
             let one = |p: (usize, DoBody)| {

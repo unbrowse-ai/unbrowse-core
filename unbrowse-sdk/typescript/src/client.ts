@@ -23,13 +23,14 @@ export type UnbrowseNodeOptions = {
   session?: string;
   /**
    * Node.js only: start the node on this machine on the first request, when none answers (or no token is given), as
-   * `Unbrowse.start()` does with these options; `close()` stops it again. Off by default.
+   * `Unbrowse.start()` does with these options; `close()` stops it again, and the next request starts it again. Off
+   * by default.
    */
   autoStart?: boolean | StartOptions;
 };
 
 /** The node process a client started (`Unbrowse.start`), which `close()` stops. @internal */
-export type Started = { stop(): Promise<void> };
+export type Started = { stop(): Promise<void>; exited(): boolean };
 
 // Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
 const START = "./start.js";
@@ -150,6 +151,8 @@ export class UnbrowseNode {
   private started: Started | null = null;
   private autoStart: StartOptions | null;
   private starting: Promise<void> | null = null;
+  /** The node `autoStart` found or started, as far as this client has seen, is still there. */
+  private brought = false;
   private caps: Promise<Capabilities> | null = null;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
@@ -172,23 +175,32 @@ export class UnbrowseNode {
    * brought (or `UNBROWSE_BIN`'s, or `program`), with no window, waited for until it answers, and an agent token read
    * from it when none is given. No browser is needed: the node serves search, calls and whoami without one. `close()`
    * stops a node this started and leaves one that was running already. Without a node program, it says how to get one.
+   * A node that goes away later is brought back as `autoStart` does.
    */
   static async start(opts: StartOptions = {}): Promise<UnbrowseNode> {
     return (await starter()).start(opts);
   }
 
-  /** @internal Takes over the node `start` found or started. */
-  adopt(baseUrl: string, token: string | undefined, started: Started | null) {
+  /** @internal Takes over the node `start` found or started, and how to bring one back when it goes. */
+  adopt(baseUrl: string, token: string | undefined, started: Started | null, bring: StartOptions | null = this.autoStart) {
     this.baseUrl = trimBase(baseUrl);
     this.line = { ...this.line, baseUrl: this.baseUrl, token: token ?? this.line.token };
     this.started = started;
+    this.autoStart = bring;
+    this.brought = true;
     this.caps = null;
   }
 
-  /** Stops the node this client started (`start`, `autoStart`); a node that was running already is left running. */
+  /**
+   * Stops the node this client started (`start`, `autoStart`); a node that was running already is left running. A
+   * start still running finishes first, so its node is stopped too. A later request starts the node again, as the
+   * first one did.
+   */
   async close(): Promise<void> {
+    await this.starting?.catch(() => {});
     const s = this.started;
     this.started = null;
+    this.brought = false;
     if (s) await s.stop();
   }
 
@@ -196,21 +208,26 @@ export class UnbrowseNode {
     await this.close();
   }
 
-  /** Starts the node once, the first time a request needs it, when `autoStart` says to. */
+  /**
+   * Finds the node, when `autoStart` says to: the first time a request needs it, and again once it has gone. A node
+   * this client started is known gone by its process, so the request waits for the next one. One started elsewhere
+   * shows only as a request that couldn't reach it (`request`), which is answered as it failed: it may have been a
+   * write, and the node that takes the next request is a new one.
+   */
   private async ensureStarted(): Promise<void> {
-    if (!this.autoStart || this.started) return;
+    if (!this.autoStart || (this.brought && !this.started?.exited())) return;
     this.starting ??= (async () => {
+      // Its process has gone; this takes it off the list of what ends with the script.
+      await this.started?.stop();
+      this.started = null;
       // A token given in the options goes with it; one in the environment is for bring to weigh (it may be another node's).
       const opts: StartOptions = { ...this.autoStart, fetch: this.line.fetch };
       const found = await (await starter()).bring(opts);
       this.adopt(found.baseUrl, found.token, found.started);
-    })();
-    try {
-      await this.starting;
-    } catch (e) {
+    })().finally(() => {
       this.starting = null;
-      throw e;
-    }
+    });
+    await this.starting;
   }
 
   /** @internal */
@@ -223,7 +240,12 @@ export class UnbrowseNode {
         "unauthorized",
       );
     }
-    return send(this.line, method, path, { body, signal, timeoutMs });
+    try {
+      return await send(this.line, method, path, { body, signal, timeoutMs });
+    } catch (e) {
+      if ((e as { code?: unknown }).code === "unreachable" && !this.started) this.brought = false;
+      throw e;
+    }
   }
 
   /** One agent primitive, as its `/v1` route takes it, answering the node's wire record. */

@@ -850,6 +850,12 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
         })?,
     };
 
+    // A replacement a process died in the middle of leaves this profile's name empty, and Chrome would make a new one
+    // there with the owner's out of sight: every launch comes through here, so this is where it is finished.
+    if let Some(profile) = options.profile.as_deref().filter(|p| !is_chrome_profile_name(p)) {
+        crate::session::finish_replacing(Path::new(&expand_tilde(profile)));
+    }
+
     // Profile name preprocessing: if --profile is a Chrome profile name (not a
     // path), resolve it to a directory, copy the profile to a temp dir, and
     // rewrite options so the retry loop uses the copied profile.

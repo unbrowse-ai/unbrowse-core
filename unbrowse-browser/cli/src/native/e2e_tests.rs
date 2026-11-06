@@ -12837,6 +12837,72 @@ async fn e2e_removeinitscript_roundtrip() {
 
 /// Environment guard for binding tests: isolated socket dir (so binding
 /// files cannot leak between test runs) plus per-session env vars.
+/// A forward proxy that asks nothing itself, for a site behind it that asks for a login: what `Authorization` it was sent.
+async fn start_site_asking_for_login_behind_a_proxy() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = request.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")) {
+                    seen.lock().unwrap().push(line.to_string());
+                }
+                let body = "<!doctype html><title>asks</title>";
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"site\"\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (proxy, sent, handle)
+}
+
+/// A proxy's credentials are for the proxy. A site's own login prompt is the same event with another `source`, and any
+/// site could raise one to read them.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_sites_login_prompt_never_gets_the_proxys_credentials() {
+    let (proxy, sent, server) = start_site_asking_for_login_behind_a_proxy().await;
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true,
+        "proxy": { "server": proxy, "username": "proxy-user", "password": "proxy-pass" } });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let open = json!({ "id": "2", "action": "navigate", "url": "http://site.example/" });
+    let _ = execute_command(&open, &mut state).await;
+    let _ = execute_command(&json!({ "id": "3", "action": "close" }), &mut state).await;
+    server.abort();
+    let sent = sent.lock().unwrap();
+    assert!(sent.is_empty(), "the site was sent the proxy's login: {sent:?}");
+}
+
+/// A browser that dies comes back as the one that was launched: a session carrying on without its proxy, profile or
+/// identity would send its traffic somewhere the owner never chose.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_browser_that_died_comes_back_as_it_was_launched() {
+    let mut state = DaemonState::new();
+    let launch = json!({ "id": "1", "action": "launch", "headless": true, "userAgent": "as-launched/1.0" });
+    assert_success(&execute_command(&launch, &mut state).await);
+    let client = state.browser.as_ref().unwrap().client.clone();
+    let _ = client.send_command_no_params("Browser.close", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let open = json!({ "id": "2", "action": "navigate", "url": "data:text/html,<h1>back</h1>" });
+    assert_success(&execute_command(&open, &mut state).await);
+    assert_evaluate(&mut state, "3", "navigator.userAgent", json!("as-launched/1.0")).await;
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+}
+
 fn binding_test_env() -> (EnvGuard<'static>, tempfile::TempDir) {
     let guard = EnvGuard::new(&[
         "AGENT_BROWSER_SOCKET_DIR",
@@ -12855,6 +12921,91 @@ fn binding_test_env() -> (EnvGuard<'static>, tempfile::TempDir) {
 
 /// Launch a host Chrome and return (host_state, ws_url) for other sessions
 /// to attach to over CDP.
+/// A dialog pauses the page it opened on, whichever tab is active. That tab has to stay reachable, and an answer has to
+/// reach it: untracked, it could only time out, and `dialog accept` went to the active page and cleared the slot.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_dialog_on_a_tab_not_active_is_answered_on_that_tab() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<title>held</title><h1>held</h1>";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page, "tab": "held" }),
+        json!({ "id": "3", "action": "evaluate", "tab": "held",
+            "script": "setTimeout(() => { window.answer = confirm('sure?'); }, 300); true" }),
+        json!({ "id": "4", "action": "navigate", "url": "data:text/html,<h1>beside</h1>", "tab": "beside" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+    let beside = json!({ "id": "5", "action": "evaluate", "tab": "beside", "script": "1 + 1" });
+    assert_success(&execute_command(&beside, &mut state).await);
+    let status = execute_command(&json!({ "id": "6", "action": "dialog", "response": "status" }), &mut state).await;
+    assert_eq!(get_data(&status)["hasDialog"], true, "{status}");
+
+    // Reaching the tab is quick, and a command that needs its page says why it can't have it.
+    let started = std::time::Instant::now();
+    let held = json!({ "id": "7", "action": "evaluate", "tab": "held", "script": "1" });
+    let held = execute_command(&held, &mut state).await;
+    assert!(held["error"].as_str().is_some_and(|e| e.contains("dialog is blocking")), "{held}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    let accept = json!({ "id": "8", "action": "dialog", "response": "accept", "tab": "held" });
+    assert_success(&execute_command(&accept, &mut state).await);
+    let answered = json!({ "id": "9", "action": "evaluate", "tab": "held", "script": "window.answer" });
+    let answered = execute_command(&answered, &mut state).await;
+    assert_eq!(get_data(&answered)["result"], true, "{answered}");
+    assert!(state.pending_dialogs.is_empty());
+    assert_success(&execute_command(&json!({ "id": "10", "action": "close" }), &mut state).await);
+}
+
+/// A tab closed with its dialog open says no more about it: the slot must not outlive the page and stop every save.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_dialog_goes_with_its_tab() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": "data:text/html,<h1>a</h1>", "tab": "stays" }),
+        json!({ "id": "3", "action": "navigate", "url": "data:text/html,<h1>b</h1>", "tab": "goes" }),
+        json!({ "id": "4", "action": "evaluate", "tab": "goes", "script": "setTimeout(() => confirm('sure?'), 100); true" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_success(&execute_command(&json!({ "id": "5", "action": "tab_close", "tab": "goes" }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reply = execute_command(&json!({ "id": "6", "action": "evaluate", "tab": "stays", "script": "1" }), &mut state).await;
+    assert_success(&reply);
+    assert!(reply.get("warning").is_none(), "{reply}");
+    assert!(state.pending_dialogs.is_empty());
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+}
+
+/// The daemon answers an alert by itself, so a click whose press opened one has no `dialog` command to let go of its
+/// button: the next click read as a drag.
+#[tokio::test]
+#[ignore]
+async fn e2e_an_alert_on_a_press_leaves_no_button_down() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<button id=b style='width:200px;height:80px'>b</button><script>\
+        window.seen = []; const b = document.getElementById('b'); let first = true;\
+        b.addEventListener('mousedown', e => { seen.push('down:' + e.buttons); if (first) { first = false; alert('hi'); } });\
+        b.addEventListener('mouseup', () => seen.push('up'));</script>";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "click", "selector": "#b" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_success(&execute_command(&json!({ "id": "4", "action": "click", "selector": "#b" }), &mut state).await);
+    assert_eq!(state.mouse_state.buttons, 0);
+    assert_evaluate(&mut state, "5", "seen.join(',')", json!("down:1,up,down:1,up")).await;
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
+}
+
 async fn launch_binding_host(guard: &EnvGuard<'static>) -> (DaemonState, String) {
     guard.set("AGENT_BROWSER_SESSION", "e2e-bind-host");
     let mut host = DaemonState::new();

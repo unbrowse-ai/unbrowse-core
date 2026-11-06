@@ -20,13 +20,15 @@ fork ships only Chrome's own settings, never third-party stealth engines.
 
 ## Headless by default, headed when a person is needed
 
-The node runs Chrome headless. When the engine's `mint()` detects an
-unresolved challenge (a door it cannot pass), it escalates automatically:
-the headless browser closes and a headed instance launches in the same
-profile, so the person sees the challenge and the session values the
-headless walk earned carry over. A window appears only when a check
-genuinely needs a person; no window appears for sites whose door the
-headless browser clears.
+The node runs Chrome headless. When the engine's `mint()` meets a page that
+refuses it, it asks again in a browser that remembers nothing, then with a
+window, and what the site accepts takes the profile's place (the old one is
+kept under `refused/`). Only a refusal does that: a page that never answered
+(slow, unreachable, a browser that stopped talking) refused nothing, so it is
+asked again with a window in the same profile, and the profile stays. No window
+appears for sites whose door the headless browser clears. The swap's two renames
+are recorded first (`.<profile>.replacing`), and the next launch of that profile
+finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
 ## What the fork adds
 
@@ -34,7 +36,9 @@ headless browser clears.
 | --- | --- | --- |
 | HAR includes the headers actually sent and received, including `Cookie` and `Set-Cookie`, from Chrome's `Network.*ExtraInfo` events, whichever order they arrive in | `native/actions.rs` | Route learning has to trace session state; the main network events leave cookies out |
 | Passive capture: with `UNBROWSE_CAPTURE_DIR` set, each session appends `<dir>/<session>.jsonl`: every finished request (a HAR entry, with cookies and text bodies) and every page-driving action with what was typed. A value typed into a password, one-time-code or card field is marked secret. A typed field also records its own identity (`name`, `id`, `aria-label`, label text, then placeholder, first non-empty), so learned routes name inputs the way the page does instead of by CSS selector. Chrome holds some POST bodies back (`hasPostData` without inline data); those are fetched with `Network.getRequestPostData` after the event drain, so a POST-heavy flow (a purchase) captures its bodies. Beacon requests Chrome itself discards (no `hasPostData` at all) stay bodyless. | `native/capture.rs`, hooks in `native/actions.rs` | "Map while browsing": the node learns routes from what the agent already does, with no recording commands |
+| A compacted dashboard chat keeps its summary: the browser sends it back as a `system` message on every later turn, keeps every message the server kept, and compacting again changes nothing. Summarizing cuts a long message on a character's edge | `packages/dashboard/src/lib/chat-compaction.ts`, `components/chat-panel.tsx`, `native/stream/chat.rs` `cut_at_char` | The server holds nothing between turns, so the turn after a compaction had neither the old messages nor the summary while the chat said they were summarized. A message with a multi-byte character at byte 2000 panicked the request |
 | A click's cover check (`BLOCKER_AT_JS`) lets a cover that is part of the target's own control through: when the nearest element holding both the target and what sits over it holds no other control (and isn't the page's body), the click is the control's. A ripple over a styled checkbox's input, or the paragraph showing a select's value over its input, was refused as "covered" | `native/element.rs` | Component libraries draw their controls over the native input and take the click on the wrapper; refusing it left an agent no way to tick a box or open a select |
+| A dashboard session's rows and chat follow what really happened: "Starting..." and "Closing..." end on the command's answer or on time, a refused close says why, a closed session's chat is gone, what is cached for a port is dropped when the port changes hands, and each session keeps one chat that finishes and saves its turn while another session or side tab is on screen | `packages/dashboard/src/lib/session-lifecycle.ts`, `lib/chat-history.ts`, `lib/exec.ts`, `store/sessions.ts`, `store/chat-book.ts`, `components/chat-panel.tsx` | A failed close left a row with no menu for good, a chat cleared from `sessionStorage` lived in `localStorage`, and switching away mid-turn lost the turn while the browser kept going |
 | `fill` and `type` use a person's keys: the field's text is selected and deleted with Backspace (its own value setter only when the page refuses the key), then each character is a keyDown carrying its text and a keyUp, so the page sees keydown, keypress, beforeinput, input and keyup. Only a character with no key on a US layout is inserted with `Input.insertText`. Upstream inserted the whole value with `Input.insertText` (input events only) after setting `value = ''` | `native/interaction.rs` | A form that recomputes on key release (Vue/Vuetify `@keyup`) kept its old totals after a fill, and its model lost the value on save |
 
 Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
@@ -78,9 +82,35 @@ launch deleted `DevToolsActivePort` first, which is the only way back to the liv
 profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
 open. The port file counts only at the port the launch asked for, and the runtime pid file is written before it.
 
+## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
+
+Upstream took a session's files by their presence: any daemon could replace them and any CLI could delete them. Here a
+daemon holds an operating-system lock on `<session>.lock` from before it touches anything until it dies, however it
+dies. A second daemon leaves without touching a file, a cleanup takes the same lock first, and a process is signalled
+only while it holds the lock (`owned_daemon_pid`), so a reused pid can't be hit. A session held by something nobody can
+reach is stopped after 10 s (`settle_held_session`). The `.lock` file stays behind on purpose: removing it would let two
+processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
+it starting is said. On Windows a session is ready only at the port its daemon wrote.
+
+## A capture log counts as settled only once it is (`core/src/capture.rs`)
+
+`<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
+out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
+value `forget` is told is secret is replaced however short it is, where it stands on its own.
+
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
+
+## One browser's state is one value (`native/actions.rs` `PerBrowser`, `relaunch_browser`, `auth_challenge_answer`)
+
+What holds only for the open browser (its refs, frames, dialog, routes, origin headers, proxy login, input state, tab parking) lives in `PerBrowser`, and a close replaces it whole, so it can't miss a field. `DaemonState` reads through to it with `Deref`, so upstream's code that uses those fields stays as it is; a line naming `state.per_browser.x` is one where the borrow checker can't see through `Deref` beside another field. A new per-browser field goes on `PerBrowser`.
+
+A browser that dies comes back from the `launch` command it came from, with its proxy, profile and identity; upstream rebuilt it from the environment and the session carried on without them. `close` ends that. A proxy's login is given only to a prompt whose `authChallenge.source` is `Proxy`: upstream gave it to any site that answered 401.
+
+## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
+
+A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click left down because a dialog opened mid-click is let go once no dialog is open, whoever answered it: the daemon answers alerts itself.
 
 ## Long scripts, and a client that outlasts the daemon's own timeout
 

@@ -55,6 +55,11 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
                     if let Some((name, val)) = value.split_once('=') {
                         if let Some(end) = val.find(';') {
                             session.cookies.insert(name.trim().to_string(), val[..end].to_string());
+                            // The line's own `Domain` says how far the cookie goes, kept beside its value so a call
+                            // later sends it where this walk's browser did.
+                            if let Some(domain) = agent_browser_core::session::set_cookie_domain(value) {
+                                session.domains.insert(name.trim().to_string(), domain);
+                            }
                         }
                     }
                 }
@@ -451,6 +456,7 @@ impl BrowserMint {
             for (k, v) in cookies_sent_to(&jar, host) {
                 session.cookies.entry(k).or_insert(v);
             }
+            session.domains.extend(scopes_of(&cookies_of(&jar), host));
         }
         match trace {
             Ok(trace) => Sighting { trace, session },
@@ -487,6 +493,17 @@ pub fn sent_to(domain: &str, host: &str) -> bool {
 /// frame's and every other site's cookies too; sent along, they swell a request past what the site accepts.
 pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
     cookies_of(answer).into_iter().filter(|(_, _, d)| sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
+}
+
+/// The reach of the cookies a browser holds for `host`, by name: those set for a whole domain (DevTools reports
+/// them with the leading dot), so a caller can keep the `Domain` beside the jar's value and send the cookie where
+/// this browser would — down the site, as far as the domain goes. A cookie set for one host alone is left out: its
+/// host is the whole of its reach, and the jar alone says where it goes.
+pub fn scopes_of(held: &[(String, String, String)], host: &str) -> std::collections::HashMap<String, String> {
+    held.iter()
+        .filter(|(_, _, d)| d.starts_with('.') && sent_to(d, host))
+        .map(|(k, _, d)| (k.clone(), d.to_ascii_lowercase()))
+        .collect()
 }
 
 /// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
@@ -667,7 +684,9 @@ impl BrowserMint {
         // already held (SESSION, clearance) is not re-set by every response,
         // so the capture alone would hand plain HTTP a stale value.
         if let Ok(jar) = ab(&["--json", "cookies", "get"]) {
-            session.cookies.extend(cookies_sent_to(&jar, url.host_str().unwrap_or_default()));
+            let host = url.host_str().unwrap_or_default();
+            session.cookies.extend(cookies_sent_to(&jar, host));
+            session.domains.extend(scopes_of(&cookies_of(&jar), host));
         }
         Ok(session)
     }
@@ -804,12 +823,19 @@ mod tests {
         assert!(!sent_to("", "shop.test") && !sent_to(".", "shop.test"));
         let answer = r#"{"cookies":[{"name":"sid","value":"dummy","domain":"shop.test"},{"name":"pref","value":"p","domain":".shop.test"}]}"#;
         assert_eq!(cookies_sent_to(answer, "help.shop.test"), vec![("pref".to_string(), "p".to_string())]);
+        // And the reach of each is kept beside the value, for the calls that send them later: only the cookie set
+        // for the whole domain has a reach to keep.
+        assert_eq!(
+            scopes_of(&cookies_of(answer), "help.shop.test"),
+            std::collections::HashMap::from([("pref".to_string(), ".shop.test".to_string())])
+        );
+        assert!(scopes_of(&cookies_of(answer), "othershop.test").is_empty(), "a cookie's reach never leaves its site");
     }
 
     #[test]
     fn harvest_capture_reads_cookies_and_widget_tokens() {
         let log = [
-            r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/door","method":"GET","headers":[]},"response":{"status":200,"headers":[{"name":"set-cookie","value":"door=ok_123456789; Path=/"}]}}}"#,
+            r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/door","method":"GET","headers":[]},"response":{"status":200,"headers":[{"name":"set-cookie","value":"door=ok_123456789; Path=/"},{"name":"set-cookie","value":"site_pass=pass_99887766; Domain=x.example; Path=/"}]}}}"#,
             r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/submit?cf-turnstile-response=qry_987654321","method":"GET","headers":[],"postData":{"text":"note=plain"}},"response":{"status":200,"headers":[]}}}"#,
             r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/api","method":"POST","headers":[],"postData":{"text":"{\"cf-turnstile-response\":\"json_555444333\",\"keep\":\"yes\"}"}},"response":{"status":200,"headers":[]}}}"#,
         ]
@@ -819,5 +845,9 @@ mod tests {
         assert_eq!(session.tokens.get("cf-turnstile-response").map(String::as_str), Some("json_555444333"));
         // A later submission in the log wins: the freshest answer is kept.
         assert_ne!(session.tokens.get("cf-turnstile-response").map(String::as_str), Some("qry_987654321"));
+        // The cookie set for the site's domain keeps that domain beside its value; the host-only one has none:
+        // its host is the whole of its reach.
+        assert_eq!(session.domains.get("site_pass").map(String::as_str), Some(".x.example"));
+        assert!(!session.domains.contains_key("door"));
     }
 }

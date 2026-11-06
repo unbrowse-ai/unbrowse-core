@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -163,7 +164,8 @@ class UnbrowseNode:
     It defaults to one drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
 
     ``auto_start`` (``True``, or the options ``start`` takes as a dict) starts the node on this machine on the first
-    request when none answers, as ``Unbrowse.start()`` does; ``close()`` stops it again.
+    request when none answers, as ``Unbrowse.start()`` does; ``close()`` stops it again, and the next request starts it
+    again.
     """
 
     def __init__(
@@ -181,6 +183,10 @@ class UnbrowseNode:
         self.session = session or uuid.uuid4().hex
         self._started: Any = None
         self._caps: Optional[Capabilities] = None
+        # The node ``_auto`` found or started, as far as this client has seen, is still there.
+        self._brought = False
+        # One start at a time: a request made during one waits for it, and ``close`` stops what it brought.
+        self._starting = threading.Lock()
         # The address goes to the start only when it was named; a token only when it was given.
         self._auto: Optional[Dict[str, Any]] = None
         if auto_start:
@@ -192,7 +198,7 @@ class UnbrowseNode:
         (or ``UNBROWSE_BIN``'s, or ``program``), with no window, waited for until it answers, and an agent token read
         from it when none is given. No browser is needed: the node serves search, calls and whoami without one.
         ``close()`` stops a node this started and leaves one that was running already. Without a node program, it says
-        how to get one.
+        how to get one. A node that goes away later is brought back as ``auto_start`` does.
 
         Takes ``home`` (``UNBROWSE_HOME``), ``port`` (``UNBROWSE_PORT``), ``program``, ``token``, ``base_url``,
         ``ready_timeout`` (seconds, 60), ``env`` (more environment for the node), ``output`` (``"ignore"`` or
@@ -203,12 +209,16 @@ class UnbrowseNode:
         client_opts = {k: opts.pop(k) for k in ("timeout", "session") if k in opts}
         base_url, token, started = bring(**opts)
         node = cls(token=token, base_url=base_url, **client_opts)
-        node._started = started
+        node._started, node._auto, node._brought = started, opts, True
         return node
 
     def close(self) -> None:
-        """Stops the node this client started (``start``, ``auto_start``); a node that was running already is left."""
-        started, self._started = self._started, None
+        """Stops the node this client started (``start``, ``auto_start``); a node that was running already is left. A
+        start still running finishes first, so its node is stopped too. A later request starts the node again, as the
+        first one did."""
+        with self._starting:
+            started, self._started = self._started, None
+            self._brought = False
         if started is not None:
             started.stop()
 
@@ -219,17 +229,24 @@ class UnbrowseNode:
         self.close()
 
     def _ensure_started(self) -> None:
-        if self._auto is None or self._started is not None:
+        """Finds the node, when ``auto_start`` says to: the first time a request needs it, and again once it has gone. A
+        node this client started is known gone by its process, so the request waits for the next one. One started
+        elsewhere shows only as a request that couldn't reach it (``_request``), which is answered as it failed: it may
+        have been a write, and the node that takes the next request is a new one."""
+        if self._auto is None:
             return
         from .start import bring
 
-        opts, self._auto = self._auto, None
-        try:
-            base_url, token, started = bring(**opts)
-        except Exception:
-            self._auto = opts
-            raise
-        self.base_url, self._token, self._started, self._caps = base_url.rstrip("/"), token, started, None
+        with self._starting:
+            if self._brought and not (self._started is not None and self._started.exited):
+                return
+            if self._started is not None:
+                # Its process has gone; this takes it off the list of what ends with the script.
+                self._started.stop()
+                self._started = None
+            base_url, token, started = bring(**self._auto)
+            self.base_url, self._token, self._started, self._caps = base_url.rstrip("/"), token, started, None
+            self._brought = True
 
     def __repr__(self) -> str:
         # Never the token.
@@ -243,7 +260,12 @@ class UnbrowseNode:
                 401,
                 "unauthorized",
             )
-        return _send(self.base_url, self._token, method, path, body, timeout or self.timeout)
+        try:
+            return _send(self.base_url, self._token, method, path, body, timeout or self.timeout)
+        except UnbrowseError as e:
+            if e.code == "unreachable" and self._started is None:
+                self._brought = False
+            raise
 
     def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
