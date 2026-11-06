@@ -155,6 +155,61 @@ test "overview shows the node, its routes and what needs a look" {
     snap(&t, "test-overview");
 }
 
+const wallet_leaving = "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"epoch\":10,\"held\":0,\"deposit\":30,\"pending_withdrawal\":20,\"withdraw_epoch\":12}";
+
+test "asking to withdraw offers what isn't leaving already, and says the two days start over" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.wallet, wallet_leaving);
+    a.money_advanced = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try t.clickText("Ask to withdraw");
+    t.settle(1);
+    try std.testing.expect(t.containsText("10.00 USDC available."));
+    try std.testing.expect(t.containsText("starts the two days over for all of it"));
+}
+
+test "a withdrawal ready to complete is said before asking again would move it" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":30,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
+    a.money_advanced = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try t.clickText("Ask to withdraw");
+    t.settle(1);
+    try std.testing.expect(t.containsText("complete it first"));
+}
+
+test "a withdrawal says what is really left to go" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.wallet, "{\"epoch\":12,\"held\":0,\"deposit\":5,\"pending_withdrawal\":20,\"withdraw_epoch\":12}");
+    a.money_advanced = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3000 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.containsText("what's left to go"));
+}
+
 test "Rotate says what it does and moves nothing until the owner confirms" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
