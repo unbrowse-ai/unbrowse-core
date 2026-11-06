@@ -17,6 +17,7 @@ const activity = @import("screens/activity.zig");
 const access = @import("screens/access.zig");
 const wallet = @import("screens/wallet.zig");
 const vault = @import("screens/vault.zig");
+const links = @import("screens/links.zig");
 const settings = @import("screens/settings.zig");
 const board = @import("screens/board.zig");
 const live_screen = @import("screens/live.zig");
@@ -65,6 +66,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     routes.dialogs(a, c);
     wallet.dialogs(a, c);
     vault.dialogs(a, c);
+    links.dialogs(a, c);
     a.toaster.view(c);
 }
 
