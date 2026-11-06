@@ -74,6 +74,12 @@ refused instead of launching a browser, which would have none of the site's laun
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
 
+## One browser's state is one value (`native/actions.rs` `PerBrowser`, `relaunch_browser`, `auth_challenge_answer`)
+
+What holds only for the open browser (its refs, frames, dialog, routes, origin headers, proxy login, input state, tab parking) lives in `PerBrowser`, and a close replaces it whole, so it can't miss a field. `DaemonState` reads through to it with `Deref`, so upstream's code that uses those fields stays as it is; a line naming `state.per_browser.x` is one where the borrow checker can't see through `Deref` beside another field. A new per-browser field goes on `PerBrowser`.
+
+A browser that dies comes back from the `launch` command it came from, with its proxy, profile and identity; upstream rebuilt it from the environment and the session carried on without them. `close` ends that. A proxy's login is given only to a prompt whose `authChallenge.source` is `Proxy`: upstream gave it to any site that answered 401.
+
 ## Long scripts, and a client that outlasts the daemon's own timeout
 
 - `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s
