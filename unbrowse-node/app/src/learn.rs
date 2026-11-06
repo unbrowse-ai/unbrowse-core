@@ -448,7 +448,7 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
     // Only for a page people read: an address that answers with data itself is the call, and its pieces are inputs
     // only where its answer says them back.
     let a_page = trace.exchanges.iter().any(|e| e.url.path() == u.path() && e.url.host_str() == u.host_str() && e.response_mime.contains("html"));
-    if a_page && wants_one(goal) && segs.iter().filter(|s| !s.is_empty()).count() >= 2 {
+    if a_page && !goal.trim().is_empty() && wants_one(goal) && segs.iter().filter(|s| !s.is_empty()).count() >= 2 {
         if let Some((i, _)) = segs.iter().enumerate().rev().find(|(_, s)| !s.is_empty()) {
             at.insert(i);
         }
@@ -2430,20 +2430,39 @@ fn learn_from_session(
             // the page showed: the page the flow opened, as its document was served, and what the agent read off it
             // (`shows_nothing`).
             let shown = page_shown((0..trace.exchanges.len()).filter(|&i| in_flow(i) && is_opened(&trace.exchanges[i])).map(|i| &trace.exchanges[i]), &page, &read);
+            // A call the page's own script spells, answering with data, is what the page shows: its document scores higher
+            // for being the page, and replayed alone is the empty table the script fills. The script asked for it, so the
+            // pieces of the page's address say nothing of it (a file name is no subject, and nothing to send): it is held
+            // to what the goal asks, and to what the page's query asked.
+            let fills = |i: usize| !trace.exchanges[i].is_main_document() && trace.exchanges[i].json_body().is_some() && shown.asks_for(&trace.exchanges[i]);
+            let queried: Vec<String> = walk_inputs(&page, &[]).into_iter().map(|i| i.value).collect();
             let passes = |i: usize| {
-                goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace), trace).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
+                goal.is_none_or(|g| {
+                    let (about, asked) = if fills(i) { ("", &queried) } else { (page.as_str(), &values) };
+                    fails_goal(&trace.exchanges[i], g, about, asked, &landed(trace), trace).is_none()
+                }) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
             };
             // With a goal, the rule picks as a walk's does (`rule_pick`): by what each answer holds of the goal (records
             // that say back what was asked over a call that only scores higher), not by score alone.
             let ruled = goal.and_then(|g| rule_pick(trace, &view, g, &values, scores.clone()).ok()).filter(|(i, _)| passes(*i));
+            // Over the page, the call that fills it, when one holds what the goal asks.
+            let filler = scores.iter().find(|c| !c.2 && fills(c.1) && passes(c.1)).map(|c| (c.1, c.3.clone()));
+            let ruled = match (ruled, filler) {
+                (Some((i, _)), Some(call)) if trace.exchanges[i].is_main_document() => Some(call),
+                (ruled, _) => ruled,
+            };
             match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
                 None => match ruled {
                     Some((i, reasons)) => (i, "the rule", reasons),
-                    None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
-                        Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                        None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
-                    },
+                    None => {
+                        let passing: Vec<_> = scores.into_iter().filter(|s| !s.2 && passes(s.1)).collect();
+                        let best = passing.iter().position(|s| fills(s.1)).unwrap_or(0);
+                        match passing.into_iter().nth(best) {
+                            Some((_, i, _, reasons)) => (i, "the rule", reasons),
+                            None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                        }
+                    }
                 },
             }
         }
@@ -3091,6 +3110,76 @@ mod tests {
         assert_eq!(fails_goal(&all, goal, "https://ex.example/prices", &[], "", &no_walk()), None);
         let config = walked("GET", "https://ex.example/api/config", &rows(&["A", "B", "C"]), false);
         assert!(fails_goal(&config, "list crypto prices with name and price", "https://ex.example/prices", &[], "", &no_walk()).is_some());
+    }
+
+    /// A page read by browsing, with what the node's browser logged of it: the document and the calls after it.
+    fn read_by_browsing(document: &str, calls: &[(&str, &str)]) -> unbrowse_learn::session::Session {
+        let entry = |t: f64, kind: &str, url: &str, mime: &str, body: &str| {
+            serde_json::json!({ "type": "exchange", "t": t, "resourceType": kind, "entry": { "_resourceType": kind,
+                "request": { "method": "GET", "url": url, "headers": [] },
+                "response": { "status": 200, "headers": [], "content": { "mimeType": mime, "text": body } } } })
+        };
+        let page = "https://bank.example/bank/overview.htm";
+        let mut lines = vec![
+            serde_json::json!({ "type": "action", "t": 1.0, "action": "navigate", "value": page }),
+            entry(1.5, "Document", page, "text/html", document),
+        ];
+        lines.extend(calls.iter().enumerate().map(|(n, (url, body))| entry(2.0 + n as f64, "XHR", url, "application/json", body)));
+        unbrowse_learn::session::Session::from_log(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")).unwrap()
+    }
+
+    /// The walk that exposed it: an accounts page serves an empty table, and its script fills it from a call the script
+    /// spells. Read by browsing with no goal stated, the document outscored the call, so the route read an empty table
+    /// for ever after and answered ok. The call the page asks for is what the page shows.
+    #[test]
+    fn a_page_its_script_fills_is_learned_from_the_call() {
+        let document = r#"<html><head><title>Accounts Overview</title></head><body><h1>Accounts Overview</h1>
+            <table id="accounts"><thead><tr><th>Account</th><th>Balance</th></tr></thead><tbody></tbody></table>
+            <a href="about.htm">About</a><a href="contact.htm">Contact</a><a href="services.htm">Services</a><a href="news.htm">News</a><a href="admin.htm">Admin</a>
+            <p>Balance includes deposits that may be subject to holds. Please review the terms of your account for more details about when funds become available.</p>
+            <script>$.get("services_proxy/bank/customers/" + 29528 + "/accounts", draw);</script></body></html>"#;
+        let accounts = r#"[{"id":103254,"customerId":29528,"type":"CHECKING","balance":515.5},{"id":103255,"customerId":29528,"type":"SAVINGS","balance":100.0}]"#;
+        let session = read_by_browsing(document, &[("https://bank.example/bank/services_proxy/bank/customers/29528/accounts", accounts)]);
+        let Ok(Outcome::Route { route, .. }) = learn_from_session(&session, "bank.example", None, 0.0, 0.0, 100.0, "w", &no_eye, None) else { panic!("a route") };
+        assert!(route.path.ends_with("/customers/29528/accounts"), "{}", route.path);
+        let Ok(Outcome::Route { route, .. }) = learn_from_session(&session, "bank.example", Some("read the account balances"), 0.0, 0.0, 100.0, "w", &no_eye, None) else { panic!("a route") };
+        assert!(route.path.ends_with("/customers/29528/accounts"), "with a goal too: {}", route.path);
+    }
+
+    /// Being spelled by the page's script doesn't make a call the answer: it must still hold what the goal asks. A page
+    /// that fetches its menu that way, and a goal for prices the menu doesn't hold, doesn't get the menu.
+    #[test]
+    fn a_call_the_script_spells_is_still_held_to_the_goal() {
+        let rows: String = (0..30).map(|n| format!("<tr><td>Lamp {n}</td><td>${n}.00</td></tr>")).collect();
+        let document = format!(r#"<html><head><title>Lamps</title></head><body><h1>Lamps</h1><table>{rows}</table>
+            <a href="a.htm">A</a><a href="b.htm">B</a><a href="c.htm">C</a><a href="d.htm">D</a><a href="e.htm">E</a>
+            <script>$.get("services_proxy/menu/items/" + 29528 + "/links", draw);</script></body></html>"#);
+        let menu = r#"[{"label":"Home","href":"/"},{"label":"About","href":"/about"},{"label":"Contact","href":"/contact"}]"#;
+        let session = read_by_browsing(&document, &[("https://bank.example/bank/services_proxy/menu/items/29528/links", menu)]);
+        let out = learn_from_session(&session, "bank.example", Some("read the lamp prices"), 0.0, 0.0, 100.0, "w", &no_eye, None);
+        if let Ok(Outcome::Route { route, .. }) = out {
+            assert!(!route.path.contains("menu"), "{}", route.path);
+        }
+    }
+
+    /// A page that shows its data in what it serves stays the page: a call beside it that its script never spells isn't
+    /// what fills it.
+    #[test]
+    fn a_page_holding_its_own_data_stays_the_page() {
+        let rows: String = (0..30).map(|n| format!("<tr><td>Lamp number {n}</td><td>${n}.00</td></tr>")).collect();
+        let document = format!(r#"<html><head><title>Lamps</title></head><body><h1>Lamps</h1><table>{rows}</table>
+            <a href="a.htm">A</a><a href="b.htm">B</a><a href="c.htm">C</a><a href="d.htm">D</a><a href="e.htm">E</a></body></html>"#);
+        let session = read_by_browsing(&document, &[("https://bank.example/bank/api/flags", r#"[{"id":1,"on":true},{"id":2,"on":false}]"#)]);
+        let Ok(Outcome::Route { route, .. }) = learn_from_session(&session, "bank.example", None, 0.0, 0.0, 100.0, "w", &no_eye, None) else { panic!("a route") };
+        assert!(route.path.contains("overview.htm") || route.path.contains("{path"), "{}", route.path);
+    }
+
+    /// With no goal stated, nothing was asked for, so no piece of a page's own address is a caller's value: a file name
+    /// read as "the thing the page is about" came out as an input named for the word before it.
+    #[test]
+    fn with_no_goal_a_pages_address_holds_no_input() {
+        let trace = Trace { exchanges: vec![walked("GET", "https://bank.example/bank/overview.htm", "<html><body>Overview</body></html>", true)], inputs: Vec::new() };
+        assert_eq!(path_inputs("https://bank.example/bank/overview.htm", "", &trace).0, Vec::<(String, String)>::new());
     }
 
     /// A path is read by its words: `read` names nothing in `unread-message-count`.
