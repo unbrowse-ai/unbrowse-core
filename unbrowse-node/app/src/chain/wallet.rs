@@ -1,6 +1,7 @@
 //! The fee split, the owner's wallet and earnings, the faucet, deposits and withdrawals.
 
 use super::*;
+use crate::inflight::{self, Settled};
 
 /// How the contract splits each fee, in percent: `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT` and `HOLDERS_PCT` in
 /// `LeanSettlement.sol` (spec §47.2), and the burn, the rest. The node's one statement of it: what it reads earnings
@@ -261,6 +262,20 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
+    // An earlier deposit may still land, and the chain takes a second as a second. Asked again for what already went in,
+    // this is that deposit.
+    match inflight::settle(&p, DEPOSIT).await? {
+        Settled::Clear => {}
+        Settled::Waiting(s) => return Err(format!("an earlier deposit of {} USDC ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.amount, s.tx)),
+        Settled::Landed(s, r) => {
+            let tx = tx_hash(&r);
+            log("Moved USDC into your agents' deposit", "deposit", Some(s.amount), &tx, None);
+            inflight::done(DEPOSIT)?;
+            if s.amount == amount {
+                return Ok(tx);
+            }
+        }
+    }
     // Where Settlement's USDC is the chain's gas, the deposit and the gas are one balance: a deposit never takes what
     // the node keeps to claim a full batch of what its agents signed (`claim_reserve`).
     if let Some(net) = chain.network().filter(|n| gas_is_usdc(n, &d)) {
@@ -295,16 +310,19 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
     let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
     let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
-    let calls = vec![(d.settlement, Bytes::from(call.abi_encode()))];
-    let receipts = crate::rpc::batch(&p, calls, "the deposit").await?;
-    let last = receipts.last().ok_or("the deposit sent nothing")?;
-    if receipts.iter().any(|r| !r.status()) {
+    let call = alloy::contract::CallBuilder::new_raw(&p, Bytes::from(call.abi_encode())).to(d.settlement);
+    let receipt = crate::rpc::once!(call, DEPOSIT, amount, None, "the deposit");
+    if !receipt.status() {
         return Err("the deposit was reverted".into());
     }
-    let tx = tx_hash(last);
+    let tx = tx_hash(&receipt);
     log("Moved USDC into your agents' deposit", "deposit", Some(amount), &tx, None);
+    inflight::done(DEPOSIT)?;
     Ok(tx)
 }
+
+/// What a deposit is kept under while it is out (`inflight`).
+const DEPOSIT: &str = "deposit";
 
 /// How long a deposit's authorisation is good for: long enough for the write and its retries.
 pub(super) const DEPOSIT_AUTH_SECS: u64 = 3_600;
@@ -366,6 +384,17 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
+    // A deposit that is out shows in no balance yet: the balance read below would call for it again. One that landed
+    // is this pass's top-up, and the next pass reads the balance with it in.
+    match inflight::settle(&p, DEPOSIT).await? {
+        Settled::Clear => {}
+        Settled::Waiting(_) => return Ok(None),
+        Settled::Landed(s, r) => {
+            log("Moved USDC into your agents' deposit", "deposit", Some(s.amount), &tx_hash(&r), None);
+            inflight::done(DEPOSIT)?;
+            return Ok(Some(s.amount));
+        }
+    }
     let s = LeanSettlement::new(d.settlement, &p);
     let deposited = s.account(me).call().await.map_err(|e| e.to_string())?.balance;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
