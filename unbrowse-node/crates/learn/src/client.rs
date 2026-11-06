@@ -836,11 +836,12 @@ fn session_gone(e: &ReplayError) -> bool {
 }
 
 /// Whether a fresh walk of the route's page could mend this failure. A value the caller didn't give, a file it named
-/// wrongly, a request the call's rule refused and an address that can't be made are the same after any walk, and a
-/// site answering 5xx is down rather than moved. 503 is the exception: it is how a door refuses (`Trace::door`).
+/// wrongly, a request or a redirect the call's rule refused and an address that can't be made are the same after any
+/// walk, and a site answering 5xx is down rather than moved. 503 is the exception: it is how a door refuses
+/// (`Trace::door`).
 fn a_walk_can_mend(e: &ReplayError) -> bool {
     match e {
-        ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) => false,
+        ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) | ReplayError::RefusedHop(_) => false,
         ReplayError::Failed { status, .. } => *status < 500 || *status == 503,
         _ => true,
     }
@@ -1050,7 +1051,7 @@ mod tests {
     #[test]
     fn a_walk_is_only_for_what_a_walk_can_mend() {
         let failed = |status| ReplayError::Failed { step: 1, url: String::new(), status, body: String::new() };
-        for e in [ReplayError::MissingInput("q".into()), ReplayError::BadUrl("x".into()), ReplayError::Refused("x".into()), failed(500), failed(502), failed(504)] {
+        for e in [ReplayError::MissingInput("q".into()), ReplayError::BadUrl("x".into()), ReplayError::Refused("x".into()), ReplayError::RefusedHop("x".into()), failed(500), failed(502), failed(504)] {
             assert!(!a_walk_can_mend(&e), "{e}");
         }
         for e in [failed(403), failed(404), failed(422), failed(429), failed(503), ReplayError::Transport("x".into())] {
