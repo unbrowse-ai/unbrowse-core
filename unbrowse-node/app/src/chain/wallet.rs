@@ -17,11 +17,6 @@ pub struct Split {
 pub const SPLIT: Split = Split { contributor: 55, site: 30, platform: 5, serving: 5, burn: 5 };
 
 impl Split {
-    /// The contributor's share, as a fraction of the fee.
-    pub fn contributor_share(self) -> f64 {
-        f64::from(self.contributor) / 100.0
-    }
-
     /// As the activity log says it.
     pub fn said(self) -> String {
         format!(
@@ -178,39 +173,22 @@ pub fn signed_unclaimed(epoch: u64) -> f64 {
     unclaimed(&dir().join("receipts"), epoch).unwrap_or(0.0)
 }
 
-/// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
-/// entries (Claimed), less what the line's route pool took (`RouteStakes.Pooled`, the log just before the line's
-/// `Claimed`); what it collected from route pools (PoolCollected); and everything claims and collections credited it
+/// What this identity earned, read back from the chain's events: its take of each claimed line of its entries
+/// ([`crate::earnings::takes`], the one reading Earnings and the leaderboard show too); what it collected from route pools (PoolCollected); and everything claims and collections credited it
 /// (Vesting, and BondWithheld while it lists, swapped or waiting), whose rest is the serving share of the lines that
 /// named it as their server, whatever it holds on chain.
 pub(super) async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
-    let s = LeanSettlement::new(d.settlement, p);
     let day_of = |n: Option<u64>| async move {
         match n {
             Some(n) => p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp / EPOCH).unwrap_or(0),
             None => 0,
         }
     };
-    let claimed = settlement_logs(p, d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, None).await?;
-    // What each line's route pool took, keyed by the transaction and the index of the line's Claimed log after it.
-    let stakes = stakes_of(p, d).await?;
-    let pooled_filter = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Pooled::SIGNATURE_HASH);
-    let mut pooled: std::collections::HashMap<(Option<FixedBytes<32>>, u64), U256> = Default::default();
-    for l in logs(p, pooled_filter, d.block, None).await? {
-        let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) else { continue };
-        if let Some(i) = l.log_index {
-            pooled.insert((l.transaction_hash, i + 1), ev.amount);
-        }
-    }
     let mut out = Earned::default();
-    for l in claimed {
-        let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
-        if s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?.contributor == me {
-            let took = l.log_index.and_then(|i| pooled.get(&(l.transaction_hash, i))).map(|a| d.usdc_f(*a)).unwrap_or(0.0);
-            out.entries += d.usdc_f(ev.amount) * SPLIT.contributor_share() - took;
-            out.lines += 1;
-        }
+    for t in crate::earnings::takes(p, d).await?.into_iter().filter(|t| t.contributor == me) {
+        out.entries += d.usdc_f(t.take);
+        out.lines += 1;
     }
     let mine = |event: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event).topic1(me.into_word());
     for l in logs(p, mine(LeanSettlement::PoolCollected::SIGNATURE_HASH), d.block, None).await? {
