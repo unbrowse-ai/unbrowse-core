@@ -1681,11 +1681,48 @@ fn by_loading(goal: &str) -> Result<(), String> {
 /// Why a walk kept no route: the page has to be driven.
 const NEEDS_HANDS: &str = "loading the page sends no call that answers the goal: it needs clicks or typing";
 
+/// How many tries of a route's page may fail before the node stops: each runs a browser, and a site that refuses an empty
+/// profile would refuse it every time.
+const PAGE_TRIES: u8 = 3;
+
+/// How long after a try that read nothing the next may run, however often the route is called.
+const PAGE_TRY_GAP: u64 = 6 * 3600;
+
+/// Whether `route`'s page may be tried at `now`.
+fn page_try_due(route: &Route, now: u64) -> bool {
+    !route.write && !route.tried_page && route.socket.is_none() && route.fetched.is_none() && route.page_tries.failed < PAGE_TRIES && now >= route.page_tries.at.saturating_add(PAGE_TRY_GAP)
+}
+
+/// What a try of the page leaves on the route, which reads it (`trace`) or doesn't. What didn't read the page says nothing
+/// of what it offers, so the route stays to be tried again, until `PAGE_TRIES` have failed.
+fn page_tried(route: &mut Route, trace: Option<&Trace>, now: u64) {
+    match trace {
+        Some(t) => {
+            route.tried_page = true;
+            what_the_page_took(route, t);
+        }
+        None => {
+            route.page_tries.failed = route.page_tries.failed.saturating_add(1);
+            route.page_tries.at = now;
+            route.tried_page = route.page_tries.failed >= PAGE_TRIES;
+        }
+    }
+}
+
 /// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found.
 fn try_the_page_later(route: &Route) {
-    if !cfg!(test) && !route.write && !route.tried_page && route.socket.is_none() && route.fetched.is_none() {
+    if !cfg!(test) && page_try_due(route, store::now()) {
         let id = route.id.clone();
         std::thread::spawn(move || try_the_page(&id));
+    }
+}
+
+/// A call of `route` passed: a route in use whose page a try didn't read is worth trying again, within the same bounds. A
+/// route no try has come up for yet (one from before tries) isn't: nothing failed, and a passed call is no reason to
+/// start browsers for every old route at once.
+pub(crate) fn try_the_page_again(route: &Route) {
+    if route.page_tries.at > 0 {
+        try_the_page_later(route);
     }
 }
 
@@ -1694,7 +1731,11 @@ fn try_the_page_later(route: &Route) {
 /// in, whatever the page does. A site that won't answer an empty profile simply shows nothing here.
 fn try_the_page(id: &str) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let Ok(_one) = ONE_AT_A_TIME.try_lock() else { return };
+    let Ok(_one) = ONE_AT_A_TIME.try_lock() else {
+        // Another route's try has the one place: this one's comes up again on a call that passes.
+        let _ = store::update_route(id, |r| r.page_tries.at = store::now());
+        return;
+    };
     let settings = store::load_settings();
     let Some(route) = store::load_route(id).filter(|r| !settings.paused && store::excluded_host(r, &settings.excluded).is_none()) else { return };
     let Some(host) = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)) else { return };
@@ -1716,13 +1757,8 @@ fn try_the_page(id: &str) {
     let walked = url::Url::parse(&route.root).ok().map(|u| mint.mint(&u));
     let trace = walked.filter(Result::is_ok).and_then(|_| trace_from_walk(&dir, &session));
     let _ = std::fs::remove_dir_all(&dir);
-    let found = store::update_route(id, |r| {
-        r.tried_page = true;
-        if let Some(t) = &trace {
-            what_the_page_took(r, t);
-        }
-    });
-    if let Ok(Some(r)) = found {
+    let found = store::update_route(id, |r| page_tried(r, trace.as_ref(), store::now()));
+    if let (Ok(Some(r)), true) = (found, trace.is_some()) {
         eprintln!("   [try] {}: takes {}", r.what, r.inputs.iter().filter(|i| i.optional).map(|i| i.name.as_str()).collect::<Vec<_>>().join(", "));
     }
 }
@@ -2264,6 +2300,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
     Ok(Route {
         paging: None,
         tried_page: false,
+        page_tries: store::PageTries::default(),
         asked: Vec::new(),
         id,
         site,
@@ -2602,6 +2639,41 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 #[cfg(test)]
 mod tests {
+    /// A try that read nothing says nothing of the page: the route stays to be tried, but a site that refuses an empty
+    /// profile costs a browser `PAGE_TRIES` times at most, however often the route is called.
+    #[test]
+    fn a_try_that_read_nothing_is_tried_again_a_few_times_at_most() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "fields": [], "needs_browser": false }] })).unwrap();
+        let mut route = Route::from_graph("r".into(), "list items".into(), "https://shop.example/".into(), graph).unwrap();
+        let start = 1_000_000;
+        assert!(page_try_due(&route, start), "a route just learned");
+        page_tried(&mut route, None, start);
+        assert!(!route.tried_page, "a browser that didn't start read nothing");
+        assert!(!page_try_due(&route, start + 60), "and not again on the next call");
+        assert!(page_try_due(&route, start + PAGE_TRY_GAP));
+        let mut browsers = 1;
+        for minute in 1..(60 * 24 * 30) {
+            let now = start + minute * 60;
+            if page_try_due(&route, now) {
+                browsers += 1;
+                page_tried(&mut route, None, now);
+            }
+        }
+        assert_eq!(browsers, PAGE_TRIES, "a call a minute for a month");
+        assert!(route.tried_page, "and the node stops");
+        // A try that reads the page ends it, whatever came before.
+        let mut read = Route { tried_page: false, page_tries: store::PageTries { failed: 1, at: start }, ..route.clone() };
+        page_tried(&mut read, Some(&Trace { exchanges: Vec::new(), inputs: Vec::new() }), start + PAGE_TRY_GAP);
+        assert!(read.tried_page && !page_try_due(&read, start + 2 * PAGE_TRY_GAP));
+        assert_eq!(read.page_tries.failed, 1);
+        // Learning the call again says nothing of the page: the count stands, and no browser comes of it.
+        let _home = store::scratch_home("page-tries");
+        store::save_route(&route).unwrap();
+        let fresh = Route { tried_page: false, page_tries: store::PageTries::default(), ..route.clone() };
+        let (again, _) = store::keep_learned(fresh).unwrap();
+        assert!(!page_try_due(&again, start + 100 * PAGE_TRY_GAP));
+    }
+
     use super::*;
 
     /// The rule's pick from a walk already recorded, without a browser: `UNBROWSE_WALK` is a capture log
