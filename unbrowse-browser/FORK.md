@@ -167,7 +167,9 @@ A plain refusal or a page that never answered closes the walk's tab: it shows a 
 
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
 
-A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click left down because a dialog opened mid-click is let go once no dialog is open, whoever answered it: the daemon answers alerts itself.
+A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click or a drag left down because a dialog opened mid-way is let go once no dialog holds its page, whoever answered it: the daemon answers alerts itself. `mousedown`, `mouseup`, `mousemove`, `drag` and raw mouse input stop at a dialog and say `dialogOpened`, where upstream's waited out the 30 s DevTools timeout holding the state lock; a button pressed by `mousedown` stays the caller's to release.
+
+The pointer is one for each page, as Chrome has it (`follow_pointer_to_active_page`): a button held on one tab isn't held on another. It records an event only once Chrome took it, and a drag that fails after its press lets go.
 
 ## A ref lives as long as its document (`native/element.rs` `ref_still_in_its_document`, `native/actions.rs` `forget_document`)
 
