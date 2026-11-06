@@ -576,6 +576,18 @@ pub fn held_listing(chain: &chain::Chain, entry: FixedBytes<32>) -> Option<Prove
     held_listing_at(&chain.deployed().ok()?, entry)
 }
 
+/// The site and words of every entry this node holds a listing of, read as `held_listing_at` reads one entry: its own
+/// newest listing of the body, else the newest it read and kept.
+pub fn held_names(d: &chain::Deployment) -> std::collections::HashMap<FixedBytes<32>, (String, String)> {
+    let known: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
+    let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
+    let mut read: Vec<SignedListing> = known.into_values().map(|p| p.listing).collect();
+    read.sort_by_key(|l| l.version);
+    let mut own: Vec<SignedListing> = book.listings.into_iter().map(|k| k.listing).collect();
+    own.sort_by_key(|l| l.version);
+    read.into_iter().chain(own).map(|l| (l.entry(), (l.site, l.terms.description))).collect()
+}
+
 /// `held_listing`, for the deployment `d`.
 pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<Proven> {
     let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);

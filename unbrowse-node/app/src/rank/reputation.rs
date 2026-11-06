@@ -337,6 +337,16 @@ fn route_key(site: &str, what: &str) -> (String, BTreeSet<String>) {
     (site.to_lowercase(), unbrowse_learn::goal::words(what))
 }
 
+/// The route `e` is an entry of. The chain keeps a hash of a site and none of the words, so an entry whose listing this
+/// node hasn't read has neither here (`chain::reputation_history`): it stands alone until it does, or every such entry,
+/// on every site, would be one route with one default.
+fn route_of_entry(e: &Listed) -> (String, BTreeSet<String>) {
+    match e.site.is_empty() && e.what.is_empty() {
+        true => (String::new(), BTreeSet::from([format!("{:#x}", e.id)])),
+        false => route_key(&e.site, &e.what),
+    }
+}
+
 /// The payment graph: who each wallet reaches in one edge.
 struct Graph(HashMap<Address, Vec<Address>>);
 
@@ -470,7 +480,7 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| (entries[i].listed_at, entries[i].id));
     for &i in &order {
-        let key = route_key(&entries[i].site, &entries[i].what);
+        let key = route_of_entry(&entries[i]);
         let r = match keys.iter().position(|k| *k == key) {
             Some(r) => r,
             None => {
@@ -865,6 +875,18 @@ mod tests {
         fn at(&self, epoch: u64) -> Standings {
             standings(&self.h, epoch, &NoProofYet)
         }
+    }
+
+    /// The chain keeps a hash of an entry's site and none of its words, so an entry this node read no listing of has no
+    /// name here. Two of those on different sites aren't one route: they would compete for one default, and the first
+    /// listed would stand in for every entry nobody here has read.
+    #[test]
+    fn entries_with_no_listing_read_are_never_one_route() {
+        let mut t = Script::default();
+        let (a, b) = (t.list(1, 1, "", "", 1), t.list(2, 2, "", "", 1));
+        let s = standings(&t.h, 5, &NoProofYet);
+        assert_eq!(s.routes.len(), 2);
+        assert_ne!(s.route_of(a).map(|r| r.entries[0].entry), s.route_of(b).map(|r| r.entries[0].entry));
     }
 
     fn default_of(s: &Standings, entry: B256) -> Option<B256> {

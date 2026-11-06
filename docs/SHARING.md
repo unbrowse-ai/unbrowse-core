@@ -323,8 +323,10 @@ The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-
 
 Several contributors can list the same route: the same site, and descriptions with the same words. Every node ranks
 them itself, from the chain's own record (`chain::reputation_history`, `rank/reputation.rs` `standings`), so no node is
-trusted for a score and two nodes on one chain pick the same default (R5.20; the function is version 1, sent as
-`reputation.version`). The node reads the chain up to its finalized block and counts closed epochs only.
+trusted for a score and two nodes that read the same listings on one chain pick the same default (R5.20; the function
+is version 1, sent as `reputation.version`). The node reads the chain up to its finalized block and counts closed
+epochs only. The chain keeps a hash of an entry's site and none of its words, so those come from the signed listing the
+node holds. An entry it holds none of stands alone (`route_of_entry`) until it reads one, and takes its route then.
 
 **What counts.**
 
