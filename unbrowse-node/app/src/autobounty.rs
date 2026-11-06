@@ -145,6 +145,7 @@ pub fn wants_named_call(me: Address, entry: FixedBytes<32>) -> bool {
 /// Writes the line of a passed or failed use of `entry`, in the place `held` took: a passed one paid by the owner's
 /// wallet names the stake and report the owner gave its word to (`naming_for`), before any voucher covers it, so the
 /// use is its named call (R8.26, R3.14).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn write_use(
     keys: &(dyn KeyStore + Sync),
