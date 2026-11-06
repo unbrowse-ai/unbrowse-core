@@ -484,6 +484,18 @@ fn book_path(d: &chain::Deployment) -> std::path::PathBuf {
 /// Held while the book is read and written back.
 static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The bodies this node lists under any deployment it keeps a book for. Bodies live in one store per home whatever the
+/// chain, so a node moved to another network still serves, and still pins, what it lists on the one it left.
+pub fn listed_bodies() -> std::collections::HashSet<String> {
+    let Ok(files) = std::fs::read_dir(store::home()) else { return Default::default() };
+    files
+        .flatten()
+        .filter(|f| f.file_name().to_string_lossy().starts_with("listings-"))
+        .flat_map(|f| store::read_json::<Book>(&f.path(), &unbrowse_files::LISTINGS).listings)
+        .map(|k| k.listing.content_id)
+        .collect()
+}
+
 pub fn load_book(chain: &chain::Chain) -> Book {
     chain.deployed().map(|d| store::read_json(&book_path(&d), &unbrowse_files::LISTINGS)).unwrap_or_default()
 }
