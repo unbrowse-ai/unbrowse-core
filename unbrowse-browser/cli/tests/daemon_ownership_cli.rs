@@ -93,6 +93,27 @@ fn a_second_daemon_for_a_session_leaves_the_owners_files_alone() {
     assert!(said.contains("Failed to bind"), "{said:?}");
 }
 
+/// What a daemon was started with is on disk before it answers, whatever becomes of the CLI that started it: a next CLI
+/// that found nothing there would stop a healthy daemon, and its browser with it.
+#[test]
+fn a_daemon_writes_down_what_it_was_started_with_before_it_answers() {
+    let tmp = TempDir::new().unwrap();
+    let mut cmd = Command::new(BIN);
+    isolated(&mut cmd, &tmp);
+    let _daemon = Daemon(
+        cmd.env("AGENT_BROWSER_DAEMON", "1")
+            .env("AGENT_BROWSER_SESSION", SESSION)
+            .env("AGENT_BROWSER_DAEMON_CONFIG", "the-fingerprint")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the daemon's socket", || listening(&file(&tmp, "sock")));
+    assert_eq!(std::fs::read_to_string(file(&tmp, "config")).ok().as_deref(), Some("the-fingerprint"));
+}
+
 /// A daemon nobody can reach (its socket was removed) still owns its session. The next command stops it instead of
 /// leaving it running beside a new one, where its exit would later remove the new one's files.
 #[test]

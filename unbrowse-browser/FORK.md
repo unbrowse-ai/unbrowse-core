@@ -91,6 +91,11 @@ launch deleted `DevToolsActivePort` first, which is the only way back to the liv
 profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
 open. The runtime pid file is written before the port file.
 
+## A daemon writes down what it was started with (`cli/src/connection.rs` `DAEMON_CONFIG_ENV`, `native/daemon.rs`)
+
+The CLI hands the fingerprint in `AGENT_BROWSER_DAEMON_CONFIG` and the daemon writes `<session>.config` before it listens,
+so a CLI dying right after a start can't make the next one stop a healthy daemon.
+
 ## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
 
 Upstream took a session's files by their presence: any daemon could replace them and any CLI could delete them. Here a
