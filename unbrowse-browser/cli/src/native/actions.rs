@@ -4664,7 +4664,7 @@ async fn auto_launch_inner(
         install_network_controls_or_close(state, has_proxy_auth).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
-        try_load_storage_state(state, &storage_state_path).await;
+        load_storage_state_or_rollback(state, &storage_state_path).await?;
         return Ok(());
     }
 
@@ -4706,7 +4706,7 @@ async fn auto_launch_inner(
         install_network_controls_or_close(state, has_proxy_auth).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
-        try_load_storage_state(state, &storage_state_path).await;
+        load_storage_state_or_rollback(state, &storage_state_path).await?;
         return Ok(());
     }
 
@@ -4764,7 +4764,7 @@ async fn auto_launch_inner(
                     install_network_controls_or_close(state, has_proxy_auth).await?;
                     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
                     try_auto_restore_state(state).await;
-                    try_load_storage_state(state, &storage_state_path).await;
+                    load_storage_state_or_rollback(state, &storage_state_path).await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -4831,7 +4831,7 @@ async fn auto_launch_inner(
 
     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
     try_auto_restore_state(state).await;
-    try_load_storage_state(state, &storage_state_path).await;
+    load_storage_state_or_rollback(state, &storage_state_path).await?;
     Ok(())
 }
 
@@ -5371,11 +5371,6 @@ async fn load_storage_state_or_rollback(
     }
 
     Ok(())
-}
-
-/// Load storage state from AGENT_BROWSER_STATE if set.
-async fn try_load_storage_state(state: &mut DaemonState, path: &Option<String>) {
-    let _ = load_storage_state(state, path).await;
 }
 
 // ---------------------------------------------------------------------------
