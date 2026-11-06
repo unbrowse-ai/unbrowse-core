@@ -812,8 +812,11 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
                 reasons.push(format!("its answer holds {}% of what was read off the page", (share * 100.0).round()));
             }
         }
-        if !c.page {
-            score += 2.0; // a data call over the page's HTML
+        // A data call over the page's HTML. A call answering markup (more of the page's results, a fragment) is a
+        // piece of a page, not data: it earns nothing over the page it belongs to.
+        let markup = unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default());
+        if !c.page && !markup {
+            score += 2.0;
         }
         if unbrowse_learn::identity::on_site(&c.host, &view.site) {
             score += 1.0;
@@ -2692,6 +2695,38 @@ mod tests {
         let asked = vec![v.to_string()];
         let scores = rule_scores(&trace, &view, goal, &asked, &[]);
         assert_eq!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(2));
+    }
+
+    /// A call that answers markup (the page's "more results", a fragment) is a piece of a page, not a data call: it
+    /// earns nothing over the page it belongs to, and a page that renders its own results is its own answer.
+    #[test]
+    fn a_call_answering_markup_earns_nothing_over_its_page() {
+        let ex = |method: &str, url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange {
+            method: method.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            response_body: Some(answer.into()),
+            response_mime: "text/html".into(),
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let rows: String = (0..10).map(|i| format!("<article><a href=\"/{i}/\">CRISPR study {i}</a><p>2026 Jan {i}</p></article>")).collect();
+        let page = "https://papers.example/?term=crispr";
+        let trace = Trace {
+            exchanges: vec![
+                ex("GET", page, None, &format!("<!doctype html><html><head><title>crispr - Search</title></head><body>{rows}</body></html>"), true),
+                ex("POST", "https://papers.example/more/", Some("term=crispr&page=2&csrfmiddlewaretoken=x"), &rows, false),
+            ],
+            inputs: Vec::new(),
+        };
+        let view = view_of("t", page, "papers.example", &trace, 0);
+        let asked = vec!["crispr".to_string()];
+        let goal = "search papers";
+        let scores = rule_scores(&trace, &view, goal, &asked, &[]);
+        assert_eq!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(0));
     }
 
     /// A page asked for a value is answered by a call that sends it or says it back. A call that does neither (a
