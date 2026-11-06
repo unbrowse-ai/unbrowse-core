@@ -480,9 +480,10 @@ impl RouteClient {
         // with the state it embeds when that holds what the page shows, else with the page read (`page::answer`).
         let like = graph.steps.last().and_then(|s| s.response_shape.as_ref());
         if crate::page::is_markup(&content_type, body) && serde_json::from_str::<Value>(body).is_err() {
+            // A page read for its text keeps its script's shape as a guard, never as the answer to read.
             let like = like.filter(|_| !graph.steps.last().is_some_and(|s| s.reads_page));
-            let (answer, read) = crate::page::answer_like(body, &run.target.url, like);
             let asked: Vec<&str> = inputs.values().map(String::as_str).collect();
+            let (answer, read) = crate::page::answer_like(body, &run.target.url, like, &asked);
             if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why }), ledger);
             }
