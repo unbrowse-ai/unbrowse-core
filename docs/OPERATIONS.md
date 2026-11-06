@@ -162,13 +162,13 @@ newest release takes canary at once (one waiting when the halt came, or one made
 and the release it replaces never reaches stable: that is how a fix goes out. To put a waiting release on canary
 when nothing is wrong, halt and resume: `promote` takes only what canary runs. `npm install -g unbrowse` always
 installs the newest release: the rollout governs nodes updating themselves.
+The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
+the metadata update into one that reads it.
 
 **`min_version` follows stable.** The minimum holds for every node, and most run stable, so a minimum above stable's
 release would hold them off the network with nothing to update to. A release's `MIN_VERSION` above what stable runs
 waits in the targets (`min_wanted`) and applies when stable reaches it, by the daily refresh or by `promote`. Until
 then nodes on canary still meet older nodes.
-The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
-the metadata update into one that reads it.
 
 **Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
 <name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
