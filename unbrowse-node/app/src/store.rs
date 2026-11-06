@@ -779,8 +779,8 @@ pub struct Settings {
     /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
     #[serde(default)]
     pub share_notice_seen: bool,
-    /// Whether the owner has been shown which routes the node will share (`share_status`), which the first listing
-    /// after sign-in waits for (R2.8).
+    /// Whether the owner has looked at which routes the node will share and let them go (`share_approve`). The first
+    /// listing after sign-in waits for that, or for a day after the node told them (R2.8).
     #[serde(default)]
     pub share_previewed: bool,
     /// When the node first told the owner which routes it will share, in its activity log and its output, without the
