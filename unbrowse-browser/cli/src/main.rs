@@ -1228,6 +1228,18 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
                 exit(1);
             }
 
+            if let Err(error) = wait_for_dashboard(&mut child, requested_config.port) {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_dashboard_sidecars();
+                if json_mode {
+                    print_json_error(error);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), error);
+                }
+                exit(1);
+            }
+
             if json_mode {
                 print_json_value(json!({
                     "success": true,
@@ -1252,6 +1264,25 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
             exit(1);
         }
     }
+}
+
+/// Waits for the dashboard to listen, so `start` only says started of one that is. What listens may be something else
+/// that already had the port, and then the dashboard exits a moment later, so it is looked at once more after that.
+fn wait_for_dashboard(child: &mut std::process::Child, port: u16) -> Result<(), String> {
+    let gone = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
+    let failed = || format!("The dashboard didn't start: port {port} may be in use");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if gone(child) {
+            return Err(failed());
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return if gone(child) { Err(failed()) } else { Ok(()) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(failed())
 }
 
 fn print_dashboard_access_urls(config: &DashboardConfig) {
