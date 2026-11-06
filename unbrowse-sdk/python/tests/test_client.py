@@ -114,6 +114,8 @@ def answer(method, path, query, headers, body):
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
+    if route == "POST /v1/open":
+        return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "next": "Nothing was called or paid."}
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
@@ -438,6 +440,11 @@ class ClientTest(unittest.TestCase):
         finally:
             silent.close()
 
+    def test_opening_a_link_shows_what_it_names_and_calls_nothing(self):
+        p = self.node().open("unbrowse://example.com")
+        self.assertEqual(last()["url"], "/v1/open")
+        self.assertEqual((p.site, p.unavailable, p.routes[0].link, p.routes[0].listed_what), ("example.com", "no chain", "unbrowse://example.com/0xe", "flights"))
+
     def test_logins_are_references_only(self):
         [login] = self.node().logins()
         self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))
@@ -471,6 +478,7 @@ class ClientTest(unittest.TestCase):
         node = self.node()
         calls = {
             "search": lambda: node.search("x"),
+            "open": lambda: node.open("unbrowse://example.com"),
             "do": lambda: node.do("search HN stories", url="https://hn.algolia.com/?q=x"),
             "browse": lambda: node.browse(["snapshot"]),
             "browser": lambda: node.browser().snapshot(),
