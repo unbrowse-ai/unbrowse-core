@@ -170,6 +170,10 @@ async fn collect_storage_in_target(
     // Blank HTML response body, pre-encoded to avoid repeated base64 work per request
     let blank_html_b64 = base64::engine::general_purpose::STANDARD.encode("<html></html>");
 
+    // This session's events come only here: the daemon's fetch handler answers every pause it sees by letting the request
+    // go, with the session's cookies.
+    let mut event_rx = client.subscribe_session(temp_session);
+
     let _ = client
         .send_command(
             "Fetch.enable",
@@ -178,29 +182,38 @@ async fn collect_storage_in_target(
         )
         .await;
 
-    let mut event_rx = client.subscribe();
     let mut results = Vec::new();
 
     for target_origin in origins {
         let nav_url = format!("{}/", target_origin.trim_end_matches('/'));
-        if client
-            .send_command(
-                "Page.navigate",
-                Some(json!({ "url": nav_url })),
-                Some(temp_session),
-            )
-            .await
-            .is_err()
-        {
-            continue;
-        }
+
+        // Chrome answers Page.navigate only once the navigation commits, and it can't commit until its paused request is
+        // answered, so the two are waited on together. Awaiting the answer first left the pause to the daemon's fetch
+        // handler, which let it go: every save really loaded every visited origin.
+        let navigate = client.send_command(
+            "Page.navigate",
+            Some(json!({ "url": nav_url })),
+            Some(temp_session),
+        );
+        tokio::pin!(navigate);
+        let mut navigating = true;
 
         // Fulfill intercepted requests with blank HTML until the page loads
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
         let mut page_loaded = false;
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(tokio::time::Duration::from_secs(2), event_rx.recv()).await {
-                Ok(Ok(evt)) if evt.session_id.as_deref() == Some(temp_session) => {
+            let event = tokio::select! {
+                answer = &mut navigate, if navigating => {
+                    navigating = false;
+                    if answer.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                event = tokio::time::timeout(tokio::time::Duration::from_secs(2), event_rx.recv()) => event,
+            };
+            match event {
+                Ok(Some(evt)) => {
                     if evt.method == "Fetch.requestPaused" {
                         if let Some(request_id) =
                             evt.params.get("requestId").and_then(|v| v.as_str())
@@ -225,9 +238,8 @@ async fn collect_storage_in_target(
                         break;
                     }
                 }
-                Ok(Ok(_)) => continue,  // event for a different session
-                Ok(Err(_)) => continue, // lagged or closed — retry within deadline
-                Err(_) => break,        // outer timeout elapsed
+                Ok(None) => break, // connection closed
+                Err(_) => break,   // outer timeout elapsed
             }
         }
 
@@ -242,6 +254,7 @@ async fn collect_storage_in_target(
         }
     }
 
+    client.unsubscribe_session(temp_session);
     Ok(results)
 }
 
@@ -827,6 +840,69 @@ pub fn get_sessions_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser that pauses the temp page's navigation and finishes it once the pause is fulfilled.
+    async fn browser_that_pauses_navigation() -> (std::sync::Arc<CdpClient>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://127.0.0.1:{}/devtools/browser/mock", listener.local_addr().unwrap().port());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = methods.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut held_navigate = None;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap().to_string();
+                recorded.lock().unwrap().push(method.clone());
+                // Chrome holds this answer until the navigation commits.
+                if method == "Page.navigate" {
+                    held_navigate = Some(command["id"].clone());
+                    let paused = json!({
+                        "method": "Fetch.requestPaused",
+                        "sessionId": "S-TEMP",
+                        "params": { "requestId": "R1", "request": { "url": "https://visited.test/" } }
+                    });
+                    ws.send(Message::Text(paused.to_string())).await.unwrap();
+                    continue;
+                }
+                let result = match method.as_str() {
+                    "Target.createTarget" => json!({ "targetId": "T-TEMP" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "S-TEMP" }),
+                    "Runtime.evaluate" => json!({ "result": { "type": "object", "value": {
+                        "origin": "https://visited.test", "localStorage": [], "sessionStorage": []
+                    }}}),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+                if method == "Fetch.fulfillRequest" {
+                    let navigated = json!({ "id": held_navigate.take(), "result": { "frameId": "F" } });
+                    ws.send(Message::Text(navigated.to_string())).await.unwrap();
+                    let loaded = json!({ "method": "Page.loadEventFired", "sessionId": "S-TEMP", "params": {} });
+                    ws.send(Message::Text(loaded.to_string())).await.unwrap();
+                }
+            }
+        });
+        (std::sync::Arc::new(CdpClient::connect(&url).await.unwrap()), methods)
+    }
+
+    /// Saving reads storage on a blank page it serves itself. A pause on that page is the save's alone: the daemon's fetch
+    /// handler, which lets every pause it sees go, must never see it, or the visited origin is really loaded.
+    #[tokio::test]
+    async fn a_save_keeps_its_own_page_from_the_network() {
+        let (client, methods) = browser_that_pauses_navigation().await;
+        let mut fetch_handler = client.subscribe_methods(&["Fetch.requestPaused"]);
+
+        collect_storage_via_temp_target(&client, &["https://visited.test".to_string()], "(() => 1)()")
+            .await
+            .unwrap();
+
+        assert!(methods.lock().unwrap().iter().any(|method| method == "Fetch.fulfillRequest"));
+        assert!(fetch_handler.try_recv().is_err(), "the daemon's handler must not get the save's pause");
+    }
 
     #[test]
     fn test_storage_state_serialization() {
