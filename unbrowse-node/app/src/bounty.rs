@@ -43,11 +43,23 @@ pub async fn report(node: &Arc<Node>, id: u64, route: String) -> Result<chain::B
     r
 }
 
+/// What the owner hears when no call of this node's could keep its word.
+const UNNAMEABLE: &str = "no agent key here pays from this wallet, and only the poster's own paid call names a report (R8.26), so a naming would never be carried: nothing was kept. Point a key at this node's own deposit, or decline the report";
+
+/// Whether any live key's calls are paid by this wallet: a key the owner's other wallet granted pays from that one, and
+/// a line of another payer's is never the poster's named call (`autobounty::naming_for`).
+pub fn can_name(keys: &[crate::agents::Agent]) -> bool {
+    keys.iter().any(|a| !a.revoked && a.pays_from().is_none())
+}
+
 /// The owner's word to release its open stake `id` on live report `report` (R8.26): kept, so the next passed paid call
 /// its wallet makes to the report's entry names the stake and the report in its line, and the stake is released when
 /// that call is claimed. Nothing is sent now: there is no separate approval step.
 pub async fn verify(node: &Arc<Node>, id: u64, report: u64) -> Result<chain::BountyDone, String> {
     let keys = node.key()?;
+    if !can_name(&crate::agents::list()) {
+        return Err(UNNAMEABLE.into());
+    }
     let entry = chain::bounty_nameable(&node.chain, keys, id, report).await?;
     crate::autobounty::approve(chain::owner_address(keys)?, id, report, entry, "owner")?;
     node.events.emit("activity", ());
@@ -214,6 +226,17 @@ pub fn cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the poster's own line can be its named call, so a word no live key of this wallet could carry isn't taken.
+    #[test]
+    fn a_naming_needs_a_live_key_paying_from_this_wallet() {
+        let own = crate::agents::Agent { index: 1, name: "own".into(), address: String::new(), cap_usdc: 1.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![] };
+        let elsewhere = crate::agents::Agent { payers: vec![(0, Some(format!("{:#x}", alloy::primitives::Address::repeat_byte(0xaa))))], ..own.clone() };
+        let revoked = crate::agents::Agent { revoked: true, ..own.clone() };
+        assert!(can_name(&[elsewhere.clone(), own]));
+        assert!(!can_name(&[elsewhere, revoked]));
+        assert!(!can_name(&[]));
+    }
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()

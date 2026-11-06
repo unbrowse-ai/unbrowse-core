@@ -176,9 +176,11 @@ There is no bond price to close (spec §85), so no write pays for quiet epochs: 
 `Bounties.sol` (spec §80, §84). Every deployment ships it (R8.11, decided 4 November 2026): `DeployLean`, the node's
 `chain deploy` and the devnet. The owner works bounties without calldata:
 `unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
-`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). By default the node also
-reports, names and declines for the owner as its agent judges (spec §88, `bounty auto`), with the same calls below. The
-node signs each with its own key, and refuses an amount that isn't whole thousands before anything is signed. Gas is from
+`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). The node reports, names
+and declines for the owner as its agent judges only once the owner turns that on (`bounty auto on`, spec §88; off by
+default since the security review of 4 November 2026). Off, **the poster answers its own reports**: a report left
+unanswered for 30 epochs lets anyone burn the whole stake. The node sends nothing for it, and tells the owner in the
+activity log with 3 epochs left (`autobounty::silent`). The node signs each write with its own key, and refuses an amount that isn't whole thousands before anything is signed. Gas is from
 the forge gas report on `test/lean/Bounties.t.sol` and `BountiesAttacks.t.sol`, not from a chain.
 
 | Action | Call | Gas (forge) | Token | Who |
