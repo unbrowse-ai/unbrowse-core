@@ -512,11 +512,12 @@ async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String>
         };
         if let Err(e) = on_chain {
             eprintln!("revoking {} on the chain: {e}", a.name);
+            agents::owe_revoke(index);
             store::log_activity(&store::Activity {
                 at: store::now(),
                 who: "You".into(),
                 site: "This node".into(),
-                what: format!("Revoked {}'s key here; the chain didn't take the revoke", a.name),
+                what: format!("Revoked {}'s key here; the chain didn't take the revoke, so the node tries again", a.name),
                 kind: "key".into(),
                 result: "failed".into(),
                 ms: None,
