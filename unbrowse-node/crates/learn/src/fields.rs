@@ -160,6 +160,17 @@ fn name_words(key: &str) -> Vec<String> {
     goal::key_words(key)
 }
 
+/// What a key names a record by: its last word (`name`, `title`, `slug`), or the word before a last `text`, which says
+/// how the name is written rather than what it is (`titleText`, `nameText`).
+fn names_as(key: &str) -> Option<String> {
+    let w = name_words(key);
+    match w.as_slice() {
+        [.., named, last] if last == "text" => Some(named.clone()),
+        [.., last] => Some(last.clone()),
+        [] => None,
+    }
+}
+
 /// A field's own name: the last key of its path (`items[].price.amount` is `amount`, under `price`).
 fn leaf(path: &str) -> &str {
     let last = path.rsplit('.').next().unwrap_or(path);
@@ -262,7 +273,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
     for list in &lists {
         let named = NAMES.iter().filter_map(|n| {
-            usable.iter().find(|f| records_of(&f.path) == *list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text")
+            usable.iter().find(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n) && f.kind != "long text")
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
@@ -660,6 +671,18 @@ mod tests {
         assert!(!misses_the_records(&[], &all));
         let one = paths(&serde_json::json!({ "price": 3, "name": "coin" }));
         assert!(!misses_the_records(&["price".into()], &one));
+    }
+
+    /// A record's name written as text (`titleText`) is its title: a film search's results are named by it, not by
+    /// their ids.
+    #[test]
+    fn a_name_written_as_text_names_the_record() {
+        let answer = serde_json::json!({ "results": [{ "index": "tt1375666", "listItem": { "titleId": "tt1375666", "originalTitleText": "Inception", "titleText": "Inception", "titleType": { "id": "movie" } } }, { "index": "tt0816692", "listItem": { "titleId": "tt0816692", "originalTitleText": "Interstellar", "titleText": "Interstellar", "titleType": { "id": "movie" } } }] });
+        let d = defaults(&paths(&answer), "search IMDb titles", &["space station drama".into()]);
+        assert!(d.iter().any(|p| p.ends_with("TitleText") || p.ends_with("titleText")), "{d:?}");
+        assert_eq!(names_as("titleText").as_deref(), Some("title"));
+        assert_eq!(names_as("name").as_deref(), Some("name"));
+        assert_eq!(names_as("text").as_deref(), Some("text"));
     }
 
     #[test]
