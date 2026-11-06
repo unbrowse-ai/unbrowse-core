@@ -294,7 +294,7 @@ exits 1 when the reply has an `error`.
 | `unb search [words]` | `GET /v1/routes?q=` |
 | `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
-| `unb open <unbrowse://link>` | `POST /v1/open` |
+| `unb open <unbrowse://link>` | `GET /v1/open?q=` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
 | `unb judge <route id> <right\|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,…>] [--writes\|--reads]` | `POST /v1/routes/{id}/judge` (`--writes`: calling it changes the site, so it is held as a write, R1.25; `--reads` takes that back) |
