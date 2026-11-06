@@ -135,7 +135,7 @@ function Balance({ money: d, arrived, test }: { money: MoneyData | null; arrived
             <Button size="lg" pending={act.busy === "add"} onClick={add}>Add funds</Button>
           </div>
         </div>
-        {arrived && <Status status="ok">Funds arrived: {arrived} added to your balance.</Status>}
+        {arrived && <Status status="ok">Your balance rose by {arrived}.</Status>}
         {need > 0 && (
           <p className="type-body-lg text-text-1">
             Add {usd(need)} to start.

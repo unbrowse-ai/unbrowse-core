@@ -352,7 +352,7 @@ pub const App = struct {
                 return std.mem.eql(u8, x, y);
             }
         }.f;
-        if (is(name, "activity")) {
+        if (is(name, "activity") or is(name, "tick")) {
             a.refresh();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);

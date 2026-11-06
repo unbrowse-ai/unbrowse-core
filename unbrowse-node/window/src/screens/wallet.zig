@@ -64,7 +64,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.stat(c, if (test_mode) "Balance (test mode)" else "Balance", dollars(c, m.balance), "", c.print("{s} available to spend now", .{dollars(c, m.available_to_spend)}), true);
         c.end();
     }
-    if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Funds arrived: ${s} added to your balance.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
+    if (a.money_arrived > 0 and a.now - a.money_arrived_at < 60) look.status(c, .ok, c.print("Your balance rose by ${s}.", .{fmt.usdcd(fa, a.money_arrived, 2)}));
     if (num(m.needed_to_start) > 0) {
         look.label(c, c.print("Add {s} to start.", .{dollars(c, m.needed_to_start)}));
         look.small(c, "It covers your node's one-time registration and what your agents pay from.");
