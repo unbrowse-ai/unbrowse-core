@@ -2052,6 +2052,23 @@ async fn route_coins_run_end_to_end_on_a_devnet() {
     let st = coin_status(&chain, &payer, &entry).await.unwrap();
     println!("after graduation: price {} twap {} security {} earned {} UNB {} coins", st.price, st.twap, st.security, st.earned_unb, st.earned_coins);
     assert!(st.earned_unb > 0.0 || st.earned_coins > 0.0, "the pool's fees went to the stakers");
+
+    // A check lapses `CHECK_EPOCHS` after its passed line, though no call ever failed: every staker shows again, by a
+    // paid call that passes, that the route works, and the node finds its due checks to make them (R8.2).
+    assert!(checks_due(&chain, p_addr).await.unwrap().is_empty(), "fresh");
+    for _ in 0..CHECK_EPOCHS {
+        advance_day(&chain).await.unwrap();
+    }
+    assert!(checks_due(&chain, p_addr).await.unwrap().contains(&id), "the payer's check is due");
+    let lapsed = coin_status(&chain, &payer, &entry).await.unwrap();
+    assert!(lapsed.latest_passed && lapsed.checked && lapsed.security == 0.0, "every check lapsed: {lapsed:?}");
+    let e3 = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, e3, id, None, 0.25, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &payer, 0, e3, ClaimWhen::Now).await.unwrap().expect("the re-check claimed");
+    assert!(checks_due(&chain, p_addr).await.unwrap().is_empty(), "renewed");
+    let renewed = coin_status(&chain, &payer, &entry).await.unwrap();
+    assert_eq!(renewed.checked_until, e3 + CHECK_EPOCHS);
+    assert!(renewed.security > 0.0, "the re-check counts the payer again, and the lister it was served by: {renewed:?}");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

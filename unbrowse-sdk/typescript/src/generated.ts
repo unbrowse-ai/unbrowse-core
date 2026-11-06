@@ -239,6 +239,7 @@ export type CoinStatus = {
   earned_coins: number;
   checked: boolean;
   latest_passed: boolean;
+  checked_until: number;
   total_staked: number;
   earning_staked: number;
   security: number;
