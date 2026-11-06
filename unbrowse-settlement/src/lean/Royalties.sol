@@ -12,6 +12,7 @@ interface IRoyaltySettlement {
 /// @dev Whether an entry's credit can no longer move, opening its window at its first paid line if it never opened
 ///      (`Listings.finalOrOpen`).
 interface ICreditFinal {
+    function creditFinal(bytes32 entryId) external view returns (bool);
     function finalOrOpen(bytes32 entryId) external returns (bool);
 }
 
@@ -72,11 +73,13 @@ contract Royalties {
     /// @notice Settlement offers the entry share `amount` of a claimed line on `entryId`, whose credited contributor is
     ///         `contributor`. Taken, it is owed to the entry's staked units, and Settlement keeps the USDC until a
     ///         holder claims it; not taken (no final credit, or no staked units), Settlement pays the contributor.
-    ///         The first offer after the credit is final mints the entry's units, staked for the contributor.
-    function take(bytes32 entryId, address contributor, uint256 amount) external returns (bool) {
+    ///         The first offer after the credit is final mints the entry's units, staked for the contributor. `use`:
+    ///         the line is a use another payer made (passed, paying at least the fee), the only kind that may open the
+    ///         credit window of an entry shown with no paying claim (`Listings.finalOrOpen`, R6.27).
+    function take(bytes32 entryId, address contributor, uint256 amount, bool use) external returns (bool) {
         if (msg.sender != address(settlement)) revert NotSettlement();
         if (unitsOf[entryId] == address(0)) {
-            if (!listings.finalOrOpen(entryId)) return false;
+            if (!(use ? listings.finalOrOpen(entryId) : listings.creditFinal(entryId))) return false;
             _mint(entryId, contributor);
         }
         uint256 s = totalStaked[entryId];

@@ -146,7 +146,7 @@ contract RoyaltiesTest is ListingsBase {
 
     function test_onlySettlementOffers_andOnlyRoyaltiesPays() public {
         vm.expectRevert(Royalties.NotSettlement.selector);
-        r.take(id, alice, 1);
+        r.take(id, alice, 1, true);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.payRoyalty(alice, id, 1);
         vm.expectRevert(Listings.NotRoyalties.selector);

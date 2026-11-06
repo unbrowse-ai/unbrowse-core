@@ -220,6 +220,34 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// The pid a session's daemon wrote, while its `.pid` file is there.
+pub fn daemon_pid(session: &str) -> Option<u32> {
+    fs::read_to_string(get_pid_path(session)).ok()?.trim().parse().ok()
+}
+
+/// A daemon answers `close` before it exits: for a moment after the answer its
+/// socket still takes a connection it then drops (the next command fails with
+/// no response, and a command that may have run is never retried), and its
+/// exit removes the socket a new daemon for the session would have bound.
+/// So a close is done only once the daemon that answered is gone: its socket
+/// refuses, its `.pid` file is removed, and the process `pid` has exited.
+/// Bounded by `timeout`; false when it ran out.
+pub fn wait_for_daemon_exit(session: &str, pid: Option<u32>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gone = !daemon_ready(session)
+            && !get_pid_path(session).exists()
+            && pid.is_none_or(|p| !is_pid_alive(p));
+        if gone {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A currently-running daemon session discovered by [`walk_daemons`].
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
@@ -779,25 +807,15 @@ fn kill_stale_daemon(session: &str) {
     cleanup_stale_files(session);
 }
 
-fn wait_for_daemon_exit(session: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if !daemon_ready(session) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    !daemon_ready(session)
-}
-
 fn request_graceful_daemon_shutdown(session: &str) -> bool {
     let close_cmd = json!({
         "id": "restart-close",
         "action": INTERNAL_DAEMON_SHUTDOWN_ACTION
     });
 
+    let pid = daemon_pid(session);
     match send_command(close_cmd, session) {
-        Ok(resp) if resp.success => wait_for_daemon_exit(session, Duration::from_secs(5)),
+        Ok(resp) if resp.success => wait_for_daemon_exit(session, pid, Duration::from_secs(5)),
         _ => false,
     }
 }
@@ -1919,6 +1937,45 @@ mod tests {
         assert_ne!(namespaced_one, unnamespaced);
         assert_ne!(namespaced_two, unnamespaced);
         assert_ne!(namespaced_one, namespaced_two);
+    }
+
+    /// A daemon that has answered `close` but is still on its way out (its
+    /// socket taking connections, its `.pid` file there) isn't gone yet: a
+    /// command sent now would reach it. Gone is when the socket refuses and
+    /// the daemon's files are removed.
+    #[test]
+    #[cfg(unix)]
+    fn a_close_waits_until_the_daemon_is_gone() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("ab-close-wait-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let _guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.to_str().unwrap());
+
+        let session = "close-wait";
+        let (socket_path, pid_path) = (get_socket_path(session), get_pid_path(session));
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        fs::write(&pid_path, std::process::id().to_string()).unwrap();
+        assert_eq!(daemon_pid(session), Some(std::process::id()));
+
+        // Still listening, its pid file there: not gone.
+        assert!(!wait_for_daemon_exit(session, None, Duration::from_millis(100)));
+
+        // It exits a moment later, the way a daemon does after its last answer.
+        let exiting = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            let _ = fs::remove_file(&pid_path);
+        });
+        let started = Instant::now();
+        assert!(wait_for_daemon_exit(session, None, Duration::from_secs(5)));
+        assert!(started.elapsed() >= Duration::from_millis(100), "returned before the daemon left");
+        exiting.join().unwrap();
+        assert!(!daemon_ready(session));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // === Daemon Version Mismatch Detection Tests ===

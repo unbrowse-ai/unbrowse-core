@@ -1287,6 +1287,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 paid; // the site's share and the servers'
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
+        uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still
@@ -1310,12 +1311,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             pool = Bond.poolPart(toContributor);
             // A line that pays nothing, or less than the contributor's fee, is no use of the route: it checks nothing,
             // renews no stake and counts no payer (`stakes.line`).
-            if (line.passed && amount != 0 && amount >= feeOf[contributor]) checker = v.payer;
+            if (line.passed && amount != 0 && amount >= feeOf[contributor]) {
+                checker = v.payer;
+                used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
+            }
         }
-        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId);
+        uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
         // The entry share goes to the entry's staked royalty units once its credit is final (spec §96, R6.25), and
-        // otherwise to its contributor, as before.
-        if (toContributor > pooled && !royalties.take(line.entryId, contributor, toContributor - pooled)) {
+        // otherwise to its contributor, as before. Only a use another payer made (`checker`, R6.27) may open the
+        // credit window of an entry shown with no paying claim (`Listings.finalOrOpen`).
+        if (toContributor > pooled && !royalties.take(line.entryId, contributor, toContributor - pooled, checker != contributor)) {
             _earn(contributor, route, toContributor - pooled, o);
         }
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,

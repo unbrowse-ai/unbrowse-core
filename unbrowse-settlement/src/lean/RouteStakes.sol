@@ -5,6 +5,7 @@ import {RoutePool} from "./RoutePool.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
 import {ISP1Verifier} from "./ISP1Verifier.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 /// @title Stake on routes, verifiers' pools and backing forfeits (R6.24 to R6.33, spec §71, §73)
 /// @notice Every rule here moves money, so every rule here is in the contract (§73: no client rule is added).
@@ -64,6 +65,16 @@ contract RouteStakes {
     FraudCourt public immutable court;
 
     RoutePool.Book private _book;
+
+    /// @notice Earned stake staked on a route before any paid use weighs this many basis points per UNB (R6.38, spec §93,
+    ///         `route_pool.early_multiplier` = 12): a deployment's value; changing it is a new deployment.
+    uint256 public constant EARLY_MULTIPLIER_BPS = 120_000;
+    /// @notice The early weight's fade halves every this many USDC of the route's paid use (R6.38,
+    ///         `route_pool.early_halflife`).
+    uint256 public constant EARLY_HALFLIFE_USDC = 693;
+    /// @dev `EARLY_HALFLIFE_USDC` in the smallest unit of Settlement's USDC, read from its decimals at first use:
+    ///      Settlement is deployed after the route stakes, so the constructor can't ask it.
+    uint256 private _halflife;
 
     struct Mark {
         uint64 until; // marked while the epoch is below this
@@ -163,15 +174,20 @@ contract RouteStakes {
     ///         bounty, on the bounty's route (R8.10). Ordinary stake, which a fraud proof forfeits with the bond. A record
     ///         a fraud proof left void on the route is cleared first, what it had earned there burned, so no claim stops
     ///         on it.
+    ///         It is earned stake, so it weighs more the less the route has been paid for so far (R6.38, spec §93).
     function stakeFor(address who, bytes32 route, uint256 amount) external onlySettlement {
-        _stakeAs(who, route, amount, epoch());
+        (, uint256 paid) = _book.weightOf(route, who);
+        uint256 h = _halflife;
+        if (h == 0) _halflife = h = earlyHalflife();
+        _stakeAs(who, route, amount, RoutePool.earnedWeight(amount, paid, EARLY_MULTIPLIER_BPS, h), epoch());
         _staked(who, route, int256(amount));
     }
 
-    /// @dev Stakes UNB Settlement has just taken in for `who` on `route`, clearing a record a fraud proof left void.
-    function _stakeAs(address who, bytes32 route, uint256 amount, uint64 now_) private {
+    /// @dev Stakes UNB Settlement has just taken in for `who` on `route` with its weight, clearing a record a fraud proof
+    ///      left void.
+    function _stakeAs(address who, bytes32 route, uint256 amount, uint256 weight, uint64 now_) private {
         if (_book.isVoid(route, who)) _burnUsdc += _book.clearVoid(route, who, now_);
-        _book.stake(route, who, amount, type(uint256).max, now_);
+        _book.stake(route, who, amount, weight, type(uint256).max, now_);
     }
 
     /// @notice Takes `amount` of the caller's stake off `route` at once: it stops counting now, the warm part first, and
@@ -206,7 +222,8 @@ contract RouteStakes {
             _staked(who, from, -int256(amount));
             return amount;
         }
-        _stakeAs(who, to, amount, now_);
+        // The poster's own UNB left on the route, not earned stake: it weighs its UNB (R6.38).
+        _stakeAs(who, to, amount, amount, now_);
         bountyOn[to][who] += amount;
         _staked(who, to, int256(amount));
         return amount;
@@ -238,8 +255,9 @@ contract RouteStakes {
     /// @notice A claimed passed line on `route`, served by an entry of `contributor`'s and paid for by `payer`: its pool
     ///         part `p` goes to the route's pool when stake counts there (returning `p`, else zero, and then Settlement
     ///         pays the entry all of the contributor share, R6.25), and it checks the route for the contributor when
-    ///         another identity paid. It is the payer's check only through `checkFor` (R6.29).
-    function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 entry)
+    ///         another identity paid. It is the payer's check only through `checkFor` (R6.29). `used` is the line's price
+    ///         when it counts (R4.33), else zero: the route's paid use, which fades the early weight (R6.38).
+    function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 entry, uint256 used)
         external
         onlySettlement
         returns (uint256 took)
@@ -247,7 +265,7 @@ contract RouteStakes {
         // The leaker's entries on a route a leak proof took down are paid nothing, so the whole claim fails and the
         // payer is charged nothing (R6.36).
         if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
-        took = _book.line(route, p, contributor, payer, entry, epoch());
+        took = _book.line(route, p, contributor, payer, entry, used, epoch());
         if (took != 0) emit Pooled(route, took);
         if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
             _paidBy[contributor][payer] = true;
@@ -426,6 +444,19 @@ contract RouteStakes {
     ///         what `Domains` reads for a witness's pledge (R4.15 item 2).
     function heldOn(bytes32 route, address wallet, uint64 epochs) external view returns (uint256) {
         return _book.heldFor(route, wallet, epochs, epoch());
+    }
+
+    /// @notice `wallet`'s weight on `route` (R6.38), the route's paid use, and the multiplier earned stake staked on it
+    ///         now would get, in basis points.
+    function weightOf(bytes32 route, address wallet) external view returns (uint256 weight, uint256 paid, uint256 multBps) {
+        (weight, paid) = _book.weightOf(route, wallet);
+        multBps = RoutePool.earlyMult(paid, EARLY_MULTIPLIER_BPS, earlyHalflife());
+    }
+
+    /// @notice The early weight's half-life in the smallest unit of Settlement's USDC (R6.38): 693 USDC.
+    function earlyHalflife() public view returns (uint256) {
+        uint256 h = _halflife;
+        return h != 0 ? h : EARLY_HALFLIFE_USDC * 10 ** IERC20Metadata(address(settlement.usdc())).decimals();
     }
 
     /// @notice `wallet`'s stake on `route`, warm or not; whether any of it counts now; and what taking would pay it.
