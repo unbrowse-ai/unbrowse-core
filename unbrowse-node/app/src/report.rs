@@ -1475,6 +1475,13 @@ fn last_of(agent: &str) -> Option<Last> {
 // ---- the primitive ----
 
 /// `unbrowse_report`: an agent's report, scrubbed, enriched and filed.
+/// What an agent's report is filed under: the owner's own choice while the node is on the network, and otherwise a choice
+/// that sends nothing. A report is a public issue, and off the network nothing leaves the machine (R1.35), so the agent
+/// is shown it as it would go, as it is with reports off.
+fn filed_under<'a>(global: Option<&'a Config>, off: &'a Config, on_network: bool) -> &'a Config {
+    global.filter(|_| on_network).unwrap_or(off)
+}
+
 pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<Value, (StatusCode, String)> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let asked = Asked {
@@ -1492,7 +1499,8 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
         return Err((StatusCode::BAD_REQUEST, format!("kind is one of {}", KINDS.join(", "))));
     }
     let off = Config::off();
-    let cfg = GLOBAL.get().map_or(&off, |g| &g.cfg);
+    let on_network = crate::link::on_network_now().is_some();
+    let cfg = filed_under(GLOBAL.get().map(|g| &g.cfg), &off, on_network);
     let known = Known::here(&node.info.name);
     let now = store::now();
     // A node with reports off has no install id to hand: the report is shown as it would go, and nothing goes.
@@ -1501,7 +1509,11 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
     let version = if telemetry::is_version(&node.info.version) { node.info.version.as_str() } else { "0.0.0" };
     let cx = Context { source: "agent", version, install_id: &install_id, known: &known, last: last_of(agent), now };
     let (report, counts) = build(&asked, &cx);
-    Ok(file(cfg, report, counts, "agent", now).await)
+    let mut out = file(cfg, report, counts, "agent", now).await;
+    if !on_network && out["report"] == "off" {
+        out["why"] = json!("this node is off the network, so nothing leaves it: nothing was sent");
+    }
+    Ok(out)
 }
 
 // ---- starting ----
@@ -1556,6 +1568,15 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's report is a public issue, so a node off the network files none, whatever its owner chose for reports.
+    #[test]
+    fn a_node_off_the_network_files_no_agents_report() {
+        let (on, off) = (Config { on: true, ..Config::off() }, Config::off());
+        assert!(std::ptr::eq(filed_under(Some(&on), &off, true), &on), "on the network, the owner's choice");
+        assert!(std::ptr::eq(filed_under(Some(&on), &off, false), &off), "off it, nothing goes");
+        assert!(std::ptr::eq(filed_under(None, &off, true), &off), "reports never started");
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
