@@ -79,6 +79,9 @@ pub struct Pay {
     /// The call's other values (`name: value`), for a route call.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+    /// Why this one asks though the owner set a limit on this card and site: it is more than expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
 }
 
 /// How an ask ended.
@@ -753,7 +756,8 @@ fn forget_failed(site: &str, why: &str) {
 pub fn payment_question(pay: &Pay) -> String {
     let what = pay.route.as_ref().map(|r| format!(" for \"{r}\"")).unwrap_or_default();
     let sent = if pay.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", pay.inputs.join(", ").chars().take(300).collect::<String>()) };
-    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
+    let over = pay.over.as_ref().map(|o| format!(" It's over what you set: {}.", o.chars().take(160).collect::<String>())).unwrap_or_default();
+    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
 }
 
 /// Gives `site`'s page back. A give-back that says done approves a payment waiting there only when it is `approved`,
@@ -983,7 +987,7 @@ mod tests {
     /// and an ordinary ask carries none of it.
     #[tokio::test]
     async fn a_payment_ask_shows_the_owner_what_they_approve() {
-        let pay = Pay { card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
+        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
         let waiting = tokio::spawn(ask("pay.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
         while !asks().iter().any(|a| a.site == "pay.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
