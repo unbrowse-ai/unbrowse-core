@@ -510,7 +510,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
             // route's address (#23).
             if let Some(inp) = chosen {
                 return Field {
-                    class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
+                    class: Class::Input { name: input_name(&inp.name, &slot.loc), secret: inp.secret, default: Some(inp.value.clone()) },
                     loc: slot.loc,
                 };
             }
@@ -570,19 +570,35 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
 /// holding a value is the k-th input holding it, so `/firecrawl/firecrawl` asked as two inputs stays two. A flag
 /// (`is_flag`) is the caller's only where its own key names the input: under another name (`has_opted_out=false` beside
 /// a page's `?ascending=false`) it is that call's own setting.
+/// The key a value sits under in a call: a query's or a form's name, a JSON body's last key. None for a path piece or
+/// a whole address, which name no field.
+fn key_of(loc: &Loc) -> Option<String> {
+    match loc {
+        Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
+        Loc::Part(k, p) if p.is_empty() => Some(k.clone()),
+        Loc::Json(p) | Loc::Part(_, p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
+        Loc::Path(_) | Loc::Url => None,
+    }
+}
+
+/// What an input is called: the name the agent's step gave it, unless that name says nothing of the field (the ref a
+/// snapshot numbered the control by, `@e129`, or the control's kind, `input`), when it is the key the call sends the
+/// value under (`amount`, `fromAccountId`). A caller passes inputs by these names, and a ref is renumbered by every
+/// snapshot.
+fn input_name(said: &str, loc: &Loc) -> String {
+    let s = said.trim();
+    let a_ref = s.strip_prefix('@').is_some_and(|r| r.chars().any(|c| c.is_ascii_digit()) && r.chars().all(|c| c.is_ascii_alphanumeric()));
+    let a_kind = matches!(s.to_ascii_lowercase().as_str(), "" | "input" | "textbox" | "textarea" | "combobox" | "select" | "searchbox" | "spinbutton");
+    match key_of(loc).filter(|k| !k.trim().is_empty() && (a_ref || a_kind)) {
+        Some(k) => k,
+        None => said.to_string(),
+    }
+}
+
 fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Option<&'t crate::trace::Input> {
     let slot = &all[n];
     let path = matches!(slot.loc, Loc::Path(_));
-    let key = |loc: &Loc| -> Option<String> {
-        match loc {
-            Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
-            Loc::Part(k, p) if p.is_empty() => Some(k.clone()),
-            Loc::Json(p) | Loc::Part(_, p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
-            // A whole URL an earlier answer handed over names no field.
-            Loc::Path(_) | Loc::Url => None,
-        }
-    };
-    let own = key(&slot.loc);
+    let own = key_of(&slot.loc);
     let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
     let holding: Vec<&crate::trace::Input> =
         inputs.iter().filter(|i| same(&i.value)).filter(|i| !crate::slots::is_flag(&i.value) || own.as_deref() == Some(i.name.as_str())).collect();
@@ -596,7 +612,7 @@ fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Op
     if let Some(named) = holding.iter().find(|i| own.as_deref() == Some(i.name.as_str())) {
         return Some(named);
     }
-    let others: Vec<String> = all.iter().enumerate().filter(|(m, _)| *m != n).filter_map(|(_, s)| key(&s.loc)).collect();
+    let others: Vec<String> = all.iter().enumerate().filter(|(m, _)| *m != n).filter_map(|(_, s)| key_of(&s.loc)).collect();
     holding.iter().find(|i| !others.contains(&i.name)).or(holding.first()).copied()
 }
 
@@ -1247,4 +1263,18 @@ mod page_read_tests {
         let g = build(std::slice::from_ref(&both), |e| e.method == "POST").unwrap();
         assert!(g.steps.iter().all(|s| !s.url.contains("/p/77001/")), "{:?}", g.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
+    /// A value the agent filled into a control with no name of its own is called by the key the call sends it under,
+    /// not by the ref the snapshot numbered the control by: a demo bank's transfer learned `@e129`, `@e130` and
+    /// `input` for `fromAccountId`, `toAccountId` and `amount` (2026-11-06). A name of the agent's own stays.
+    #[test]
+    fn an_input_filled_by_ref_is_called_by_its_key() {
+        assert_eq!(input_name("@e129", &Loc::Query("fromAccountId".into())), "fromAccountId");
+        assert_eq!(input_name("input", &Loc::Form("amount".into())), "amount");
+        assert_eq!(input_name("@e4", &Loc::Json("/order/amount".into())), "amount");
+        assert_eq!(input_name("Search stories", &Loc::Query("q".into())), "Search stories");
+        assert_eq!(input_name("customer.firstName", &Loc::Form("customer.firstName".into())), "customer.firstName");
+        // A path piece names no field: the agent's name stays.
+        assert_eq!(input_name("@e7", &Loc::Path(2)), "@e7");
+    }
+
 }
