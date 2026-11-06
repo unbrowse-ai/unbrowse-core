@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use unbrowse_core::KeyStore;
 
 use crate::chain::{self, Board, Rep, Stake};
+use crate::sync::Locked;
 use crate::{agents::Agent, store, Node};
 
 /// How often a pass reads the bounties when nothing asked it to sooner: a respond window is 30 epochs of a day.
@@ -618,7 +619,7 @@ pub fn attach(tool: &str, args: &Value, agent: u32, reply: &mut Value) {
 /// The owner's question for agent `a`'s answer on report `rid` of bounty `id`, once a reply asked `a` about it: what
 /// is released or declined, and the call it pays for. Err when nothing asked `a` about it.
 fn release_question(a: &Agent, id: u64, rid: u64, does: bool) -> Result<String, Fail> {
-    let asked = ASKED.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.contains(&(a.index, id, rid));
+    let asked = ASKED.locked().contains(&(a.index, id, rid));
     if !asked {
         return Err((
             StatusCode::NOT_FOUND,
@@ -676,7 +677,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     let rid = args.get("report").and_then(Value::as_u64);
     // A release or a decline is asked of this agent only, and is the owner's to allow: the stake is the owner's.
     if let (None, Some(id), Some(rid)) = (intent, id, rid) {
-        if let Some(at) = REFUSED.lock().ok().and_then(|r| r.get(&(id, rid)).copied()).filter(|at| store::now() < at + REFUSED_FOR) {
+        if let Some(at) = REFUSED.locked().get(&(id, rid)).copied().filter(|at| store::now() < at + REFUSED_FOR) {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("your owner said no to this answer on report {rid} of bounty {id} {} minutes ago: the node won't ask them again for a day, so nothing was kept", store::now().saturating_sub(at) / 60),
@@ -685,14 +686,10 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         let question = release_question(a, id, rid, does)?;
         if let Err(e) = crate::owner_dialog::ask(node.key().ok(), question).await {
             // A no, or no answer, holds for a day: an agent can't keep raising the question until the owner gives in.
-            if let Ok(mut r) = REFUSED.lock() {
-                r.insert((id, rid), store::now());
-            }
+            REFUSED.locked().insert((id, rid), store::now());
             return Err((StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e})")));
         }
-        if let Ok(mut asked) = ASKED.lock() {
-            asked.remove(&(a.index, id, rid));
-        }
+        ASKED.locked().remove(&(a.index, id, rid));
     }
     let mut now = NOW.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let Some(n) = now.as_mut() else {

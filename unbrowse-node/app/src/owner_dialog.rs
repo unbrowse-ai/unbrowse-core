@@ -287,8 +287,13 @@ static CHECKING: Mutex<()> = Mutex::new(());
 pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
-    let mut tries: Tries = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let now = store::now();
+    // No file is no wrong guesses yet; a file that is there and can't be read counts as locked (and is written whole
+    // again below), so spoiling it never lifts a lock.
+    let mut tries: Tries = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Tries::default(),
+        read => read.ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or(Tries { wrong: 0, locked_until: now + LOCK_SECS }),
+    };
     if tries.locked_until > now {
         return Err(format!(
             "too many wrong owner passphrases: the node takes none for {} more minutes",
@@ -304,7 +309,7 @@ pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
             tries = Tries { wrong: 0, locked_until: now + LOCK_SECS };
         }
     }
-    std::fs::write(&path, serde_json::to_string(&tries).unwrap_or_default()).map_err(|e| format!("{}: {e}", path.display()))?;
+    unbrowse_files::private::write(&path, serde_json::to_string(&tries).unwrap_or_default().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(right)
 }
 
