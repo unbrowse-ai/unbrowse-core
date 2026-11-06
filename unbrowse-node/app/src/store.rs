@@ -197,6 +197,10 @@ pub struct RouteStats {
     pub pass_days: u32,
     #[serde(default)]
     pub last_pass_day: u64,
+    /// Which rule chose the route's default fields (`fields::DEFAULTS_RULE`): defaults an older rule chose are chosen
+    /// again on the next call, once, unless an agent set them.
+    #[serde(default)]
+    pub fields_rule: u32,
 }
 
 impl RouteStats {

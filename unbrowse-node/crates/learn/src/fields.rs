@@ -184,6 +184,11 @@ fn keys(path: &str) -> Vec<&str> {
 
 /// The list of records a path sits in: everything up to its last `[]` or `{}` (`items[].price.amount` is in
 /// `items[]`), or the answer itself.
+/// The rule `defaults` chooses by, as a number a route's saved defaults are stamped with: raise it whenever `defaults`
+/// would choose otherwise for the same answer, and every route's defaults are chosen again once. 2: a list of records
+/// beats counts as rich as it, and a name written as text names the record (2026-11-06).
+pub const DEFAULTS_RULE: u32 = 2;
+
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
 /// choice is the same when the answer is one thing that happens to hold a list.
