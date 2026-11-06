@@ -6,12 +6,11 @@
 //!   paid for in the last `route_pool.check_every` epochs, weighted by paid passed uses on another identity's entry at
 //!   at least its fee, and rebalances with `stakeOn` and `unstakeFrom`. A route the agents stop using drops out; its
 //!   stake cools (R6.24). Only stake this pass assigned is moved: the owner's own `stake_route` stake is left alone.
-//! - **Keep-alive.** A kept recipe isn't fetched again (R3.12), so a route in heavy use can go a window without a paid
-//!   line. Before stake would lapse the verifier pays one refresh fetch, but only if the stake's expected pool take over
-//!   the next window beats the price (`chain::check_due`, `expected_take`); otherwise it lets the stake lapse, and the
-//!   next rebalance moves it.
+//! - **The first check.** Checked stake counts until it is taken off (spec §91), so stake needs one check and no
+//!   refresh. Stake that isn't counting gets one paid fetch from the verifier (`chain::check_due`).
 //! - **Self-submit.** A line of the node's own on a staked route still unclaimed in the last epoch of its claim window,
-//!   or when its stake would lapse at the next close, is claimed by the node itself (R6.29).
+//!   or on a route whose stake isn't counting yet, is claimed by the node itself (R6.29). Every other line goes the
+//!   batched way: a check through the court costs a line about four times the gas (docs/MONEY.md).
 //! - **Picking routes (§74.1 item 5).** The agent may also stake on routes it doesn't use and check them: the node
 //!   offers it the listed routes ranked by expected pool take per UNB, less the cost of checks (`candidates`), and the
 //!   agent picks a route and the entry it checks through, the entry it answers for (`verify`). Picks share the same
@@ -24,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use alloy::primitives::{Address, FixedBytes, U256};
+use alloy::primitives::{Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 
 use crate::{agents, chain, share, store, Node};
@@ -44,11 +43,6 @@ pub struct Book {
     /// USDC spent on check fetches for picked routes, by epoch.
     #[serde(default)]
     pub check_spent: BTreeMap<u64, f64>,
-    /// The epoch the keep-alive last let each route lapse in, so it says so once.
-    #[serde(default)]
-    pub skipped: BTreeMap<String, u64>,
-    /// route key => epoch => the route's running sum per unit of stake (scaled by 1e36), as a decimal string.
-    pub acc: BTreeMap<String, BTreeMap<u64, String>>,
 }
 
 fn path() -> std::path::PathBuf {
@@ -121,21 +115,11 @@ pub fn moves(current: &BTreeMap<String, f64>, target: &BTreeMap<String, f64>) ->
     (off, on)
 }
 
-/// The pool take `mine` UNB of stake can expect over the next window, in USDC: what a unit of stake earned on the route
-/// over the last window (`acc_delta`, scaled by 1e36, in the USDC's units), times the stake, diluted by its own
-/// arrival when it isn't counted yet (`counted` is the route's counted stake now).
-pub fn expected_take(acc_delta: U256, mine: f64, counted: f64, counts: bool, usdc_decimals: u8) -> f64 {
-    let per_unit = acc_delta.to_string().parse::<f64>().unwrap_or(0.0) / 1e36 * 1e18 / 10f64.powi(usdc_decimals as i32);
-    let dilution = if counts || counted + mine <= 0.0 { 1.0 } else { counted / (counted + mine) };
-    per_unit * mine * dilution
-}
-
-/// The running sum over the last window from the pass's snapshots: now's less the oldest kept in the window.
-pub fn window_delta(snaps: Option<&BTreeMap<u64, String>>, now: u64, acc_now: U256) -> U256 {
-    let Some(s) = snaps else { return U256::ZERO };
-    let from = now.saturating_sub(chain::CHECK_EVERY);
-    let old = s.range(from..now).next().and_then(|(_, v)| v.parse::<U256>().ok());
-    old.map(|o| acc_now.saturating_sub(o)).unwrap_or(U256::ZERO)
+/// Whether a passed line of the node's own, signed for epoch `e`, goes through the court now rather than the batched
+/// claim: its claim window is in its last epoch, so no payee can hold the check back (R6.29), or the wallet's stake on
+/// the line's route isn't counting and this check starts it from the next close (R6.27).
+pub fn submit_now(e: u64, now: u64, stake: &chain::RouteStake) -> bool {
+    e < now || chain::check_due(stake)
 }
 
 /// Frecency weight for a paid passed use `age` epochs ago (0 = current epoch): recent calls carry higher weight so
@@ -170,7 +154,7 @@ async fn uses(node: &Node, me: Address, now: u64) -> BTreeMap<String, u64> {
 }
 
 /// One pass, run with each claim pass: at an epoch close, rebalances the budget across the routes in use; at every
-/// pass, snapshots the staked routes' running sums and self-submits check lines whose window is closing.
+/// pass, self-submits the check lines that are due.
 pub async fn pass(node: &Node) {
     let Ok(keys) = node.key() else { return };
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
@@ -186,18 +170,6 @@ pub async fn pass(node: &Node) {
         Err(e) => return store::tell_once(&path(), &format!("staking: nothing is staked by itself until the stake book reads: {e}")),
     };
     reconcile(node, &mut book).await;
-    // Snapshot each staked route's running sum once an epoch, for the keep-alive's expected take.
-    for id in store::load_stakes() {
-        let Ok(key) = chain::route_key(&id) else { continue };
-        if let Ok(p) = chain::route_pool(&node.chain, key).await {
-            let snaps = book.acc.entry(format!("{key:#x}")).or_default();
-            snaps.entry(now).or_insert(p.acc.to_string());
-            while snaps.len() > 2 * chain::CHECK_EVERY as usize {
-                let first = *snaps.keys().next().unwrap();
-                snaps.remove(&first);
-            }
-        }
-    }
     if now > book.epoch && (budget > 0.0 || !book.stakes.is_empty()) {
         rebalance(node, &mut book, me, now, budget).await;
         book.epoch = now;
@@ -272,9 +244,9 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
     }
 }
 
-/// Submits, by the node itself, its own passed lines on staked routes whose claim window is in its last epoch, or whose
-/// stake would lapse at the next close (§74.1 item 4), as checks through the court, each carrying its entry's signed
-/// listing (R6.29): no payee can hold the check back. Lines the court won't count are left to the claim pass.
+/// Submits, by the node itself, its own passed lines on staked routes that `submit_now` says are due (§74.1 item 4), as
+/// checks through the court, each carrying its entry's signed listing (R6.29): no payee can hold the check back. Lines
+/// the court won't count are left to the claim pass.
 async fn self_submit(node: &Node, now: u64) {
     let Ok(keys) = node.key() else { return };
     let staked: Vec<FixedBytes<32>> = store::load_stakes().iter().filter_map(|id| chain::route_key(id).ok()).collect();
@@ -294,8 +266,8 @@ async fn self_submit(node: &Node, now: u64) {
                 if !staked.contains(&route) {
                     continue;
                 }
-                let lapsing = chain::route_stake(&node.chain, keys, &format!("{route:#x}")).await.map(|s| s.lapse != 0 && s.lapse <= now + 1).unwrap_or(false);
-                if e < now || lapsing {
+                let Ok(stake) = chain::route_stake(&node.chain, keys, &format!("{route:#x}")).await else { continue };
+                if submit_now(e, now, &stake) {
                     due.push(entry);
                 }
             }
@@ -614,19 +586,15 @@ mod tests {
         assert!(b.check_fits(6, 0.05, 0.10), "a new epoch, a new budget");
     }
 
-    /// The keep-alive pays a refresh fetch only when the next window's expected pool take beats the price.
+    /// A counted stake leaves a line to the batched claim until its window's last epoch. Once any stake was checked the
+    /// chain's `lapse` is never zero and only ever in the past, so the old test of it, `lapse <= now + 1`, sent every line
+    /// through the court, at about four times the gas, on every pass.
     #[test]
-    fn the_keep_alive_pays_only_when_the_pool_repays_it() {
-        // A unit of stake earned 1e-6 USDC over the window (18-decimal USDC): 1e-6 * 1e36 / 1e18 per wei-unit.
-        let delta = U256::from(10u128.pow(12)) * U256::from(10u128.pow(18));
-        let take = expected_take(delta, 50_000.0, 50_000.0, true, 18);
-        assert!((take - 0.05).abs() < 1e-9);
-        assert!(take > 0.01, "repays a 0.01 fetch");
-        assert!(expected_take(U256::ZERO, 50_000.0, 0.0, false, 18) == 0.0, "a quiet route repays nothing");
-        let diluted = expected_take(delta, 50_000.0, 50_000.0, false, 18);
-        assert!((diluted - 0.025).abs() < 1e-9, "stake not yet counted shares with what is");
-        let snaps: BTreeMap<u64, String> = [(10, "100".to_string()), (12, "150".to_string())].into();
-        assert_eq!(window_delta(Some(&snaps), 13, U256::from(400)), U256::from(300), "from the oldest in the window");
-        assert_eq!(window_delta(None, 13, U256::from(400)), U256::ZERO);
+    fn a_counted_stake_leaves_todays_lines_to_the_batched_claim() {
+        let counted = chain::RouteStake { staked: 10.0, lapse: 7, ..Default::default() };
+        let waiting = chain::RouteStake { staked: 10.0, lapse: 0, ..Default::default() };
+        assert!(!submit_now(20, 20, &counted), "this epoch's line can wait for the claim");
+        assert!(submit_now(19, 20, &counted), "the last epoch of its window: no payee can hold the check back");
+        assert!(submit_now(20, 20, &waiting), "this line starts the stake counting from the next close");
     }
 }
