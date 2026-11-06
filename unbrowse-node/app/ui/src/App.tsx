@@ -3,7 +3,7 @@ import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
-import { hasKey, TERMS_VERSION } from "./core";
+import { hasKey } from "./core";
 import { useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
@@ -11,6 +11,7 @@ import { Browser } from "./screens/Browser";
 import { Routes } from "./screens/Routes";
 import { Money } from "./screens/Money";
 import { payments, PAYMENTS_WORD } from "./lib/payments";
+import { termsDue } from "./lib/terms";
 import { Vault } from "./screens/Vault";
 import { Access } from "./screens/Access";
 import { ActivityLog } from "./screens/Activity";
@@ -52,11 +53,22 @@ export function App() {
   const node = useNode();
   const [area, go] = useArea();
   const [menu, setMenu] = useState(false);
+  // `created` stays true for as long as the node that made the key runs: leaving Welcome is remembered here.
+  const [opened, setOpened] = useState(false);
 
   // A new identity starts on the welcome screen; so does #welcome, to look at it again, and a node whose owner hasn't
-  // been shown the current terms yet (once; the node joins the network unless the owner keeps it off there).
-  const unaccepted = node.settings.data !== null && node.settings.data.terms_accepted !== TERMS_VERSION;
-  if (area === "welcome" || node.identity.data?.created || unaccepted) return <Welcome onDone={() => go("node")} />;
+  // answered for its current terms (the node holds off the network until they do).
+  const unaccepted = node.settings.data !== null && termsDue(node.settings.data.terms_accepted, node.info.terms_version);
+  if (area === "welcome" || (node.identity.data?.created && !opened) || unaccepted) {
+    return (
+      <Welcome
+        onDone={() => {
+          setOpened(true);
+          go("node");
+        }}
+      />
+    );
+  }
 
   const paused = node.settings.data?.paused ?? false;
   const pay = payments(node.chain.data);

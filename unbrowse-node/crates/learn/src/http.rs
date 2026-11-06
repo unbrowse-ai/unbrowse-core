@@ -300,6 +300,21 @@ fn expired(date: &str) -> bool {
     date.split(|c: char| !c.is_ascii_digit()).filter(|t| t.len() == 4).filter_map(|t| t.parse::<u64>().ok()).next().is_some_and(|year| year < this_year)
 }
 
+/// Whether a `Set-Cookie` line ends its cookie: a Max-Age at or under zero, or with none, an Expires already past.
+/// Max-Age wins where a line has both (RFC 6265 §5.3).
+pub(crate) fn ends_the_cookie(line: &str) -> bool {
+    let attr = |name: &str| {
+        line.split(';').skip(1).find_map(|a| {
+            let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+            k.eq_ignore_ascii_case(name).then(|| v.to_string())
+        })
+    };
+    match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
+        Some(seconds) => seconds <= 0,
+        None => attr("expires").is_some_and(|v| expired(&v)),
+    }
+}
+
 /// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
 /// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it.
 fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(String, String)]) {

@@ -110,9 +110,10 @@ pub fn front_tab(site: &str) -> Option<String> {
 /// Which of a site's sessions' tabs close before the tab `tab` acts: each that has gone [`TAB_IDLE`] without acting,
 /// and, when `tab` is new and the browser holds [`TABS_PER_SITE`] already, the ones that have gone longest without
 /// acting until there is room. `open` is each open tab with how long it has gone without acting. Never `tab`
-/// itself, nor `asked` (the tab an ask waiting on the owner is about).
-fn to_close(open: &[(String, std::time::Duration)], tab: &str, asked: Option<&str>) -> Vec<String> {
-    let mut stay: Vec<&(String, std::time::Duration)> = open.iter().filter(|(t, _)| t != tab).collect();
+/// itself, nor `asked` (the tab an ask waiting on the owner is about). With no `tab`, nothing is about to act, so only
+/// the idle ones close.
+fn to_close(open: &[(String, std::time::Duration)], tab: Option<&str>, asked: Option<&str>) -> Vec<String> {
+    let mut stay: Vec<&(String, std::time::Duration)> = open.iter().filter(|(t, _)| Some(t.as_str()) != tab).collect();
     let mut close: Vec<String> = Vec::new();
     stay.retain(|(t, idle)| {
         let idle_out = *idle >= TAB_IDLE && Some(t.as_str()) != asked;
@@ -121,7 +122,7 @@ fn to_close(open: &[(String, std::time::Duration)], tab: &str, asked: Option<&st
         }
         !idle_out
     });
-    if !open.iter().any(|(t, _)| t == tab) {
+    if tab.is_some_and(|tab| !open.iter().any(|(t, _)| t == tab)) {
         stay.sort_by_key(|(_, idle)| std::cmp::Reverse(*idle));
         for (t, _) in stay.iter() {
             // The tabs left open, which the new one joins.
@@ -139,9 +140,9 @@ fn to_close(open: &[(String, std::time::Duration)], tab: &str, asked: Option<&st
 /// Looks over `site`'s browser before the tab `tab` acts there: closes the sessions' tabs that went idle, and makes
 /// room under the cap for a new one ([`to_close`]). At most once a [`SWEEP_EVERY`], and always before a new tab is
 /// made.
-fn sweep(site: &str, tab: &str) {
+fn sweep(site: &str, tab: Option<&str>) {
     static SWEPT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
-    let new = !TABS.locked().iter().any(|h| h.site == site && h.tab == tab);
+    let new = tab.is_some_and(|tab| !TABS.locked().iter().any(|h| h.site == site && h.tab == tab));
     {
         let mut swept = SWEPT.locked();
         let due = swept.iter().find(|(s, _)| s == site).is_none_or(|(_, at)| at.elapsed() >= SWEEP_EVERY);
@@ -181,6 +182,18 @@ fn sweep(site: &str, tab: &str) {
                 forget_session(site, &session);
             }
         }
+    }
+}
+
+/// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
+/// came back to that site would otherwise stay open, since `sweep` runs when a tab acts there. From the node's
+/// background pass.
+pub fn sweep_idle() {
+    let mut sites: Vec<String> = TABS.locked().iter().map(|h| h.site.clone()).collect();
+    sites.sort();
+    sites.dedup();
+    for site in sites {
+        sweep(&site, None);
     }
 }
 
@@ -1101,7 +1114,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     } else {
         // Tabs gone idle close, and a new one finds room, before this one acts.
         if session != HEAL {
-            sweep(&site, &tab);
+            sweep(&site, Some(&tab));
         }
         let out = Said::of(run(&site, Some(&tab), &script_timeout_first(args))?);
         if out.ok {
@@ -2144,12 +2157,17 @@ mod tests {
         use std::time::Duration;
         let idle = super::TAB_IDLE;
         let open = |n: usize, f: &dyn Fn(usize) -> Duration| (0..n).map(|i| (format!("t{i}"), f(i))).collect::<Vec<_>>();
-        assert_eq!(super::to_close(&open(3, &|i| if i == 1 { idle } else { Duration::ZERO }), "t0", None), ["t1"]);
-        assert!(super::to_close(&open(3, &|_| idle), "t0", Some("t1")).iter().all(|t| t != "t0" && t != "t1"), "acting and asked stay");
+        assert_eq!(super::to_close(&open(3, &|i| if i == 1 { idle } else { Duration::ZERO }), Some("t0"), None), ["t1"]);
+        assert!(super::to_close(&open(3, &|_| idle), Some("t0"), Some("t1")).iter().all(|t| t != "t0" && t != "t1"), "acting and asked stay");
         let full = open(super::TABS_PER_SITE, &|i| Duration::from_secs(i as u64));
-        assert_eq!(super::to_close(&full, "new", None), [format!("t{}", super::TABS_PER_SITE - 1)], "the one unused longest makes room");
-        assert!(super::to_close(&full, "t0", None).is_empty(), "a tab already open needs no room");
-        assert!(super::to_close(&open(super::TABS_PER_SITE - 1, &|_| Duration::from_secs(5)), "new", None).is_empty());
+        assert_eq!(super::to_close(&full, Some("new"), None), [format!("t{}", super::TABS_PER_SITE - 1)], "the one unused longest makes room");
+        assert!(super::to_close(&full, Some("t0"), None).is_empty(), "a tab already open needs no room");
+        assert!(super::to_close(&open(super::TABS_PER_SITE - 1, &|_| Duration::from_secs(5)), Some("new"), None).is_empty());
+        // With nothing about to act, the background pass: only what went idle closes, and a full browser keeps the rest.
+        assert_eq!(super::to_close(&open(3, &|i| if i == 1 { idle } else { Duration::ZERO }), None, None), ["t1"], "a page nobody came back to");
+        assert!(super::to_close(&open(3, &|_| Duration::from_secs(5)), None, None).is_empty(), "pages in use stay");
+        assert!(super::to_close(&full, None, None).is_empty(), "no new tab needs room");
+        assert_eq!(super::to_close(&open(2, &|_| idle), None, Some("t0")), ["t1"], "an ask waiting on the owner keeps its tab");
     }
 
     /// The node's own housekeeping (a secret the owner typed, taken out of the walk record) never waits its turn
