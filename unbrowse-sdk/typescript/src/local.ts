@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_PORT } from "./generated.js";
 
 /** The node's own directory: `UNBROWSE_HOME`, else `~/.unbrowse`. */
 export function nodeHome(): string {
@@ -22,15 +23,15 @@ export function ownerToken(home = nodeHome()): string | undefined {
   }
 }
 
-/** The node's port: `UNBROWSE_PORT`, else `api_port` in its settings, else 7788. */
+/** The node's port: `UNBROWSE_PORT`, else `api_port` in its settings, else `DEFAULT_PORT`. */
 export function nodePort(home = nodeHome()): number {
   const named = Number(process.env.UNBROWSE_PORT);
   if (Number.isInteger(named) && named > 0 && named < 65536) return named;
   try {
     const port = JSON.parse(readFileSync(join(home, "settings.json"), "utf8")).api_port;
-    return Number.isInteger(port) && port > 0 ? port : 7788;
+    return Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT;
   } catch {
-    return 7788;
+    return DEFAULT_PORT;
   }
 }
 
