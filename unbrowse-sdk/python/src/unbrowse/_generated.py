@@ -10,6 +10,33 @@ import urllib.parse
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union
 
 
+# ---- the node's contract ----
+
+#: The port a node listens on until its owner names another.
+DEFAULT_PORT = 7788
+#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may heal by walking it again.
+CALL_WAIT_SECS = 330
+#: A bounty stake is a whole number of this many UNB.
+BOUNTY_UNIT = 1000
+
+#: What a failed call means: (code, status, the class the SDK raises, or '' for a plain ``UnbrowseError``, what it
+#: says). The code comes from the answer's status, or the code its body names; status 0 is the client's own.
+ERRORS: Tuple[Tuple[str, int, str, str], ...] = (
+    ("bad_request", 400, "BadRequestError", "a call the node couldn't run with these inputs; an owner command that failed"),
+    ("unauthorized", 401, "AuthenticationError", "no token, or a key that is unknown, revoked or expired"),
+    ("payment_required", 402, "PaymentRequiredError", "a paid route this key isn't authorised for, past its cap, or costing more to fetch than the owner's per-fetch maximum (the message names both)"),
+    ("forbidden", 403, "PermissionDeniedError", "the owner declined (or didn't answer in time), turned learning off, or excluded the site"),
+    ("not_found", 404, "NotFoundError", "no such route, owner command or walk picture; or nothing does the goal yet and no url was given"),
+    ("conflict", 409, "ConflictError", "routes on more than one site do the goal: give url to say which"),
+    ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
+    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
+    ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
+    ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
+)
+
+
 # ---- the node's records ----
 
 
@@ -1509,7 +1536,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
-    "unbrowse_open": {"tool": "unbrowse_open", "method": "POST", "path": "/v1/open", "renamed": [], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
+    "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},

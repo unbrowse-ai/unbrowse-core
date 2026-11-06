@@ -736,7 +736,7 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
 /// Two numbers in [0, 1) for a pick: whether it explores, and which unverified entry.
 pub fn draws() -> (f64, f64) {
     let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
+    getrandom::fill(&mut b).expect("the OS gives no randomness");
     let unit = |x: [u8; 8]| (u64::from_le_bytes(x) >> 11) as f64 / (1u64 << 53) as f64;
     (unit(b[..8].try_into().unwrap()), unit(b[8..].try_into().unwrap()))
 }
