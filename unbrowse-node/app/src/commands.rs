@@ -1354,7 +1354,12 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Never,
         sdk_ts: "importSession",
         sdk_py: "import_session",
-        run: |_, a| Box::pin(async move { out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)?.cookies })) }),
+        // Off the node's runtime: an import drives a browser, and starts a runtime of its own to do it.
+        run: |_, a| Box::pin(async move {
+            let host = arg::<String>(a, "host")?;
+            let kept = tokio::task::spawn_blocking(move || import::session(&host)).await.map_err(|e| e.to_string())??;
+            out(serde_json::json!({ "cookies": kept.cookies }))
+        }),
     },
     OwnerCommand {
         name: "update_status",
