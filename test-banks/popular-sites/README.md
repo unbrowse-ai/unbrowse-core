@@ -49,6 +49,9 @@ does not infer the visitor's location or the site's legal domicile.
   [15-site batches of 2026-11-02](mcp-runs/2026-11-02-public-batches-2-4.md)
   read every answer against its query, add an unrelated and a no-results value
   per site, and judge wrong answers with `unbrowse_judge`. The
+  [reads and writes of 2026-11-06](mcp-runs/2026-11-06-reads-and-writes.md) add
+  write tasks on sites built to be written to (an order form, a demo login, a
+  demo bank checked to the cent) and rerun on a node with the fixes they found. The
   [50-site batch of 2026-11-06](mcp-runs/2026-11-06-popular-sites-expanded.md) ran on a
   scratch node: 13 pass, 3 pass after judging, 13 ok_but_wrong, 1 false failure, 3 fail,
   12 blocked, 1 not applicable, 4 not tested.

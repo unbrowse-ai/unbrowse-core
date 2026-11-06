@@ -577,12 +577,21 @@ fn restart_when_idle(node: &crate::Node, rt: &tokio::runtime::Handle, exe: PathB
     hand_over(&exe);
 }
 
+/// This program as it is named on disk now. A program replaced while it runs (a new build copied over it) is named
+/// `<path> (deleted)` by Linux: the restart starts what is at `<path>`, the program that replaced it.
+fn at_its_path(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(path) if !exe.exists() => PathBuf::from(path),
+        _ => exe,
+    }
+}
+
 /// The owner's restart: into the newest version unpacked here, else this same program, once no call is in flight.
 /// The version it restarts into.
 pub fn restart(node: &Arc<crate::Node>) -> Result<String, String> {
     let (into, exe) = match waiting().filter(|_| released()) {
         Some(w) => w,
-        None => (RUNNING.to_string(), std::env::current_exe().map_err(|e| format!("this node's program: {e}"))?),
+        None => (RUNNING.to_string(), at_its_path(std::env::current_exe().map_err(|e| format!("this node's program: {e}"))?)),
     };
     let (v, node, rt) = (into.clone(), node.clone(), tokio::runtime::Handle::current());
     std::thread::spawn(move || {
@@ -969,6 +978,22 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
+
+    /// A restart after a new build was copied over the running program starts the new build at the program's path:
+    /// Linux names the replaced program `<path> (deleted)`, a file that isn't there.
+    #[test]
+    fn a_restart_starts_the_program_that_replaced_this_one() {
+        let dir = scratch("replaced");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("unbrowse-node");
+        std::fs::write(&exe, b"new build").unwrap();
+        assert_eq!(at_its_path(dir.join("unbrowse-node (deleted)")), exe);
+        assert_eq!(at_its_path(exe.clone()), exe);
+        // A program truly named so is left as it is.
+        let odd = dir.join("odd (deleted)");
+        std::fs::write(&odd, b"x").unwrap();
+        assert_eq!(at_its_path(odd.clone()), odd);
+    }
     use std::io::Write;
 
     /// A test key from a fixed seed. Never a release key: these exist only here and in the script's tests.
