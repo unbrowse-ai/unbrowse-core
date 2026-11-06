@@ -554,9 +554,13 @@ fn keys(a: *App, c: *ui.Context, m: types.Money) void {
     const fa = c.alloc();
     const agents = a.store.list(.agents_list);
     var live: f64 = 0;
-    for (agents) |ag| live += @floatFromInt(@intFromBool(!ag.revoked));
+    var usable: f64 = 0;
+    for (agents) |ag| {
+        live += @floatFromInt(@intFromBool(!ag.revoked));
+        usable += @floatFromInt(@intFromBool(!ag.revoked and ag.expires > a.now));
+    }
     var new_key = false;
-    const t = look.tableHeadAction(c, "Agents", fmt.count(fa, live), &key_cols, "Add agent", &new_key);
+    const t = look.tableHeadAction(c, "Agents", fmt.count(fa, usable), &key_cols, "Add agent", &new_key);
     defer t.end();
     if (new_key) a.open(.new_key);
     if (live == 0) {
@@ -575,6 +579,7 @@ fn keys(a: *App, c: *ui.Context, m: types.Money) void {
             const cell = look.cellBox(c, key_cols[0]);
             defer cell.end();
             look.label(c, ag.name);
+            if (ag.expires <= a.now) look.status(c, .warn, "Expired: this key is refused");
             if (said) |x| if (std.mem.eql(u8, x.pays_from, "account")) look.small(c, "Pays from your account");
         }
         {
