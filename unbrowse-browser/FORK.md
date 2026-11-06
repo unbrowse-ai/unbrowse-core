@@ -96,6 +96,10 @@ value `forget` is told is secret is replaced however short it is, where it stand
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
 
+## A network-idle wait reads only its own page (`native/browser.rs` `poll_network_idle`)
+
+The quiet period is measured from the page's own last event, so another tab's traffic can't hold it off. A closed event stream is an error, not idle. Events lost to a full stream clear what was pending, since the finish of a pending request may be among them.
+
 ## One browser's state is one value (`native/actions.rs` `PerBrowser`, `relaunch_browser`, `auth_challenge_answer`)
 
 What holds only for the open browser (its refs, frames, dialog, routes, origin headers, proxy login, input state, tab parking) lives in `PerBrowser`, and a close replaces it whole, so it can't miss a field. `DaemonState` reads through to it with `Deref`, so upstream's code that uses those fields stays as it is; a line naming `state.per_browser.x` is one where the borrow checker can't see through `Deref` beside another field. A new per-browser field goes on `PerBrowser`.
