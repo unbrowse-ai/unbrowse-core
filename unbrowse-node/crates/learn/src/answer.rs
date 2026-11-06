@@ -207,6 +207,24 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
 /// refusal or an error the site said in its own words, a challenge, a 2xx of another kind than the walk saw (the
 /// site took the request and held the answer back), nothing where the walk saw an answer, or a detour to another
 /// page that names the asked one. A write is judged by its ledger, not here.
+/// Whether a read's replay found nothing, said by the site as a page: it answered 404 where the walk saw an answer,
+/// with a page of markup that says back a value the caller asked for (three characters or more), as a search page
+/// says "No results for …" or "… - nothing found". That is the answer to the search, not a broken route; a 404 that
+/// says none of what was asked (a page that moved, an id that's gone) still fails.
+pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, String>, got: &Exchange) -> bool {
+    if got.status != 404 || step.status == 404 || crate::ledger::writes(step) {
+        return false;
+    }
+    let body = got.response_body.as_deref().unwrap_or_default();
+    let content_type = got.response_header("content-type").unwrap_or(&got.response_mime);
+    if !crate::page::is_markup(content_type, body) {
+        return false;
+    }
+    let page = crate::page::read(body, &got.url);
+    let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default()).to_lowercase();
+    inputs.values().map(|v| v.trim().to_lowercase()).any(|v| v.chars().count() >= 3 && said.contains(&v))
+}
+
 pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> Option<String> {
     if crate::ledger::writes(step) {
         return None;
@@ -347,4 +365,19 @@ mod tests {
         assert!(replayed_not_an_answer(&step("GET", 200), &asked, &ex("GET", asked.as_str(), 200, r#"{"results":[1]}"#)).is_none());
         assert!(replayed_not_an_answer(&step("DELETE", 200), &asked, &ex("DELETE", asked.as_str(), 202, "")).is_none());
     }
+    /// A search that finds nothing answered with a 404 page saying so ("zqxjvbnmqw free download - … no results") found
+    /// nothing; a 404 that names nothing asked, or a write's 404, did not. The page that exposed it: a software
+    /// directory's search, whose no-results page is served as 404 (2026-11-06; a recipe site did the same on 11-02).
+    #[test]
+    fn a_search_that_finds_nothing_answered_404_found_nothing() {
+        let step: Step = serde_json::from_value(json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://soft.example/directory/?q={q}", "needs_browser": false, "response_shape": null, "fields": [] })).unwrap();
+        let page = |body: &str| { let mut e = ex("GET", "https://soft.example/directory/?q=zqxjvbnmqw", 404, body); e.response_mime = "text/html".into(); e };
+        let asked: std::collections::HashMap<String, String> = [("q".to_string(), "zqxjvbnmqw".to_string())].into();
+        assert!(found_nothing(&step, &asked, &page("<html><head><title>zqxjvbnmqw free download</title></head><body><p>No results for zqxjvbnmqw</p></body></html>")));
+        assert!(!found_nothing(&step, &asked, &page("<html><head><title>Not Found</title></head><body><p>This page moved.</p></body></html>")));
+        let mut write = step.clone();
+        write.method = "POST".into();
+        assert!(!found_nothing(&write, &asked, &page("<html><body>No results for zqxjvbnmqw</body></html>")));
+    }
+
 }
