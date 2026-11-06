@@ -264,16 +264,24 @@ pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64
     out
 }
 
+/// The keys revoked here that the chain still pays for, by what it says of each (`chain`, as `to_grant` reads it): a
+/// revoke is made here first, whatever the chain does, so one it never heard leaves vouchers good to the key's cap until
+/// the grant runs out. What decides it is the chain's own grant, not whether this node recorded granting one.
+pub fn to_revoke(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64)>>, now: u64) -> Vec<u32> {
+    all.iter().filter(|a| a.revoked && matches!(chain(a), Some(Some((_, expiry))) if expiry == 0 || expiry > now)).map(|a| a.index).collect()
+}
+
 /// Keeps the agents' spending keys current (R1.20), never shown and never asked about: a key the node made itself is
 /// renewed here before it runs out, and once the owner has signed in, every live key's cap and expiry are granted on
-/// the chain (`authorizeAgent`) where the chain has none or an older one. A local node writes nothing to the chain.
+/// the chain (`authorizeAgent`) where the chain has none or an older one, and a key revoked here that the chain still
+/// pays for is revoked there. A local node writes nothing to the chain.
 pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
     let Ok(keys) = node.key() else { return };
     let online = crate::link::on_network(node).is_some() && node.chain.deployed().is_ok();
     let all = list();
     let mut grants = std::collections::HashMap::new();
     if online {
-        for a in all.iter().filter(|a| !a.revoked) {
+        for a in all.iter() {
             // A chain that didn't answer: this key is looked at again on the next pass.
             if let Ok(g) = crate::chain::agent_grant(&node.chain, keys, a.index).await {
                 grants.insert(a.index, g);
@@ -290,6 +298,13 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
             match crate::chain::authorize(&node.chain, keys, a.index, a.cap_usdc, a.expires).await {
                 Ok(tx) => set_tx(a.index, &tx),
                 Err(e) => eprintln!("agent keys: granting {}'s on the chain: {e}", a.name),
+            }
+        }
+    }
+    if online {
+        for index in to_revoke(&all, &chain, store::now()) {
+            if let Err(e) = crate::chain::revoke(&node.chain, keys, index).await {
+                eprintln!("agent keys: revoking key {index} on the chain: {e}");
             }
         }
     }
@@ -398,6 +413,46 @@ pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the chain's own word sends a revoke: a live grant on a key revoked here, and nothing else.
+    #[test]
+    fn a_revoke_goes_to_the_chain_only_where_the_chain_still_pays() {
+        let live = Agent { index: 1, name: "live".into(), address: String::new(), cap_usdc: 1.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![] };
+        let gone = Agent { index: 2, revoked: true, ..live.clone() };
+        let all = [live, gone];
+        assert_eq!(to_revoke(&all, &|_| Some(Some((1.0, 0))), 100), vec![2], "a grant with no expiry, on the revoked key alone");
+        assert_eq!(to_revoke(&all, &|_| Some(Some((1.0, 200))), 100), vec![2], "and one still running, whatever this node recorded of it");
+        assert!(to_revoke(&all, &|_| Some(Some((1.0, 50))), 100).is_empty(), "a grant that ran out pays nothing");
+        assert!(to_revoke(&all, &|_| Some(None), 100).is_empty(), "the chain already has it");
+        assert!(to_revoke(&all, &|_| None, 100).is_empty(), "a chain that didn't answer is asked next pass");
+    }
+
+    /// A key is revoked here first, and the chain goes on honouring vouchers to its cap until it hears. A chain that was
+    /// down at the time is told on a later pass, once. `cargo test -p unbrowse-node-app a_revoke_the_chain -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn a_revoke_the_chain_never_took_is_sent_again() {
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("revoke-again");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let node = crate::testchain::node("revoke-again");
+        crate::link::set_node(&crate::identity(&node).unwrap().address);
+        node.chain.start().await.expect("the devnet");
+        let keys = node.key().unwrap();
+        ensure_first(keys, 0).unwrap().expect("the first key");
+        keep_granted(&node).await;
+        assert!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap().is_some(), "granted");
+        revoke(0).unwrap();
+        assert!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap().is_some(), "revoked here alone: the chain still pays it");
+        keep_granted(&node).await;
+        assert_eq!(crate::chain::agent_grant(&node.chain, keys, 0).await.unwrap(), None, "the next pass tells the chain");
+        let p = crate::rpc::ProviderBuilder::new().connect_http(crate::chain::url());
+        let me = crate::chain::owner_address(keys).unwrap();
+        let sent = p.get_transaction_count(me).await.unwrap();
+        keep_granted(&node).await;
+        assert_eq!(p.get_transaction_count(me).await.unwrap(), sent, "and nothing more is sent");
+    }
 
     /// A key's cap reads under its name and under its old one (`cap_unb`, from before fees were USDC), and is written
     /// under both, so a file or a client from before the rename still finds it.
