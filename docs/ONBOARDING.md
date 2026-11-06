@@ -7,14 +7,14 @@ earns. Written for an owner, with the code named so an engineer can follow each 
 **The node has its own wallet, and needs no account** (spec §86, which replaces §75's sign-in step). Its root key is
 an ordinary Arc wallet (§1). It joins the network with that wallet; nobody signs in.
 
-1. **On the network, with its own wallet.** From its first run with the peer network on (the default), the node joins
-   the peer network, registers itself once from its own wallet, sets up its agents' keys with their daily limits and
+1. **On the network, with its own wallet.** Once the owner has acknowledged the terms, on the window's first-run screen
+   or with `unbrowse-node terms accept`, and with the peer network on (the default), the node joins the peer network, registers itself once from its own wallet, sets up its agents' keys with their daily limits and
    renews them (`agents::keep_granted`), and lists the routes it learns by default, after showing the owner which
    (`share_status`). Registering costs a few cents of USDC on Arc, once (§3); until the wallet holds it, the node's
    health says so and it joins as soon as it does. Its first agent key is made for it on its first run
    (`agents::ensure_first`), so `unbrowse connect` works at once: `npm i -g unbrowse && unbrowse connect`.
-2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Stay off the
-   network" in the window), the node learns and calls its owner's routes and nothing leaves the machine
+2. **Local, if the owner keeps it off.** With the peer network off (`unbrowse-node network off`, or "Keep my node off
+   the network" in the window), and until the terms are acknowledged, the node learns and calls its owner's routes and nothing leaves the machine
    (`health::LOCAL`). Routes learned while it was off stay on it for good (`Route::local`).
 3. **Linking a wallet, optional** (§2). An owner who wants earnings to cash out to a wallet of theirs, or one deposit
    to pay for several nodes, links it with email or Google, or with their own wallet. Joining never needs it.

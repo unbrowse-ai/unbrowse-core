@@ -4,7 +4,10 @@
 const std = @import("std");
 
 pub const Identity = struct { address: []const u8 = "", created: bool = false };
-pub const NodeInfo = struct { name: []const u8 = "this node", version: []const u8 = "", api_port: u16 = 7788, dev: bool = false };
+/// `terms_version` is the version the node asks its owner about; a node older than the question answers none.
+pub const NodeInfo = struct { name: []const u8 = "this node", version: []const u8 = "", api_port: u16 = 7788, dev: bool = false, terms_version: []const u8 = "" };
+/// The terms the owner is asked about, as the node carries them.
+pub const TermsText = struct { version: []const u8 = "", terms: []const u8 = "", privacy: []const u8 = "" };
 pub const Site = struct { host: []const u8 = "", walked: ?f64 = null };
 pub const Session = struct { host: []const u8 = "", cookies: f64 = 0, updated: ?f64 = null };
 
@@ -24,6 +27,10 @@ pub const Settings = struct {
     list_per_day: ?f64 = null,
     /// Calls may follow a public name to an address inside this network.
     private_network: bool = false,
+    /// The version of the terms the owner acknowledged.
+    terms_accepted: ?[]const u8 = null,
+    /// The owner lets the node join the peer network.
+    peer_network: bool = true,
     /// The node fetches newer releases and restarts into them.
     auto_update: bool = true,
     /// The vault keeps website passkeys and signs in with them: a site the node signs in to may get one (on unless
@@ -333,6 +340,7 @@ pub const Res = enum {
     earnings,
     owner_nodes,
     money,
+    terms_text,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -360,6 +368,7 @@ pub const Res = enum {
             .earnings => Earnings,
             .owner_nodes => OwnerNodes,
             .money => Money,
+            .terms_text => TermsText,
         };
     }
 

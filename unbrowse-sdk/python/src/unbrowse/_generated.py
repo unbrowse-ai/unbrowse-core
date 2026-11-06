@@ -900,6 +900,7 @@ class NodeInfo(TypedDict):
     version: str
     api_port: int
     dev: bool
+    terms_version: str
 
 
 class OpenArgs(TypedDict):
@@ -1391,6 +1392,12 @@ class Split(TypedDict):
     burn: int
 
 
+class TermsText(TypedDict):
+    version: str
+    terms: str
+    privacy: str
+
+
 class Truncated(TypedDict):
     kept_bytes: int
     total_bytes: int
@@ -1603,6 +1610,7 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 
 # What the web window's page may do with each command: send it, send it for the node to ask the owner first (asked), or never.
 OWNER_WEB: Dict[str, str] = {
+    "accept_terms": "sent",
     "activity": "sent",
     "add_funds": "sent",
     "advance_day": "sent",
@@ -1687,6 +1695,7 @@ OWNER_WEB: Dict[str, str] = {
     "share_status": "sent",
     "sites": "sent",
     "stake_route": "sent",
+    "terms_text": "sent",
     "unbond": "sent",
     "unlink": "sent",
     "unstake_route": "sent",
@@ -1726,6 +1735,10 @@ class OwnerCommands:
     def command(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:
         """Any owner command by the node's name for it, with its arguments as the node takes them."""
         raise NotImplementedError
+
+    def accept_terms(self, keep_off: bool) -> Settings:
+        """Records that the owner was shown the current terms, and their answer on the network: `keep_off` keeps the node off it, else it joins. Answers the settings as kept."""
+        return self.command("accept_terms", {"keep_off": keep_off})
 
     def activity(self, limit: Optional[int] = None) -> List[Activity]:
         """What happened on the node, the latest first: the last 200 lines unless limit says how many."""
@@ -2062,6 +2075,10 @@ class OwnerCommands:
     def stake_route(self, id: str, amount: float) -> str:
         """Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
         return self.command("stake_route", {"id": id, "amount": amount})
+
+    def terms_text(self) -> TermsText:
+        """The terms of service and privacy policy this node asks its owner to acknowledge, as they are written."""
+        return self.command("terms_text")
 
     def unbond(self) -> str:
         """Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it."""
