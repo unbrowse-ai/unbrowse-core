@@ -276,7 +276,7 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
         crate::owner_dialog::answer_in_test(owner);
         assert_eq!(answer(&node, &a, &release).await.unwrap_err().0, StatusCode::FORBIDDEN, "no yes from the owner: {owner:?}");
     }
-    assert!(load(me).named.is_empty() && load(me).reports.is_empty(), "nothing kept without the owner's yes");
+    assert!(load(me).unwrap().named.is_empty() && load(me).unwrap().reports.is_empty(), "nothing kept without the owner's yes");
     let asked = crate::owner_dialog::asked_in_test();
     assert!(asked.iter().all(|q| q.contains("Release your bounty stake") && q.contains("agent-1")), "{asked:?}");
     // External security review round 4: a no holds for a day, so the second try raised no question.
@@ -298,11 +298,11 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     let got = answer(&node, &a, &json!({ "route_id": "route-items", "intent": intent, "verdict": "right" })).await.unwrap();
     crate::apischema::check(&crate::apischema::r("BountyAnswer"), &got, &types).unwrap();
     assert_eq!(got["answered"]["does"], true);
-    assert!(load(me).routes.get(&route_key("route-items", &FixedBytes::repeat_byte(1))).is_some_and(|s| s.does && s.by == "agent-1"));
+    assert!(load(me).unwrap().routes.get(&route_key("route-items", &FixedBytes::repeat_byte(1))).is_some_and(|s| s.does && s.by == "agent-1"));
     crate::owner_dialog::answer_in_test(Some(true));
     let got = answer(&node, &a, &json!({ "route_id": entry, "bounty": 4, "report": 1, "verdict": "wrong" })).await.unwrap();
     assert_eq!(got["answered"]["report"], 1);
-    assert_eq!(load(me).reports.get("4:1").map(|s| s.does), Some(false));
+    assert_eq!(load(me).unwrap().reports.get("4:1").map(|s| s.does), Some(false));
     let mut call = json!({ "ok": true, "ms": 3, "data": {}, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": null });
     attach("unbrowse_call", &json!({ "route_id": "route-items" }), 1, &mut call);
     assert!(call.get("bounties").is_none(), "answered asks aren't asked again: {call}");
@@ -391,7 +391,7 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     // The poster's next pass sees it released and forgets the naming.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.released, vec![id]);
-    assert!(load(p_addr).named.is_empty());
+    assert!(load(p_addr).unwrap().named.is_empty());
 
     // A second stake, a report on it, a naming whose line the poster's own pass claims at once.
     let id3 = bounty_post(&chain, &poster, "read news.example headlines", 1_000.0).await.unwrap().id;

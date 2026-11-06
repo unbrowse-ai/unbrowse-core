@@ -55,12 +55,15 @@ fn path() -> std::path::PathBuf {
     store::home().join("auto-stake.json")
 }
 
-pub fn load() -> Book {
-    store::read_json(&path(), &unbrowse_files::AUTO_STAKE)
+/// The book, strictly: one that is there and can't be read is an error, never empty, which would stake the budget again
+/// and forget stake that was sent.
+pub fn load() -> Result<Book, String> {
+    store::read_json_strict(&path(), &unbrowse_files::AUTO_STAKE)
 }
 
-fn save(b: &Book) {
-    let _ = store::write_json(&path(), &unbrowse_files::AUTO_STAKE, b);
+/// Keeps the book. One that can't be kept is said once a run: the next pass would read stake that was sent as unsent.
+fn save(b: &Book) -> Result<(), String> {
+    store::write_json(&path(), &unbrowse_files::AUTO_STAKE, b).inspect_err(|e| store::tell_once(&path(), &format!("staking: the stake book can't be kept: {e}")))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -178,7 +181,10 @@ pub async fn pass(node: &Node) {
     if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
         return;
     }
-    let mut book = load();
+    let mut book = match load() {
+        Ok(b) => b,
+        Err(e) => return store::tell_once(&path(), &format!("staking: nothing is staked by itself until the stake book reads: {e}")),
+    };
     reconcile(node, &mut book).await;
     // Snapshot each staked route's running sum once an epoch, for the keep-alive's expected take.
     for id in store::load_stakes() {
@@ -196,7 +202,7 @@ pub async fn pass(node: &Node) {
         rebalance(node, &mut book, me, now, budget).await;
         book.epoch = now;
     }
-    save(&book);
+    let _ = save(&book);
     self_submit(node, now).await;
 }
 
@@ -342,7 +348,7 @@ pub struct Backing {
 
 pub async fn backing(node: &Node) -> Result<Backing, String> {
     let keys = node.key()?;
-    let book = load();
+    let book = load()?;
     let mut routes = Vec::new();
     for id in store::load_stakes() {
         let st = chain::route_stake(&node.chain, keys, &id).await?;
@@ -405,7 +411,7 @@ pub async fn candidates(node: &Node) -> Result<Candidates, String> {
     let me = chain::owner_address(keys)?;
     let settings = store::load_settings();
     let budget = settings.auto_stake();
-    let book = load();
+    let book = load()?;
     let now = chain::current_epoch(&node.chain).await?;
     let assigned: f64 = book.stakes.values().sum::<f64>() + book.picks.values().map(|p| p.amount).sum::<f64>();
     let stake = (budget - assigned).max(0.0).max(1.0);
@@ -490,7 +496,7 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     if contributor == me || !ev.live || chain::entry_route(&node.chain, e).await? != key {
         return Err("pick a live entry of another identity's on that route".into());
     }
-    let mut book = load();
+    let mut book = load()?;
     reconcile(node, &mut book).await;
     let had = book.picks.get(&rk).map(|p| p.amount).unwrap_or(0.0);
     let others: f64 = book.stakes.values().sum::<f64>() + book.picks.iter().filter(|(r, _)| **r != rk).map(|(_, p)| p.amount).sum::<f64>();
@@ -520,12 +526,14 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
     } else if !book.check_fits(now, ev.fee, settings.check_budget()) {
         (None, format!("staked; no check this epoch, as {} USDC more is over the check budget", ev.fee))
     } else {
+        // The check's fee is kept against the budget before it is paid: a fee the book can't keep isn't paid.
         *book.check_spent.entry(now).or_default() += ev.fee;
-        save(&book);
+        save(&book)?;
         let c = crate::run_check_through(node, &rk, e).await?;
         (serde_json::to_value(&c).ok(), "staked and checked through the entry you picked".to_string())
     };
-    save(&book);
+    // The stake is sent by now: a book that can't be kept is said, and the answer still says what was sent.
+    let _ = save(&book);
     let staked = chain::route_stake(&node.chain, keys, &rk).await.map(|s| s.staked).unwrap_or(0.0);
     Ok(Verified { route: rk, entry: entry.to_string(), staked, stake_tx, check, note })
 }
@@ -533,6 +541,16 @@ pub async fn verify(node: &std::sync::Arc<Node>, route: &str, entry: &str, amoun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stake book that is there and can't be read is never read as empty: an empty one would stake the budget again
+    /// and forget the stake that was sent.
+    #[test]
+    fn a_stake_book_that_doesnt_read_is_never_empty() {
+        let _home = store::scratch_home("stake-book-spoiled");
+        assert!(load().is_ok_and(|b| b.stakes.is_empty()), "no book yet is an empty one");
+        std::fs::write(path(), b"{ not json").unwrap();
+        assert!(load().is_err());
+    }
 
     fn m(xs: &[(&str, u64)]) -> BTreeMap<String, u64> {
         xs.iter().map(|(k, v)| (k.to_string(), *v)).collect()

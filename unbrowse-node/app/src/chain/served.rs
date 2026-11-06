@@ -444,7 +444,6 @@ pub struct BoardRow {
 
 /// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
 pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
-    use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
@@ -459,15 +458,11 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
         r.0 += 1;
         r.3.insert(format!("{:#x}", e.domainHash));
     }
-    let claimed = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, Some(head)).await?;
-    for l in claimed {
-        if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
-            let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
-            let r = rows.entry(e.contributor).or_default();
-            r.1 += 1;
-            // The contributor's share; the serving share goes to whichever node served each line.
-            r.2 += d.usdc_f(ev.amount) * SPLIT.contributor_share();
-        }
+    // The contributor's take of each claimed line; the serving share goes to whichever node served it.
+    for t in crate::earnings::takes(&p, &d).await? {
+        let r = rows.entry(t.contributor).or_default();
+        r.1 += 1;
+        r.2 += d.usdc_f(t.take);
     }
     let mut out: Vec<BoardRow> = rows
         .into_iter()
