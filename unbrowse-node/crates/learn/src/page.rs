@@ -192,6 +192,15 @@ pub fn option_value(body: &str, label: &str) -> Option<String> {
     found.and_then(|o| o.value().attr("value")).filter(|v| !v.is_empty()).map(String::from)
 }
 
+/// Whether a page offers `key` as a select, by the control's name or its id: what a form sends under that key is a choice
+/// the page holds out, whether or not anyone moved it.
+pub fn offers_a_choice(body: &str, key: &str) -> bool {
+    let select = Selector::parse("select").expect("static selector");
+    let doc = Html::parse_document(body);
+    let offered = doc.select(&select).any(|s| s.value().attr("name") == Some(key) || s.value().id() == Some(key));
+    offered
+}
+
 /// Whether a page read says any of `asked`, whole or by a word of it, in its title, its text or what it links to (a list
 /// of results links to its own next page with the search in the address). Values under three characters say nothing
 /// either way, so a page asked only those passes.

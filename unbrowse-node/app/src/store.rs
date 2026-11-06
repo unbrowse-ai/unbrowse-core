@@ -229,6 +229,22 @@ impl RouteStats {
     }
 }
 
+/// The tries of a route's page that read nothing: a browser that didn't start, a site that refused an empty profile, or
+/// another try running at the time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageTries {
+    /// How many failed. A try that couldn't start for another running isn't one.
+    pub failed: u8,
+    /// When it last came up (seconds); 0 when it never has.
+    pub at: u64,
+}
+
+impl PageTries {
+    fn none(&self) -> bool {
+        *self == PageTries::default()
+    }
+}
+
 /// What became of the route on the chain, once it is listed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Listing {
@@ -262,9 +278,13 @@ pub struct Route {
     /// How the route reads on to its list's next page, when the walk showed that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paging: Option<unbrowse_learn::paging::Paging>,
-    /// The node has tried the page's own controls for this route (`learn::try_the_page`), whatever it found.
+    /// The node has tried the page's own controls for this route (`learn::try_the_page`), whatever it found, or given up
+    /// trying.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tried_page: bool,
+    /// How trying the page has gone so far, while nothing has read it.
+    #[serde(default, skip_serializing_if = "PageTries::none")]
+    pub page_tries: PageTries,
     /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
     /// Learned from one sighting; a value is unconfirmed until a second.
@@ -498,6 +518,7 @@ impl Route {
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
             paging: None,
             tried_page: false,
+            page_tries: PageTries::default(),
             asked: Vec::new(),
             write: unbrowse_learn::ledger::writes(target),
             provisional: graph.provisional,
@@ -614,6 +635,8 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         }
         route.local = Some(route.local == Some(true) || old.local_since(since));
         route.stats = old.stats;
+        // Learning the call again says nothing of whether the site lets an empty profile see the page.
+        route.page_tries = old.page_tries;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
         // What agents judged of the call stands through a learn of it: the pages it doesn't do, and an agent's name

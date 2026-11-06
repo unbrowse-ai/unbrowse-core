@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 use unbrowse_net::{Identity, Multiaddr, PeerId, Registry};
 
-use crate::rpc::{mined, ProviderBuilder};
+use crate::inflight::{self, Settled};
+use crate::rpc::{once, ProviderBuilder};
 use crate::{arc, chain, store};
 
 sol! {
@@ -94,23 +95,22 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     }
     let p = chain::as_signer(signer).await?;
     let reg = IdentityRegistry::new(net.identity, &p);
-    let (agent_id, block, anchor) = match held_by(net.identity, owner, chain.registry_from()?).await? {
+    // A registration that is out shows in no balance yet, so the registry alone would say to register again: an owner
+    // has one identity, ever.
+    let found = match inflight::settle(&p, REGISTERING).await? {
+        Settled::Waiting(s) => return Err(format!("registering the identity ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
+        Settled::Landed(_, receipt) => Some(registered(&receipt)?),
+        Settled::Clear => held_by(net.identity, owner, chain.registry_from()?).await?,
+    };
+    let (agent_id, block, anchor) = match found {
         Some(found) => found,
         None => {
             let uri = registration_file(name, None);
-            let receipt = mined!(reg.register(uri), "registering the identity");
+            let receipt = once!(reg.register(uri), REGISTERING, 0.0, None, "registering the identity");
             if !receipt.status() {
                 return Err("registering the identity was reverted".into());
             }
-            let event = receipt
-                .inner
-                .logs()
-                .iter()
-                .find_map(|l| IdentityRegistry::Registered::decode_log(&l.inner).ok())
-                .ok_or("the registry didn't say which identity it made")?;
-            let block = receipt.block_number.ok_or("no block for the registration")?;
-            let anchor = receipt.block_hash.ok_or("no block hash for the registration")?;
-            (event.agentId, block, anchor)
+            registered(&receipt)?
         }
     };
     let r = Registration {
@@ -122,7 +122,19 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         anchor,
     };
     store::write_json(&saved_path(chain, owner), &unbrowse_files::ERC8004, &r)?;
+    inflight::done(REGISTERING)?;
     Ok(r)
+}
+
+/// What a registration is kept under while it is out (`inflight`).
+const REGISTERING: &str = "identity";
+
+/// The identity a mined registration made, with its block and that block's hash.
+fn registered(receipt: &alloy::rpc::types::TransactionReceipt) -> Result<(U256, u64, B256), String> {
+    let event = receipt.inner.logs().iter().find_map(|l| IdentityRegistry::Registered::decode_log(&l.inner).ok()).ok_or("the registry didn't say which identity it made")?;
+    let block = receipt.block_number.ok_or("no block for the registration")?;
+    let anchor = receipt.block_hash.ok_or("no block hash for the registration")?;
+    Ok((event.agentId, block, anchor))
 }
 
 /// The identity `owner` registered and still holds, with the block it was registered in and that block's hash, if

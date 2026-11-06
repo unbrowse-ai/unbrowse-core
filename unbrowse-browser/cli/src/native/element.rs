@@ -13,6 +13,8 @@ pub struct RefEntry {
     pub nth: Option<usize>,
     pub selector: Option<String>,
     pub frame_id: Option<String>,
+    /// The loader of the document a snapshot numbered this ref in. A ref made inside one command has none.
+    document: Option<String>,
     allow_role_fallback: bool,
 }
 
@@ -74,6 +76,7 @@ impl RefMap {
                 nth,
                 selector: None,
                 frame_id: frame_id.map(|s| s.to_string()),
+                document: None,
                 allow_role_fallback: true,
             },
         );
@@ -92,6 +95,7 @@ impl RefMap {
                 nth: None,
                 selector: None,
                 frame_id: None,
+                document: None,
                 allow_role_fallback: false,
             },
         );
@@ -114,6 +118,7 @@ impl RefMap {
                 nth,
                 selector: Some(selector),
                 frame_id: None,
+                document: None,
                 allow_role_fallback: true,
             },
         );
@@ -121,6 +126,13 @@ impl RefMap {
 
     pub fn get(&self, ref_id: &str) -> Option<&RefEntry> {
         self.map.get(ref_id)
+    }
+
+    /// Records the document `ref_id` was numbered in, which it never outlives ([`ref_still_in_its_document`]).
+    pub fn set_document(&mut self, ref_id: &str, loader: Option<&str>) {
+        if let Some(entry) = self.map.get_mut(ref_id) {
+            entry.document = loader.map(str::to_string);
+        }
     }
 
     pub fn entries_sorted(&self) -> Vec<(String, RefEntry)> {
@@ -421,6 +433,38 @@ async fn resolve_object_in_same_process_frame(
         .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))
 }
 
+/// Whether a ref numbered in the document `numbered_in` has outlived it when `now` is loaded. A new load is a new document,
+/// so an element there that shares the ref's role and name is another element: the fallback by role and name is for a
+/// node re-rendered in the same document. A frame that has gone (`now` is none) took its refs with it.
+fn outlived_its_document(numbered_in: &str, now: Option<&str>) -> bool {
+    now != Some(numbered_in)
+}
+
+/// Refuses a ref whose document has been replaced, however that happened: a click that navigated, a form sent, a script
+/// moving the page, another command. No list of commands can name them all, and each would click the next page's
+/// same-named control and report success. A question that goes unanswered stops nothing: the action after it fails itself.
+pub(super) async fn ref_still_in_its_document(
+    client: &CdpClient,
+    session_id: &str,
+    ref_id: &str,
+    entry: &RefEntry,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<(), String> {
+    let Some(numbered_in) = entry.document.as_deref() else {
+        return Ok(());
+    };
+    let session = resolve_frame_session(entry.frame_id.as_deref(), session_id, iframe_sessions);
+    let Ok(tree) = client.send_command_no_params("Page.getFrameTree", Some(session)).await else {
+        return Ok(());
+    };
+    if outlived_its_document(numbered_in, super::snapshot::frame_loader(&tree["frameTree"], entry.frame_id.as_deref())) {
+        return Err(format!(
+            "Element ref {ref_id} is stale: the page has changed since the snapshot that numbered it. Take a new snapshot."
+        ));
+    }
+    Ok(())
+}
+
 pub async fn resolve_element_center(
     client: &CdpClient,
     session_id: &str,
@@ -432,6 +476,7 @@ pub async fn resolve_element_center(
         let entry = ref_map
             .get(&ref_id)
             .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+        ref_still_in_its_document(client, session_id, &ref_id, entry, iframe_sessions).await?;
 
         let effective_session_id =
             resolve_frame_session(entry.frame_id.as_deref(), session_id, iframe_sessions);
@@ -685,6 +730,7 @@ pub async fn resolve_element_object_id(
         let entry = ref_map
             .get(&ref_id)
             .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+        ref_still_in_its_document(client, session_id, &ref_id, entry, iframe_sessions).await?;
 
         let effective_session_id =
             resolve_frame_session(entry.frame_id.as_deref(), session_id, iframe_sessions);
@@ -1595,6 +1641,15 @@ mod tests {
         assert!(map.get("e1").is_some());
         assert_eq!(map.get("e1").unwrap().role, "button");
         assert!(map.get("e2").is_none());
+    }
+
+    /// A new load is a new document, and a frame that has gone is no document at all. A same-document change leaves the
+    /// loader alone, so a ref stays usable through a re-render.
+    #[test]
+    fn a_ref_lives_as_long_as_the_document_it_was_numbered_in() {
+        assert!(!outlived_its_document("loader-a", Some("loader-a")));
+        assert!(outlived_its_document("loader-a", Some("loader-b")));
+        assert!(outlived_its_document("loader-a", None));
     }
 
     #[test]

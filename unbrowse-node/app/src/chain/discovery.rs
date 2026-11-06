@@ -36,6 +36,20 @@ pub(super) async fn credited(p: &impl Provider, d: &Deployment, from: u64, to: O
     Ok(out)
 }
 
+/// Every credit each entry has had, in the order made, by block and log index: a credit can move to an earlier listing
+/// (`Listings.Credited`), and what a line paid stays with whoever held the credit when it was claimed.
+pub(crate) async fn credit_history(p: &impl Provider, d: &Deployment) -> Result<std::collections::HashMap<FixedBytes<32>, Vec<((u64, u64), Address)>>, String> {
+    use alloy::sol_types::SolEvent;
+    let at = listings_of(p, d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::Credited::SIGNATURE_HASH);
+    let mut out: std::collections::HashMap<FixedBytes<32>, Vec<((u64, u64), Address)>> = Default::default();
+    for l in logs(p, filter, d.block, None).await? {
+        let Ok(ev) = ListingsDigest::Credited::decode_log(&l.inner) else { continue };
+        out.entry(ev.entryId).or_default().push(((l.block_number.unwrap_or(d.block), l.log_index.unwrap_or(0)), ev.contributor));
+    }
+    Ok(out)
+}
+
 /// Every entry a claim has credited on the chain, with its current state, and its site and description from the
 /// signed listing this node holds for it (its own, or one it read from a peer): the chain keeps no description and
 /// only a hash of the site. No listing event is read: a listing writes nothing to the chain (R2.15), so the index is

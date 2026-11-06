@@ -119,6 +119,16 @@ impl Keep {
         }
     }
 
+    /// The same item under the other build's name: dev and release builds share `vault.json` but name their Keychain
+    /// items apart.
+    fn other_build(&self, slot: Slot, site: &str, account: &str) -> Result<keyring::Entry, String> {
+        match slot {
+            Slot::Password => entry(!self.dev, site, account),
+            Slot::Code => code_entry(!self.dev, site, account),
+            Slot::Card => card_entry(!self.dev, account),
+        }
+    }
+
     fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
         let Some((sealer, dir)) = &self.sealed else {
             return self.keystore(slot, site, account)?.set_password(secret).map_err(|e| e.to_string());
@@ -131,31 +141,35 @@ impl Keep {
     }
 
     fn get(&self, slot: Slot, site: &str, account: &str) -> Result<String, String> {
+        self.find(slot, site, account)?.ok_or_else(|| keyring::Error::NoEntry.to_string())
+    }
+
+    /// The secret, `None` when there is none: what `get` can't say, which is the difference between nothing kept and
+    /// something kept that didn't read.
+    fn find(&self, slot: Slot, site: &str, account: &str) -> Result<Option<String>, String> {
         if let Some((sealer, dir)) = &self.sealed {
             let name = sealed_name(slot, site, account);
             if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir), &unbrowse_files::VAULT_SEALED).get(&name) {
                 let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
                 let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
                 let plain = sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
-                return String::from_utf8(plain.to_vec()).map_err(|_| damaged());
+                return String::from_utf8(plain.to_vec()).map(Some).map_err(|_| damaged());
             }
         }
         match self.keystore(slot, site, account)?.get_password() {
             Err(keyring::Error::NoEntry) => {
-                // Dev and release builds share `vault.json` but name their Keychain items apart, so a login imported
-                // by the other build is listed here with its secret under the other build's name: read it there.
-                let other = match slot {
-                    Slot::Password => entry(!self.dev, site, account),
-                    Slot::Code => code_entry(!self.dev, site, account),
-                    Slot::Card => card_entry(!self.dev, account),
-                }?;
-                let secret = other.get_password().map_err(|e| e.to_string())?;
+                // A login imported by the other build is listed here with its secret under that build's name: read it there.
+                let secret = match self.other_build(slot, site, account)?.get_password() {
+                    Ok(secret) => secret,
+                    Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                };
                 // Kept where this build keeps its own from now on: macOS asks the owner each time a binary it hasn't
                 // seen (a rebuilt node) reads another program's Keychain item, so it should ask once, not every build.
                 let _ = self.put(slot, site, account, &secret);
-                Ok(secret)
+                Ok(Some(secret))
             }
-            got => got.map_err(|e| e.to_string()),
+            got => got.map(Some).map_err(|e| e.to_string()),
         }
     }
 
@@ -167,6 +181,8 @@ impl Keep {
             }
         }
         let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+        // `get` reads the other build's item too, so one left there would come back as this login's secret.
+        let _ = self.other_build(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
     }
 }
 
@@ -192,6 +208,13 @@ fn clean_site(site: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// The counter `site`'s next derived password takes: one past any its derived logins have reached. A derived password
+/// comes from the site and the counter alone, and changing that would change every password the owner has, so two
+/// accounts on a site are told apart here, by never sharing a counter.
+fn next_counter(all: &[Login], site: &str) -> u32 {
+    all.iter().filter(|l| l.site == site && l.kind == "derived").map(|l| l.counter + 1).max().unwrap_or(0)
+}
+
 pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<&str>, who: &str) -> Result<Login, String> {
     let site = clean_site(site)?;
     let account = account.trim().to_string();
@@ -210,7 +233,8 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
         "derived" => {}
         _ => return Err("a login is derived or stored".into()),
     }
-    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter: 0, created: store::now(), code: false };
+    let counter = if kind == "derived" { next_counter(&all, &site) } else { 0 };
+    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter, created: store::now(), code: false };
     all.push(login.clone());
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
@@ -235,9 +259,11 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     if all.len() == before {
         return Err("no such login".into());
     }
+    // The index first: a write that fails leaves the login listed and whole, and a secret left over opens nothing.
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     keep.delete(Slot::Password, site, account);
     keep.delete(Slot::Code, site, account);
-    store::write_json(&path(), &unbrowse_files::VAULT, &all)
+    Ok(())
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
@@ -278,11 +304,12 @@ pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Re
 /// Rotates a derived password: the counter goes up, so the next one is new and the old one is gone.
 pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
     let mut all = list();
+    let next = next_counter(&all, site);
     let l = all.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     if l.kind != "derived" {
         return Err("only derived passwords rotate here".into());
     }
-    l.counter += 1;
+    l.counter = next;
     let out = l.clone();
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     Ok(out)
@@ -313,9 +340,18 @@ const LIMITS: &str = "~limits";
 /// Held while limits are read and written back, so two payments at once can't both take the day's last room.
 static LIMITS_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The limits as kept. One that can't be read counts as none, so the owner is asked: this fails closed.
+/// The limits as kept, none when none are, or why they didn't read.
+fn kept_limits(keep: &Keep) -> Result<Vec<CardLimit>, String> {
+    match keep.find(Slot::Card, CARDS, LIMITS)? {
+        Some(s) => serde_json::from_str(&s).map_err(|_| "the card limits kept don't read".into()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The limits as kept. One that can't be read counts as none, so the owner is asked: this fails closed. Only for asking:
+/// anything that writes them back reads `kept_limits`, or it would write away every other limit.
 fn read_limits(keep: &Keep) -> Vec<CardLimit> {
-    keep.get(Slot::Card, CARDS, LIMITS).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    kept_limits(keep).unwrap_or_default()
 }
 
 fn write_limits(keep: &Keep, all: &[CardLimit]) -> Result<(), String> {
@@ -344,7 +380,7 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
         return Err("the day's limit can't be under the limit on one payment".into());
     }
     let _held = LIMITS_HELD.locked();
-    let mut all = read_limits(keep);
+    let mut all = kept_limits(keep).map_err(|e| format!("nothing was changed: {e}"))?;
     let kept = all.iter().find(|l| l.card == card && l.site == site).cloned();
     all.retain(|l| !(l.card == card && l.site == site));
     let set = (per_payment > 0.0).then(|| CardLimit {
@@ -474,8 +510,10 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
     if all.len() == before {
         return Err("no such card".into());
     }
+    // The index first, as `remove` does.
+    store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
     keep.delete(Slot::Card, CARDS, label);
-    store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)
+    Ok(())
 }
 
 /// A card field as agents name it: `vault:card:<label>:<field>`, the field one of number, expiry (MM/YY), month,
@@ -605,7 +643,7 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, S
         return Err(format!("{} isn't in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
-    Ok(root.password(&r.site, 0, 20).to_string())
+    Ok(root.password(&r.site, next_counter(&list(), &r.site), 20).to_string())
 }
 
 /// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
@@ -1123,6 +1161,64 @@ mod tests {
     }
 
     /// The limit is the one for this card on this site, kept sealed, and what fits is counted.
+    /// Secrets kept in a folder of their own, so a test can stop the index being written and leave them writable.
+    fn sealed_apart(keys: &unbrowse_core::MemoryStore) -> Keep {
+        let dir = store::home().join("secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        Keep::sealed(true, keys, &dir).unwrap()
+    }
+
+    /// A removal the index couldn't take leaves the login listed, so its password must still be there: gone, the owner
+    /// holds a login that opens nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_that_couldnt_be_removed_keeps_its_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        add(&keep, "shop.example", "me", "stored", Some("kept"), "You").unwrap();
+        let home = store::home();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = remove(&keep, "shop.example", "me");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(removed.is_err(), "the index refused it");
+        assert!(list().iter().any(|l| l.site == "shop.example"));
+        assert_eq!(keep.get(Slot::Password, "shop.example", "me").unwrap(), "kept");
+    }
+
+    /// Two accounts on one site are two logins: one found out says nothing of the other, and rotating one moves it past
+    /// every password the site's logins have had, so it can't land on the other's.
+    #[test]
+    fn two_accounts_on_a_site_never_share_a_derived_password() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        add(&keep, "shop.example", "first", "derived", None, "You").unwrap();
+        add(&keep, "shop.example", "second", "derived", None, "You").unwrap();
+        let shown = |account: &str| reveal(&keep, &keys, "shop.example", account).unwrap();
+        assert_ne!(shown("first"), shown("second"));
+        rotate("shop.example", "first").unwrap();
+        assert_ne!(shown("first"), shown("second"));
+        let new = Ref { site: "shop.example".into(), account: "third".into(), new: true, code: false };
+        let typed = secret_for(&keep, &keys, &new).unwrap();
+        keep_new(&keep, &new, "You").unwrap();
+        assert_eq!(shown("third"), typed, "a new login keeps the password that went into the site");
+        assert_ne!(shown("first"), typed);
+        assert_ne!(shown("second"), typed);
+    }
+
+    /// Limits that won't read count as none for a payment, which asks. They must not count as none for a write, which
+    /// would take every other limit with it, and what each has spent today.
+    #[test]
+    fn limits_that_wont_read_are_never_written_over() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1 }]).unwrap();
+        keep.put(Slot::Card, CARDS, LIMITS, "not limits").unwrap();
+        let said = set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You");
+        assert!(said.is_err(), "{said:?}");
+        assert_eq!(keep.get(Slot::Card, CARDS, LIMITS).unwrap(), "not limits", "left for the owner to mend");
+    }
+
     #[test]
     fn a_limit_is_kept_sealed_and_counts_what_it_lets_through() {
         let _one = crate::testchain::one_at_a_time_blocking();

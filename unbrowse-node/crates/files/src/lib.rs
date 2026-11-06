@@ -332,6 +332,9 @@ pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// backstop claim (spec §76.2 items 5 and 9).
 pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-payers.json");
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
+/// The writes that must not go twice, from before each is sent until the chain says what became of it
+/// (`app/src/inflight.rs`).
+pub const SENDING: Format = items("sending", "<chain>/sending.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
@@ -390,6 +393,7 @@ pub const ALL: &[&Format] = &[
     &OWED,
     &REFUSED_PAYERS,
     &WATCHING,
+    &SENDING,
     &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
