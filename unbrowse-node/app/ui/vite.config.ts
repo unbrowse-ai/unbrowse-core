@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import react from "@vitejs/plugin-react";
@@ -47,13 +48,38 @@ export function fromThisWindow(req: IncomingMessage): boolean {
  */
 const OWNER = "/owner";
 
-/** Refuses /owner requests that aren't this window's, before the proxy can sign them. */
+/**
+ * The owner commands this window sends: the same list the app's door judges by (`window/src/door_commands.zig`), read
+ * from the node's manifest each start. Anything else the node answers never leaves the window from here either.
+ */
+const SENT = new Set(
+  (JSON.parse(readFileSync(path.resolve(import.meta.dirname, "../../agent-api.json"), "utf8")).owner as { command: string; web: string }[])
+    .filter((c) => c.web === "sent" || c.web === "asked")
+    .map((c) => c.command),
+);
+/** What a page reads by GET: a walk's picture, and here the live events, which in the app come over its own line. */
+const READS = new Set(["/owner/frame", "/owner/events"]);
+
+/** What the app's door (`window/src/door.zig` `judge`) lets a page send: the sent commands by POST, and the reads by GET. */
+export function sends(method: string | undefined, url: string): boolean {
+  const at = url.split(/[?#]/)[0];
+  if (method === "GET") return READS.has(at);
+  if (method !== "POST" || !at.startsWith(`${OWNER}/`)) return false;
+  return SENT.has(at.slice(OWNER.length + 1));
+}
+
+/** Refuses /owner requests that aren't this window's, or that the app's window would never send, before the proxy can sign them. */
 function ownerDoor(): Plugin {
   const guard = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    if (!req.url?.startsWith(OWNER) || fromThisWindow(req)) return next();
+    if (!req.url?.startsWith(OWNER)) return next();
+    if (fromThisWindow(req) && sends(req.method, req.url)) return next();
     res.statusCode = 403;
     res.setHeader("content-type", "application/json");
-    const why = hasKey(req) ? "the owner's door answers this window only" : "open this window from the link its server printed: it carries the window's key";
+    const why = !hasKey(req)
+      ? "open this window from the link its server printed: it carries the window's key"
+      : fromThisWindow(req)
+        ? "the window never sends this: only the owner's own tools (the SDK, unbrowse-node) do"
+        : "the owner's door answers this window only";
     res.end(JSON.stringify({ error: why }));
   };
   /** The link with the key, after Vite's own: the one way into the window. */

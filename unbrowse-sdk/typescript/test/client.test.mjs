@@ -97,6 +97,8 @@ function answer(req, body) {
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
+    case "GET /v1/open":
+      return [200, { link: "unbrowse://example.com", site: "example.com", routes: [{ id: "0xe", remote: true, contributor: "0xc", fee: 0.5, listed_as: { site: "example.com", what: "flights" }, link: "unbrowse://example.com/0xe" }], unavailable: "no chain", next: "Nothing was called or paid." }];
     case "GET /v1/logins":
       return [200, {
         logins: [{ ref: "vault:example.com:me", site: "example.com" }],
@@ -327,6 +329,15 @@ test("a node too slow to answer times out", async () => {
   }
 });
 
+test("opening a link shows what it names and calls nothing", async () => {
+  const p = await node().open("unbrowse://example.com");
+  assert.equal(last().url, "/v1/open?q=unbrowse%3A%2F%2Fexample.com");
+  assert.equal(p.site, "example.com");
+  assert.equal(p.unavailable, "no chain");
+  assert.equal(p.routes[0].link, "unbrowse://example.com/0xe");
+  assert.equal(p.routes[0].listedAs.what, "flights");
+});
+
 test("logins are references only", async () => {
   assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
 });
@@ -485,6 +496,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
   // How to call each SDK method once; browser() opens nothing until it's used, so it's reached through browse().
   const calls = {
     search: () => node.search("x"),
+    open: () => node.open("unbrowse://example.com"),
     do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
     browse: () => node.browse(["snapshot"]),
     browser: () => node.browser().snapshot(),

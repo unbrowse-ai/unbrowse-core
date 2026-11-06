@@ -264,7 +264,9 @@ only that contributor may list it again.
 | `withdrawVested()` | the earner | pays every vested claim; walks 14 buckets whatever the history |
 | `collectPool(route)` | the staker | takes what its stake earned from the route's pool, all of it the staker's (spec §89), and pays it as a claim: half withheld and staked back on the route when the caller lists, the rest vesting; burned into the buffer while the wallet is marked. `ZeroAmount` (from the route stakes) when there is nothing |
 | `vestedOf(who)`, `vestingOf(who)` | view | what is withdrawable now, and what is still vesting |
-| `poolBuy(usdcMax, burn)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert |
+| `poolBuy(usdcMax, capped)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert; `capped` swaps at most 0.5% of the pool's USDC reserve |
+| `stakeHeld(route)` | the wallet | swaps its withheld USDC waiting for `route` for UNB, at most 0.5% of the pool's USDC reserve at a time, and stakes it there; `Refused(why)` when the pool can't swap it yet, `ZeroAmount` when nothing waits |
+| `heldOf(wallet)`, `heldOn(wallet, route)`, `heldBuffer()` | view | withheld USDC waiting to be swapped: a wallet's, its part for a route, and everyone's |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
@@ -326,8 +328,21 @@ sells, sets the allowance back to zero, and checks that exactly that much USDC l
 back. Before swapping it compares the swap's quote with a sliver's quote (one hundredth of the size, at least one unit)
 on the same reserves, and refuses a swap that would cost more than 1% against it. No price feed is read.
 
-A claim never waits on the pool. When a swap can't be made, the share is paid in full and `WithholdSkipped` says why.
-The reasons (`NoSwap`) are `NoPool`, `NoLiquidity`, `PriceImpact` and `PoolFailed`.
+A claim never waits on the pool, and is never paid in full because a swap failed. When the withheld half can't be
+swapped at the claim, it is withheld all the same: it waits in Settlement as USDC (`heldOf`, `heldOn(wallet, route)`,
+`heldBuffer`), split over the claim's routes in the same proportions, and `WithholdHeld(identity, route, usdc, why)`
+says why. The reasons (`NoSwap`) are `NoLiquidity`, `PriceImpact` and `PoolFailed`. The wallet then has it swapped with
+`stakeHeld(route)`, at most `BURN_BATCH_BPS` of the pool's USDC a swap, with the same guard and checks, and the UNB
+staked on that route (`HeldStaked`). A swap that still can't be made reverts and the USDC waits. Nothing is ever paid
+out of it, and a fraud proof forfeits it to the burn buffer, like a claim still vesting. So batching claims until the
+withheld half is too big for the pool's impact limit withholds exactly half all the same (spec §92 item D9). Only a
+deployment with no pool named, fixed at construction, withholds nothing.
+
+Why not D9's full design, one swap a batch with the burn and a running sum crediting each earner's stake? The burn
+batch swaps at most 0.5% of the pool a time, so a batch can convert only part of the waiting USDC, and a running sum
+over partial conversions needs a running product beside it, as Liquity's stability pool does. Crediting stake through a
+running sum would also have to live in `RouteStakes`, which sits 18 bytes under EIP-170. Holding only the halves whose
+swap failed, and swapping them per wallet and route, closes the dodge in about 1 KB of `LeanSettlement`.
 
 ### The burn batch (R4.6)
 
@@ -399,8 +414,9 @@ pays out only through `payEscrow`.
 | `AgentAuthorized(payer, agent, capPerEpoch, expiry)`, `AgentRevoked(payer, agent)` | the agent key calls |
 | `Joined(identity, epoch)` | a wallet's first listing, or its first since it left |
 | `BondFilled(identity, amount, filled)` | a top-up or a bounty's UNB came in to be staked |
-| `BondWithheld(identity, usdcWithheld, unbBought, filled)` | a claim's withholding bought UNB, staked on its routes |
-| `WithholdSkipped(identity, usdcClaimed, why)` | a listing wallet's swap couldn't be made |
+| `BondWithheld(identity, usdcWithheld, unbBought, filled)` | a claim's withholding: it bought UNB, staked on its routes, or `unbBought` is zero and the USDC waits |
+| `WithholdHeld(identity, route, usdc, why)` | a claim's withheld `usdc` for `route` couldn't be swapped, and waits for `stakeHeld` |
+| `HeldStaked(identity, route, usdcIn, unbBought, filled)` | `stakeHeld` swapped withheld USDC that waited and staked it on `route` |
 | `BurnBuffered(usdc, buffer)` | a claim call added its burn share to the buffer |
 | `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)` | `burnBatch`; a batch that can't swap reverts |
 | `UnbondRequested(identity, amount, availableAt)`, `Unbonded(identity, amount)` | the unbonding calls |
@@ -555,6 +571,32 @@ release on cold storage (`test_theReleaseFitsItsGas`: 512k).
 - The claim's sender can't starve the release while the line is still paid. A claim sent with less gas reverts whole
   (`LowGas`, `test_aNamedClaimStarvedOfGasRevertsWhole`). Without that check, a claimer could send just enough gas for
   the inner call to run out and the claim to succeed, and `eth_estimateGas` would find that amount.
+
+## 2c. Breaks: the staker who leaves proves the break (spec §96, PROPOSED)
+
+As spec §96 proposes it (lekt9/unbrowse-papers PR #91, not adopted). UNAUDITED. `Bounties`' constructor makes it
+(`breaks`), so no deploy script changes. It holds no token and moves none. The constants are the proposed values of
+parameters that are OPEN in spec §96.4: `VOID_WINDOW` 30 epochs (`break.void_window`), `MIN_EXIT` 1,000 UNB
+(`break.min_exit`) and, in `Bounties`, `PROVER_SHARE_BPS` 1,000 (`break.prover_share`).
+
+| Function | Who | What |
+|---|---|---|
+| `reportBreak(v, sig, line, proof)` | a verifier that left the route | the caller checked the route through the entry (`RouteStakes.checkedAtOf`), has none of its stake on it (`stakeOf`) and at least `MIN_EXIT` cooling from it (`checkOf`), and shows a failed line of its own voucher on another identity's entry, at least the entry's fee, inside Settlement's claim window. One open report per entry (`openOn`). The line is checked against `voucherDigest`, the agent's grant (`termsFor`, `revokedAt`) and `lineLeaf`; nothing is claimed, spent or charged (R4.34, R8.36) |
+| `voidBreak(id, v, sig, line, proof)` | anyone | a passed counting line on the entry, of a voucher epoch no earlier than the report's, paid by an identity other than the entry's contributor, within `VOID_WINDOW` of the report: the report is void, final (R8.37) |
+| `confirm(id, v, sig, line, proof)` | a poster | its own failed counting line on the entry, while the report is not void (`confirmedBy`, R8.38) |
+| `standing(id)`, `breakOf(id)`, `openOn(entry)` | anyone | what clients demote by (R5.23) |
+
+`Bounties.postRepair(text, amount, brk)` posts a bounty stake naming a standing report. Its poster's named call
+releases it only after `confirmedBy(brk, poster)`, and never on the broken entry; until then the call answers nothing
+and the report stays live. On release, `PROVER_SHARE_BPS` of the stake goes in UNB to the report's reporter, out of the
+poster's kept part, once per repair bounty (`proverPaid`); the builder still nets 40%. A void after a confirmation does
+not stop that poster's release.
+
+Events: `BreakReported`, `BreakVoided`, `BreakConfirmed`, `Bounties.RepairPosted` and `Bounties.ProverPaid`.
+`RouteStakes` emits `RouteStake(route, counted, warming)` after every stake, unstake, release or bounty move (R8.40).
+
+Tests: `test/lean/Breaks.t.sol`, including a false report and two washes (§96.2): against an honest poster the owner
+of the reporter and the builder recovers nothing; an owner that is also the poster gets back 90% of what it posted.
 
 ## 3. Bond, the bond arithmetic
 
@@ -827,7 +869,7 @@ Foundry, with solc 0.8.28, `via_ir`, the optimizer at 200 runs and the `cancun` 
 ```sh
 cd unbrowse-settlement
 forge build                                  # about 2.5 minutes cold (via_ir)
-forge test                                   # every suite, the Phase 1 contract's too
+forge test                                   # every suite
 forge test --match-path 'test/lean/*'        # the lean contracts only
 forge test --match-contract SixDecimal       # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
@@ -844,7 +886,6 @@ forge test --match-path 'test/lean/*' --gas-report
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
-| `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
 
@@ -891,6 +932,8 @@ On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` wer
 and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
 `LeanSettlement` change only in metadata).
 On 4 November 2026 `RouteStakes`, `LeanSettlement` and `Domains` were copied again for spec §89 (no delegation), `Bounties` with them (metadata only).
+On 5 November 2026 `Bounties` (which now carries `Breaks`' creation code) and `RouteStakes` were copied again for spec §96 (proposed).
+On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item D9).
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
@@ -907,19 +950,38 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 8. `LeanSettlement`, whose constructor checks that all three name it.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
-contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`). On a live network a node refuses a
-deployment made from other code: "Settlement on … was deployed from other contracts than this node's; update the node"
-(`chain::usable`). So changing a contract means a new deployment, a new network file, and a release every node takes.
+contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`).
+
+On a live network that record decides nothing: the node reads what runs there (`chain/conform.rs`). From the Settlement
+the network file names, it walks every contract the deployment is made of, as the chain names them: Listings,
+FailureCap, RouteStakes, FraudCourt and its leak verifier, Domains, FixedDNSSEC, Bounties, Breaks and the pool. Each must
+hold this build's code, and they must name each other. The verifier must be Groth16's, on the pinned leak program, and
+unbonding must be `UNBOND` epochs. A deployment that fails is refused: "… was deployed from other contracts than this
+node's; update the node". So changing a contract's code means a new deployment, a new network file, and a release every
+node takes. A change to a comment doesn't: it only moves the compiler's metadata, which the check leaves out.
+
+The code each contract must have is in `app/contracts/runtime.json`: its size, what to blank (its immutables and the
+metadata) and the SHA-256 of the rest. Write it after copying the artifacts; CI holds it to the sources:
+
+```sh
+cd unbrowse-settlement && forge build && python3 script/runtime-manifest.py
+```
+
+The check doesn't reach storage a modified constructor wrote, which only the creation transaction shows, or the values a
+deploy chooses (Settlement's platform address and the open values). On mainnet UNB is the network's own token, held only
+to the pool's pair.
+
+Before a release, run `cargo test -p unbrowse-node-app shipped_networks -- --ignored`: it reads each network the build
+ships and fails if its contracts are older than the build's.
 
 ---
 
 ## 11. The Phase 1 contract
 
-[`src/Settlement.sol`](src/Settlement.sol), [`src/lib/Split.sol`](src/lib/Split.sol) and
-[`script/Deploy.s.sol`](script/Deploy.s.sol) are the earlier design: UNB credits, an epoch job that posts Merkle roots
-of payouts, a council that approves each epoch (`approveEpoch`), disputes, skill bonds and a 55 / 30 / 5 / 10 split.
-The node neither deploys nor calls it, and nothing in the lean contracts depends on it. It is kept with its tests
-(`test/Settlement.t.sol`, `test/EpochGate.t.sol`). `forge test` still runs them.
+The earlier design (UNB credits, an epoch job posting Merkle roots of payouts, a council approving each epoch, disputes,
+skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and nothing depended on it. It was removed;
+`git show df2ae10b:unbrowse-settlement/src/Settlement.sol` has its last version, with `src/lib/Split.sol`,
+`script/Deploy.s.sol` and its tests beside it.
 
 [MIGRATION.md](MIGRATION.md) is the record of how the lean contracts moved to the current economics.
 

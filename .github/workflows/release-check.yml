@@ -6,8 +6,7 @@ name: Release check
 on:
   pull_request:
     paths:
-      - .github/workflows/release.yml
-      - .github/workflows/release-check.yml
+      - .github/workflows/**
       - .github/scripts/**
       - unbrowse-node/updates/**
 
@@ -27,21 +26,11 @@ jobs:
           node-version: 22
       - name: Test the update metadata script
         run: node --test .github/scripts/test/*.test.mjs
-      # The release workflow has no trigger a pull request can fire, and every job that reads a signing secret runs in
-      # the `release` environment.
-      - name: The release workflow never runs for a pull request
+      # The release workflow has no trigger a pull request can fire. Every job that reads a signing key runs in the
+      # `release` environment and installs nothing: it uses no action but checkout and the artifact actions, and runs
+      # no package manager's install. No other workflow names a signing key (external security review round 3,
+      # 2026-11-04).
+      - name: The signing keys sit in jobs of their own
         run: |
-          python3 - <<'PY'
-          import sys, yaml
-          wf = yaml.safe_load(open(".github/workflows/release.yml"))
-          on = wf.get(True, wf.get("on"))
-          bad = [t for t in on if t in ("pull_request", "pull_request_target")]
-          if bad:
-              sys.exit(f"release.yml runs on {bad}: it holds the signing keys")
-          for name, job in wf["jobs"].items():
-              text = yaml.safe_dump(job)
-              if "UNBROWSE_RELEASE_KEY" in text or "UNBROWSE_TARGETS_KEY" in text or "UNBROWSE_TIMESTAMP_KEY" in text:
-                  if job.get("environment") != "release":
-                      sys.exit(f"job {name} reads a signing key outside the release environment")
-          print("RELEASE_WORKFLOW_MAIN_ONLY")
-          PY
+          python3 .github/scripts/test/check_signing_jobs.py
+          python3 -m unittest discover -s .github/scripts/test -p 'test_*.py' -v

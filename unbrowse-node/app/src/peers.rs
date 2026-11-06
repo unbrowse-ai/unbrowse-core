@@ -281,7 +281,7 @@ fn peer_port() -> Result<u16, String> {
     let free = |p: u16| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok();
     let fresh = || {
         let mut b = [0u8; 2];
-        let _ = getrandom::fill(&mut b);
+        getrandom::fill(&mut b).expect("the OS gives no randomness");
         PORTS.start + u16::from_be_bytes(b) % (PORTS.end - PORTS.start)
     };
     let named = std::env::var("UNBROWSE_PEER_PORT").ok();
@@ -1014,7 +1014,7 @@ mod tests {
         assert!(listing::verify(&b.chain, &unposted).await.unwrap_err().contains("no posted root"));
         // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder and
         // it earns the serving share. b engages example.com (a walked profile), which seeds what it holds.
-        std::fs::create_dir_all(store::home().join("profiles").join("example.com")).unwrap();
+        std::fs::create_dir_all(store::profiles_dir().join("example.com")).unwrap();
         let mut set = store::load_settings();
         set.hold_routes = true;
         store::save_settings(&set).unwrap();

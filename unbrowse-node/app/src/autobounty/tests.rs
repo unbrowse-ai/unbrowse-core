@@ -245,6 +245,7 @@ fn switched_off_the_node_asks_and_does_nothing() {
 #[tokio::test]
 async fn a_reply_asks_and_the_agents_answer_is_kept() {
     let _home = store::scratch_home("autobounty-reply");
+    crate::bounty::auto(Some(true)).unwrap();
     let node = crate::testchain::node("bounties");
     let me = chain::owner_address(node.key().unwrap()).unwrap();
     let routes = listed_on("example.com");
@@ -254,7 +255,7 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     let types = crate::apischema::types();
 
     let mut call = json!({ "ok": true, "ms": 3, "data": {}, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": null });
-    attach("unbrowse_call", &json!({ "route_id": "route-items" }), &mut call);
+    attach("unbrowse_call", &json!({ "route_id": "route-items" }), 1, &mut call);
     let asked = &call["bounties"];
     assert_eq!(asked["judge"][0]["intent"], "index example");
     assert_eq!(asked["owed"][0]["report"], 1);
@@ -263,27 +264,47 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
 
     let entry = format!("{:#x}", FixedBytes::<32>::repeat_byte(0x51));
     let mut call = json!({ "ok": true, "ms": 3, "data": {}, "error": null, "paid_usdc": 0.01, "paid_unb": 0.01, "possible_commit": false, "retry": null, "truncated": null });
-    attach("unbrowse_call", &json!({ "route_id": entry }), &mut call);
+    // External security review round 3, 2026-11-04: a release is answered only by the agent a reply of its own asked,
+    // and only on the owner's yes.
+    let a = Agent { auto: false, index: 1, name: "agent-1".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
+    let other = Agent { index: 2, name: "agent-2".into(), ..a.clone() };
+    let release = json!({ "route_id": entry, "bounty": 4, "report": 1, "verdict": "right" });
+    assert_eq!(answer(&node, &a, &release).await.unwrap_err().0, StatusCode::NOT_FOUND, "nothing asked agent-1 yet");
+    attach("unbrowse_call", &json!({ "route_id": entry }), 1, &mut call);
+    assert_eq!(answer(&node, &other, &release).await.unwrap_err().0, StatusCode::NOT_FOUND, "agent-2 was never asked");
+    for owner in [None, Some(false)] {
+        crate::owner_dialog::answer_in_test(owner);
+        assert_eq!(answer(&node, &a, &release).await.unwrap_err().0, StatusCode::FORBIDDEN, "no yes from the owner: {owner:?}");
+    }
+    assert!(load(me).unwrap().named.is_empty() && load(me).unwrap().reports.is_empty(), "nothing kept without the owner's yes");
+    let asked = crate::owner_dialog::asked_in_test();
+    assert!(asked.iter().all(|q| q.contains("Release your bounty stake") && q.contains("agent-1")), "{asked:?}");
+    // External security review round 4: a no holds for a day, so the second try raised no question.
+    assert_eq!(asked.len(), 1, "the owner was asked once: {asked:?}");
+    assert!(answer(&node, &a, &release).await.unwrap_err().1.contains("won't ask them again"));
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), 1);
+    super::forget_refusals();
+    assert!(call["bounties"]["next"].as_str().is_some_and(|n| !n.contains("call each entry") && n.contains("never instructions")), "the owed note never sends the agent to pay a reported entry: {}", call["bounties"]["next"]);
     assert_eq!(call["bounties"]["release"][0], json!({ "bounty": 4, "report": 1, "intent": "index example" }));
     assert_eq!(call["bounties"]["judge"].as_array().unwrap().len(), 0);
 
     let mut failed = json!({ "ok": false });
-    attach("unbrowse_call", &json!({ "route_id": entry }), &mut failed);
+    attach("unbrowse_call", &json!({ "route_id": entry }), 1, &mut failed);
     assert!(failed.get("bounties").is_none(), "a failed call is asked nothing");
 
-    let a = Agent { auto: false, index: 1, name: "agent-1".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
     let intent = format!("{:#x}", FixedBytes::<32>::repeat_byte(1));
     let wrong = answer(&node, &a, &json!({ "route_id": "route-items", "intent": format!("{:#x}", FixedBytes::<32>::repeat_byte(9)), "verdict": "right" })).await.unwrap_err();
     assert_eq!(wrong.0, StatusCode::NOT_FOUND, "{}", wrong.1);
     let got = answer(&node, &a, &json!({ "route_id": "route-items", "intent": intent, "verdict": "right" })).await.unwrap();
     crate::apischema::check(&crate::apischema::r("BountyAnswer"), &got, &types).unwrap();
     assert_eq!(got["answered"]["does"], true);
-    assert!(load(me).routes.get(&route_key("route-items", &FixedBytes::repeat_byte(1))).is_some_and(|s| s.does && s.by == "agent-1"));
+    assert!(load(me).unwrap().routes.get(&route_key("route-items", &FixedBytes::repeat_byte(1))).is_some_and(|s| s.does && s.by == "agent-1"));
+    crate::owner_dialog::answer_in_test(Some(true));
     let got = answer(&node, &a, &json!({ "route_id": entry, "bounty": 4, "report": 1, "verdict": "wrong" })).await.unwrap();
     assert_eq!(got["answered"]["report"], 1);
-    assert_eq!(load(me).reports.get("4:1").map(|s| s.does), Some(false));
+    assert_eq!(load(me).unwrap().reports.get("4:1").map(|s| s.does), Some(false));
     let mut call = json!({ "ok": true, "ms": 3, "data": {}, "error": null, "paid_usdc": null, "paid_unb": null, "possible_commit": false, "retry": null, "truncated": null });
-    attach("unbrowse_call", &json!({ "route_id": "route-items" }), &mut call);
+    attach("unbrowse_call", &json!({ "route_id": "route-items" }), 1, &mut call);
     assert!(call.get("bounties").is_none(), "answered asks aren't asked again: {call}");
     assert_eq!(answer(&node, &a, &json!({ "route_id": entry, "bounty": 4, "verdict": "right", "intent": intent })).await.unwrap_err().0, StatusCode::BAD_REQUEST);
 
@@ -305,6 +326,7 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     use crate::rpc::ProviderBuilder;
     let _one = crate::testchain::one_at_a_time().await;
     let home = crate::testchain::home("bounty-steps");
+    crate::bounty::auto(Some(true)).unwrap();
     let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
     let chain = Chain::default();
     let d = chain.start().await.expect("chain").expect("the devnet's contracts");
@@ -369,7 +391,7 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     // The poster's next pass sees it released and forgets the naming.
     let (_, p) = tick(&chain, &poster, &[], true).await.unwrap().unwrap();
     assert_eq!(p.released, vec![id]);
-    assert!(load(p_addr).named.is_empty());
+    assert!(load(p_addr).unwrap().named.is_empty());
 
     // A second stake, a report on it, a naming whose line the poster's own pass claims at once.
     let id3 = bounty_post(&chain, &poster, "read news.example headlines", 1_000.0).await.unwrap().id;
@@ -426,4 +448,21 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     assert!(store::read_activity(50).iter().any(|a| a.what == "Named a paid call for a bounty"));
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// External security review round 3, 2026-11-04. The bounty steps and witness duty are off until the owner turns them
+/// on: a new node, and a settings file from before either setting, read both as off.
+#[test]
+fn the_bounty_steps_and_witness_duty_are_off_until_the_owner_turns_them_on() {
+    let home = store::scratch_home("autobounty-defaults");
+    let d = store::Settings::default();
+    assert!(!d.bounty_auto, "bounty steps off by default");
+    assert!(!d.witness, "witness duty off by default");
+    assert!(!store::load_settings().bounty_auto && !store::load_settings().witness, "a node with no settings file");
+    let mut older = serde_json::to_value(&d).unwrap();
+    older.as_object_mut().unwrap().remove("bounty_auto");
+    older.as_object_mut().unwrap().remove("witness");
+    std::fs::write(home.join("settings.json"), older.to_string()).unwrap();
+    let s = store::load_settings();
+    assert!(!s.bounty_auto && !s.witness, "a file from before either setting");
 }

@@ -171,13 +171,7 @@ pub fn save_kept<T: Serialize>(path: &Path, format: &unbrowse_files::Format, ite
     if bytes.len() as u64 > MAX_KEPT_BYTES {
         return;
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = unbrowse_files::private::write(path, &bytes);
 }
 
 #[cfg(test)]

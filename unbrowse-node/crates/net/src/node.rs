@@ -1103,15 +1103,11 @@ fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
 /// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start. A
 /// table a newer node saved is never written over.
 fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
-    if table.is_empty() || unbrowse_files::PEER_TABLE.writable(path).is_err() {
+    if table.is_empty() {
         return;
     }
     let saved: Vec<SavedPeer> = table.iter().map(|(p, a)| SavedPeer { peer: p.to_string(), addrs: a.iter().map(|a| a.to_string()).collect() }).collect();
-    let Ok(text) = unbrowse_files::PEER_TABLE.to_vec_pretty(&saved) else { return };
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = unbrowse_files::PEER_TABLE.write_at(path, &saved);
 }
 
 struct State {
@@ -2189,6 +2185,12 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                     match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
                         Ok(Ok(identity)) => {
                             let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                            // A peer counts under the identity as the registry names it, never as the peer spelled it:
+                            // "5" and "0x5" are one identity, and count once.
+                            let claim = match (&verdict, &identity) {
+                                (Ok(()), Some(i)) => Claim { identity: i.id.clone(), ..claim },
+                                _ => claim,
+                            };
                             let _ = itx.send(Inner::Judged(peer, claim, verdict));
                         }
                         Ok(Err(_)) | Err(_) => {

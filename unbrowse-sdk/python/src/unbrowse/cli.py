@@ -15,6 +15,7 @@ fetches now: no install downloads it.
 """
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -45,14 +46,39 @@ def exe(program: str) -> str:
     return program + ".exe" if WINDOWS else program
 
 
+def app_version(app: Path) -> list:
+    """An app's version from its Info.plist (`CFBundleShortVersionString`), as numbers; empty when it has none."""
+    try:
+        m = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]*)</string>",
+                      (app / "Contents" / "Info.plist").read_text())
+    except OSError:
+        return []
+    return [int(x) for x in re.findall(r"\d+", m.group(1))[:3]] if m else []
+
+
+def newest_app(places: list) -> Optional[Path]:
+    """Of the apps that exist, the newest by version; the earlier one on a tie. An app this package carries can be
+    older than one the owner installed or updated in Applications, and running the older one's programs against the
+    newer running node fails (its node tries to start a second node on the same port)."""
+    def key(v: list) -> list:
+        return v + [0] * (3 - len(v))
+    best = None
+    for a in places:
+        if (a / "Contents" / "MacOS" / "unbrowse-window").exists():
+            if best is None or key(app_version(a)) > key(app_version(best)):
+                best = a
+    return best
+
+
 def app_bundle() -> Optional[Path]:
-    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one this package carries, else one installed in
-    Applications. `None` when there is none."""
+    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one this package carries and those
+    installed in Applications. `None` when there is none."""
     env = os.environ.get("UNBROWSE_APP")
     if not env and sys.platform != "darwin":
         return None
-    places = [Path(env)] if env else [HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"]
-    return next((a for a in places if (a / "Contents" / "MacOS" / "unbrowse-window").exists()), None)
+    if env:
+        return newest_app([Path(env)])
+    return newest_app([HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"])
 
 
 def bin_dir() -> Optional[Path]:

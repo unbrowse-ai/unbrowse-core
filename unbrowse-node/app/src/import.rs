@@ -133,7 +133,7 @@ pub fn session_from(host: &str, text: &str) -> Result<Kept, String> {
 /// Keeps `host`'s cookies as its session for calls, and puts them in the node's browser profile for the site.
 fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
     let jar = jar_of(&mine);
-    store::write_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &jar)?;
+    store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &jar)?;
     let (profiles, profile_error) = match into_profiles(host, &mine) {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
@@ -383,7 +383,7 @@ fn into_profiles(host: &str, mine: &[Cookie]) -> Result<usize, String> {
         done += 1;
     }
     let exe = browsers::current().ok_or_else(browsers::missing)?;
-    for profile in profiles_for(&store::home().join("profiles"), host) {
+    for profile in profiles_for(&store::profiles_dir(), host) {
         if open.as_deref() == Some(profile.as_path()) {
             continue;
         }

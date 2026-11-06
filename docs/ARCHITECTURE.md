@@ -121,8 +121,7 @@ sequenceDiagram
 - **walk** — the same call records every exchange into a capture log (subscribe before navigating: the first exchange
   is the page itself).
 - **trace** — `walk_har()` pairs the log into HAR 1.2, read as a `Trace`.
-- **route** — `build()` keeps the site's own calls and drops the pages and front-door probes; `build_full()` keeps the
-  whole sequence up to the goal, for sites whose door lives inside the flow.
+- **route** — `build()` keeps the site's own calls and drops the pages and front-door probes.
 - **call** — `RouteClient` replays over a Chrome-shaped transport, drawing session values from the jar. A value the jar
   lacks is omitted, as a browser omits what it does not hold; if the site needs it the call fails and the route is
   re-minted.
@@ -250,9 +249,10 @@ and the vault — in a file instead. macOS/Windows and healthy Linux keyrings ke
 > app reading them derives a *different* address. To open such a node's wallet elsewhere, export its key
 > (`wallet export`, an Ethereum keystore file). Restore tells the two apart by word count.
 
-**Website passkeys** are on by default: when the node signs in with a vault login and the site offers a passkey, the
-node keeps it (sealed under the root key) and answers the prompt itself. See the root [README](../README.md) for the
-risk and how to turn it off.
+**Website passkeys** are on by default: when the **owner** signs in on a page by hand and the site offers a passkey,
+the node keeps it (sealed under the root key) and answers the prompt itself. A vault login an agent fills arms
+nothing — a passkey signs in as the owner with no password and no second factor, so one an agent could make would be
+a credential stronger than its own key. See the root [README](../README.md) for the risk and how to turn it off.
 
 ---
 

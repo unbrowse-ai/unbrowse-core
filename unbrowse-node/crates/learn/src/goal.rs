@@ -473,9 +473,76 @@ pub fn date(s: &str) -> bool {
     })
 }
 
+/// A goal's words: lowercased, split on anything not a letter or digit. Two goals, or a goal and what a route does,
+/// are the same ask when their words are; reputation groups a site's entries by them too
+/// (`rank::reputation::route_key`), so a change here regroups every standing.
+pub fn words(s: &str) -> std::collections::BTreeSet<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+// Three rules read a goal's intent from its words, and they differ on purpose until one vocabulary is chosen:
+// `only_reads` and `asks_a_change` judge by any word, `opens_with_a_read` by the first word alone.
+
+/// Whether `goal` only reads: it asks to see something, not to change it. A read goal must never auto-call or
+/// auto-learn a route that writes (#25): a background write call that merely sits on the page is not the answer to
+/// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
+pub fn only_reads(goal: &str) -> bool {
+    const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
+    let words = words(goal);
+    READS.iter().any(|w| words.contains(*w)) && !asks_a_change(goal)
+}
+
+/// Whether `goal` asks for a change in its own words ("buy", "post", "cancel"). Another contributor's route that
+/// writes runs, paid for without the owner, only for a goal that asks for a change: a goal that names none, however
+/// it is worded, only reads.
+pub fn asks_a_change(goal: &str) -> bool {
+    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+    let words = words(goal);
+    WRITES.iter().any(|w| words.contains(*w))
+}
+
+/// Whether `goal` opens by asking to inspect data ("list ...", "check ..." but not "check out"). A walk's candidate
+/// labelled as a state-changing call cannot satisfy one of these goals.
+pub fn opens_with_a_read(goal: &str) -> bool {
+    let mut words = goal.split_whitespace();
+    let first = words.next().unwrap_or_default().trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    let second = words.next().unwrap_or_default().to_ascii_lowercase();
+    (first == "check" && second != "out")
+        || matches!(first.as_str(), "read" | "list" | "search" | "find" | "show" | "view" | "look" | "get" | "fetch" | "inspect" | "browse")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_goal_that_names_a_read_only_reads() {
+        assert!(only_reads("list WordPress admin posts"));
+        assert!(only_reads("search Hacker News stories"));
+        assert!(!only_reads("post a comment on the thread"));
+        assert!(!only_reads("buy the item"));
+        assert!(!only_reads("add it to the cart"));
+    }
+
+    #[test]
+    fn a_goal_asks_a_change_only_in_its_own_words() {
+        // The network path pays and runs another contributor's route without the owner, so a goal that names no
+        // change only reads, whatever its first word.
+        for goal in ["please search for red shoes", "red shoes under 50", "what's on the front page", "list the posts"] {
+            assert!(!asks_a_change(goal), "{goal:?} asks for no change");
+        }
+        for goal in ["buy the red shoes", "post a comment on the thread", "cancel my order", "add it to the cart"] {
+            assert!(asks_a_change(goal), "{goal:?} asks for a change");
+        }
+    }
+
+    #[test]
+    fn a_goal_opening_with_a_read_never_authorizes_a_background_write() {
+        assert!(opens_with_a_read("list WordPress admin posts"));
+        assert!(opens_with_a_read("check guest access"));
+        assert!(!opens_with_a_read("send a message"));
+        assert!(!opens_with_a_read("check out"));
+    }
     use serde_json::json;
 
     fn words(fs: &[Field]) -> Vec<(&str, Shape)> {

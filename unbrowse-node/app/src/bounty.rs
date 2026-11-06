@@ -9,7 +9,7 @@
 //!   unbrowse-node bounty withdraw <bounty id>          ask to withdraw it, then, once the wait is over, take it back
 //!   unbrowse-node bounty list [--mine] [--json]      every stake, newest first
 //!   unbrowse-node bounty show <bounty id> [--json]     one stake: amount, reports, silence deadline, withdrawal
-//!   unbrowse-node bounty auto [on|off]                 whether the node takes these steps for you (spec §88), on by default
+//!   unbrowse-node bounty auto [on|off]                 whether the node takes these steps for you (spec §88), off by default
 
 use std::sync::Arc;
 

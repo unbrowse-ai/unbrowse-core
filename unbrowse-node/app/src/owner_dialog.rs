@@ -47,8 +47,11 @@ pub const LOCK_SECS: u64 = 15 * 60;
 
 /// Asks the owner `question`, and answers Ok only on their yes. `keys` is the node's key store, which seals the
 /// passphrase a node with no screen waits on; `None` while the node can't read its key yet. Blocks until the owner
-/// answers or [`WAIT_SECS`] pass, off the async runtime's threads.
+/// answers or [`WAIT_SECS`] pass, off the async runtime's threads. The question is shown as plain text (`plain`) with
+/// the request's own id, which the terminal's `confirm` shows too, so two questions never look the same.
 pub async fn ask(keys: Option<&(dyn KeyStore + Send + Sync)>, question: String) -> Result<(), String> {
+    let id = request_id()?;
+    let question = worded(&question, &id);
     let passphrase = keys.map(|k| passphrase(k));
     let why = match show(question.clone()).await {
         Shown::Answered(r) => return r,
@@ -60,14 +63,15 @@ pub async fn ask(keys: Option<&(dyn KeyStore + Send + Sync)>, question: String) 
         Some(Err(e)) => return Err(unshown(&why, &e)),
         None => return Err(unshown(&why, "the node can't read its key yet, which seals the owner passphrase")),
     };
-    wait_for_terminal(record, question).await
+    wait_for_terminal(id, record, question).await
 }
 
 /// [`ask`], from a shell's command (no async runtime): with no screen, the owner types the passphrase on this
 /// process's own terminal.
 pub fn ask_blocking(keys: &dyn KeyStore, question: &str) -> Result<(), String> {
+    let question = worded(question, &request_id()?);
     let record = passphrase(keys);
-    let why = match show_now(question) {
+    let why = match show_now(&question) {
         Shown::Answered(r) => return r,
         Shown::Not(why) => why,
     };
@@ -90,6 +94,72 @@ pub fn ask_blocking(keys: &dyn KeyStore, question: &str) -> Result<(), String> {
     Err(declined())
 }
 
+/// The owner's yes where there is nothing yet to check a passphrase against (setting the first one): the dialog, or,
+/// with no screen, a code this process shows on its own terminal and the owner types back there. A program that only
+/// pushes keys into the owner's terminal blind can't type a code it never saw; one that runs this inside a terminal of
+/// its own making can (`tty` says what a terminal check can't tell).
+pub fn ask_present(question: &str) -> Result<(), String> {
+    let question = worded(question, &request_id()?);
+    let why = match show_now(&question) {
+        Shown::Answered(r) => return r,
+        Shown::Not(why) => why,
+    };
+    let code = present_code()?;
+    crate::tty::say(&format!("\n{question}\n(No dialog: {why}.)\n"))?;
+    let typed = crate::tty::read_line(&format!("Type {code} to allow it, or press Enter to refuse: "))?;
+    if typed.trim().eq_ignore_ascii_case(&code) {
+        Ok(())
+    } else {
+        Err(declined())
+    }
+}
+
+/// A fresh id for one question, shown with it and listed by `confirmations`.
+fn request_id() -> Result<String, String> {
+    let mut raw = [0u8; 8];
+    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    Ok(hex::encode(raw))
+}
+
+/// The code `ask_present` shows: letters and digits no one misreads. A test's is fixed.
+fn present_code() -> Result<String, String> {
+    if cfg!(test) {
+        return Ok("TESTCODE".into());
+    }
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut raw = [0u8; 6];
+    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    Ok(raw.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect())
+}
+
+/// The question as the owner is shown it: plain text, then the request's id.
+fn worded(question: &str, id: &str) -> String {
+    format!("{}\n\nRequest {id}", plain(question).trim_end())
+}
+
+/// `text` with nothing in it that shows other than it reads: control characters (a carriage return or an escape that
+/// rewrites what came before) and invisible formatting (right-to-left overrides and isolates, zero-width characters,
+/// tags) are dropped, a tab is a space, and a line break is kept. A site's or an agent's words in a question (a login's
+/// name, an agent key's name) can't turn it around.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() || hidden(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Characters that change how text around them shows, or show as nothing.
+fn hidden(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x2028..=0x202E
+        | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x0600..=0x0605 | 0x06DD | 0x070F
+        | 0x08E2 | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+}
+
 const NO_PASSPHRASE: &str = "and no owner passphrase is set: run `unbrowse-node passphrase` on this machine's terminal to set one, then `unbrowse-node confirm` there when the node asks";
 
 enum Shown {
@@ -106,7 +176,7 @@ async fn show(question: String) -> Shown {
     }
     #[cfg(not(test))]
     {
-        tokio::task::spawn_blocking(move || show_now(&question)).await.unwrap_or_else(|e| Shown::Not(e.to_string()))
+        tokio::task::spawn_blocking(move || show_now(&question)).await.unwrap_or_else(|e| Shown::Answered(Err(format!("the dialog failed ({e}), which counts as no: nothing was done"))))
     }
 }
 
@@ -217,8 +287,13 @@ static CHECKING: Mutex<()> = Mutex::new(());
 pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
     let _one = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
     let path = tries_file();
-    let mut tries: Tries = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let now = store::now();
+    // No file is no wrong guesses yet; a file that is there and can't be read counts as locked (and is written whole
+    // again below), so spoiling it never lifts a lock.
+    let mut tries: Tries = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Tries::default(),
+        read => read.ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or(Tries { wrong: 0, locked_until: now + LOCK_SECS }),
+    };
     if tries.locked_until > now {
         return Err(format!(
             "too many wrong owner passphrases: the node takes none for {} more minutes",
@@ -234,7 +309,7 @@ pub fn check(record: &Record, typed: &str) -> Result<bool, String> {
             tries = Tries { wrong: 0, locked_until: now + LOCK_SECS };
         }
     }
-    std::fs::write(&path, serde_json::to_string(&tries).unwrap_or_default()).map_err(|e| format!("{}: {e}", path.display()))?;
+    unbrowse_files::private::write(&path, serde_json::to_string(&tries).unwrap_or_default().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(right)
 }
 
@@ -264,10 +339,7 @@ pub struct Confirmation {
     pub seconds_left: u64,
 }
 
-async fn wait_for_terminal(record: Record, question: String) -> Result<(), String> {
-    let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
-    let id = hex::encode(raw);
+async fn wait_for_terminal(id: String, record: Record, question: String) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     waiting().push(Waiting { id: id.clone(), question: question.clone(), until: store::now() + WAIT_SECS, record, wrong: 0, answer: Some(tx) });
     eprintln!("Unbrowse is waiting for the owner's yes: {question}\nThis machine shows no dialog: run `unbrowse-node confirm` on its terminal within {} minutes to answer.", WAIT_SECS / 60);
@@ -315,70 +387,297 @@ pub async fn confirm(id: String, passphrase: Option<String>) -> Result<String, S
 }
 
 // ---- the dialog, on this OS ----
+//
+// Whether a dialog can be shown is read from the session the node runs in (macOS: whether it has the window server;
+// Windows: whether its window station is the visible one; Linux: whether it was given a display), before anything is
+// started. Once a dialog program is started, whatever it ends with is the owner's answer: a dialog that is killed,
+// crashes or says something unexpected is a no, never a reason to fall back on the passphrase. Each program is run
+// from where the OS installs it (never looked up on PATH, which this user's programs can put a program of their own
+// ahead on), with an environment of its own (never the caller's, which could load code into it).
+
+/// The dialog programs the node runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    Osascript,
+    PowerShell,
+    Zenity,
+    Kdialog,
+}
+
+/// Where each dialog program may be, in the order tried, for the OS `os` (`std::env::consts::OS`); `system` is
+/// Windows' system folder. Every path is absolute.
+fn places(os: &str, system: &std::path::Path) -> Vec<(Program, std::path::PathBuf)> {
+    use std::path::PathBuf;
+    match os {
+        "macos" => vec![(Program::Osascript, PathBuf::from("/usr/bin/osascript"))],
+        "windows" => vec![(Program::PowerShell, system.join("WindowsPowerShell").join("v1.0").join("powershell.exe"))],
+        // The OS's own folders only: /usr/local and a home's bin are writable by more than the system's packages.
+        _ => [(Program::Zenity, "zenity"), (Program::Kdialog, "kdialog")]
+            .into_iter()
+            .flat_map(|(p, name)| ["/usr/bin", "/bin", "/run/current-system/sw/bin"].into_iter().map(move |d| (p, PathBuf::from(d).join(name))))
+            .collect(),
+    }
+}
+
+/// What a dialog program's end says: the owner's answer, always, once it was started. `code` is its exit code (`None`:
+/// killed by a signal).
+fn judged(p: Program, code: Option<i32>, stdout: &str, stderr: &str) -> Shown {
+    Shown::Answered(answer_of(p, code, stdout, stderr))
+}
+
+fn answer_of(p: Program, code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), String> {
+    let allowed = match p {
+        // osascript ends with "-128" on Cancel; "gave up:true" is the wait running out.
+        Program::Osascript => code == Some(0) && stdout.contains("button returned:Allow") && !stdout.contains("gave up:true"),
+        Program::PowerShell => code == Some(0) && stdout.trim() == "OK",
+        // 0 is Allow; 1 Cancel, 5 the wait running out.
+        Program::Zenity | Program::Kdialog => code == Some(0),
+    };
+    if allowed {
+        return Ok(());
+    }
+    let answered = match p {
+        Program::Osascript => code == Some(0) || stderr.contains("-128"),
+        Program::PowerShell => code == Some(0),
+        Program::Zenity => matches!(code, Some(1 | 5)),
+        Program::Kdialog => code == Some(1),
+    };
+    if answered {
+        Err(declined())
+    } else {
+        Err(format!(
+            "the dialog ended without the owner's answer ({}), which counts as no: nothing was done",
+            match code {
+                Some(c) => format!("exit {c}{}", if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) }),
+                None => "it was killed".into(),
+            }
+        ))
+    }
+}
 
 /// The dialog: answered when it was shown, or why it couldn't be.
 #[cfg(not(test))]
 fn dialog(question: &str) -> Shown {
-    use std::process::{Command, Stdio};
-    let run = |mut c: Command| -> Result<std::process::Output, String> { c.stdin(Stdio::null()).output().map_err(|e| e.to_string()) };
-    let yes = |y: bool| Shown::Answered(if y { Ok(()) } else { Err(declined()) });
-    if cfg!(target_os = "macos") {
-        // The question goes in as an argument, never as script text.
-        let mut c = Command::new("osascript");
-        c.args([
-            "-e",
-            "on run argv",
-            "-e",
-            &format!("display dialog (item 1 of argv) with title \"Unbrowse\" buttons {{\"Cancel\", \"Allow\"}} default button \"Cancel\" cancel button \"Cancel\" with icon caution giving up after {WAIT_SECS}"),
-            "-e",
-            "end run",
-            question,
-        ]);
-        return match run(c) {
-            Ok(out) => {
-                let said = String::from_utf8_lossy(&out.stdout);
-                // osascript fails with "-128" on Cancel; any other failure is no window server to show it on.
-                if !out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("-128") {
-                    return Shown::Not(format!("osascript couldn't show it: {}", String::from_utf8_lossy(&out.stderr).trim()));
-                }
-                yes(out.status.success() && said.contains("button returned:Allow") && !said.contains("gave up:true"))
+    if let Err(why) = screen() {
+        return Shown::Not(why);
+    }
+    let system = system_folder();
+    let Some((program, path)) = places(std::env::consts::OS, &system).into_iter().find(|(_, path)| trusted(path)) else {
+        return Shown::Not(match std::env::consts::OS {
+            "macos" => "/usr/bin/osascript isn't there".into(),
+            "windows" => "Windows PowerShell isn't in the system folder".into(),
+            _ => "neither zenity nor kdialog is installed in the system's own folders".into(),
+        });
+    };
+    let mut c = std::process::Command::new(&path);
+    c.env_clear().stdin(std::process::Stdio::null());
+    for k in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SystemRoot", "windir", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+    match program {
+        Program::Osascript => {
+            // The question goes in as an argument, never as script text.
+            c.args([
+                "-e",
+                "on run argv",
+                "-e",
+                &format!("display dialog (item 1 of argv) with title \"Unbrowse\" buttons {{\"Cancel\", \"Allow\"}} default button \"Cancel\" cancel button \"Cancel\" with icon caution giving up after {WAIT_SECS}"),
+                "-e",
+                "end run",
+                question,
+            ]);
+        }
+        Program::PowerShell => {
+            // Modules from the system's own folder only: PSModulePath is this user's to change.
+            c.env("PSModulePath", system.join("WindowsPowerShell").join("v1.0").join("Modules")).env("UNBROWSE_ASK", question).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:UNBROWSE_ASK, 'Unbrowse', 'OKCancel', 'Warning', 'Button2')",
+            ]);
+        }
+        Program::Zenity => {
+            // zenity reads its text as markup.
+            let marked = question.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            c.args(["--question", "--title=Unbrowse", "--ok-label=Allow", "--cancel-label=Cancel", "--default-cancel", &format!("--timeout={WAIT_SECS}"), &format!("--text={marked}")]);
+        }
+        Program::Kdialog => {
+            c.args(["--title", "Unbrowse", "--warningcontinuecancel", question, "--continue-label", "Allow"]);
+        }
+    }
+    match within_the_wait(c) {
+        Ok(Some(out)) => judged(program, out.status.code(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)),
+        Ok(None) => Shown::Answered(Err(declined())),
+        Err(e) => Shown::Answered(Err(format!("the dialog couldn't start ({e}), which counts as no: nothing was done"))),
+    }
+}
+
+/// Runs a dialog program for at most [`WAIT_SECS`]: osascript and zenity give up by themselves, but Windows'
+/// message box and kdialog have no wait of their own, so a dialog nobody answers is closed here and counts as no.
+/// `None` when the wait ran out.
+#[cfg(not(test))]
+fn within_the_wait(mut c: std::process::Command) -> std::io::Result<Option<std::process::Output>> {
+    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output().map(Some);
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Whether the program at `path` is the system's: there, and (on macOS and Linux) a file only root can change, in a
+/// folder only root can change.
+#[cfg(not(test))]
+fn trusted(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root_only = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+        root_only(path) && path.parent().is_some_and(root_only)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Windows' system folder, from Windows itself (never `SystemRoot`, which the caller's environment sets).
+#[cfg(not(test))]
+fn system_folder() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf = [0u16; 260];
+        // SAFETY: the buffer is as long as the length passed; the call writes at most that many characters.
+        let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n > 0 && n < buf.len() {
+            return std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        }
+        std::path::PathBuf::from(r"C:\Windows\System32")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::new()
+    }
+}
+
+/// Whether this process's session can show a dialog, or why not.
+#[cfg(not(test))]
+fn screen() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "Security", kind = "framework")]
+        extern "C" {
+            fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
+        }
+        const CALLER_SECURITY_SESSION: u32 = u32::MAX;
+        const SESSION_HAS_GRAPHIC_ACCESS: u32 = 0x0010;
+        let (mut id, mut attributes) = (0u32, 0u32);
+        // SAFETY: both out-pointers are to live locals.
+        let status = unsafe { SessionGetInfo(CALLER_SECURITY_SESSION, &mut id, &mut attributes) };
+        if status != 0 {
+            return Err(format!("macOS couldn't say what session the node runs in ({status})"));
+        }
+        if attributes & SESSION_HAS_GRAPHIC_ACCESS == 0 {
+            return Err("the node runs in a session with no screen (over SSH, or as a service)".into());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
+        const WSF_VISIBLE: u32 = 1;
+        // SAFETY: the station handle is this process's own and is not closed; `flags` is as long as the length passed.
+        unsafe {
+            let station = GetProcessWindowStation();
+            let mut flags: USEROBJECTFLAGS = std::mem::zeroed();
+            let mut needed = 0u32;
+            if station == 0 || GetUserObjectInformationW(station, UOI_FLAGS, &mut flags as *mut _ as *mut core::ffi::c_void, std::mem::size_of::<USEROBJECTFLAGS>() as u32, &mut needed) == 0 {
+                return Err("Windows couldn't say whether the node's session has a desktop".into());
             }
-            Err(e) => Shown::Not(e),
-        };
+            if flags.dwFlags & WSF_VISIBLE == 0 {
+                return Err("the node runs in a session with no desktop (a service)".into());
+            }
+        }
+        Ok(())
     }
-    if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show($env:UNBROWSE_ASK, 'Unbrowse', 'OKCancel', 'Warning', 'Button2')",
-        ])
-        .env("UNBROWSE_ASK", question);
-        return match run(c) {
-            Ok(out) if out.status.success() => yes(String::from_utf8_lossy(&out.stdout).trim() == "OK"),
-            // A service's session has no desktop to show a message box on: PowerShell fails rather than answer.
-            Ok(out) => Shown::Not(format!("PowerShell couldn't show it: {}", String::from_utf8_lossy(&out.stderr).trim())),
-            Err(e) => Shown::Not(e),
-        };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err("no DISPLAY or WAYLAND_DISPLAY in the node's environment".into());
+        }
+        Ok(())
     }
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Shown::Not("no DISPLAY or WAYLAND_DISPLAY in the node's environment".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// External security review round 3, 2026-11-04. A dialog program that was started and then killed, crashed or
+    /// ended in a way it never does for a real answer is the owner's no, never "couldn't show one": that would fall
+    /// back on the owner passphrase, which a program that kills the dialog may know or have set.
+    #[test]
+    fn a_dialog_that_was_killed_or_failed_is_a_no_never_a_fallback() {
+        for p in [Program::Osascript, Program::PowerShell, Program::Zenity, Program::Kdialog] {
+            for (code, out, err) in [(None, "", ""), (Some(-1), "", ""), (Some(70), "", "connection invalid"), (Some(255), "", "")] {
+                assert!(matches!(judged(p, code, out, err), Shown::Answered(Err(_))), "{p:?} ended {code:?}: a no, never a fallback");
+            }
+        }
+        assert!(matches!(judged(Program::Zenity, Some(0), "", ""), Shown::Answered(Ok(()))));
+        assert!(matches!(judged(Program::Osascript, Some(0), "button returned:Allow, gave up:false", ""), Shown::Answered(Ok(()))));
+        assert!(matches!(judged(Program::Osascript, Some(0), "button returned:Allow, gave up:true", ""), Shown::Answered(Err(_))), "the wait ran out");
+        assert!(answer_of(Program::Osascript, Some(1), "", "execution error: User canceled. (-128)").unwrap_err().contains("said no"));
+        assert!(matches!(judged(Program::PowerShell, Some(0), "OK\r\n", ""), Shown::Answered(Ok(()))));
+        assert!(matches!(judged(Program::PowerShell, Some(0), "Cancel", ""), Shown::Answered(Err(_))));
+        assert!(answer_of(Program::Zenity, None, "", "").unwrap_err().contains("killed"));
     }
-    // zenity reads its text as markup.
-    let marked = question.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let mut zenity = Command::new("zenity");
-    zenity.args(["--question", "--title=Unbrowse", "--ok-label=Allow", "--cancel-label=Cancel", "--default-cancel", &format!("--timeout={WAIT_SECS}"), &format!("--text={marked}")]);
-    // 0 is Allow, 1 Cancel, 5 the wait running out; anything else is zenity failing to show it.
-    match run(zenity).map(|out| out.status.code()) {
-        Ok(Some(0)) => return yes(true),
-        Ok(Some(1 | 5)) => return yes(false),
-        _ => {}
+
+    /// External security review round 3, 2026-11-04. The node runs each dialog program from the system's own folders,
+    /// never one found on PATH, where this user's programs can put a fake that answers yes.
+    #[test]
+    fn dialog_programs_come_from_the_systems_folders_never_from_path() {
+        let system = std::path::Path::new(r"C:\Windows\System32");
+        for os in ["macos", "windows", "linux", "freebsd"] {
+            let found = places(os, system);
+            assert!(!found.is_empty(), "{os}");
+            for (_, path) in &found {
+                let shown = path.to_string_lossy().replace('\\', "/");
+                assert!(shown.starts_with('/') || shown.starts_with("C:/"), "{os}: {shown} is a full path");
+                assert!(!shown.contains("/usr/local/") && !shown.contains("/home/") && !shown.contains("/Users/"), "{os}: {shown} is the system's");
+            }
+        }
+        assert_eq!(places("macos", system)[0].1, std::path::Path::new("/usr/bin/osascript"));
     }
-    let mut kdialog = Command::new("kdialog");
-    kdialog.args(["--title", "Unbrowse", "--warningcontinuecancel", question, "--continue-label", "Allow"]);
-    match run(kdialog) {
-        Ok(out) => yes(out.status.success()),
-        Err(_) => Shown::Not("neither zenity nor kdialog is installed".into()),
+
+    /// External security review round 3, 2026-11-04. A question shows what it says: control characters and
+    /// right-to-left or invisible formatting in a site's or an agent's words are dropped; and each question carries its
+    /// own request id, so two that read alike still look different.
+    #[test]
+    fn a_question_is_plain_text_and_two_alike_still_differ() {
+        crate::owner_dialog::answer_in_test(Some(false));
+        let sly = "Show the password for me\u{202E}moc.elpmaxe\u{202C} on a.example?\r\x1b[2K\u{200B}\u{2066}x\u{2069}";
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for _ in 0..2 {
+            assert!(rt.block_on(ask(None, sly.into())).is_err());
+        }
+        let asked = asked_in_test();
+        assert_eq!(asked.len(), 2);
+        for q in &asked {
+            assert!(q.chars().all(|c| c == '\n' || !(c.is_control() || hidden(c))), "{q:?}");
+            assert!(q.contains("moc.elpmaxe on a.example?"), "{q:?}");
+            assert!(q.contains("Request "), "{q:?}");
+        }
+        assert_ne!(asked[0], asked[1], "the same question twice shows two ids");
+        assert_eq!(plain("a\tb\nc\u{7f}\u{feff}"), "a b\nc");
     }
 }

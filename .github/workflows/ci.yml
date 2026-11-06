@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I integrations/check.py
+      # The Codex installer, run against a scratch home: it keeps a skill folder that was there and takes only a
+      # plain node address.
+      - name: Codex installer
+        run: python3 -I -m unittest discover -s integrations/codex -p 'test_*.py' -v
       - name: Hermes plugin
         working-directory: integrations/hermes
         run: python3 -m unittest discover -s tests -v
@@ -121,6 +125,10 @@ jobs:
   engine:
     name: Browser engine
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    # The runner's AppArmor holds user namespaces back, so Chrome runs without its sandbox here, said outright: the
+    # browser no longer turns its sandbox off for a `CI` variable (external security review round 4).
+    env:
+      AGENT_BROWSER_NO_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -204,6 +212,8 @@ jobs:
           - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
           - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
+    env:
+      AGENT_BROWSER_NO_SANDBOX: "1"
     defaults:
       run:
         shell: bash
@@ -295,3 +305,10 @@ jobs:
         with:
           version: v1.8.5
       - run: forge test
+      # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
+      - run: forge build && python3 script/runtime-manifest.py --check
+      # The antithesis harness reads the ABIs the node embeds; a read they no longer allow fails only in an
+      # Antithesis run, where it used to be logged as a skipped round.
+      - name: Antithesis harness reads match the embedded ABIs
+        working-directory: .
+        run: python3 -I antithesis/test/check_contract_reads.py

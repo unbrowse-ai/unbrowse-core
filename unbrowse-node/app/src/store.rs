@@ -20,15 +20,38 @@ pub fn home() -> PathBuf {
     if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
         return h;
     }
-    if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
-        return PathBuf::from(h);
-    }
-    user_home().join(".unbrowse")
+    unbrowse_files::private::home()
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether this test thread has a scratch home: a test without one writes nothing into the owner's.
+#[cfg(test)]
+pub fn has_scratch_home() -> bool {
+    TEST_HOME.with(|h| h.borrow().is_some())
+}
+
+/// The folder of session jars, one file per host the node holds a session for.
+pub fn jars_dir() -> PathBuf {
+    home().join("jars")
+}
+
+/// The session jar named `name` (a host, or a route's [`unbrowse_learn::client::jar_name`]).
+pub fn jar_path(name: &str) -> PathBuf {
+    jars_dir().join(format!("{name}.json"))
+}
+
+/// The folder of the node's browser profiles, one per host.
+pub fn profiles_dir() -> PathBuf {
+    home().join("profiles")
+}
+
+/// The node's browser profile for `host`.
+pub fn profile_dir(host: &str) -> PathBuf {
+    profiles_dir().join(host)
 }
 
 /// A fresh scratch folder as this test thread's home: the owner's data and other tests' are never touched.
@@ -49,10 +72,6 @@ pub fn use_home(dir: &Path) {
     TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.to_path_buf()));
 }
 
-/// The user's home folder: `HOME`, else Windows' `USERPROFILE`.
-pub fn user_home() -> PathBuf {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-}
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -92,11 +111,16 @@ pub fn read_json_opt<T: DeserializeOwned>(path: &Path, format: &Format) -> Optio
 
 /// Tells the owner, once a run, that a file a newer node wrote was left unread.
 fn refused(path: &Path, r: &unbrowse_files::Refusal) {
+    tell_once(path, &r.message(path));
+}
+
+/// Says `what` about the file at `path` once a run: a pass that meets the same unreadable file each time says so once.
+pub fn tell_once(path: &Path, what: &str) {
     static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut told = TOLD.locked();
     if !told.iter().any(|p| p == path) {
         told.push(path.to_path_buf());
-        eprintln!("{}", r.message(path));
+        eprintln!("{what}");
     }
 }
 
@@ -104,9 +128,7 @@ fn refused(path: &Path, r: &unbrowse_files::Refusal) {
 /// sessions (jars), its routes and what it did, so each is 0600, and every folder of the node's own under its home is
 /// 0700, a folder kept from before included. A file a newer node wrote is never written over: that is an error.
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T) -> Result<(), String> {
-    format.writable(path).map_err(|r| r.message(path))?;
-    let bytes = format.to_vec_pretty(value)?;
-    unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
+    format.write_at(path, value)?;
     narrow_to(path);
     Ok(())
 }
@@ -118,10 +140,10 @@ fn narrow_to(path: &Path) {
     let Some(dir) = path.parent() else { return };
     let Ok(rel) = dir.strip_prefix(&home) else { return };
     let mut at = home.clone();
-    let _ = unbrowse_learn::client::narrow(&at);
+    let _ = unbrowse_files::private::narrow(&at);
     for part in rel.components() {
         at.push(part);
-        let _ = unbrowse_learn::client::narrow(&at);
+        let _ = unbrowse_files::private::narrow(&at);
     }
 }
 
@@ -214,7 +236,7 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
-    /// Changes state on the site, so it is labelled a write. See [`changes_state`].
+    /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
     /// Learned from one sighting; a value is unconfirmed until a second.
     pub provisional: bool,
@@ -401,7 +423,7 @@ impl Route {
             inputs,
             steps: graph.steps.len(),
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
-            write: changes_state(target),
+            write: unbrowse_learn::ledger::writes(target),
             provisional: graph.provisional,
             learned_at: now(),
             stats: RouteStats::default(),
@@ -441,24 +463,28 @@ pub fn load_route(id: &str) -> Option<Route> {
     read_json_opt(&routes_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
 }
 
-/// Whether a step changes state on the site: the ledger's own rule, so a route is labelled a write exactly when a
-/// call of it would be held to the write rules. One rule, in [`unbrowse_learn::ledger::writes`].
-pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
-    unbrowse_learn::ledger::writes(step)
-}
-
 /// Whether a call of `r` changes state on the site: its target does. A route made from another contributor's body is
 /// someone else's code, and every step of it runs on this node's session, so it writes when any step does: a body
-/// can't hide an account-changing request in front of a read target and run it for a goal that only reads.
+/// can't hide an account-changing request in front of a read target and run it for a goal that only reads. Nor do the
+/// ledger's read exceptions apply to it: a POST to a `search` path or a GraphQL body that starts with `query` is read
+/// from the request the body itself supplies, so a decoy value would pass an action off as a read. Every step of
+/// someone else's body other than GET or HEAD is a write.
 pub fn route_writes(r: &Route) -> bool {
     match r.fetched {
-        Some(_) => r.graph.steps.iter().any(changes_state),
-        None => r.graph.steps.last().is_some_and(changes_state),
+        // Held to the foreign rule whether or not its steps carry the mark yet (one kept before the mark existed).
+        Some(_) => r.graph.steps.iter().any(|s| unbrowse_learn::ledger::writes_as(s, true)),
+        None => r.graph.steps.last().is_some_and(unbrowse_learn::ledger::writes),
     }
 }
 
 /// Routes saved before a labelling rule changed carry the old label; read them with the current one.
 fn relabel(mut r: Route) -> Route {
+    // A route made from someone else's body is that body's word in every step, kept before the mark or after.
+    if r.fetched.is_some() {
+        for s in &mut r.graph.steps {
+            s.foreign = true;
+        }
+    }
     if !r.graph.steps.is_empty() {
         r.write = route_writes(&r);
     }
@@ -622,10 +648,10 @@ pub fn log_activity(a: &Activity) {
 /// The same, into the activity log kept in `dir`.
 pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let path = dir.join("activity.jsonl");
-    let _ = unbrowse_learn::client::private_dir(dir);
-    let _ = unbrowse_learn::client::narrow(dir);
+    let _ = unbrowse_files::private::dir_at(dir);
+    let _ = unbrowse_files::private::narrow(dir);
     // Who called what on which site, for the owner alone.
-    if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
+    if let Ok(mut f) = unbrowse_files::private::open(&path, true) {
         if let Ok(line) = unbrowse_files::ACTIVITY.to_vec(a) {
             let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
         }
@@ -744,15 +770,18 @@ pub struct Settings {
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
     /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. On unless the
-    /// owner turns it off (`unbrowse-node domain witness off`); off, it leaves the list.
-    #[serde(default = "on")]
+    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
+    /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
+    /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
+    /// 2026-11-04). Off, it leaves the list.
+    #[serde(default)]
     pub witness: bool,
     /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
     /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
-    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. On unless
-    /// the owner turns it off (`unbrowse-node bounty auto off`); the `bounty` commands stay either way.
-    #[serde(default = "on")]
+    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. Off until
+    /// the owner turns it on (`unbrowse-node bounty auto on`), and even on, a release or a decline waits on the owner's
+    /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
+    #[serde(default)]
     pub bounty_auto: bool,
 }
 
@@ -908,7 +937,7 @@ impl Default for Settings {
             hold_routes: false,
             signed_in_calls: true,
             paused: false,
-            api_port: 7788,
+            api_port: DEFAULT_API_PORT,
             storage_gb: 4.0,
             excluded: Vec::new(),
             share_routes: crate::build_config::share_default(),
@@ -932,8 +961,8 @@ impl Default for Settings {
             check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
-            witness: true,
-            bounty_auto: true,
+            witness: false,
+            bounty_auto: false,
         }
     }
 }
@@ -1032,7 +1061,7 @@ pub struct HeldRoute {
 /// The hosts the node's browser has walked (one profile folder each). A holder serves routes for the sites it engages,
 /// and these are part of what it engages.
 pub fn walked_hosts() -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir(home().join("profiles")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(profiles_dir()) else { return Vec::new() };
     dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
 }
 
@@ -1060,6 +1089,9 @@ pub fn settings_readable() -> Result<(), String> {
         _ => Ok(()),
     }
 }
+
+/// The port a node's API listens on until its owner names another (`api_port`).
+pub const DEFAULT_API_PORT: u16 = 7788;
 
 /// The port the node's API listens on: `UNBROWSE_PORT` when it names one (a second node on one machine, a node an SDK
 /// starts beside the owner's), else the owner's `api_port`.
@@ -1224,7 +1256,7 @@ mod private_tests {
 
 #[cfg(test)]
 mod label_tests {
-    use super::changes_state;
+    use unbrowse_learn::ledger::writes;
     use unbrowse_learn::Step;
 
     fn step(method: &str, url: &str, body: Option<serde_json::Value>) -> Step {
@@ -1237,13 +1269,13 @@ mod label_tests {
 
     #[test]
     fn asking_posts_are_reads() {
-        assert!(!changes_state(&step("GET", "https://crates.io/api/v1/crates?q={q}", None)));
-        assert!(!changes_state(&step("POST", "https://x-dsn.algolia.net/1/indexes/Item_dev/query?x-algolia-agent={a}", None)));
-        assert!(!changes_state(&step("POST", "https://api.example.com/v2/search", None)));
-        assert!(!changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "query Q { a }" })))));
-        assert!(changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
-        assert!(changes_state(&step("POST", "https://example.com/api/cart/items", None)));
-        assert!(changes_state(&step("DELETE", "https://example.com/api/search", None)));
+        assert!(!writes(&step("GET", "https://crates.io/api/v1/crates?q={q}", None)));
+        assert!(!writes(&step("POST", "https://x-dsn.algolia.net/1/indexes/Item_dev/query?x-algolia-agent={a}", None)));
+        assert!(!writes(&step("POST", "https://api.example.com/v2/search", None)));
+        assert!(!writes(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "query Q { a }" })))));
+        assert!(writes(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
+        assert!(writes(&step("POST", "https://example.com/api/cart/items", None)));
+        assert!(writes(&step("DELETE", "https://example.com/api/search", None)));
     }
 }
 

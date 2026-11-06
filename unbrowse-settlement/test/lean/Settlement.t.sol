@@ -2245,27 +2245,45 @@ contract LeanSettlementTest is Test {
         if (posted != 0) _topUp(w, keccak256(abi.encodePacked("unbrowse/entry/", name)), posted);
     }
 
-    function test_aClaimIsPaidInFullWhenNoPoolIsNamed() public {
+    /// With no pool named, fixed at construction, there is nothing to buy stake with, so nothing is withheld: no claimant
+    /// can choose this, so it is no dodge.
+    function test_noPoolNamedWithholdsNothing() public {
         _deploy(IUnbPool(address(0)));
         (address w, bytes32 fe) = _freshWallet("no-pool", 0);
-        vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.NoPool);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
-        assertEq(earned(w), usd(5.5 ether), "nothing withheld");
+        assertEq(paid(w), usd(5.5 ether), "nothing withheld");
+        assertEq(s.heldOf(w), 0, "and nothing waits");
         assertEq(_filled(w), 0);
         assertEq(s.burnBuffer(), usd(1 ether), "the burn share waits in the buffer");
         assertEq(usdc.balanceOf(BURN), 0, "and is never sent to the burn address");
     }
 
-    function test_aPoolTooThinForTheSwapPaysTheClaimInFull() public {
+    /// The route a `_freshWallet` named `name` lists its entry on.
+    function _freshRoute(string memory name) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("unbrowse/entry/", name));
+    }
+
+    /// After a claim whose swap couldn't be made, `w` was paid `c - ⌊c/2⌋` of its share `c`, and the half waits as USDC
+    /// for `route`: withheld, never paid out, and nothing reached the bond.
+    function _assertHeld(address w, bytes32 route, uint256 c) internal {
+        assertEq(paid(w), c - c / 2, "only the unwithheld half vests");
+        assertEq(earned(w), c, "paid plus withheld is the claim");
+        assertEq(s.heldOf(w), c / 2, "the withheld half waits");
+        assertEq(s.heldOn(w, route), c / 2, "for the claim's route");
+        assertEq(s.heldBuffer(), c / 2);
+        assertEq(_filled(w), 0, "nothing reached the bond");
+        assertEq(usdc.balanceOf(address(s)), _usdcOwed(w), "USDC in is USDC out plus what Settlement holds");
+    }
+
+    function test_aPoolTooThinForTheSwapHoldsTheWithheldHalf() public {
         // Ten USDC of depth: buying 2.75 would move the price far past MAX_IMPACT_BPS, a sandwich's opening.
         UnbPool thin = _seededPool(usd(10 ether), usd(10 ether));
         _deploy(thin);
         (address w, bytes32 fe) = _freshWallet("thin", 0);
-        vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.PriceImpact);
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.WithholdHeld(w, _freshRoute("thin"), usd(2.75 ether), LeanSettlement.NoSwap.PriceImpact);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
-        assertEq(earned(w), usd(5.5 ether));
+        _assertHeld(w, _freshRoute("thin"), usd(5.5 ether));
         assertEq(thin.reserveUsdc(), usd(10 ether), "the pool was never traded");
     }
 
@@ -2277,21 +2295,21 @@ contract LeanSettlementTest is Test {
         // A line of 300 units: the contributor's 165 withholds 82, which would move a pool of 1,000 by about 8%.
         (address w, bytes32 fe) = _freshWallet("few-units", 0);
         uint256 amount = 300;
-        vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.WithholdSkipped(w, 165, LeanSettlement.NoSwap.PriceImpact);
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.WithholdHeld(w, _freshRoute("few-units"), 82, LeanSettlement.NoSwap.PriceImpact);
         _claimOneLine(fe, 0, amount, amount);
         assertEq(thin.reserveUsdc(), 1_000, "the pool was never traded");
-        assertEq(earned(w), 165);
+        _assertHeld(w, _freshRoute("few-units"), 165);
     }
 
-    function test_aPoolWithNothingToSellPaysTheClaimInFull() public {
+    function test_aPoolWithNothingToSellHoldsTheWithheldHalf() public {
         UnbPool empty = new UnbPool(usdc, unb);
         _deploy(empty);
         (address w, bytes32 fe) = _freshWallet("empty", 0);
-        vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.NoLiquidity);
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.WithholdHeld(w, _freshRoute("empty"), usd(2.75 ether), LeanSettlement.NoSwap.NoLiquidity);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
-        assertEq(earned(w), usd(5.5 ether));
+        _assertHeld(w, _freshRoute("empty"), usd(5.5 ether));
     }
 
     function test_aPoolThatBreaksItsQuoteNeverBlocksAClaim() public {
@@ -2302,11 +2320,10 @@ contract LeanSettlementTest is Test {
             _deploy(broken);
             (address w, bytes32 fe) = _freshWallet("broken", 0);
             uint256 heldUnb = unb.balanceOf(address(s));
-            vm.expectEmit(true, false, false, true, address(s));
-            emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.PoolFailed);
+            vm.expectEmit(true, true, false, true, address(s));
+            emit LeanSettlement.WithholdHeld(w, _freshRoute("broken"), usd(2.75 ether), LeanSettlement.NoSwap.PoolFailed);
             _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
-            assertEq(earned(w), usd(5.5 ether), "paid in full");
-            assertEq(_filled(w), 0, "nothing reached the bond");
+            _assertHeld(w, _freshRoute("broken"), usd(5.5 ether));
             assertEq(unb.balanceOf(address(s)), heldUnb, "the failed swap unwound whole");
             assertEq(usdc.allowance(address(s), address(broken)), 0, "and left the pool no allowance");
             vm.revertToState(snap);
@@ -2314,8 +2331,8 @@ contract LeanSettlementTest is Test {
     }
 
     function test_aClaimSentTooLittleGasForItsSwapNeverSkipsTheWithholding() public {
-        // Whoever submits a claim picks its gas. Starving the swap must revert the claim, never pay it in full: at
-        // every gas limit, either the claim fails or the short bond is withheld into.
+        // Whoever submits a claim picks its gas. Starving the swap must never pay the claim in full: at every gas
+        // limit, either the claim fails or exactly half is withheld, swapped into the bond or waiting to be.
         (address w, bytes32 fe) = _freshWallet("starved", 0);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
         ls[0] = LeanSettlement.Line(0, fe, usd(10 ether), true, _noHolders(), 0);
@@ -2335,11 +2352,129 @@ contract LeanSettlementTest is Test {
             snap = vm.snapshotState();
             try s.claimBatch{gas: gas}(vs, sigs, one, ps) {
                 ++passed;
-                assertGt(_filled(w), 0, "a claim that went through withheld into the bond");
+                assertEq(paid(w), usd(2.75 ether), "a claim that went through paid only the unwithheld half");
+                assertTrue(_filled(w) != 0 || s.heldOf(w) == usd(2.75 ether), "and the half reached the bond or waits");
             } catch {}
             vm.revertToState(snap);
         }
         assertGt(passed, 0);
+    }
+
+    /// The dodge D9 closes (spec §92): a payee lets its lines pile up and claims them in one batch, so that the withheld
+    /// half is too big to swap through a thin launch pool without passing the impact limit. Before, the swap failed and
+    /// the batch was paid in full. Now exactly half is withheld all the same, waits as USDC, and the wallet's
+    /// `stakeHeld` swaps it into stake on the claim's route, a capped slice of the pool at a time.
+    function test_batchingPastTheImpactLimitStillWithholdsExactlyHalf() public {
+        UnbPool thin = _seededPool(usd(1_000 ether), 1_000 ether);
+        _deploy(thin);
+        (address w, bytes32 fe) = _freshWallet("batcher", 0);
+        bytes32 route = _freshRoute("batcher");
+        // One line of 1 USDC on its own swaps 0.275, about 0.03% of the pool: it is withheld at the claim.
+        uint256 snap = vm.snapshotState();
+        _lines(fe, 1, usd(1 ether));
+        assertGt(_filled(w), 0, "one line at a time swaps at the claim");
+        assertEq(s.heldOf(w), 0);
+        earned(w); // reads the reverted claim's logs, so they don't count below
+        vm.revertToState(snap);
+        // Forty lines of 10 USDC in one batch: 220 of contributor share, whose half, 110, is 11% of the pool's USDC.
+        _lines(fe, 40, usd(10 ether));
+        uint256 c = 40 * usd(5.5 ether);
+        _assertHeld(w, route, c);
+        assertEq(thin.reserveUsdc(), usd(1_000 ether), "the claim swapped nothing");
+
+        // The next batch: the wallet swaps what waits, a capped slice at a time, each slice inside the impact limit.
+        _warpEpochs(1);
+        uint256 inSum;
+        uint256 outSum;
+        for (uint256 i; s.heldOn(w, route) != 0; ++i) {
+            uint256 reserve = thin.reserveUsdc();
+            vm.prank(w);
+            (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
+            assertLe(usdcIn, reserve * 50 / 10_000, "at most 0.5% of the pool's USDC a swap");
+            inSum += usdcIn;
+            outSum += unbOut;
+            assertEq(usdc.balanceOf(address(s)), _usdcOwed(w), "conserved at every step");
+            assertLt(i, 100);
+        }
+        assertEq(inSum, c / 2, "exactly the withheld half was swapped");
+        assertEq(s.heldOf(w), 0);
+        assertEq(s.heldBuffer(), 0);
+        assertEq(paid(w), c - c / 2, "and none of it was ever paid out");
+        (uint256 staked,,) = s.stakes().stakeOf(route, w);
+        assertEq(staked, outSum, "every unit bought is staked on the claim's route");
+        assertEq(_filled(w), outSum, "as the wallet's own UNB");
+        assertEq(_bond(w), outSum);
+        assertEq(thin.reserveUsdc(), usd(1_000 ether) + c / 2, "the pool took exactly the withheld half");
+    }
+
+    /// Withheld USDC waiting for two routes splits over them in proportion to what each route's lines paid, and each
+    /// part is staked only on its own route.
+    function test_heldUsdcSplitsAcrossTheClaimsRoutesProRata() public {
+        _deploy(new UnbPool(usdc, unb));
+        bytes32 e2 = _id("second-route");
+        bytes32 r2 = keccak256(abi.encodePacked("unbrowse/entry/", "second-route"));
+        _list(contributor, e2, DOMAIN, usd(1 ether));
+        _claimTwoRoutes(e2);
+        uint256 half = usd(22 ether) / 2;
+        assertEq(s.heldOf(contributor), half);
+        assertEq(s.heldOn(contributor, ROUTE_A), half * usd(16.5 ether) / usd(22 ether), "route A's lines paid three quarters");
+        assertEq(s.heldOn(contributor, ROUTE_A) + s.heldOn(contributor, r2), half, "every unit kept for a route");
+    }
+
+    /// Only the wallet swaps its own held USDC: anyone else finds nothing of theirs waiting, and a swap that can't be
+    /// made reverts and leaves the USDC waiting.
+    function test_stakeHeldIsTheWalletsOwnAndWaitsForThePool() public {
+        UnbPool empty = new UnbPool(usdc, unb);
+        _deploy(empty);
+        (address w, bytes32 fe) = _freshWallet("waits", 0);
+        bytes32 route = _freshRoute("waits");
+        _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
+        vm.prank(other);
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.stakeHeld(route);
+        vm.prank(w);
+        vm.expectRevert(abi.encodeWithSelector(LeanSettlement.Refused.selector, LeanSettlement.NoSwap.NoLiquidity));
+        s.stakeHeld(route);
+        assertEq(s.heldOn(w, route), usd(2.75 ether), "the USDC waits whole");
+        // Liquidity arrives, and the wallet swaps what waited.
+        usdc.faucet(lp, usd(SEED));
+        unb.faucet(lp, SEED);
+        vm.startPrank(lp);
+        usdc.approve(address(empty), type(uint256).max);
+        unb.approve(address(empty), type(uint256).max);
+        empty.addLiquidity(usd(SEED), SEED, 0, lp);
+        vm.stopPrank();
+        vm.prank(w);
+        (uint256 usdcIn, uint256 unbOut) = s.stakeHeld(route);
+        assertEq(usdcIn, usd(2.75 ether));
+        assertEq(s.heldOf(w), 0);
+        (uint256 staked,,) = s.stakes().stakeOf(route, w);
+        assertEq(staked, unbOut);
+    }
+
+    /// A fraud proof forfeits withheld USDC still waiting, like a claim still vesting (R6.16): it joins the burn buffer,
+    /// and no part of it can be staked or paid afterwards, even once the wallet lists and is withheld from again.
+    function test_aFraudProofForfeitsTheHeldUsdc() public {
+        UnbPool thin = _seededPool(usd(10 ether), usd(10 ether));
+        _deploy(thin);
+        (address w, bytes32 fe) = _freshWallet("cheat", 0);
+        bytes32 route = _freshRoute("cheat");
+        _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
+        _assertHeld(w, route, usd(5.5 ether));
+        uint256 buffer = s.burnBuffer();
+        RouteStakes st = s.stakes();
+        uint64 e = s.epoch();
+        vm.prank(address(st.court()));
+        st.convict(w, route, fe, e, e + 7);
+        assertEq(s.heldOf(w), 0, "nothing waits");
+        assertEq(s.heldOn(w, route), 0, "on any route");
+        assertEq(s.heldBuffer(), 0);
+        assertEq(s.vestingOf(w), 0, "the vesting half went too");
+        assertEq(s.burnBuffer(), buffer + usd(5.5 ether), "both halves join the burn buffer");
+        assertEq(usdc.balanceOf(address(s)), _usdcOwed(w), "conserved");
+        vm.prank(w);
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.stakeHeld(route);
     }
 
     /// R10.3, R1.10: every address is fixed at construction, and nobody, the deployer and the platform included, can
@@ -2726,9 +2861,8 @@ contract LeanSettlementTest is Test {
         s.claimBatch(vs, sigs, ls, ps);
     }
 
-    /// Settlement again with no pool named, so every claim's withholding is skipped (`WithholdSkipped`, the claim paid
-    /// whole) and a contributor's own stake on its route is only what a test puts there: the route-pool tests isolate
-    /// the pools' arithmetic this way. Withholding onto routes (R6.8, R6.9) is tested on its own.
+    /// Settlement again with no pool named, so nothing is withheld (the claim vests whole) and a contributor's own
+    /// stake on its route is only what a test puts there: the route-pool tests isolate the pools' arithmetic this way. Withholding onto routes (R6.8, R6.9) is tested on its own.
     function _withoutWithholding() internal {
         _deploy(IUnbPool(address(0)));
     }
@@ -3249,7 +3383,7 @@ contract LeanSettlementTest is Test {
     function _usdcOwed(address w) internal view returns (uint256) {
         (uint256 bal,,) = s.account(payer);
         return bal + s.escrow(keccak256(bytes(DOMAIN))) + s.escrow(keccak256(bytes(DOMAIN_B))) + paid(w)
-            + paid(contributor) + paid(contributor2) + paid(holder1) + paid(holder2) + s.burnBuffer();
+            + paid(contributor) + paid(contributor2) + paid(holder1) + paid(holder2) + s.burnBuffer() + s.heldBuffer();
     }
 
     // ─────────────────────────────────────────── domains by HTTP witnesses (R4.15)

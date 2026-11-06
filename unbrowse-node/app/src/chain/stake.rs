@@ -70,6 +70,47 @@ pub async fn release_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id
     Ok(tx)
 }
 
+/// Swaps and stakes this wallet's withheld USDC that waits (R6.9). When a claim's own swap can't be made (a pool too
+/// thin for the impact limit, or with nothing to sell), the withheld half isn't paid out: it waits in Settlement as USDC
+/// for the claim's routes until the wallet has it swapped (`stakeHeld`), a capped slice of the pool at a time, and
+/// staked there, where it earns from the route's pool. Runs with the claims. `None` when nothing waits or the pool
+/// can't swap it yet, and then it waits for the next pass.
+pub async fn stake_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let s = LeanSettlement::new(d.settlement, &p);
+    if s.heldOf(me).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
+    }
+    // The routes it waits for are the ones the claims that held it named.
+    let f = alloy::rpc::types::Filter::new().address(d.settlement).event_signature(LeanSettlement::WithholdHeld::SIGNATURE_HASH).topic1(me.into_word());
+    let mut routes: Vec<FixedBytes<32>> = Vec::new();
+    for l in logs(&p, f, d.block, None).await? {
+        if let Ok(ev) = LeanSettlement::WithholdHeld::decode_log(&l.inner) {
+            if !routes.contains(&ev.route) {
+                routes.push(ev.route);
+            }
+        }
+    }
+    let mut last = None;
+    for r in routes {
+        if s.heldOn(me, r).call().await.map_err(|e| e.to_string())?.is_zero() {
+            continue;
+        }
+        let call = s.stakeHeld(r);
+        // A swap the pool can't make yet reverts: the USDC waits.
+        if call.call().await.is_err() {
+            continue;
+        }
+        let tx = send!(call, "staking withheld USDC");
+        log("Staked withheld USDC on a route", "bond", None, &tx, Some("Half of a claim that couldn't be swapped when it was made, bought as UNB and staked on the claim's route".into()));
+        last = Some(tx);
+    }
+    Ok(last)
+}
+
 /// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests. While the
 /// wallet is marked (R6.33) it is burned instead.
 pub async fn collect_pool(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {

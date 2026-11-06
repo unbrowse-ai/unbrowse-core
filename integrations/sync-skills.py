@@ -7,7 +7,10 @@ by the platform's own, the sections that don't apply to it dropped, and the plat
 else is the root skill's, word for word.
 
     python3 integrations/sync-skills.py           # write the copies
-    python3 integrations/sync-skills.py --check   # write nothing; fail, naming each stale copy (CI runs this)
+    python3 integrations/sync-skills.py --check   # write nothing; fail, naming each stale copy
+
+unbrowse-sdk/codegen/generate.py writes the same copies with everything else the manifest and the skill imply (CI
+runs its --check).
 
 Run it after changing skills/unbrowse, and commit what it writes. Python 3.9+, nothing else.
 """

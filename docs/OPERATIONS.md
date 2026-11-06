@@ -188,14 +188,16 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | Settlement `0x7308…30e7` and Bounties `0x5a14…2054`, deployed 4 November 2026 at block 70,661,775 (bounties per spec §84 and §90, #205) | `null` |
+| `deployment` | Settlement `0xad5e…3a2f` and Bounties `0xb07d…cdac`, deployed 6 November 2026 at block 70,983,520 by `0x8B4d…8C81`, which holds the test UNB's faucet and the platform share | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
 
 Until `deployment` is filled, a node on that network runs its identity and the peer network, and Settlement calls
-say it isn't deployed. A node also refuses a deployment made from other contract code than its own ("update the
-node", `chain::usable`), so the file and the release that carries it must match.
+say it isn't deployed. A node also refuses a deployment whose code on the chain isn't its own ("update the node",
+`chain/conform.rs`): it reads every contract from the Settlement the file names, so the file and the release that
+carries it must match. Before a release, `cargo test -p unbrowse-node-app shipped_networks -- --ignored` says whether
+they do.
 
 ### The command
 
@@ -323,7 +325,7 @@ Linux).
 
 ### Domain witnesses
 
-Every node whose own stake counts (R6.27) is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
+A node whose own stake counts (R6.27) can be a domain witness once its owner turns it on with `unbrowse-node domain witness on` (off by default since the external security review round 3, 2026-11-04, and switched off once on upgrade by settings version 2 since round 4, 2026-11-05, with `bounty_auto`; turning either on, or opening the private network or raising `auto_stake_unb` through settings, waits on the owner's yes; R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
 it enlists on `Domains` pledging that stake, which weighs its draw, and for each request that draws it it fetches the
 domain's file, commits and reveals its answer, posting an answer deposit of 10% of its pledge from the wallet's own UNB
 with each, paid the deployment's witness fee in USDC per answer (`domain.witness_fee`, OPEN; 0 until the owner sets
@@ -577,7 +579,11 @@ Read from the live services on 30 October 2026.
   3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
 - **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
   scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
-  `release` environment, and the signing job refuses any branch but main. The environment itself still has no
+  `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
+  2026-11-04, the keys sit in jobs of their own (`sign-manifest`, `sign-updates`, and `updates.yml`'s `sign`) on
+  GitHub's fresh runners, which install nothing and run only the signing scripts (Node's built-in crypto and the
+  system's tar); the jobs that install packages from npm and PyPI hold no key. `release-check.yml` checks every
+  workflow for it (`.github/scripts/test/check_signing_jobs.py`). The environment itself still has no
   protection rules and `UNBROWSE_RELEASE_KEY` is still a repository secret, which any workflow on any branch can read.
   What the owner does, once, in the repository's settings:
   1. Environments → `release` → Deployment branches and tags: **Selected branches**, `main` only.

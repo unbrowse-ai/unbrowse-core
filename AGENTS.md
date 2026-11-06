@@ -43,9 +43,6 @@ mint   -> walk   -> trace   -> route        -> call
    as a `Trace`.
 4. **route** — `build()` keeps the site's own calls, dropping front-door
    probes and pages (their values classify as minted, supplied by the jar).
-   `build_full()` instead keeps the browser's whole sequence up to the goal —
-   the same calls in the same order — for sites whose door lives inside the
-   flow.
 5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
    drawing session values from the jar.
 
