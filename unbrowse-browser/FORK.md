@@ -80,7 +80,7 @@ Measured with Chrome 156 on macOS: a second Chrome on a live user-data-dir exits
 have windows, where it hands its arguments to the first (a new window) and exits 0. Neither gives a debugger. Upstream's
 launch deleted `DevToolsActivePort` first, which is the only way back to the live browser. So a launch checks the
 profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
-open. The port file counts only at the port the launch asked for, and the runtime pid file is written before it.
+open. The runtime pid file is written before the port file.
 
 ## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
 
