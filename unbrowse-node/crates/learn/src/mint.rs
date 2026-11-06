@@ -26,17 +26,18 @@ pub enum MintError {
 /// on what a mint produces.
 pub use agent_browser_core::session::MintedSession;
 
-/// Field names a widget answers under. Grows as widgets are met.
-const WIDGET_FIELDS: &[&str] = &[
-    "cf-turnstile-response",
-    "g-recaptcha-response",
-    "h-captcha-response",
-    "cf_chl_opt",
-];
-
+/// Whether a field is a widget's answer: widgets submit it under `<widget>-response`, the rule the jar reads its
+/// tokens by too (`client::Runner::with_session_cookies`), so a new widget needs no name added here.
 fn is_widget_field(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    WIDGET_FIELDS.contains(&k.as_str()) || k.contains("turnstile")
+    key.to_ascii_lowercase().ends_with("-response")
+}
+
+/// Whether the page open in the browser is a door, for a walk that asked for `asked` (`page::a_door`): read from the
+/// page, since a door can sit at the site's own address, and a walk that stopped logging may be stopped at one.
+fn at_a_door(ab: &dyn Fn(&[&str]) -> Result<String, MintError>, asked: &url::Url) -> Result<bool, MintError> {
+    let out = ab(&["eval", "document.documentElement.outerHTML"])?;
+    let html = serde_json::from_str::<String>(out.trim()).unwrap_or_else(|_| out.trim().to_string());
+    Ok(crate::page::a_door(200, &html, asked))
 }
 
 /// Reads a sidecar capture log into a session: every `Set-Cookie` the site
@@ -181,8 +182,8 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
 /// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
 /// profile) goes with every command alike: a command that names a launch the browser isn't running, its profile left
 /// out included, relaunches it, and the page it had open is gone.
-/// It runs on the node's settings alone ([`on_its_own`]): its `close --all` and its sessions are the node's, never those
-/// of an agent-browser the user runs with their own settings.
+/// It runs on the node's settings alone ([`on_its_own`]): its sessions are the node's, never those of an agent-browser
+/// the user runs with their own settings.
 fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
@@ -301,16 +302,16 @@ impl BrowserMint {
         // costs nothing. Only a challenge (the page left the origin, or a
         // block page sits on it) re-opens.
         let current = ab(&["get", "url"]).unwrap_or_default();
-        let warm = current.starts_with(&origin) && !current.contains("captcha");
+        let warm = current.starts_with(&origin) && !at_a_door(&ab, &req.url)?;
         if !warm {
-            ab(&["close", "--all"])?;
+            ab(&["close"])?;
             std::thread::sleep(CLOSE_WAIT);
             // Headless first: the window stays hidden unless the door needs a person.
             let mut landed = false;
             for attempt in 0..4 {
                 ab(&opening(origin.as_str(), attempt, windows(), &[]))?;
                 std::thread::sleep(PAGE_WAIT);
-                if !ab(&["get", "url"])?.contains("captcha") {
+                if !at_a_door(&ab, &req.url)? {
                     landed = true;
                     break;
                 }
@@ -421,19 +422,20 @@ impl BrowserMint {
                 .map_err(|e| MintError::Browser(format!("{e}")))?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
-        ab(&["close", "--all"])?;
+        let asked = url::Url::parse(root).map_err(|e| MintError::Browser(format!("{root}: {e}")))?;
+        ab(&["close"])?;
         let _closes = ClosesWithTheWalk(&ab);
         std::thread::sleep(CLOSE_WAIT);
         // Pass one opens the front door headless. If a challenge blocks,
         // pass two escalates to headed so a person can finish it.
         ab(&opening(root, 0, windows(), &[]))?;
-        if wait_settled(&ab, &self.capture_dir, 12)? {
+        if wait_settled(&ab, &self.capture_dir, 12)? && !at_a_door(&ab, &asked)? {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
-            // no second pass is needed.
+            // no second pass is needed. A door settles too, once it stops logging: it is not the walk.
             return Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()));
         }
-        if ab(&["get", "url"])?.contains("captcha") {
+        if at_a_door(&ab, &asked)? {
             // Escalate to headed: a person can pass the challenge.
             ab(&opening(root, 1, windows(), &[]))?;
             wait_settled(&ab, &self.capture_dir, 10)?;
@@ -647,7 +649,7 @@ impl BrowserMint {
                 .map_err(|e| MintError::Browser(format!("{e}")))?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
-        ab(&["close", "--all"])?;
+        ab(&["close"])?;
         let _closes = ClosesWithTheWalk(&ab);
         std::thread::sleep(CLOSE_WAIT);
         let mut landed = false;
@@ -660,15 +662,7 @@ impl BrowserMint {
             // passed by clicking "Verify you are human" and waiting out the
             // clearance, which is behavior, not spoofing.
             let _ = pass_challenge(&ab);
-            let title = ab(&["get", "title"])?;
-            let snapshot = ab(&["snapshot"])?;
-            let page = format!("{title}\n{snapshot}");
-            if !title.trim().is_empty()
-                && !is_challenge(200, &page)
-                && !page.contains("Verify you are human")
-                && !page.contains("Human Verification")
-                && !page.contains("Access Denied")
-            {
+            if !ab(&["get", "title"])?.trim().is_empty() && !at_a_door(&ab, url)? {
                 landed = true;
                 break;
             }
@@ -694,19 +688,13 @@ impl BrowserMint {
     }
 }
 
-/// Is this response the site's answer or a door? The two telltales: the
-/// Cloudflare interstitial title and the challenge page's own marker.
-fn is_challenge(status: u16, body: &str) -> bool {
-    status == 403
-        || status == 503
-        || body.contains("Just a moment")
-        || body.contains("Performing security verification")
-        || body.contains("_cf_chl_opt")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A door at the walk's own address: its status is 200, and only the page says what it is.
+    #[cfg(unix)]
+    const A_DOOR: &str = "<html><head><title>One moment</title><script src=/check.js></script></head><body><p>Checking your browser.</p></body></html>";
 
     #[cfg(unix)]
     /// The browser program, as a script: it logs what it was told, and answers with `page` for everything.
@@ -755,7 +743,7 @@ mod tests {
     fn a_walk_through_the_browser_program_opens_no_window_when_windows_are_off() {
         let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("mint-windows-{}", std::process::id()));
-        let (program, log) = a_program(&dir, "Verify you are human");
+        let (program, log) = a_program(&dir, A_DOOR);
         set_windows(false);
         let walked = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
         set_windows(true);
@@ -772,22 +760,15 @@ mod tests {
     #[test]
     fn a_walk_through_the_browser_program_closes_its_browser() {
         let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for page in ["A page of the site", "Verify you are human"] {
+        for page in ["A page of the site", A_DOOR] {
             let dir = std::env::temp_dir().join(format!("mint-close-{}-{}", std::process::id(), page.len()));
             let (program, log) = a_program(&dir, page);
             let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
             let said = std::fs::read_to_string(&log).unwrap();
             assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "{page}: {said}");
+            assert!(!said.contains("--all"), "another walk's browser is left open: {said}");
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-
-    #[test]
-    fn challenge_pages_are_detected() {
-        assert!(is_challenge(403, "<html>"));
-        assert!(is_challenge(200, "Just a moment..."));
-        assert!(is_challenge(200, "window._cf_chl_opt = {cType: 'managed'}"));
-        assert!(!is_challenge(200, "{\"items\":[]}"));
     }
 
     /// The capture log of a passing visit: the site sets a cookie, and the
