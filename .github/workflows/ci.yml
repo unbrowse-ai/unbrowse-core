@@ -304,4 +304,6 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.8.5
+      # The route-coin tests deploy v4-core's PoolManager, which pins solc 0.8.26 and builds in its own profile.
+      - run: FOUNDRY_PROFILE=v4 forge build
       - run: forge test

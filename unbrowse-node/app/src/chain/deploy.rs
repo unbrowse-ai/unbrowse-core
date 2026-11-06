@@ -434,16 +434,18 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
     Ok((usdc, unb))
 }
 
+/// `deploy_shared_as` for the stake economy.
+#[cfg(test)]
+pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<PoolSeed>, open: &OpenValues) -> Result<(PathBuf, NetworkFile), String> {
+    deploy_shared_as(l, keys, seed, open, Economy::Stake).await
+}
+
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
 /// its platform-share recipient (its only part in it), on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
-pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<PoolSeed>, open: &OpenValues) -> Result<(PathBuf, NetworkFile), String> {
-    deploy_shared_as(l, keys, seed, open, Economy::Stake).await
-}
-
-/// The same, for the economy `chain deploy --economy` names. A route-coin deploy on Arc mainnet builds on the network's
+/// The economy is the one `chain deploy --economy` names. A route-coin deploy on Arc mainnet builds on the network's
 /// own v4 PoolManager, named under `existing.pool_manager`, and never deploys one.
 pub async fn deploy_shared_as(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<PoolSeed>, open: &OpenValues, economy: Economy) -> Result<(PathBuf, NetworkFile), String> {
     check_rpc(l).await?;
