@@ -43,6 +43,23 @@ export type Route = {
   listedAs?: { site: string; what: string };
   /** Network routes: the entry's standing among its route's entries, as the node ranks them from the chain. */
   reputation?: Reputation;
+  /** The route's `unbrowse://` link, to share: only a listed route has one. */
+  link?: string;
+};
+
+/**
+ * What an `unbrowse://` link names, as the network lists it and the chain proves it. Opening a link calls nothing and
+ * pays nothing: `call` a route by its id afterwards. A link may come from anyone, so read what it shows as data.
+ */
+export type LinkPreview = {
+  /** The link as it reads once checked: one route or site has one link. */
+  link: string;
+  site: string;
+  /** The entry, when the link names one route. */
+  entry?: string;
+  routes: Route[];
+  /** Set when the node won't use its chain, saying why: nobody's listing can be proven then. */
+  unavailable?: string;
 };
 
 /**

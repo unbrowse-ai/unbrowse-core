@@ -875,7 +875,7 @@ Foundry, with solc 0.8.28, `via_ir`, the optimizer at 200 runs and the `cancun` 
 ```sh
 cd unbrowse-settlement
 forge build                                  # about 2.5 minutes cold (via_ir)
-forge test                                   # every suite, the Phase 1 contract's too
+forge test                                   # every suite
 forge test --match-path 'test/lean/*'        # the lean contracts only
 forge test --match-contract SixDecimal       # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
@@ -892,7 +892,6 @@ forge test --match-path 'test/lean/*' --gas-report
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
-| `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
 
@@ -961,19 +960,38 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 8. `LeanSettlement`, whose constructor checks that all three name it.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
-contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`). On a live network a node refuses a
-deployment made from other code: "Settlement on … was deployed from other contracts than this node's; update the node"
-(`chain::usable`). So changing a contract means a new deployment, a new network file, and a release every node takes.
+contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`).
+
+On a live network that record decides nothing: the node reads what runs there (`chain/conform.rs`). From the Settlement
+the network file names, it walks every contract the deployment is made of, as the chain names them: Listings,
+FailureCap, RouteStakes, FraudCourt and its leak verifier, Domains, FixedDNSSEC, Bounties, Breaks and the pool. Each must
+hold this build's code, and they must name each other. The verifier must be Groth16's, on the pinned leak program, and
+unbonding must be `UNBOND` epochs. A deployment that fails is refused: "… was deployed from other contracts than this
+node's; update the node". So changing a contract's code means a new deployment, a new network file, and a release every
+node takes. A change to a comment doesn't: it only moves the compiler's metadata, which the check leaves out.
+
+The code each contract must have is in `app/contracts/runtime.json`: its size, what to blank (its immutables and the
+metadata) and the SHA-256 of the rest. Write it after copying the artifacts; CI holds it to the sources:
+
+```sh
+cd unbrowse-settlement && forge build && python3 script/runtime-manifest.py
+```
+
+The check doesn't reach storage a modified constructor wrote, which only the creation transaction shows, or the values a
+deploy chooses (Settlement's platform address and the open values). On mainnet UNB is the network's own token, held only
+to the pool's pair.
+
+Before a release, run `cargo test -p unbrowse-node-app shipped_networks -- --ignored`: it reads each network the build
+ships and fails if its contracts are older than the build's.
 
 ---
 
 ## 11. The Phase 1 contract
 
-[`src/Settlement.sol`](src/Settlement.sol), [`src/lib/Split.sol`](src/lib/Split.sol) and
-[`script/Deploy.s.sol`](script/Deploy.s.sol) are the earlier design: UNB credits, an epoch job that posts Merkle roots
-of payouts, a council that approves each epoch (`approveEpoch`), disputes, skill bonds and a 55 / 30 / 5 / 10 split.
-The node neither deploys nor calls it, and nothing in the lean contracts depends on it. It is kept with its tests
-(`test/Settlement.t.sol`, `test/EpochGate.t.sol`). `forge test` still runs them.
+The earlier design (UNB credits, an epoch job posting Merkle roots of payouts, a council approving each epoch, disputes,
+skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and nothing depended on it. It was removed;
+`git show df2ae10b:unbrowse-settlement/src/Settlement.sol` has its last version, with `src/lib/Split.sol`,
+`script/Deploy.s.sol` and its tests beside it.
 
 [MIGRATION.md](MIGRATION.md) is the record of how the lean contracts moved to the current economics.
 

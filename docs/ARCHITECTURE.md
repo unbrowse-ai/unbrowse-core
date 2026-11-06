@@ -121,8 +121,7 @@ sequenceDiagram
 - **walk** — the same call records every exchange into a capture log (subscribe before navigating: the first exchange
   is the page itself).
 - **trace** — `walk_har()` pairs the log into HAR 1.2, read as a `Trace`.
-- **route** — `build()` keeps the site's own calls and drops the pages and front-door probes; `build_full()` keeps the
-  whole sequence up to the goal, for sites whose door lives inside the flow.
+- **route** — `build()` keeps the site's own calls and drops the pages and front-door probes.
 - **call** — `RouteClient` replays over a Chrome-shaped transport, drawing session values from the jar. A value the jar
   lacks is omitted, as a browser omits what it does not hold; if the site needs it the call fails and the route is
   re-minted.

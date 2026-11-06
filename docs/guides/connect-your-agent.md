@@ -22,6 +22,7 @@ Each request carries `Authorization: Bearer <token>`. Both surfaces are made fro
 | `unbrowse_browse` | `POST /v1/browse` | Drive the node's browser when a page needs clicks or typing; the node learns a route from the steps. `ask_owner` hands the page to the owner |
 | `unbrowse_search` | `GET /v1/routes?q=` | The routes this node knows and those other nodes list, ranked together |
 | `unbrowse_call` | `POST /v1/routes/{id}/call` | Call a route by its id with new inputs |
+| `unbrowse_open` | `POST /v1/open` | What an `unbrowse://` link names, from the network and the chain. Calls nothing, pays nothing |
 | `unbrowse_logins` | `GET /v1/logins` | The vault's logins and cards, by reference only |
 | `unbrowse_whoami` | `GET /v1/whoami` | Which agent key this is, and the node it's live on |
 | `unbrowse_verify_candidates` | `GET /v1/verify` | When the owner turned on Earn from routes I use: routes ranked by what verifying them pays per UNB point, less checks |

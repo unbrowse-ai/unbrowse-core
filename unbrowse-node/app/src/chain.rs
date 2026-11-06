@@ -500,6 +500,7 @@ pub struct Deployment {
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
+    /// A live network is never judged by it: the node reads what runs there (`conform`).
     #[serde(default)]
     pub code: String,
     /// The economy it runs (spec §101); a file that names none runs the stake economy.
@@ -709,7 +710,7 @@ async fn answers(n: &arc::Network) -> bool {
 }
 
 fn anvil_bin() -> PathBuf {
-    crate::store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
+    unbrowse_files::private::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub(crate) fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
@@ -909,6 +910,7 @@ macro_rules! send {
 }
 
 mod network;
+mod conform;
 mod amounts;
 mod deploy;
 mod gas;

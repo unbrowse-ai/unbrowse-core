@@ -79,6 +79,7 @@ pub const sent = [_][]const u8{
     "mark_broken",
     "money",
     "node_info",
+    "open_link",
     "owner_nodes",
     "register_backers",
     "release_route",

@@ -235,7 +235,7 @@ fn probe_page_routes() {
     let url = std::env::var("UNBROWSE_URL").unwrap();
     let goal = std::env::var("UNBROWSE_GOAL").unwrap();
     let u = url::Url::parse(&url).unwrap();
-    println!("fits {} path_inputs {:?} read_only {} routes_for {}", fits(&r, &url), path_inputs(&r, &u), read_only_goal(&goal), routes_for(std::slice::from_ref(&r), &goal, &url).len());
+    println!("fits {} path_inputs {:?} read_only {} routes_for {}", fits(&r, &url), path_inputs(&r, &u), unbrowse_learn::goal::only_reads(&goal), routes_for(std::slice::from_ref(&r), &goal, &url).len());
     println!("page_routes {}", page_routes(std::slice::from_ref(&r), &goal, &url).len());
     let all = store::load_routes();
     println!("loaded {} ; page_routes(all) {:?}", all.len(), page_routes(&all, &goal, &url).iter().map(|r| r.id.clone()).collect::<Vec<_>>());
@@ -288,11 +288,6 @@ fn a_fixed_route_is_not_reused_for_a_new_query_value() {
 #[test]
 fn a_read_goal_never_picks_a_write_route() {
     // "list WordPress admin posts" is a read; a background admin POST labelled write must not answer it (#25).
-    assert!(read_only_goal("list WordPress admin posts"));
-    assert!(read_only_goal("search Hacker News stories"));
-    assert!(!read_only_goal("post a comment on the thread"));
-    assert!(!read_only_goal("buy the item"));
-    assert!(!read_only_goal("add it to the cart"));
     let read = route("r", "shop.example", "list the posts", &[]);
     let mut write = route("w", "shop.example", "list the posts", &[]);
     write.write = true;
@@ -301,18 +296,6 @@ fn a_read_goal_never_picks_a_write_route() {
     assert_eq!(kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r"], "the write route is dropped for a read goal");
     // A write goal keeps both.
     assert_eq!(reads_only(vec![&read, &write], "post the posts").len(), 2);
-}
-
-#[test]
-fn a_paid_network_write_runs_only_for_a_goal_that_asks_for_a_change() {
-    // The network path pays and runs another contributor's route without the owner, so a goal that names no
-    // change only reads, whatever its first word.
-    for goal in ["please search for red shoes", "red shoes under 50", "what's on the front page", "list the posts"] {
-        assert!(!writes_goal(goal), "{goal:?} asks for no change");
-    }
-    for goal in ["buy the red shoes", "post a comment on the thread", "cancel my order", "add it to the cart"] {
-        assert!(writes_goal(goal), "{goal:?} asks for a change");
-    }
 }
 
 #[test]
