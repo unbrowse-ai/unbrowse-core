@@ -429,6 +429,12 @@ impl Route {
                 }
             }
         }
+        // A value that rides only inside longer ones is an input all the same.
+        for h in graph.steps.iter().flat_map(|s| &s.held) {
+            if !inputs.iter().any(|i| i.name == h.input) {
+                inputs.push(RouteInput { name: h.input.clone(), secret: false, default: Some(h.sits.clone()), file: false, optional: false, options: Vec::new() });
+            }
+        }
         Some(Self {
             id,
             site,
