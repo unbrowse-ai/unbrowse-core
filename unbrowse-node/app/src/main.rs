@@ -46,6 +46,7 @@ mod share;
 mod socket;
 mod store;
 mod telemetry;
+mod terms;
 #[cfg(test)]
 mod testchain;
 mod update;
@@ -217,8 +218,17 @@ impl Node {
     }
 }
 
-fn node_info(node: St) -> NodeInfo {
-    node.info.clone()
+/// What the node answers about itself. `terms_version` is what the windows compare the owner's acknowledgement with, so
+/// neither keeps a copy of it.
+#[derive(Serialize)]
+struct NodeAnswer {
+    #[serde(flatten)]
+    info: NodeInfo,
+    terms_version: &'static str,
+}
+
+fn node_info(node: St) -> NodeAnswer {
+    NodeAnswer { info: node.info.clone(), terms_version: terms::TERMS_VERSION }
 }
 
 fn modified_secs(path: &Path) -> Option<u64> {
@@ -292,7 +302,9 @@ fn settings() -> store::Settings {
     store::load_settings()
 }
 
-fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
+fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
+    // A window saves the whole object from its last read, which can predate an acknowledgement made from a shell.
+    settings.terms_accepted = store::load_settings().terms_accepted;
     store::check_max_fetch(settings.max_fetch_usdc)?;
     store::check_auto_stake(settings.auto_stake_unb)?;
     store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
@@ -305,6 +317,13 @@ fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
+}
+
+/// The owner answers the first-run screen. Only here and in `unbrowse-node terms accept` is an acknowledgement made.
+fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
+    let s = terms::acknowledged(store::load_settings(), keep_off);
+    store::save_settings(&s)?;
+    Ok(s)
 }
 
 // ---- routes ----
@@ -1169,7 +1188,10 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
     let Some(since) = link::on_network(node) else {
-        return Err("this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into());
+        return Err(match terms::standing(&store::load_settings()) {
+            terms::Standing::TermsDue => terms::due(),
+            _ => "this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into(),
+        });
     };
     if route.local_since(Some(since)) {
         return Err("this route was learned while the node was off the network, so it stays on this node".into());
@@ -1772,49 +1794,9 @@ fn agent_cap_cli(args: &[String]) -> i32 {
     }
 }
 
-/// The version of the repository's TERMS.md and PRIVACY.md. Raising it asks every owner to accept again.
-pub const TERMS_VERSION: &str = "2026-10-29";
-
-/// Whether the owner acknowledged the current terms. It records what the owner was shown; joining the network is
-/// decided by `network_on`.
-pub fn terms_accepted() -> bool {
-    store::load_settings().terms_accepted.as_deref() == Some(TERMS_VERSION)
-}
-
-/// Whether the node joins the peer network: on unless the owner opted out.
+/// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off.
 pub fn network_on() -> bool {
-    store::load_settings().peer_network
-}
-
-/// `unbrowse-node terms [accept]`: where the terms are and whether they're acknowledged, or acknowledging them from a
-/// shell.
-fn terms_cli(args: &[String]) -> i32 {
-    match args.first().map(String::as_str) {
-        None => {
-            println!("terms {TERMS_VERSION}: TERMS.md and PRIVACY.md in the repository");
-            println!("{}", if terms_accepted() { "acknowledged" } else { "not acknowledged yet: `unbrowse-node terms accept` records it" });
-            println!("{}", if network_on() { "the node joins the peer network (`unbrowse-node network off` keeps it off)" } else { "the node stays off the peer network (`unbrowse-node network on` joins)" });
-            0
-        }
-        Some("accept") => {
-            let mut s = store::load_settings();
-            s.terms_accepted = Some(TERMS_VERSION.into());
-            match store::save_settings(&s) {
-                Ok(()) => {
-                    println!("accepted terms {TERMS_VERSION}");
-                    0
-                }
-                Err(e) => {
-                    eprintln!("saving the acceptance: {e}");
-                    1
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: unbrowse-node terms [accept]");
-            2
-        }
-    }
+    terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
 
 /// `unbrowse-node update [channel [stable|canary|auto]]`: checks for a newer release now and, when there is one for the
@@ -2322,19 +2304,22 @@ fn network_cli(args: &[String]) -> i32 {
     let mut s = store::load_settings();
     let said = match args.first().map(String::as_str) {
         None => {
-            let how = if !network_on() {
-                "off: the node stays off the peer network"
-            } else if s.light {
-                "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched"
-            } else {
-                "on: the node joins the peer network and seeds the route bodies it fetched"
+            let how = match terms::standing(&s) {
+                terms::Standing::KeptOff => "off: the node stays off the peer network".into(),
+                terms::Standing::TermsDue => format!("waiting: {}", terms::due()),
+                terms::Standing::Joins if s.light => "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched".into(),
+                terms::Standing::Joins => "on: the node joins the peer network and seeds the route bodies it fetched".to_string(),
             };
             println!("{how}");
             return 0;
         }
         Some("on") => {
             s.peer_network = true;
-            "on: the node joins the peer network"
+            if terms::standing(&s) == terms::Standing::TermsDue {
+                "on, once the terms are acknowledged (`unbrowse-node terms show`, then `unbrowse-node terms accept`)"
+            } else {
+                "on: the node joins the peer network"
+            }
         }
         Some("off") => {
             s.peer_network = false;
@@ -3234,8 +3219,8 @@ async fn start_chain(n: &Arc<Node>) {
     }
 }
 
-/// Joins the peer network once the identity is unlocked and the owner keeps the node on it (joined as soon as they
-/// turn it back on), trying again until it has joined.
+/// Joins the peer network once the identity is unlocked, the owner has acknowledged the current terms and keeps the
+/// node on it (joined as soon as they do both), trying again until it has joined.
 async fn join_peers(n: Arc<Node>, port: u16) {
     let mut said_off = false;
     let mut said_old = false;
@@ -3243,7 +3228,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
     let mut wait = BOOT_RETRY;
     loop {
         if !n.unlocked() || !network_on() {
-            if !network_on() && !said_off {
+            if terms::standing(&store::load_settings()) == terms::Standing::KeptOff && !said_off {
                 eprintln!("peers: off, the owner keeps this node off the peer network (`unbrowse-node network on` joins)");
                 said_off = true;
             }
@@ -3451,7 +3436,7 @@ fn main() {
         std::process::exit(vault_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("terms") {
-        std::process::exit(terms_cli(&args[2..]));
+        std::process::exit(terms::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
@@ -3532,6 +3517,7 @@ fn main() {
     }
     passkey::announce();
     autolist::announce();
+    terms::announce();
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
@@ -3677,6 +3663,33 @@ async fn stop_asked() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_save_from_a_window_never_changes_the_acknowledgement() {
+        store::scratch_home("terms-kept");
+        accept_terms(false).unwrap();
+        let kept = store::load_settings().terms_accepted;
+        assert_eq!(kept.as_deref(), Some(terms::TERMS_VERSION));
+        // A window's last read, from before the owner acknowledged in a shell.
+        save_settings(store::Settings { terms_accepted: None, paused: true, ..store::load_settings() }).unwrap();
+        assert_eq!(store::load_settings().terms_accepted, kept, "the save can't take it back");
+        assert!(store::load_settings().paused, "and the rest of it is kept");
+        // Nor can it make one: only the owner's answer does.
+        store::scratch_home("terms-not-made");
+        let saved = save_settings(store::Settings { terms_accepted: Some(terms::TERMS_VERSION.into()), ..store::Settings::default() }).unwrap();
+        assert_eq!(saved.terms_accepted, None);
+        assert!(!network_on());
+    }
+
+    #[test]
+    fn a_node_is_on_the_network_only_once_its_owner_answers_and_doesnt_keep_it_off() {
+        store::scratch_home("terms-answer");
+        assert!(!network_on(), "a new node holds off");
+        accept_terms(true).unwrap();
+        assert!(!network_on(), "kept off");
+        accept_terms(false).unwrap();
+        assert!(network_on());
+    }
 
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch
     /// folder makes its own, so it never runs as the owner's node.

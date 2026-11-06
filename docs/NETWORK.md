@@ -492,6 +492,11 @@ that fails is tried at the next check; the node stays on the network meanwhile.
 
 `peer_network` in Settings (on by default; `store::Settings`). `unbrowse-node network off` keeps the node off the peer
 network from its next start; `network on` joins as soon as the running node sees it (`join_peers` looks once a second).
+
+Whatever that setting says, a node joins only with the current terms acknowledged (`terms::standing`): on the window's
+first-run screen, which also offers keeping it off, or with `unbrowse-node terms accept` on a node with no window. Until
+then it serves its agents and stays off the network, and its health says why. Raising `TERMS_VERSION` holds every node
+off until its owner answers again; routes learned meanwhile stay on the node, as they do for a node kept off.
 The window has the same switch.
 
 Off the network the node:
