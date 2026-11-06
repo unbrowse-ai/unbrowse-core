@@ -687,6 +687,10 @@ pub struct DaemonState {
     /// Unbrowse fork: a HAR recording the user started, as opposed to capture keeping
     /// recording on.
     pub har_explicit: bool,
+    /// Unbrowse fork: the entries a recording kept that the capture log has already been given.
+    pub har_logged: HashSet<String>,
+    /// Unbrowse fork: response bodies left out of this recording for its size budget, so its result can say so.
+    pub har_bodies_left_out: usize,
     /// Unbrowse fork: the passive capture log, when `UNBROWSE_CAPTURE_DIR` is set.
     pub capture: Option<super::capture::CaptureLog>,
     pub har_content_mode: HarContentMode,
@@ -743,6 +747,34 @@ pub struct DaemonState {
     /// Unbrowse fork: the `launch` command the open browser came from. A browser that dies comes back from it, not from
     /// the environment; `close` clears it, and from then on the environment decides again.
     launched_with: Option<Value>,
+}
+
+/// A plain entry for tests, answered with `status` or waiting for it.
+#[cfg(test)]
+pub(super) fn test_har_entry(request_id: &str, status: Option<i64>) -> HarEntry {
+    HarEntry {
+        request_id: request_id.to_string(),
+        wall_time: 0.0,
+        method: "GET".to_string(),
+        url: format!("https://example.com/{request_id}"),
+        request_headers: Vec::new(),
+        post_data: None,
+        har_needs_post_data: false,
+        request_body_size: 0,
+        resource_type: "Fetch".to_string(),
+        status,
+        status_text: String::new(),
+        http_version: "HTTP/1.1".to_string(),
+        response_headers: Vec::new(),
+        mime_type: String::new(),
+        redirect_url: String::new(),
+        response_body_size: 0,
+        cdp_timing: None,
+        loading_finished_timestamp: None,
+        response_body: None,
+        response_body_base64: false,
+        seen_at: 0.0,
+    }
 }
 
 /// Unbrowse fork: what a labelled tab's session had numbered, parked while another session's command
@@ -915,6 +947,8 @@ impl DaemonState {
             har_request_extra: HashMap::new(),
             har_response_extra: HashMap::new(),
             har_explicit: false,
+            har_logged: HashSet::new(),
+            har_bodies_left_out: 0,
             capture: None,
             har_content_mode: HarContentMode::default(),
             har_body_total_bytes: 0,
@@ -1856,7 +1890,7 @@ impl DaemonState {
         // while Chrome still has them buffered — bodies are evicted on
         // navigation, so this cannot wait until `har stop`.
         if self.har_recording && !drained.har_finished_requests.is_empty() {
-            let mode = self.har_content_mode;
+            let mode = har_body_mode(self.har_content_mode, self.capture.is_some());
             let mut to_fetch: Vec<(String, Option<String>)> = Vec::new();
             for (request_id, session_id) in &drained.har_finished_requests {
                 let Some(entry) = self
@@ -1908,12 +1942,13 @@ impl DaemonState {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     if let Some(body) = result.get("body").and_then(|v| v.as_str()) {
-                        if !body.is_empty()
-                            && body.len() <= HAR_MAX_BODY_BYTES
-                            && self.har_body_total_bytes + body.len() <= HAR_MAX_TOTAL_BODY_BYTES
-                        {
-                            self.har_body_total_bytes += body.len();
-                            fetched.push((request_id, body.to_string(), base64_encoded));
+                        if har_body_fits(body.len(), self.har_body_total_bytes) {
+                            if !body.is_empty() {
+                                self.har_body_total_bytes += body.len();
+                                fetched.push((request_id, body.to_string(), base64_encoded));
+                            }
+                        } else {
+                            self.har_bodies_left_out += 1;
                         }
                     }
                 }
@@ -2314,6 +2349,7 @@ impl DaemonState {
                                     // would be lost behind the next one. It is finished under an id of
                                     // its own and queued like any request that finished.
                                     if let Some(redirect) = event.params.get("redirectResponse") {
+                                        let finish = har_body_mode(self.har_content_mode, self.capture.is_some()) != HarContentMode::None;
                                         if let Some(pos) = self
                                             .har_entries
                                             .iter()
@@ -2338,7 +2374,7 @@ impl DaemonState {
                                             entry.response_body_size = 0;
                                             // A redirect has no body to fetch.
                                             entry.response_body = Some(String::new());
-                                            if self.har_content_mode != HarContentMode::None {
+                                            if finish {
                                                 har_finished_requests.push((hop, event.session_id.clone()));
                                             }
                                         }
@@ -2559,6 +2595,7 @@ impl DaemonState {
                                 .params
                                 .get("encodedDataLength")
                                 .and_then(|v| v.as_i64());
+                            let finish = har_body_mode(self.har_content_mode, self.capture.is_some()) != HarContentMode::None;
                             if let Some(entry) = self
                                 .har_entries
                                 .iter_mut()
@@ -2571,7 +2608,7 @@ impl DaemonState {
                                 if let Some(len) = encoded_data_length {
                                     entry.response_body_size = len;
                                 }
-                                if self.har_content_mode != HarContentMode::None {
+                                if finish {
                                     har_finished_requests
                                         .push((request_id.to_string(), event.session_id.clone()));
                                 }
@@ -12103,25 +12140,57 @@ async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     super::capture::flush(state, true);
     state.har_recording = true;
     state.har_explicit = true;
-    state.har_entries.clear();
-    state.har_request_extra.clear();
-    state.har_response_extra.clear();
+    state.har_logged.clear();
+    // Capture is still waiting on a request that hasn't been answered: its events need the entry, and the reports that
+    // came ahead of them, to be there.
+    if state.capture.is_some() {
+        state.har_entries.retain(|e| e.status.is_none());
+    } else {
+        state.har_entries.clear();
+        state.har_request_extra.clear();
+        state.har_response_extra.clear();
+    }
     state.har_content_mode = content_mode;
     state.har_body_total_bytes = 0;
+    state.har_bodies_left_out = 0;
     Ok(json!({ "started": true }))
 }
 
 /// Stop HAR recording and write the captured requests to disk.
 async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    // With capture on, the entries are the walk's: without a recording of the user's, there is nothing here to hand over.
+    if state.capture.is_some() && !state.har_explicit {
+        return Err("No HAR recording is running: start one with `network har start`".to_string());
+    }
     let explicit_path = cmd.get("path").and_then(|v| v.as_str());
     let path = har_output_path(explicit_path)?;
 
     super::capture::flush(state, true);
+    let left_out = std::mem::take(&mut state.har_bodies_left_out);
+    let without_bodies = state.har_content_mode == HarContentMode::None;
+    let entries: Vec<Value> = state
+        .har_entries
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            // Fetched for the capture log, which needs them; this recording asked for none.
+            if without_bodies {
+                entry.response_body = None;
+            }
+            har_entry_to_json(entry)
+        })
+        .collect();
     state.har_recording = state.capture.is_some();
     state.har_explicit = false;
+    state.har_logged.clear();
+    state.har_content_mode = HarContentMode::default();
     state.har_body_total_bytes = 0;
-
-    let entries: Vec<Value> = state.har_entries.drain(..).map(har_entry_to_json).collect();
+    // A request still waiting for its answer goes on for the capture log.
+    if state.capture.is_some() {
+        state.har_entries.retain(|e| e.status.is_none());
+    } else {
+        state.har_entries.clear();
+    }
     let request_count = entries.len();
     let browser = har_browser_metadata(state).await;
 
@@ -12148,7 +12217,30 @@ async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     }
     .map_err(|e| format!("Failed to write HAR: {}", e))?;
 
-    Ok(json!({ "path": path, "requestCount": request_count }))
+    let mut result = json!({ "path": path, "requestCount": request_count });
+    if left_out > 0 {
+        result["bodiesLeftOut"] = json!(left_out);
+        result["note"] = json!(format!(
+            "{left_out} response bodies were left out: over {} MB each, or past the recording's {} MB in all",
+            HAR_MAX_BODY_BYTES / (1024 * 1024),
+            HAR_MAX_TOTAL_BODY_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(result)
+}
+
+/// Which response bodies to fetch: what a recording asked for, and never less than the text the capture log needs. A
+/// recording's `--content none` is about its own file: the walk still learns from every answer.
+fn har_body_mode(asked: HarContentMode, capturing: bool) -> HarContentMode {
+    match (asked, capturing) {
+        (HarContentMode::None, true) => HarContentMode::Text,
+        (mode, _) => mode,
+    }
+}
+
+/// Whether a body of `len` bytes is embedded, with `total` embedded so far.
+fn har_body_fits(len: usize, total: usize) -> bool {
+    len <= HAR_MAX_BODY_BYTES && total + len <= HAR_MAX_TOTAL_BODY_BYTES
 }
 
 // ---------------------------------------------------------------------------
@@ -18806,6 +18898,34 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert_eq!(timings["ssl"], 7.0);
         assert_eq!(timings["send"], 1.0);
         assert!(total > 0.0);
+    }
+
+    /// With capture on, a `har stop` nobody started has nothing of its own to hand over, and the entries are the walk's.
+    #[tokio::test]
+    async fn a_har_stop_with_no_recording_takes_nothing_from_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        state.capture = super::super::capture::CaptureLog::open_in(dir.path(), "walk");
+        state.har_recording = true;
+        state.har_entries.push(test_har_entry("in-flight", None));
+        assert!(handle_har_stop(&json!({ "action": "har_stop" }), &mut state).await.is_err());
+        assert_eq!(state.har_entries.len(), 1);
+        assert!(state.har_recording);
+    }
+
+    /// A recording's `--content none` lasts as long as the recording, and even then the walk keeps its bodies.
+    #[test]
+    fn a_recording_without_bodies_leaves_the_walk_its_own() {
+        assert_eq!(har_body_mode(HarContentMode::None, false), HarContentMode::None);
+        assert_eq!(har_body_mode(HarContentMode::None, true), HarContentMode::Text);
+        assert_eq!(har_body_mode(HarContentMode::All, true), HarContentMode::All);
+    }
+
+    #[test]
+    fn a_body_past_the_budget_does_not_fit() {
+        assert!(har_body_fits(10, 0));
+        assert!(!har_body_fits(HAR_MAX_BODY_BYTES + 1, 0));
+        assert!(!har_body_fits(10, HAR_MAX_TOTAL_BODY_BYTES));
     }
 
     #[tokio::test]
