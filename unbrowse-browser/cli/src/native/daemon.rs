@@ -18,13 +18,36 @@ use super::actions::{
 use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
-use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
+use crate::connection::{claim_session, remove_session_files, SessionClaim, INTERNAL_DAEMON_SHUTDOWN_ACTION};
+
+/// How long a starting daemon waits for a session: the other process may only be looking, or a last daemon leaving.
+const CLAIM_WAIT: Duration = Duration::from_millis(1_000);
+
+async fn wait_for_session(session: &str) -> Option<SessionClaim> {
+    let deadline = tokio::time::Instant::now() + CLAIM_WAIT;
+    loop {
+        if let Some(claim) = claim_session(session) {
+            return Some(claim);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 pub async fn run_daemon(session: &str) {
     let socket_dir = get_daemon_socket_dir();
     if !socket_dir.exists() {
         let _ = fs::create_dir_all(&socket_dir);
     }
+
+    // Everything this process does to the session's files below, it does as the session's owner. One that doesn't own
+    // it leaves before touching any of them, saying so where the CLI that started it is listening.
+    let Some(_claim) = wait_for_session(session).await else {
+        let _ = writeln!(std::io::stderr(), "Failed to bind: session '{}' already has a daemon", session);
+        process::exit(1);
+    };
 
     // When debug mode is on, redirect stderr to a log file so daemon
     // output can be inspected (the daemon normally has stderr piped to its
@@ -45,23 +68,10 @@ pub async fn run_daemon(session: &str) {
                 session
             );
         }
-    } else {
-        // Redirect stderr to /dev/null to prevent daemon crash when the
-        // parent CLI drops the piped stderr handle after startup.  Cloud
-        // providers (AgentCore, Browserbase, etc.) may write to stderr
-        // during connection setup; a broken pipe would kill the daemon.
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::IntoRawFd;
-            if let Ok(devnull) = fs::File::create("/dev/null") {
-                let fd = devnull.into_raw_fd();
-                unsafe {
-                    libc::dup2(fd, 2);
-                    libc::close(fd);
-                }
-            }
-        }
     }
+
+    // What an earlier daemon left, now that this one owns the session.
+    remove_session_files(session);
 
     let pid_path = socket_dir.join(format!("{}.pid", session));
     let _ = fs::write(&pid_path, process::id().to_string());
@@ -73,21 +83,7 @@ pub async fn run_daemon(session: &str) {
     // TCP, so there is no .sock file — only a .port file written by the server.
     let socket_path = socket_dir.join(format!("{}.sock", session));
 
-    #[cfg(unix)]
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(socket_dir.join(format!("{}.port", session)));
-    }
-
     let stream_path = socket_dir.join(format!("{}.stream", session));
-    let _ = fs::remove_file(&stream_path);
-    let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
 
     if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
         if let Ok(days) = days_str.parse::<u64>() {
@@ -148,25 +144,30 @@ pub async fn run_daemon(session: &str) {
     )
     .await;
 
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(&socket_path);
-    }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(socket_dir.join(format!("{}.port", session)));
-    }
-    let _ = fs::remove_file(&pid_path);
-    let _ = fs::remove_file(&version_path);
-    let _ = fs::remove_file(&stream_path);
-    super::stream::remove_stream_token_file(session);
-    let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
-    let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));
+    remove_session_files(session);
 
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "Daemon error: {}", e);
         process::exit(1);
+    }
+}
+
+/// Stops writing to the CLI that started this daemon, once it is listening: the CLI drops its end of the pipe then.
+/// Cloud providers (AgentCore, Browserbase, etc.) may write to stderr during connection setup, and a broken pipe would
+/// kill the daemon. Not before the socket is bound: what stops a daemon starting is said here, and only the CLI that
+/// started it can tell the person. In debug mode stderr is a log file, and stays one.
+#[cfg(unix)]
+fn stop_talking_to_the_cli() {
+    use std::os::unix::io::IntoRawFd;
+    if env::var("AGENT_BROWSER_DEBUG").is_ok() {
+        return;
+    }
+    if let Ok(devnull) = fs::File::create("/dev/null") {
+        let fd = devnull.into_raw_fd();
+        unsafe {
+            libc::dup2(fd, 2);
+            libc::close(fd);
+        }
     }
 }
 
@@ -238,6 +239,7 @@ async fn run_socket_server(
 
     let listener =
         UnixListener::bind(socket_path).map_err(|e| format!("Failed to bind socket: {}", e))?;
+    stop_talking_to_the_cli();
 
     let stream_file: Option<PathBuf> = if stream_server.is_some() {
         let dir = socket_path.parent().unwrap_or(std::path::Path::new("."));
