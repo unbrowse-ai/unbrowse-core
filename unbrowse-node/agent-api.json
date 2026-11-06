@@ -2975,13 +2975,17 @@
         },
         "dev": {
           "type": "boolean"
+        },
+        "terms_version": {
+          "type": "string"
         }
       },
       "required": [
         "name",
         "version",
         "api_port",
-        "dev"
+        "dev",
+        "terms_version"
       ],
       "additionalProperties": false
     },
@@ -4552,6 +4556,27 @@
       ],
       "additionalProperties": false
     },
+    "TermsText": {
+      "title": "TermsText",
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "terms": {
+          "type": "string"
+        },
+        "privacy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "terms",
+        "privacy"
+      ],
+      "additionalProperties": false
+    },
     "Truncated": {
       "title": "Truncated",
       "type": "object",
@@ -5656,6 +5681,29 @@
     }
   ],
   "owner": [
+    {
+      "command": "accept_terms",
+      "description": "Records that the owner was shown the current terms, and their answer on the network: `keep_off` keeps the node off it, else it joins. Answers the settings as kept.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "keep_off": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "keep_off"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Settings"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "acceptTerms",
+        "py": "accept_terms"
+      }
+    },
     {
       "command": "activity",
       "description": "What happened on the node, the latest first: the last 200 lines unless limit says how many.",
@@ -7800,6 +7848,23 @@
       "sdk": {
         "ts": "stakeRoute",
         "py": "stake_route"
+      }
+    },
+    {
+      "command": "terms_text",
+      "description": "The terms of service and privacy policy this node asks its owner to acknowledge, as they are written.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/TermsText"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "termsText",
+        "py": "terms_text"
       }
     },
     {

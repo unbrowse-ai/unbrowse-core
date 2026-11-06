@@ -193,7 +193,7 @@ impl Site {
             return;
         }
         if let Ok(s) = unbrowse_files::JAR.to_vec(jar) {
-            let _ = std::fs::write(self.jar_path(host), s);
+            let _ = unbrowse_files::private::write(&self.jar_path(host), &s);
         }
     }
 
@@ -402,6 +402,20 @@ pub fn page_json(page: &Page) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session jar is the owner's alone, whichever part of the node keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn a_jar_the_site_fetcher_keeps_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("site-jar-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = Site { jar_root: dir.clone(), ..Site::new() };
+        site.write_jar("shop.example", &HashMap::from([("sid".to_string(), "dummy".to_string())]));
+        let mode = std::fs::metadata(dir.join("shop.example.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn walked_headers_win_over_the_defaults() {

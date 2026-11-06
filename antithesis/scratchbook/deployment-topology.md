@@ -65,7 +65,7 @@ A node runs the cross-machine code path only when `peers::live()` is true, that 
   - Do **not** set `UNBROWSE_ANNOUNCE`. Leaving it unset makes AutoNAT decide Server or Client mode (`node.rs:698-717`, `only_global_ips: false` at `:211`), and a restart may give a new IP (faults.md), which exercises republishing (`peers.rs:361-375`).
 - **Build flags:** a release profile **without** `UNBROWSE_RELEASE`. Then `update::enabled()` is false (`update.rs:94-96`), there is no npm traffic, `network_minimum()` is `None` (`update.rs:155-157`), and the root key lives in `/data/root.key` because Linux has no Secret Service (`main.rs:97-104`).
 - **Seeded `/data` files:**
-  - `settings.json`: `peer_network: true`, `private_network: true` (egress to the site's private IP, `main.rs:1356`), `auto_update: false`, `terms_accepted: "2026-10-29"`, `api_port: 7788`.
+  - `settings.json`: `peer_network: true`, `private_network: true` (egress to the site's private IP, `main.rs:1356`), `auto_update: false`, `terms_accepted` (the entrypoint runs `unbrowse-node terms accept`), `api_port: 7788`.
   - `networks/arc-testnet.json`: the baked deployment.
   - `routes/route-items.json` on node-1 only: the route of `share.rs:592-603`, pointed at the site alias.
   - `jars/<host>:<port>.json` on each caller: its own `sid`, as in `share.rs:511-515`.

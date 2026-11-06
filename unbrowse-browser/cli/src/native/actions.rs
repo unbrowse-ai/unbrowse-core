@@ -5040,7 +5040,7 @@ async fn try_auto_restore_state(state: &mut DaemonState) {
             return;
         }
     };
-    if let Some(path) = state::find_auto_state_file(&session_name) {
+    if let Some(path) = state::find_auto_state_file(&session_name, &state.session_id) {
         if let Some(ref mgr) = state.browser {
             if let Ok(session_id) = mgr.active_session_id() {
                 match state::load_state(&mgr.client, session_id, &path).await {
@@ -5072,8 +5072,21 @@ async fn try_auto_restore_state(state: &mut DaemonState) {
     }
 }
 
+/// Whether a restore check can say anything on `url`: the checks are about the page the session opens, and a browser
+/// that has opened nothing yet sits on a blank one.
+fn page_can_prove_a_restore(url: &str) -> bool {
+    !url.is_empty() && url != "about:blank"
+}
+
+/// Runs a waiting restore check once there is a page to run it on. With no browser, or none opened yet, it keeps
+/// waiting: the daemon's own tick and a command like `tab list` used to spend it on a blank page, and the failure
+/// stopped every autosave for the session.
 async fn validate_restore_if_pending(state: &mut DaemonState) {
     if !state.restore_validation_pending {
+        return;
+    }
+    let Some(ref mgr) = state.browser else { return };
+    if !page_can_prove_a_restore(&mgr.get_url().await.unwrap_or_default()) {
         return;
     }
     state.restore_validation_pending = false;
@@ -5210,6 +5223,12 @@ pub(crate) async fn auto_save_restore_state(
         }
         "auto" if state.restore_load_failed => {
             state.restore_save_status = "skipped_restore_failed".to_string();
+            state.restore_saved_path = None;
+            return Ok(None);
+        }
+        // A restore nobody could check yet may be the bad one the check exists to keep from the good file.
+        "auto" if state.restore_validation_pending => {
+            state.restore_save_status = "skipped_restore_unchecked".to_string();
             state.restore_saved_path = None;
             return Ok(None);
         }
@@ -15236,6 +15255,36 @@ mod tests {
         assert!(!should_validate_restore_after_action("launch"));
         assert!(should_validate_restore_after_action("navigate"));
         assert!(should_validate_restore_after_action("click"));
+    }
+
+    /// The restore checks are about the session's page: a blank browser says nothing either way.
+    #[test]
+    fn a_blank_page_proves_nothing_about_a_restore() {
+        assert!(!page_can_prove_a_restore("about:blank"));
+        assert!(!page_can_prove_a_restore(""));
+        assert!(page_can_prove_a_restore("https://example.com/"));
+    }
+
+    /// A check with no browser to run on stays waiting, and nothing is reported as validated.
+    #[tokio::test]
+    async fn a_restore_check_waits_for_a_browser() {
+        let mut state = DaemonState::new();
+        state.restore_status = "loaded".to_string();
+        state.restore_validation_pending = true;
+        state.restore_check_text = Some("Dashboard".to_string());
+        validate_restore_if_pending(&mut state).await;
+        assert!(state.restore_validation_pending);
+    }
+
+    /// An `auto` save doesn't write over the good file before the restore it would save has been checked.
+    #[tokio::test]
+    async fn an_unchecked_restore_is_not_saved() {
+        let mut state = DaemonState::new();
+        state.session_name = Some("shop".to_string());
+        state.restore_save = "auto".to_string();
+        state.restore_validation_pending = true;
+        assert_eq!(auto_save_restore_state(&mut state).await, Ok(None));
+        assert_eq!(state.restore_save_status, "skipped_restore_unchecked");
     }
 
     #[test]
