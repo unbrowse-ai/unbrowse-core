@@ -184,12 +184,29 @@ def shorten_error(text):
     return shorten(str(text).replace(str(Path.home()), "~"))
 
 
+def keyed_title(record, depth=3):
+    """The text a record names itself by: the shallowest level that has one, and at that level a title before a name. A
+    product's title sits beside its brand's name, a level down (`item.product_description.title`, `item.primary_brand.name`)."""
+    level = [record]
+    for _ in range(depth + 1):
+        found, following = {}, []
+        for node in level:
+            for key, value in node.items():
+                if key in TITLE_KEYS and isinstance(value, str) and value.strip():
+                    found.setdefault(key, value)
+                elif isinstance(value, dict):
+                    following.append(value)
+        if found:
+            return next(found[key] for key in TITLE_KEYS if key in found)
+        level = following
+    return ""
+
+
 def record_title(record, depth=3):
     """A record's name, wherever it sits: search answers often nest it (`hits[].fields.title`)."""
-    for key in TITLE_KEYS:
-        value = record.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
+    keyed = keyed_title(record, depth)
+    if keyed:
+        return keyed
     # An answer with obfuscated keys (Canva's {"C": "Film Poster", "A?": "A"}): the longest of its own texts is its name.
     own = max((v for v in record.values() if isinstance(v, str) and v.strip()), key=len, default="")
     if len(own) > 3 or not depth:
@@ -202,8 +219,9 @@ def record_title(record, depth=3):
 
 
 def largest_records(value):
-    """The longest list of objects anywhere in `value`: the records, when an answer is a site's data."""
-    best = []
+    """The longest list of objects anywhere in `value`: the records, when an answer is a site's data. Of two as long, the
+    one whose records name themselves: a layout can list as many slots, holding only ids, as the results it lays out."""
+    best, best_named = [], 0
     stack = [value]
     while stack:
         node = stack.pop()
@@ -211,8 +229,9 @@ def largest_records(value):
             stack.extend(node.values())
         elif isinstance(node, list):
             objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
-            if len(objects) > len(best):
-                best = objects
+            named = sum(1 for n in objects if keyed_title(n))
+            if (len(objects), named) > (len(best), best_named):
+                best, best_named = objects, named
             stack.extend(node)
     return best
 
