@@ -1,10 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useAtomValue, useSetAtom } from "jotai/react";
+import { useAtom, useAtomValue, useSetAtom } from "jotai/react";
 import { ArrowLeft, ArrowRight, Camera, Circle, FileCode, Maximize, Moon, RotateCw, Smartphone, Square, Sun, Wifi, WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { execCommand, sessionArgs } from "@/lib/exec";
+import {
+  type ColorScheme,
+  type SessionSettings,
+  confirmSetting,
+  settingsFor,
+  settingsKey,
+  withSetting,
+} from "@/lib/session-settings";
+import { sessionSettingsAtom } from "@/store/session-settings";
 import { getSessionStreamUrl } from "@/lib/dashboard-routes";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -98,7 +107,6 @@ const DEVICE_PRESETS = [
   { label: "Galaxy S25", value: "Galaxy S25" },
 ];
 
-type ColorScheme = "light" | "dark" | "no-preference";
 
 function computePresetSize(
   ratio: [number, number],
@@ -147,9 +155,10 @@ export function Viewport() {
   const [recordDialogOpen, setRecordDialogOpen] = useState(false);
   const [recordPath, setRecordPath] = useState("recording.webm");
   const recordInputRef = useRef<HTMLInputElement>(null);
-  const [activeDevice, setActiveDevice] = useState<string | null>(null);
-  const [colorScheme, setColorScheme] = useState<ColorScheme>("no-preference");
-  const [offline, setOffline] = useState(false);
+  const [settingsBook, setSettingsBook] = useAtom(sessionSettingsAtom);
+  const settingKey = settingsKey(sessionName, streamPort);
+  const { device: activeDevice, colorScheme, offline } = settingsFor(settingsBook, settingKey);
+  const [settingError, setSettingError] = useState("");
 
   useEffect(() => {
     if (customDialogOpen) {
@@ -168,10 +177,21 @@ export function Viewport() {
   }, [url]);
 
   useEffect(() => {
-    setActiveDevice(null);
-    setColorScheme("no-preference");
-    setOffline(false);
-  }, [sessionName]);
+    setSettingError("");
+  }, [settingKey]);
+
+  const applySetting = useCallback(
+    async (args: string[], change: Partial<SessionSettings>) => {
+      const key = settingKey;
+      setSettingError(
+        await confirmSetting(
+          () => execCommand(args),
+          () => setSettingsBook((book) => withSetting(book, key, change)),
+        ),
+      );
+    },
+    [settingKey, setSettingsBook],
+  );
 
   useEffect(() => {
     const el = canvasAreaRef.current;
@@ -279,32 +299,35 @@ export function Viewport() {
     await execCommand(sessionArgs(sessionName, "record", "stop"));
   }, [sessionName]);
 
-  const handleSetDevice = useCallback(async (device: string) => {
-    setActiveDevice(device);
-    await execCommand(sessionArgs(sessionName, "set", "device", device));
-  }, [sessionName]);
+  const handleSetDevice = useCallback(
+    (device: string) => applySetting(sessionArgs(sessionName, "set", "device", device), { device }),
+    [applySetting, sessionName],
+  );
 
   const handleResetDevice = useCallback(async () => {
-    setActiveDevice(null);
     if (canvasArea.width > 0 && canvasArea.height > 0) {
-      await runCmd("set", "viewport", String(canvasArea.width), String(canvasArea.height));
+      await applySetting(
+        sessionArgs(sessionName, "set", "viewport", String(canvasArea.width), String(canvasArea.height)),
+        { device: null },
+      );
     }
-  }, [canvasArea.width, canvasArea.height, runCmd]);
+  }, [canvasArea.width, canvasArea.height, applySetting, sessionName]);
 
-  const handleSetColorScheme = useCallback(async (scheme: ColorScheme) => {
-    setColorScheme(scheme);
-    const args = sessionArgs(sessionName, "set", "media");
-    if (scheme !== "no-preference") args.push(scheme);
-    await execCommand(args);
-  }, [sessionName]);
+  const handleSetColorScheme = useCallback(
+    (scheme: ColorScheme) => {
+      const args = sessionArgs(sessionName, "set", "media");
+      if (scheme !== "no-preference") args.push(scheme);
+      return applySetting(args, { colorScheme: scheme });
+    },
+    [applySetting, sessionName],
+  );
 
-  const handleToggleOffline = useCallback(async () => {
+  const handleToggleOffline = useCallback(() => {
     const next = !offline;
-    setOffline(next);
     const args = sessionArgs(sessionName, "set", "offline");
     if (!next) args.push("off");
-    await execCommand(args);
-  }, [offline, sessionName]);
+    return applySetting(args, { offline: next });
+  }, [offline, applySetting, sessionName]);
 
   const toViewport = useCallback(
     (e: React.MouseEvent): { x: number; y: number } | null => {
@@ -552,6 +575,11 @@ export function Viewport() {
         {browserConnected && (
           <span className="text-xs text-muted-foreground/60 font-mono">
             {getSessionStreamUrl(streamPort)}
+          </span>
+        )}
+        {settingError && (
+          <span className="min-w-0 truncate text-xs text-destructive" title={settingError}>
+            {settingError}
           </span>
         )}
         <div className="ml-auto flex items-center gap-2">
