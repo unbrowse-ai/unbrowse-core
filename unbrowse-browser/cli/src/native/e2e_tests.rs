@@ -3009,6 +3009,126 @@ async fn e2e_closing_a_tab_keeps_the_other_sessions_refs() {
     assert_success(&resp);
 }
 
+/// A page that opens a popup, whose own script notes what it finds as its first document loads. Served, since a page may
+/// not open a `data:` address as a top frame, and on another origin: a same-origin popup keeps the `Window` of the blank
+/// page it began as, so a count kept on it would add that page's run to its own.
+async fn serve_opener_of_a_noting_popup() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /popup") {
+                    "<title>popup</title><script>window.first = { ua: navigator.userAgent, \
+                     zone: Intl.DateTimeFormat().resolvedOptions().timeZone, \
+                     ran: window.ranHere || 0 };</script>"
+                } else {
+                    "<title>opener</title><button id=open \
+                     onclick=\"window.open(location.origin.replace('127.0.0.1', 'localhost') + '/popup')\">open</button>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// The page the opener opened, made active once it has appeared.
+async fn enter_popup(state: &mut DaemonState) {
+    for attempt in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let list = execute_command(&json!({ "id": format!("list{attempt}"), "action": "tab_list" }), state).await;
+        let tabs = get_data(&list)["tabs"].as_array().cloned().unwrap_or_default();
+        if let [_, popup] = tabs.as_slice() {
+            assert_success(&execute_command(&json!({ "id": "enter", "action": "tab_switch", "tabId": popup["tabId"] }), state).await);
+            return;
+        }
+    }
+    panic!("the popup never appeared");
+}
+
+/// "One identity end to end": a page a page opens is the same person. Its first document, the one a site reads, has the
+/// session's user agent, time zone and init script, and that script runs once.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_popup_has_the_sessions_identity_from_its_first_document() {
+    let (opener, server) = serve_opener_of_a_noting_popup().await;
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "useragent", "userAgent": "one-identity/1.0" }),
+        json!({ "id": "3", "action": "timezone", "timezoneId": "Asia/Tokyo" }),
+        json!({ "id": "4", "action": "addinitscript", "script": "window.ranHere = (window.ranHere || 0) + 1" }),
+        json!({ "id": "5", "action": "navigate", "url": opener }),
+        json!({ "id": "6", "action": "click", "selector": "#open" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    enter_popup(&mut state).await;
+    for _ in 0..30 {
+        let read = execute_command(&json!({ "id": "6b", "action": "evaluate", "script": "!!window.first" }), &mut state).await;
+        if get_data(&read)["result"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_evaluate(&mut state, "7", "window.first", json!({ "ua": "one-identity/1.0", "zone": "Asia/Tokyo", "ran": 1 })).await;
+
+    // The session's identity lasts: preparing the popup's session must not put the browser's own back.
+    assert_success(&execute_command(&json!({ "id": "7b", "action": "navigate", "url": "data:text/html,<h1>on</h1>" }), &mut state).await);
+    assert_evaluate(&mut state, "7c", "navigator.userAgent", json!("one-identity/1.0")).await;
+
+    // Reaching a copy of a script: a removed one stays out of the popup's later documents.
+    let handle = state.session_setup.init_scripts[0].identifier.clone();
+    assert_success(&execute_command(&json!({ "id": "8", "action": "removeinitscript", "identifier": handle }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "9", "action": "navigate", "url": "data:text/html,<h1>after</h1>" }), &mut state).await);
+    assert_evaluate(&mut state, "10", "window.ranHere === undefined", json!(true)).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+/// Going back to a tab prepares its session again, which must not put the browser's own user agent back.
+#[tokio::test]
+#[ignore]
+async fn e2e_switching_tabs_keeps_the_sessions_user_agent() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "useragent", "userAgent": "one-identity/1.0" }),
+        json!({ "id": "3", "action": "tab_new" }),
+        json!({ "id": "4", "action": "tab_switch", "tabId": "t1" }),
+        json!({ "id": "5", "action": "navigate", "url": "data:text/html,<h1>back</h1>" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    assert_evaluate(&mut state, "6", "navigator.userAgent", json!("one-identity/1.0")).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// `window new` is a page of the same session too.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_new_window_has_the_sessions_identity() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "useragent", "userAgent": "one-identity/1.0" }),
+        json!({ "id": "3", "action": "window_new" }),
+        json!({ "id": "4", "action": "navigate", "url": "data:text/html,<h1>window</h1>" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    assert_evaluate(&mut state, "5", "navigator.userAgent", json!("one-identity/1.0")).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 /// Unbrowse fork: a page a session's tab opens (a popup, a `target=_blank` page, a 3-D Secure window)
 /// is that session's: its next command acts there, another session's commands stay on their own page,
 /// and once the popup closes the session is back on its tab.
