@@ -21,6 +21,11 @@ pub struct MintedSession {
     pub cookies: HashMap<String, String>,
     /// Non-cookie session values a walk issues (headers, tokens).
     pub tokens: HashMap<String, String>,
+    /// Cookie name -> the `Domain` the site set it for, as DevTools reports it (with the leading dot): how far down
+    /// the site that cookie goes, so a caller sends it where this browser would. A cookie with no entry here was set
+    /// for the walked host alone (host-only), and goes to that host and nowhere else.
+    #[serde(default)]
+    pub domains: HashMap<String, String>,
 }
 
 impl MintedSession {
@@ -33,6 +38,7 @@ impl MintedSession {
     pub fn absorb(&mut self, other: MintedSession) {
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
+        self.domains.extend(other.domains);
     }
 }
 
@@ -116,11 +122,25 @@ mod tests {
         base.absorb(MintedSession {
             cookies: HashMap::from([("a".into(), "2".into()), ("b".into(), "3".into())]),
             tokens: HashMap::from([("t".into(), "x".into())]),
+            domains: HashMap::from([("b".into(), ".shop.test".into())]),
             ..Default::default()
         });
         assert_eq!(base.cookies.get("a").map(String::as_str), Some("2"));
         assert_eq!(base.cookies.len(), 2);
         assert_eq!(base.tokens.len(), 1);
+        assert_eq!(base.domains.get("b").map(String::as_str), Some(".shop.test"), "how far a cookie goes travels with its value");
+    }
+
+    /// A cookie's reach is what the site's own `Set-Cookie` line says: the `Domain` attribute, read back the way
+    /// DevTools reports it (lower case, leading dot), and nothing at all for a cookie set for one host alone. The
+    /// cookie's name is never what decides it.
+    #[test]
+    fn a_cookies_domain_is_read_from_the_line_that_set_it() {
+        assert_eq!(set_cookie_domain("sid=1; Domain=shop.test; Path=/"), Some(".shop.test".to_string()));
+        assert_eq!(set_cookie_domain("sid=1; Domain=.Shop.Test; Path=/; HttpOnly"), Some(".shop.test".to_string()));
+        assert_eq!(set_cookie_domain("sid=1; Path=/; HttpOnly; Secure"), None, "no Domain: the host that set it alone");
+        assert_eq!(set_cookie_domain("sid=1"), None);
+        assert_eq!(set_cookie_domain("sid=1; domain="), None, "an empty Domain says nothing");
     }
 
     /// Every refusal loses one thing it could be about: first the memory, then
@@ -1084,6 +1104,11 @@ async fn walk_tab(
                 if !sent_to(domain, &host) {
                     continue;
                 }
+                // DevTools reports a cookie set with a `Domain` with the leading dot, a host-only one bare: the
+                // domain cookie's reach is kept beside its value, so a caller can send it down the site.
+                if domain.starts_with('.') {
+                    session.domains.insert(n.to_string(), domain.to_ascii_lowercase());
+                }
                 jar_domains.push(domain.to_string());
                 session.cookies.insert(n.to_string(), v.to_string());
             }
@@ -1108,6 +1133,9 @@ async fn walk_tab(
                                         session
                                             .cookies
                                             .insert(n.trim().to_string(), v.trim().to_string());
+                                        if let Some(domain) = set_cookie_domain(raw) {
+                                            session.domains.insert(n.trim().to_string(), domain);
+                                        }
                                     }
                                 }
                             }
@@ -1175,6 +1203,19 @@ pub fn sent_to(domain: &str, host: &str) -> bool {
     let domain = domain.trim_start_matches('.').to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// The `Domain` a `Set-Cookie` line sets its cookie for, as DevTools reports it (lower case, with the leading dot),
+/// or `None` for a cookie set for the host that set it alone (host-only), which then goes to that host and nowhere
+/// else. The site's own line is what says how far the cookie goes; nothing here reads the cookie's name.
+pub fn set_cookie_domain(raw: &str) -> Option<String> {
+    for attr in raw.split(';').skip(1) {
+        let (k, v) = attr.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((attr.trim(), ""));
+        if k.eq_ignore_ascii_case("domain") && !v.is_empty() {
+            return Some(format!(".{}", v.trim_start_matches('.').to_ascii_lowercase()));
+        }
+    }
+    None
 }
 
 /// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a

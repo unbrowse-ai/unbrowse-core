@@ -134,6 +134,16 @@ pub fn session_from(host: &str, text: &str) -> Result<Kept, String> {
 fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
     let jar = jar_of(&mine);
     store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &jar)?;
+    // The export says how far each cookie went (its domain, and whether it was the host's own): the reach of the
+    // cookies the jar kept is rewritten beside the jar, whole, as the jar is, so calls send them where the browser
+    // this came from would — down the site for a domain cookie, its host alone for a host-only one, which then has
+    // no reach to keep. An import that brings no reach says so rather than leaving the last one standing.
+    let scope: BTreeMap<&String, String> = mine
+        .iter()
+        .filter(|c| !c.host_only && !c.domain.is_empty() && jar.get(&c.name).is_some_and(|v| *v == c.value))
+        .map(|c| (&c.name, format!(".{}", c.domain.trim_start_matches('.').to_ascii_lowercase())))
+        .collect();
+    store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope)?;
     let (profiles, profile_error) = match into_profiles(host, &mine) {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
