@@ -280,7 +280,7 @@ live events.
 from unbrowse import UnbrowseOwner
 from unbrowse.local import owner_token
 
-owner = UnbrowseOwner(token=owner_token())  # or UNBROWSE_OWNER_TOKEN
+owner = UnbrowseOwner(token=owner_token)  # the function: each request reads the token; or UNBROWSE_OWNER_TOKEN
 
 new = owner.agent_create("claude", cap_usdc=5, days=30)  # spends up to 5 USDC a day
 # new["setup"] carries the agent's token and is shown once: hand it to the agent.
@@ -292,7 +292,8 @@ for name, payload in owner.events():  # ("open", None) first; ends when the node
 ```
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
-`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it.
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so pass `owner_token` itself, not `owner_token()`: a token
+held as text is refused from the next start, and `events()` called again after a restart raises `AuthenticationError`.
 
 There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
 password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,

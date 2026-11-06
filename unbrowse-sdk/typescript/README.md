@@ -319,7 +319,7 @@ live events.
 import { UnbrowseOwner } from "unbrowse";
 import { ownerToken } from "unbrowse/local"; // Node.js only
 
-const owner = new UnbrowseOwner({ token: ownerToken() });
+const owner = new UnbrowseOwner({ token: ownerToken }); // the function: each request reads the token
 
 const { agent, setup } = await owner.createAgent({ name: "claude", capUsdc: 5, days: 30 }); // spends up to 5 USDC an epoch
 // setup carries the agent's token and is shown once: hand it to the agent.
@@ -331,8 +331,9 @@ events.on("call", (c) => console.log(c.phase, c.route));
 ```
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
-`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `ownerToken()` when you need it, not once
-at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so pass `ownerToken` itself, not `ownerToken()`: a token
+held as text is refused from the next start, and an event stream using one stops there, through `onError`, since no
+retry can pass. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
 `baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
 
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
@@ -362,7 +363,7 @@ every line but a `bond` one, which is UNB).
 | Bounties (spec §80, §84) | `bountyPost(intent, amount)`: stakes UNB, a whole number of 1,000 (`BOUNTY_UNIT`; anything else throws `BadRequestError` before it is sent, `checkBountyAmount`), on a route that doesn't exist yet; `bountyReport(id, route)`: a route this node lists, reported against that stake; `bountyVerify(id, report)`: your word to release the stake on that report, so your next passed paid call to its route names it and the stake is released when that call is claimed; `bountyDecline(id, report?)`: declines the report named, or every live report in one batch; `bountyWithdraw(id)`: asks, then takes it back 30 epochs on; `bountyList(mine?)`, `bountyShow(id)`: amount, reports, `silence_deadline`, `withdraw`; `bountyAuto(on?)`: whether the node reports, releases and declines for you as its agent judges (spec §88), on by default |
 | Devnet | `faucet(n)`, `advanceDay()` |
 | Anything | `command(name, args)`: any owner command by the node's name for it |
-| Live | `events({ onError? })`: one connection, back by itself after a restart; `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
+| Live | `events({ onError? })`: one connection, back by itself after a restart (with `token: ownerToken`, or behind a proxy); `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
 
 Events: `activity` (something changed: refetch), `chain`, `identity`, `eye` (what the node's browser sees
 while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), `browser`, `hands` and
