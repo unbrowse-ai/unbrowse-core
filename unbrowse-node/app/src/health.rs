@@ -65,6 +65,8 @@ fn identity(n: &Node) -> Result<String, String> {
 
 fn network(n: &Node) -> Result<String, String> {
     match crate::terms::standing(&crate::store::load_settings()) {
+        // Turned off with the node running: it is still there until the restart that takes it off goes through.
+        crate::terms::Standing::KeptOff if n.peers().is_some() => return Ok("leaving: the owner took this node off the peer network, and it leaves once no call is under way".into()),
         crate::terms::Standing::KeptOff => return Ok("off: the owner keeps this node off the peer network".into()),
         // As local as a node kept off, and as ready: it waits on its owner, and nothing here is broken.
         crate::terms::Standing::TermsDue => return Ok(format!("waiting: {}", crate::terms::due())),
