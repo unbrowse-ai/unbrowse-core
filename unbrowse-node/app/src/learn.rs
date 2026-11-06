@@ -267,13 +267,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     })
     .map_err(|e| format!("the walk failed: {e}"))?;
     if !jar.cookies.is_empty() {
-        // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
-        let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
-        let _ = store::write_json(&store::jar_path(&host), &unbrowse_files::JAR, &held);
-        // And how far each cookie goes is rewritten beside it, whole, as the jar is: the `Domain` the walk saw the
-        // site set a cookie for, so a route's steps on any host of the site send the clearance this walk earned
-        // without opening a browser — and a walk that recorded no reach says so, rather than leaving the last one.
-        let _ = store::write_json(&store::jar_scope_path(&host), &unbrowse_files::JAR, &jar.domains);
+        walked_into_jar(&host, jar.cookies.iter().chain(jar.tokens.iter()).map(|(k, v)| (k.clone(), v.clone())).collect(), jar.domains.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = walked_site(&trace.exchanges, &host);
@@ -305,6 +299,40 @@ fn unwalkable(url: &str, excluded: &[String]) -> Option<String> {
     }
     let Some(host) = parsed.host_str() else { return Some("the URL has no host".into()) };
     excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)).then(|| format!("{host} is excluded from mapping in Settings"))
+}
+
+/// `host`'s jar after a walk. The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
+/// The browser is the truth for cookies, so a name it no longer holds leaves: a session it dropped or the site ended is
+/// never sent again. And how far each cookie goes is rewritten beside it, the `Domain` the walk saw the site set a cookie
+/// for, so a route's steps on any host of the site send the clearance this walk earned without opening a browser — and a
+/// walk that recorded no reach says so, rather than leaving the last one. Only what the walk can't speak for stays
+/// (`walk_cant_see`), with its reach.
+fn walked_into_jar(host: &str, walked: std::collections::BTreeMap<String, String>, reach: std::collections::BTreeMap<String, String>) {
+    use std::collections::BTreeMap;
+    let jar: BTreeMap<String, String> = store::read_json(&store::jar_path(host), &unbrowse_files::JAR);
+    let old_reach: BTreeMap<String, String> = store::read_json(&store::jar_scope_path(host), &unbrowse_files::JAR);
+    let stays = walk_cant_see(host, &jar);
+    let mut held: BTreeMap<String, String> = jar.into_iter().filter(|(k, _)| stays.contains(k) && !walked.contains_key(k)).collect();
+    let mut scope: BTreeMap<String, String> = old_reach.into_iter().filter(|(k, _)| held.contains_key(k)).collect();
+    held.extend(walked);
+    scope.extend(reach);
+    let _ = store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &held);
+    let _ = store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope);
+}
+
+/// The names in `host`'s jar a browser's word doesn't reach: what its routes mint that isn't a cookie, and a cookie no
+/// browser of the node's ever held (`store::JarOnly`) while it is still the one the jar was given and hasn't run out.
+/// A cookie a browser once held has no place here: its being gone from the browser is news of it.
+fn walk_cant_see(host: &str, jar: &std::collections::BTreeMap<String, String>) -> std::collections::HashSet<String> {
+    let only: std::collections::BTreeMap<String, store::JarOnly> = store::read_json(&store::jar_only_path(host), &unbrowse_files::JAR);
+    let mut names = header_tokens(host);
+    names.extend(only_the_jar_holds(&only, jar, store::now() as f64));
+    names
+}
+
+/// Of `only`, the cookies the jar still holds as they were given, unexpired at `now`.
+fn only_the_jar_holds(only: &std::collections::BTreeMap<String, store::JarOnly>, jar: &std::collections::BTreeMap<String, String>, now: f64) -> Vec<String> {
+    only.iter().filter(|(k, o)| o.until > now && jar.get(*k) == Some(&o.value)).map(|(k, _)| k.clone()).collect()
 }
 
 fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> WalkView {
@@ -2400,9 +2428,10 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
         return;
     }
     let jar_path = store::jar_path(host);
-    let tokens = header_tokens(host);
+    let old: std::collections::BTreeMap<String, String> = store::read_json(&jar_path, &unbrowse_files::JAR);
+    let stays = walk_cant_see(host, &old);
     let held = crate::browse::cookies(site);
-    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &held, host, &tokens);
+    let jar = unbrowse_learn::mint::jar_with(old, &held, host, &stays);
     if !jar.is_empty() {
         let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
         // The browser is the truth for cookies, and for how far each goes: the reach of a cookie it holds set for
@@ -3148,6 +3177,27 @@ mod tests {
         }
         assert_eq!(walks.len(), WALKS_KEPT);
         assert!(!walks.contains_key("w0") && walks.contains_key(&format!("w{}", WALKS_KEPT + 4)));
+    }
+
+    /// A walk speaks for what its browser held and nothing else. A session the browser dropped goes, or it would be sent
+    /// for ever; a cookie no browser of the node's ever had, and a token its routes mint, are things it has no news of.
+    #[test]
+    fn a_walk_replaces_what_it_saw_and_keeps_what_it_never_could() {
+        let _home = store::scratch_home("walk-jar");
+        std::fs::create_dir_all(store::jars_dir()).unwrap();
+        let host = "shop.example";
+        let map = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<String, String>>();
+        let later = store::now() as f64 + 3600.0;
+        let only = |value: &str, until: f64| store::JarOnly { value: value.into(), until };
+        store::write_json(&store::jar_path(host), &unbrowse_files::JAR, &map(&[("imported", "i1"), ("ran_out", "r1"), ("seen", "old"), ("replaced", "site's"), ("dropped", "d1")])).unwrap();
+        store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &map(&[("imported", ".shop.example"), ("dropped", ".shop.example")])).unwrap();
+        let held = std::collections::BTreeMap::from([("imported".to_string(), only("i1", later)), ("ran_out".to_string(), only("r1", 1.0)), ("seen".to_string(), only("old", later)), ("replaced".to_string(), only("mine", later))]);
+        store::write_json(&store::jar_only_path(host), &unbrowse_files::JAR, &held).unwrap();
+        walked_into_jar(host, map(&[("clearance", "c1"), ("seen", "new")]), map(&[("clearance", ".shop.example")]));
+        let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_path(host), &unbrowse_files::JAR);
+        assert_eq!(jar, map(&[("clearance", "c1"), ("imported", "i1"), ("seen", "new")]));
+        let scope: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_scope_path(host), &unbrowse_files::JAR);
+        assert_eq!(scope, map(&[("clearance", ".shop.example"), ("imported", ".shop.example")]), "a cookie kept keeps how far it goes");
     }
 
     use super::*;
