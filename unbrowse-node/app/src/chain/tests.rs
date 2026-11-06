@@ -104,11 +104,59 @@ fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
     let arcs = Existing { usdc: Some(net.usdc), ..Default::default() };
     let e = mainnet_guard(net, &arcs, None, None).unwrap_err();
     assert!(e.contains("never deploys its own UNB or pool") && e.contains("UNBROWSE_ARC_MAINNET_POOL"), "{e}");
-    let named = Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() };
+    let named = Existing { pool: Some(Address::repeat_byte(7)), platform: Some(Address::repeat_byte(8)), ..arcs.clone() };
     assert!(mainnet_guard(net, &named, None, None).is_ok(), "the pool named on the operator's machine");
     assert!(mainnet_guard(net, &named, None, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
     assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None, None).unwrap_err().contains("Arc's own"), "never a test USDC");
     assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None, None).is_ok(), "the testnet takes stand-ins");
+}
+
+/// Settlement can't change who it pays the platform share, so on mainnet a node's online key doesn't get it by default
+/// (issue #186). Anywhere else the deployer still takes it, and an address named takes it everywhere.
+#[test]
+fn a_mainnet_deploy_never_assumes_the_deployer_takes_the_platform_share() {
+    let net = &arc::ARC_MAINNET;
+    let pool = Existing { usdc: Some(net.usdc), pool: Some(Address::repeat_byte(7)), ..Default::default() };
+    let e = mainnet_guard(net, &pool, None, None).unwrap_err();
+    assert!(e.contains("platform share") && e.contains("UNBROWSE_ARC_MAINNET_PLATFORM"), "{e}");
+    let multisig = Address::repeat_byte(8);
+    assert!(mainnet_guard(net, &Existing { platform: Some(multisig), ..pool.clone() }, None, None).is_ok());
+
+    let deployer = Address::repeat_byte(9);
+    assert_eq!(platform_of(&Existing::default(), deployer).unwrap(), deployer, "a testnet or devnet deploy, as before");
+    assert_eq!(platform_of(&Existing { platform: Some(multisig), ..Default::default() }, deployer).unwrap(), multisig);
+    assert!(platform_of(&Existing { platform: Some(Address::ZERO), ..Default::default() }, deployer).unwrap_err().contains("zero address"));
+
+    let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
+    assert_eq!(shipped.existing.platform, None, "the shipped file names none");
+    let read = named_by_env(shipped, net, |k| (k == "UNBROWSE_ARC_MAINNET_PLATFORM").then(|| format!("{multisig:#x}"))).unwrap();
+    assert_eq!(read.existing.platform, Some(multisig));
+    assert!(serde_json::to_string(&Existing::default()).is_ok_and(|j| !j.contains("platform")), "a file that names none stays as it was");
+}
+
+/// A deployed Settlement pays the platform share to the address its network names, not the key that deployed it, and
+/// with none named to that key. `cargo test -p unbrowse-node-app platform_share_goes -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn the_platform_share_goes_to_the_address_named() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("platform");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    let owner = owner_address(&operator).unwrap();
+    anvil.fund(owner).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    let multisig = Address::repeat_byte(0x5a);
+    for (named, paid) in [(None, owner), (Some(multisig), multisig)] {
+        let existing = Existing { platform: named, ..Default::default() };
+        store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing, deployment: None, ..network_file(net).unwrap() }).unwrap();
+        let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+        assert_eq!(LeanSettlement::new(file.deployment.unwrap().settlement, &p).platform().call().await.unwrap(), paid);
+    }
 }
 
 /// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
@@ -166,7 +214,7 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
         assert_eq!((k.currency0, k.currency1), (lo, hi));
     }
 
-    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None };
+    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None, platform: Some(Address::repeat_byte(8)) };
     assert!(mainnet_guard(net, &arcs, Some(&v), None).is_ok(), "the v4 key stands for the pool");
     assert_eq!(v4_guard(net, &arcs, &v, None).unwrap(), (net.usdc, lo));
     assert!(v4_guard(net, &Existing { unb: None, ..arcs.clone() }, &v, None).unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"));
@@ -512,7 +560,8 @@ async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
     let usdc_owner = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
     let minter = ProviderBuilder::new().wallet(usdc_owner.clone()).connect_http(anvil.url().parse().unwrap());
     assert!(USDC::new(net.usdc, &minter).faucet(v4.manager, held).send().await.unwrap().get_receipt().await.unwrap().status());
-    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let multisig = Address::repeat_byte(0x5a);
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url()), ("UNBROWSE_ARC_MAINNET_PLATFORM", format!("{multisig:#x}"))]);
 
     let operator = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&operator).unwrap();
@@ -940,7 +989,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     // is refused before anything is sent.
     let mut named = network_file(net).unwrap();
     named.deployment = None;
-    named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
+    named.existing = Existing { usdc: Some(d.unb), pool: Some(d.pool), ..Default::default() };
     store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
     let sent = probe.get_transaction_count(owner).await.unwrap();
     let e = deploy_shared(&l, &keys, None, &DEVNET_OPEN).await.unwrap_err();

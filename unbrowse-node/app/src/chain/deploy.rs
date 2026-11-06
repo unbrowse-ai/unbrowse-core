@@ -34,13 +34,23 @@ pub(super) fn loopback(rpc: &reqwest_url::Url) -> bool {
     })
 }
 
+/// Who Settlement pays the platform share: the address `existing` names, else the deployer. Settlement has no way to
+/// change it, so it is that address's for good; `mainnet_guard` refuses to let it default where the money is real.
+pub(super) fn platform_of(existing: &Existing, deployer: Address) -> Result<Address, String> {
+    match existing.platform {
+        Some(a) if a.is_zero() => Err("the platform share's recipient is the zero address: Settlement refuses it, after every other contract is deployed".into()),
+        Some(a) => Ok(a),
+        None => Ok(deployer),
+    }
+}
+
 /// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
 /// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
 /// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
 /// is sent. With no seed, a pool of two test tokens gets `POOL_SEED` of each, and a deploy that would stand one up
-/// beside a network's own token is refused: how much of real money goes into it is never assumed. The signer is
-/// Settlement's platform-share recipient and has no other power over it: the pool, the DNSSEC trust anchors
+/// beside a network's own token is refused: how much of real money goes into it is never assumed. Settlement's
+/// platform-share recipient (`platform_of`) has no other power over it: the pool, the DNSSEC trust anchors
 /// (`ROOT_ANCHORS`) and the escrow wait (`escrow_wait`) are fixed by the deploy.
 pub(super) async fn deploy_as(
     signer: PrivateKeySigner,
@@ -58,7 +68,7 @@ pub(super) async fn deploy_as(
         return Err(format!("the mock leak verifier takes empty proofs, so it is only for a devnet on this machine; {} is not one", url()));
     }
     let me = signer.address();
-    let platform = me;
+    let platform = platform_of(existing, me)?;
     let p = paying(signer, gas).await?;
     let made = |what: &str, r: &alloy::rpc::types::TransactionReceipt| -> Result<Address, String> {
         if !r.status() {
@@ -266,6 +276,14 @@ pub fn mainnet_guard(net: &arc::Network, existing: &Existing, v4: Option<&V4Pool
             V4_VARS.iter().map(|w| existing_var(net, w)).collect::<Vec<_>>().join(", "),
         ));
     }
+    if existing.platform.is_none() {
+        return Err(format!(
+            "on {} a deploy never assumes the deploying key takes the platform share: Settlement fixes its recipient for good, and that key is a node's, online. Name a multisig with {}, or under `existing` in {}",
+            net.name,
+            existing_var(net, "platform"),
+            home_network_file(net).display(),
+        ));
+    }
     Ok(())
 }
 
@@ -285,8 +303,8 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
     Ok((usdc, unb))
 }
 
-/// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
-/// its platform-share recipient (its only part in it), on the USDC, UNB and pool the network's file names under `existing`, and a
+/// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, paying the platform
+/// share to who `existing` names, else the owner (`platform_of`), on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
