@@ -2264,6 +2264,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
     Ok(Route {
         paging: None,
         tried_page: false,
+        asked: Vec::new(),
         id,
         site,
         what,
