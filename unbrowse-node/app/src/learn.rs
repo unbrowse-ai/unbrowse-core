@@ -1325,7 +1325,7 @@ fn rejected_calls(page: &str, goal: Option<&str>) -> Vec<unbrowse_learn::Step> {
     let said = goal.map(unbrowse_learn::goal::words);
     store::load_routes()
         .into_iter()
-        .filter(|r| r.judged.wrong_for(page).is_some() || (r.judged.named && said.as_ref().is_some_and(|w| unbrowse_learn::goal::words(&r.what) != *w)))
+        .filter(|r| r.wrong_for(page).is_some() || (r.judged.named && said.as_ref().is_some_and(|w| unbrowse_learn::goal::words(&r.what) != *w)))
         .filter_map(|r| r.graph.steps.last().cloned())
         .collect()
 }
