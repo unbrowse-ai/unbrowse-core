@@ -145,6 +145,10 @@ A ref carries the loader of the document a snapshot numbered it in, and is refus
 
 The tree is built at `.chrome-<version>.partial` and renamed into place, so a killed install doesn't read as installed.
 
+## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
+
+`network har start` and `stop` run beside capture on the same entries. `--content none` is about the recording's file: the capture log still gets every answer's text, and the mode ends with the recording. Starting or stopping a recording leaves the walk the requests still waiting for an answer, and stopping writes what the log hadn't had, each once. With capture on, a `har stop` nobody started is refused rather than emptying the walk's entries. A recording that went over its body budget says how many it left out (`bodiesLeftOut`).
+
 ## A plugin can be taken back out (`cli/src/plugins.rs` `remove_plugin_config`)
 
 `plugin remove <name>` takes a plugin out of the project's config, or `--global`'s. Upstream had no way but editing the JSON by hand.
