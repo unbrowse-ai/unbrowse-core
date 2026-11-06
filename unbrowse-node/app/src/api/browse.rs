@@ -376,11 +376,12 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     let events = node.events.clone();
     // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
     let tab = crate::browse::tab_of(session);
-    let answer = crate::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
+    let answer = crate::hands::ask_alone(&on, Some(&tab), &why, &a.name, wait, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
-    .await;
+    .await
+    .ok_or((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")))?;
     let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
     let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
     // The owner just signed in by hand, on the page itself: a passkey the site offers to make next is theirs to keep.
