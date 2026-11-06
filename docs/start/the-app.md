@@ -26,6 +26,10 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`; the web window's `a
 | **Leaderboard** | Contributors ranked by the paid fetches their routes served, counted from the network's listings and the usage it collected | `screens/board.zig`; `Leaderboard.tsx` |
 | **Settings** | Pause, map while browsing, the peer network, private networks, serving routes for others, updates, the API port, sharing, the per-fetch maximum, the linked wallet, the backup key, the browser, excluded sites. Each control saves itself ([node-settings.md](../reference/node-settings.md)) | `screens/settings.zig`; `Settings.tsx` |
 
+Both windows ask first: the node holds off the network until its owner has seen the current terms and chosen whether to
+keep it off (`screens/first_run.zig`; `Welcome.tsx`). The native window shows the terms themselves, as the node carries
+them; looking at either screen records nothing.
+
 The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), in two steps: Connect your agent
 (`unbrowse connect`, to copy); Add $X to start. There is no sign-in: the node uses its own wallet (spec §86). The web window has no Live screen.
 

@@ -64,8 +64,11 @@ fn identity(n: &Node) -> Result<String, String> {
 }
 
 fn network(n: &Node) -> Result<String, String> {
-    if !crate::network_on() {
-        return Ok("off: the owner keeps this node off the peer network".into());
+    match crate::terms::standing(&crate::store::load_settings()) {
+        crate::terms::Standing::KeptOff => return Ok("off: the owner keeps this node off the peer network".into()),
+        // As local as a node kept off, and as ready: it waits on its owner, and nothing here is broken.
+        crate::terms::Standing::TermsDue => return Ok(format!("waiting: {}", crate::terms::due())),
+        crate::terms::Standing::Joins => {}
     }
     if !on_network(n) {
         return Ok(LOCAL.into());
@@ -150,9 +153,7 @@ mod tests {
         assert_eq!(to_join(&n).unwrap_err(), LOCAL, "kept off the network: the node is local");
         assert!(h.checks["network"].ok, "local is a node's ready state off the network");
         // The peer network on, with no sign-in: the node is on the network with its own wallet (spec §86).
-        let mut s = store::load_settings();
-        s.peer_network = true;
-        store::save_settings(&s).unwrap();
+        store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap();
         assert!(crate::link::load(&crate::identity(&n).unwrap().address).is_none(), "no wallet linked");
         let h = of(&n);
         assert!(h.alive && !h.ready, "on the network, it waits for its chain");

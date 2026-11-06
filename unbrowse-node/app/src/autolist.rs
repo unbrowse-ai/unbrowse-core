@@ -306,6 +306,7 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
 fn said(b: &Blocked) -> String {
     match b {
         Blocked::Locked => "the node's key isn't unlocked yet".into(),
+        Blocked::NetworkOff if crate::terms::standing(&store::load_settings()) == crate::terms::Standing::TermsDue => crate::terms::due(),
         Blocked::NetworkOff => "the node is off the peer network (`unbrowse-node network on` joins)".into(),
         Blocked::NoSettlement { error } => format!("Settlement can't be used: {error}"),
         Blocked::NoGas { message, .. } => format!("{message}; a node that only earns needs a few cents of USDC once, for its identity"),
@@ -723,7 +724,7 @@ mod tests {
         let _one = crate::testchain::one_at_a_time().await;
         let home = store::scratch_home("autolist-no-settlement");
         let s = Settings { share_routes: ShareMode::All, share_previewed: true, ..Settings::default() };
-        store::save_settings(&s).unwrap();
+        store::save_settings(&crate::terms::acknowledged(s, false)).unwrap();
         // Learned after the node went on the network.
         store::save_route(&Route { local: Some(false), ..route("r", "shop.example", 3, 2) }).unwrap();
         let node = crate::testchain::node("autolist");
@@ -754,7 +755,7 @@ mod tests {
         // Local while the owner keeps it off the network, and on it, not before they have seen what is shared. No
         // sign-in: the node is on the network with its own wallet (spec §86).
         assert!(tick(&node).await.is_empty(), "off the network");
-        store::save_settings(&Settings { peer_network: true, ..store::load_settings() }).unwrap();
+        store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap();
         assert!(tick(&node).await.is_empty(), "not shown yet");
         assert!(matches!(view().routes[0].standing, Waiting::Preview | Waiting::Local { .. } | Waiting::BelowThreshold { .. }));
         previewed();
