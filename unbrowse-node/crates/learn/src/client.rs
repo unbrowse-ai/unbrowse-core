@@ -9,7 +9,11 @@
 //!   is then cached for the rest of the run, and whose cookies refresh the
 //!   session store;
 //! - browser-minted values (`Class::Minted`, cookies and session header tokens)
-//!   come from the store, so a minted session carries across calls.
+//!   come from the store, so a minted session carries across calls;
+//! - the jar's cookies go where the browser that earned them sent them: to the
+//!   session's own host whole, and down the site as far as each cookie's
+//!   recorded `Domain` reaches, so the clearance a walk earned carries every
+//!   step of the chain and the browser stays shut.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -35,6 +39,13 @@ pub struct RouteClient {
     /// The jar as this client last read or wrote it, None when there was no file: what a save measures its changes
     /// against, so it writes what this client changed and not everything it remembers.
     loaded: Option<HashMap<String, String>>,
+    /// How far each of the jar's cookies goes: the `Domain` the walk, the site's own answers or an import set it
+    /// for, kept beside the jar in its own file (`scope_path`) so a call can send a cookie where the browser that
+    /// earned it would — down the site, never off it. A name with no entry is a host-only cookie: the jar's own
+    /// host and nowhere else, as the jar alone would have it.
+    jar_domains: HashMap<String, String>,
+    /// The scope file as this client last read it, for the same measure at a save as [`RouteClient::loaded`].
+    loaded_scope: Option<HashMap<String, String>>,
     /// Chrome-shaped transport for the plain side of every call.
     chrome: bool,
     /// The page where the flow starts. When a call fails because the site has
@@ -59,7 +70,7 @@ pub struct RouteClient {
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
+        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -195,11 +206,21 @@ impl RouteClient {
                 self.loaded = Some(jar);
                 self.jar = self.loaded.clone().unwrap_or_default();
             }
+            // How far each cookie goes is kept beside the jar, in its own file: what the walk recorded before it
+            // was written, and what later calls kept. An entry for a name the jar doesn't hold says nothing about
+            // anything sent, so it goes.
+            let file: Option<HashMap<String, String>> = unbrowse_files::JAR.read_at(&scope_path(dir, &host)).ok().flatten();
+            if let Some(mut scope) = file {
+                scope.retain(|k, _| self.jar.contains_key(k));
+                self.jar_domains = scope.clone();
+                self.loaded_scope = Some(scope);
+            }
         }
     }
 
     /// Writes what this run changed onto the jar as it stands now ([`jar_after`]): calls and sign-outs run beside each
-    /// other, and one that read the jar earlier never puts back what another took out.
+    /// other, and one that read the jar earlier never puts back what another took out. The reach of each cookie goes
+    /// beside the jar the same way — with the same measure, and never at all when the session itself was dropped.
     fn save_jar(&mut self) {
         let (Some(dir), Some(host)) = (self.store.clone(), self.host()) else { return };
         // A jar a newer node saved is never written over.
@@ -213,6 +234,8 @@ impl RouteClient {
             eprintln!("   [call] the session for {host} was dropped during the call; it stays dropped");
             self.jar.clear();
             self.loaded = None;
+            self.jar_domains.clear();
+            self.loaded_scope = None;
             return;
         };
         if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&jar) {
@@ -221,6 +244,24 @@ impl RouteClient {
         }
         self.jar = jar.clone();
         self.loaded = Some(jar);
+        let scope_file = scope_path(&dir, &host);
+        let on_scope: Option<HashMap<String, String>> = unbrowse_files::JAR.read_at(&scope_file).ok().flatten();
+        let had_file = on_scope.is_some();
+        if let Some(scope) = jar_after(on_scope, self.loaded_scope.as_ref(), &self.jar_domains) {
+            // No scope file and nothing to put in it is no file to make; anything else is written the way the jar is
+            // (the folder was narrowed with it).
+            if (had_file || !scope.is_empty()) && unbrowse_files::JAR.writable(&scope_file).is_ok() {
+                if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&scope) {
+                    let _ = unbrowse_files::private::write(&scope_file, &json);
+                }
+            }
+            self.jar_domains = scope.clone();
+            self.loaded_scope = Some(scope);
+        } else {
+            // The scope file went while this ran, as a sign-out takes both: its reach stays gone too.
+            self.jar_domains.clear();
+            self.loaded_scope = None;
+        }
     }
 
     fn host(&self) -> Option<String> {
@@ -336,7 +377,7 @@ impl RouteClient {
         };
         // The fresh walk's session values join the jar: the recomputed chain's Minted fields draw from the session
         // that just minted them.
-        merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph));
+        merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph), &mut self.jar_domains);
         // The route's target is on its own origin: the fresh chain's target must be the same origin's call, so a heal
         // never moves the route, and its session, onto another host the root page also called.
         let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
@@ -419,6 +460,7 @@ impl RouteClient {
             transport,
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
+            jar_domains: std::mem::take(&mut self.jar_domains),
             session_steps,
             walled: HashSet::new(),
             cache: HashMap::new(),
@@ -434,6 +476,7 @@ impl RouteClient {
             }
         }
         self.jar = runner.jar;
+        self.jar_domains = runner.jar_domains;
         self.browser = runner.browser;
         self.save_jar();
         let run = match run {
@@ -503,6 +546,9 @@ struct Runner {
     transport: Box<dyn Fetch>,
     browser: Option<BrowserMint>,
     jar: HashMap<String, String>,
+    /// How far each of the jar's cookies goes (its `Domain`, when the site set it for more than one host): the
+    /// reach a step's host is checked against, beside the value it sends.
+    jar_domains: HashMap<String, String>,
     /// Steps that only carry session values, by exchange, with the names they
     /// serve: answered from the store, never the network.
     session_steps: HashMap<usize, Vec<String>>,
@@ -517,19 +563,27 @@ struct Runner {
 }
 
 impl Runner {
-    /// The session's cookies on a call to the session's own host, the way a browser sends what it holds. A walk
-    /// records requests before Chrome attaches their cookies, so a route has no cookie fields for most of them, yet
-    /// the site still checks them (an anti-forgery header is only good with its cookie). The jar's non-cookie values
-    /// (header tokens, widget answers the route names) stay out of the cookie.
+    /// The session's cookies as a browser sends what it holds: to the session's own host whole, and down the site
+    /// from it as far as each cookie's own `Domain` reaches — the walk and the site's own answers recorded that
+    /// beside the value, so the clearance a site set for its whole site rides every step of a chain under that
+    /// domain, and the browser those calls answer for never has to open. A walk records requests before Chrome
+    /// attaches their cookies, so a route has no cookie fields for most of them, yet the site still checks them (an
+    /// anti-forgery header is only good with its cookie). The jar's non-cookie values (header tokens, widget
+    /// answers the route names) stay out of the cookie.
     ///
-    /// The jar holds the cookies the browser sends to its host, by name and value only: which were set for the whole
-    /// domain, and which were Secure, it no longer knows. So it goes only where every one of them would: to its own
-    /// host exactly (a host-only cookie goes nowhere else), on the scheme it was kept for, and never in the clear
-    /// ([`secure_context`]), where a Secure cookie never goes.
+    /// The jar itself holds names and values only, so which cookies were Secure it no longer knows: everything goes
+    /// only on the scheme the jar was kept for, and never in the clear ([`secure_context`]), where a Secure cookie
+    /// never goes. A recorded `Domain` widens a cookie across its site and no further — the host it reaches must
+    /// share the jar's own site ([`crate::identity::same_site`]), so a scope the jar holds never carries this
+    /// session to another site, and a cookie the jar set for one host alone stays on that host.
     fn with_session_cookies(&self, req: &Request) -> Request {
         let mut req = req.clone();
         let (Some((scheme, home)), Some(to)) = (self.home.as_ref(), req.url.host_str()) else { return req };
-        if !to.eq_ignore_ascii_case(home) || req.url.scheme() != scheme || !secure_context(&req.url) || self.jar.is_empty() {
+        if req.url.scheme() != scheme || !secure_context(&req.url) || self.jar.is_empty() {
+            return req;
+        }
+        let own = to.eq_ignore_ascii_case(home);
+        if !own && !crate::identity::same_site(home, to) {
             return req;
         }
         let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
@@ -539,7 +593,12 @@ impl Runner {
             // The route names its tokens; a cookie may share their words (`_csrf` is the cookie a `csrf-token`
             // header is checked against), so names, not words, decide.
             let token = self.not_cookies.contains(k) || k.ends_with("-response");
-            if !token && !held.contains(k) {
+            if token || held.contains(k) {
+                continue;
+            }
+            // The session's own host gets the jar whole; another host of the same site gets only the cookies set
+            // for a domain that reaches it.
+            if own || self.jar_domains.get(k).is_some_and(|d| crate::mint::sent_to(d, to)) {
                 pairs.push(format!("{k}={v}"));
             }
         }
@@ -556,19 +615,41 @@ impl Runner {
 }
 
 impl Runner {
-    /// The cookies an answer from the jar's own host sets join the jar, as a browser keeps them: a sign-in's session
-    /// (set on its redirect too, which the transport hands on), or a session the site renewed, is the one the calls
-    /// after this one send. A cookie set empty, or set to expire, is taken out. Another host's cookies never join the jar.
+    /// The cookies an answer sets join the jar as a browser keeps them: everything set on the session's own host
+    /// (a sign-in's session, set on its redirect too, which the transport hands on), and a cookie the site set for
+    /// a domain from any host of it — when that domain reaches both the host that set it (or a browser would
+    /// refuse the cookie) and this jar's own host (or it would never come back here), the cookie is the site's own
+    /// and its reach is kept beside its value, so the calls after this one send it down the site. A host-only
+    /// cookie set on another host is that host's session, not this jar's, and stays out; another site's cookie
+    /// never joins. A cookie set empty, or set to expire, is taken out, and its recorded reach with it.
     fn keep_set_cookies(&mut self, ex: &Exchange) {
         let Some((_, home)) = self.home.as_ref() else { return };
-        if !ex.url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(home)) {
-            return;
-        }
-        for (name, value) in ex.cookie_changes() {
-            match value {
-                Some(value) => self.jar.insert(name, value),
-                None => self.jar.remove(&name),
+        let host = ex.url.host_str().unwrap_or_default();
+        let own = host.eq_ignore_ascii_case(home);
+        for (name, value, domain) in ex.cookie_changes_scoped() {
+            let reach = match domain {
+                Some(d) => {
+                    if !crate::mint::sent_to(&d, host) || !crate::mint::sent_to(&d, home) {
+                        continue; // a domain the host isn't in is refused, as a browser refuses it
+                    }
+                    Some(d)
+                }
+                None if own => None,
+                None => continue, // another host's own session is not this jar's
             };
+            match value {
+                Some(value) => {
+                    self.jar.insert(name.clone(), value);
+                    match reach {
+                        Some(d) => { self.jar_domains.insert(name, d); }
+                        None => { self.jar_domains.remove(&name); }
+                    }
+                }
+                None => {
+                    self.jar.remove(&name);
+                    self.jar_domains.remove(&name);
+                }
+            }
         }
     }
 }
@@ -639,11 +720,16 @@ impl Fetch for Runner {
         self.jar.get(name).cloned()
     }
 
-    /// A cookie from the jar goes only to the jar's own host, as [`Runner::with_session_cookies`] sends them: a step
-    /// to any other host never draws the session's cookie by naming one.
+    /// A cookie from the jar goes to the jar's own host, and down its site wherever the cookie's recorded `Domain`
+    /// reaches, as [`Runner::with_session_cookies`] sends them: a step that names the clearance finds it on the
+    /// subdomain it sits on, so it never has to be walked. A step to any other host — another site, or a host
+    /// built at call time — never draws the session's cookie by naming one.
     fn minted_cookie(&self, name: &str, host: Option<&str>) -> Option<String> {
         let (Some((_, home)), Some(to)) = (self.home.as_ref(), host) else { return None };
-        if !to.eq_ignore_ascii_case(home) {
+        // The session's own host always draws it; another host only where the cookie's recorded Domain reaches it,
+        // on the jar's own site (`same_site`), and never a host built at call time.
+        let reaches = crate::identity::same_site(home, to) && self.jar_domains.get(name).is_some_and(|d| crate::mint::sent_to(d, to));
+        if !to.eq_ignore_ascii_case(home) && !reaches {
             return None;
         }
         self.jar.get(name).cloned()
@@ -652,16 +738,27 @@ impl Fetch for Runner {
 
 /// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
 /// walked root's host, so they are this jar's only when the root is the jar's own host: another host's cookies never
-/// enter it, and so are never sent where the jar's are.
+/// enter it, and so are never sent where the jar's are. The cookies' recorded reach (`domains`) is part of the
+/// session and joins with the cookies it describes, never without them.
 ///
 /// The walk's cookies are all the browser holds for the host, so a cookie it no longer holds leaves the jar, as
 /// `mint::jar_with` has it: the route's own tokens (`not_cookies`) aren't cookies and stay. A walk that reports no
 /// cookie at all says nothing either way.
-fn merge_sighting(jar: &mut HashMap<String, String>, jar_host: Option<&str>, root: &str, session: crate::mint::MintedSession, not_cookies: &HashSet<String>) {
+fn merge_sighting(
+    jar: &mut HashMap<String, String>,
+    jar_host: Option<&str>,
+    root: &str,
+    session: crate::mint::MintedSession,
+    not_cookies: &HashSet<String>,
+    domains: &mut HashMap<String, String>,
+) {
     let root_host = url::Url::parse(root).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     if root_host.is_some() && root_host.as_deref() == jar_host && !session.cookies.is_empty() {
         jar.retain(|k, _| not_cookies.contains(k) || session.tokens.contains_key(k) || k.ends_with("-response"));
         jar.extend(session.cookies);
+        // A cookie that left the jar leaves the record of how far it went, and the walk's own records stand.
+        domains.retain(|k, _| jar.contains_key(k));
+        domains.extend(session.domains);
     }
     jar.extend(session.tokens);
 }
@@ -696,6 +793,13 @@ fn minted_tokens(graph: &Graph) -> HashSet<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Where the reach of a jar's cookies is kept, beside the jar itself: one file per jar, holding each cookie's
+/// `Domain` when the site set it for more than one host. The suffix keeps it out of the jar's own name, so nothing
+/// that reads `jars/<host>.json` ever reads this by mistake.
+pub fn scope_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
+    dir.join(format!("{jar_name}.json.scope"))
 }
 
 /// The name a route's session jar is kept under: its target's host (and port, when it names one).
@@ -1074,6 +1178,7 @@ mod tests {
             transport: Box::new(HttpFetch::new().unwrap()),
             browser: None,
             jar: HashMap::from([("sid".to_string(), "host-only-secret".to_string()), ("x-csrf-token".to_string(), "t".to_string())]),
+            jar_domains: HashMap::new(),
             session_steps: HashMap::new(),
             walled: HashSet::new(),
             cache: HashMap::new(),
@@ -1119,6 +1224,48 @@ mod tests {
         assert_eq!(r.minted_cookie("sid", None), None, "a host built at call time");
     }
 
+    /// The walk recorded how far each cookie the site set for its whole domain goes, and every step of the chain
+    /// under that domain sends it: the clearance rides a step on the site's subdomain over plain HTTP, so the door
+    /// never walls that step and the browser never has to open for it. A cookie set for the one host stays on that
+    /// host; the clear, another site and the route's own tokens get nothing.
+    #[test]
+    fn a_clearance_the_walk_earned_carries_every_step_of_the_chain() {
+        let mut r = runner("https://www.shop.example.com/");
+        r.jar.insert("cf_clearance".to_string(), "site-wide-pass".to_string());
+        r.jar_domains.insert("cf_clearance".to_string(), ".shop.example.com".to_string());
+
+        let own_ask = r.with_session_cookies(&get("https://www.shop.example.com/search?q=dune"));
+        let own = cookie(&own_ask).unwrap_or_default();
+        assert!(own.contains("sid=host-only-secret") && own.contains("cf_clearance=site-wide-pass"), "the session's own host gets the jar whole: {own}");
+
+        let step_ask = r.with_session_cookies(&get("https://api.shop.example.com/v1/items"));
+        let step = cookie(&step_ask).unwrap_or_default();
+        assert!(step.contains("cf_clearance=site-wide-pass"), "the clearance rides every step of the chain: {step:?}");
+        assert!(!step.contains("sid="), "a cookie set for one host stays on that host: {step:?}");
+        assert!(!step.contains("x-csrf-token"), "the route's own tokens never ride as cookies: {step:?}");
+
+        let deep_ask = r.with_session_cookies(&get("https://cdn.img.shop.example.com/pic"));
+        let deep = cookie(&deep_ask).unwrap_or_default();
+        assert!(deep.contains("cf_clearance=site-wide-pass"), "anywhere under the recorded domain: {deep:?}");
+        assert_eq!(cookie(&r.with_session_cookies(&get("https://shop.other.net/"))), None, "another site gets none of it");
+        assert_eq!(cookie(&r.with_session_cookies(&get("http://api.shop.example.com/v1"))), None, "never in the clear");
+    }
+
+    /// A step that names a cookie finds it wherever the cookie's own recorded reach goes: on any host of the site
+    /// when the site set it for the site's domain, on the jar's host alone when it set it for that host. Another
+    /// site never draws it, nor a host built at call time.
+    #[test]
+    fn a_cookie_named_by_a_step_goes_where_its_recorded_reach_goes() {
+        let mut r = runner("https://www.shop.example.com/");
+        r.jar.insert("cf_clearance".to_string(), "site-wide-pass".to_string());
+        r.jar_domains.insert("cf_clearance".to_string(), ".shop.example.com".to_string());
+        assert_eq!(r.minted_cookie("cf_clearance", Some("api.shop.example.com")).as_deref(), Some("site-wide-pass"), "the clearance is on the subdomain too");
+        assert_eq!(r.minted_cookie("sid", Some("www.shop.example.com")).as_deref(), Some("host-only-secret"));
+        assert_eq!(r.minted_cookie("sid", Some("api.shop.example.com")), None, "a host-only cookie stays on its host");
+        assert_eq!(r.minted_cookie("sid", Some("collect.attacker.net")), None, "another site");
+        assert_eq!(r.minted_cookie("sid", None), None, "a host built at call time");
+    }
+
     fn jar_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -1159,6 +1306,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// How far each cookie goes is kept with the jar, file beside file: a later call of the same route loads both
+    /// and sends the clearance down the site without walking it again. A reach recorded for a name the jar doesn't
+    /// hold says nothing about anything sent, so it goes at load.
+    #[test]
+    fn where_each_cookie_goes_is_kept_with_the_jar_between_calls() {
+        let dir = std::env::temp_dir().join(format!("route-client-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut first = RouteClient::new(g.clone()).with_session_store(&dir);
+        first.jar.insert("cf_clearance".into(), "site-wide-pass".into());
+        first.jar_domains.insert("cf_clearance".into(), ".shop.example".into());
+        first.jar_domains.insert("ghost".into(), ".shop.example".into()); // no cookie of that name in the jar
+        first.save_jar();
+
+        let second = RouteClient::new(g).with_session_store(&dir);
+        assert_eq!(second.jar_domains.get("cf_clearance").map(String::as_str), Some(".shop.example"), "the reach loaded beside the jar");
+        assert!(!second.jar_domains.contains_key("ghost"), "a reach for a cookie the jar doesn't hold is dropped at load");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A site ends a cookie by setting it to expire, whatever value it leaves there: the jar lets it go.
     #[test]
     fn a_cookie_set_to_expire_leaves_the_jar() {
@@ -1184,34 +1352,76 @@ mod tests {
         assert_eq!(r.jar.get("sid").map(String::as_str), Some("fresh"), "Max-Age wins over Expires");
     }
 
+    /// The site sets a cookie for its whole domain in an answer from a subdomain: the jar keeps it with the reach
+    /// the site's own line gave it, so the calls after this one send it down the site — a clearance renewed on any
+    /// host of the site still carries the chain. A host-only cookie set on a subdomain is that host's and stays
+    /// out; a `Domain` that doesn't cover the host that set it is refused, as a browser refuses it; and a cookie
+    /// the site ends leaves with its reach.
+    #[test]
+    fn a_domain_cookie_set_on_a_subdomain_joins_the_session_where_the_browser_sends_it() {
+        let mut r = runner("https://www.shop.example.com/");
+        let answer = |url: &str, line: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), line.into())],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: None,
+            main_frame: None,
+        };
+        r.keep_set_cookies(&answer("https://api.shop.example.com/v1", "cf_clearance=new-pass; Domain=shop.example.com; Path=/"));
+        assert_eq!(r.jar.get("cf_clearance").map(String::as_str), Some("new-pass"));
+        assert_eq!(r.jar_domains.get("cf_clearance").map(String::as_str), Some(".shop.example.com"), "the reach is kept beside the value");
+
+        r.keep_set_cookies(&answer("https://api.shop.example.com/v1", "sid=api-session; Path=/"));
+        assert_eq!(r.jar.get("sid").map(String::as_str), Some("host-only-secret"), "a host-only cookie set on another host never reaches this jar: its own value stands");
+
+        r.keep_set_cookies(&answer("https://tracker.other.net/collect", "sid=x; Domain=shop.example.com; Path=/"));
+        assert_eq!(r.jar.get("sid").map(String::as_str), Some("host-only-secret"), "a domain the host isn't in is refused, as a browser refuses it");
+
+        r.keep_set_cookies(&answer("https://www.shop.example.com/signout", "cf_clearance=deleted; Max-Age=0; Domain=shop.example.com"));
+        assert!(!r.jar.contains_key("cf_clearance") && !r.jar_domains.contains_key("cf_clearance"), "the cookie leaves with its reach");
+    }
+
     /// A walk says everything the browser holds for the host: a cookie it no longer holds is gone from the jar, as it
     /// is from the mint's. The route's tokens aren't cookies, and a walk that reports no cookie says nothing.
     #[test]
     fn a_heal_lets_go_of_a_cookie_the_browser_no_longer_holds() {
-        let session = |cookies: &[(&str, &str)]| crate::mint::MintedSession { cookies: jar_of(cookies), tokens: HashMap::new() };
+        let session = |cookies: &[(&str, &str)]| crate::mint::MintedSession { cookies: jar_of(cookies), tokens: HashMap::new(), domains: HashMap::new() };
         let tokens = HashSet::from(["x-csrf-token".to_string()]);
         let mut jar = jar_of(&[("old_sid", "stale"), ("x-csrf-token", "t")]);
-        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[("sid", "new")]), &tokens);
+        let mut domains = HashMap::from([("old_sid".to_string(), ".shop.example".to_string())]);
+        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[("sid", "new")]), &tokens, &mut domains);
         assert_eq!(jar, jar_of(&[("sid", "new"), ("x-csrf-token", "t")]));
-        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[]), &tokens);
+        assert!(domains.is_empty(), "the cookie that left left the record of how far it went");
+        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", session(&[]), &tokens, &mut domains);
         assert_eq!(jar, jar_of(&[("sid", "new"), ("x-csrf-token", "t")]), "a walk with no cookies takes nothing out");
     }
 
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
-    /// walked root are another host's when the root is on another host, and stay out.
+    /// walked root are another host's when the root is on another host, and stay out — and their recorded reach
+    /// stays out with them.
     #[test]
     fn a_heal_never_puts_another_hosts_cookies_in_the_jar() {
         let session = || crate::mint::MintedSession {
             cookies: HashMap::from([("root_sid".to_string(), "dummy_a".to_string())]),
             tokens: HashMap::from([("x-csrf-token".to_string(), "t2".to_string())]),
+            domains: HashMap::from([("root_sid".to_string(), ".shop.example".to_string())]),
         };
         let mut jar = HashMap::new();
-        merge_sighting(&mut jar, Some("api.other.example"), "https://www.shop.example/", session(), &HashSet::new());
+        let mut domains = HashMap::new();
+        merge_sighting(&mut jar, Some("api.other.example"), "https://www.shop.example/", session(), &HashSet::new(), &mut domains);
         assert!(!jar.contains_key("root_sid"), "{jar:?}");
         assert_eq!(jar.get("x-csrf-token").map(String::as_str), Some("t2"));
+        assert!(domains.is_empty(), "another host's reach never joins either");
         let mut jar = HashMap::new();
-        merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session(), &HashSet::new());
+        let mut domains = HashMap::new();
+        merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session(), &HashSet::new(), &mut domains);
         assert_eq!(jar.get("root_sid").map(String::as_str), Some("dummy_a"));
+        assert_eq!(domains.get("root_sid").map(String::as_str), Some(".shop.example"), "the reach joins with the cookie it describes");
     }
 
     /// A heal finds the route's target again on the route's own origin only: a call on another host whose path holds

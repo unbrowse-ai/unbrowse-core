@@ -293,7 +293,10 @@ fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
-    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())
+    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())?;
+    // What was forgotten is forgotten whole: how far the jar's cookies went goes with them.
+    let _ = std::fs::remove_file(store::jar_scope_path(&host));
+    Ok(())
 }
 
 // ---- settings ----
