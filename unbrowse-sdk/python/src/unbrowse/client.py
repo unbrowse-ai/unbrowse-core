@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from . import _generated as wire
 from ._generated import primitive_request
 from .browser import Browser
-from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, Login, PagesResult, ReportResult, Route, Whoami
+from .models import BrowseReply, CallResult, Capabilities, Card, DoResult, JudgeResult, LinkPreview, Login, PagesResult, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -411,6 +411,12 @@ class UnbrowseNode:
         if fields:
             args["fields"] = list(fields)
         return CallResult.of(self._primitive("unbrowse_call", dict(args)))
+
+    def open(self, link: str) -> LinkPreview:
+        """What an ``unbrowse://`` link names: a site's routes, or one route, as the network lists them and the chain
+        proves them. Nothing is called or paid; ``call`` a route by its id afterwards. A link that isn't one is refused.
+        """
+        return LinkPreview.of(self._primitive("unbrowse_open", {"link": link}))
 
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
