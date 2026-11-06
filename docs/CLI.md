@@ -245,7 +245,7 @@ password is the window's alone.
 | `vault add <site> <account>` | A derived password, made from the root key and never stored |
 | `vault add <site> <account> --stored` | A stored password, read from stdin |
 | `vault remove <site> <account>` | Removes the login |
-| `vault rotate <site> <account>` | A new derived password; the old one is gone |
+| `vault rotate <site> <account>` | A new derived password; the old one is gone, and the site isn't told |
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
 | `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app, once the owner allows the app-to-site list the node shows (a site claims an app on its own). Prints counts and what it left out; says to delete the export |
 | `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
