@@ -83,7 +83,9 @@ pub(super) async fn pair_of(p: &impl Provider, d: &Deployment, pr: &ProofListing
     court.pairOf(da, db).call().await.map_err(|e| e.to_string())
 }
 
-/// Commits to a fraud proof (§73.5 item 3): reveal it with `fraud_reveal` from the next epoch on. Answers the pair id.
+/// Commits to a fraud proof (§73.5 item 3): the node reveals it from the next epoch on and follows its case to the end
+/// (`cases_pass`), and `fraud_reveal` is there for the owner. The proof is kept before the commitment is sent: a receipt
+/// that times out must not leave a commitment nothing can reveal. Answers the pair id.
 pub async fn fraud_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &ProofListings) -> Result<(String, String), String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
@@ -92,8 +94,14 @@ pub async fn fraud_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &Proo
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
     let evidence = court.evidenceOf(sig_bytes(&pr.sig_a)?, sig_bytes(&pr.sig_b)?).call().await.map_err(|e| e.to_string())?;
     let c = court.commitment(pair, me, evidence).call().await.map_err(|e| e.to_string())?;
+    let at = RouteStakes::new(stakes_of(&p, &d).await?, &p).epoch().call().await.map_err(|e| e.to_string())?;
+    let pr = pr.clone();
+    let id = format!("{pair:#x}");
+    super::cases::edit_book(|b| {
+        b.cases.entry(id).or_insert(super::cases::KeptCase { proof: pr, at, revealed: false });
+    })?;
     let tx = send!(court.commit(c), "committing to the fraud proof");
-    log("Committed to a fraud proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
+    log("Committed to a fraud proof", "bond", None, &tx, Some("The node reveals it from the next epoch: the first commitment revealed takes the reporter's share".into()));
     Ok((tx, format!("{pair:#x}")))
 }
 
@@ -102,8 +110,13 @@ pub async fn fraud_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &Proo
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let pair = pair_of(&p, &d, pr).await?;
     let tx = send!(court.reveal(pr.a.sol()?, sig_bytes(&pr.sig_a)?, pr.b.sol()?, sig_bytes(&pr.sig_b)?), "revealing the fraud proof");
     log("Revealed a fraud proof", "bond", None, &tx, Some("The signer's whole bond is forfeited; its route's backers are frozen while jurors vote".into()));
+    // Revealed here or by the owner's own command, the case is followed from now on.
+    let at = RouteStakes::new(stakes_of(&p, &d).await?, &p).epoch().call().await.map_err(|e| e.to_string())?;
+    let pr = pr.clone();
+    super::cases::edit_book(|b| b.cases.entry(format!("{pair:#x}")).or_insert(super::cases::KeptCase { proof: pr, at, revealed: true }).revealed = true)?;
     Ok(tx)
 }
 
@@ -153,21 +166,21 @@ pub(super) async fn route_stakers(p: &impl Provider, stakes: Address, from: u64,
 /// Closes a case, in up to two steps (R6.16, R6.34): once its vote is over, the court decides whether the backers are
 /// spared, and the node settles every backer its proof froze (their share of the cap is burned and they are marked,
 /// unless spared); once no earlier commitment can still be revealed, `claims.vest` after the first reveal, the court
-/// pays the reporter's share. Called after both, one call does both.
+/// pays the reporter's share. Called after both, one call does both. A closed case goes straight to its backers, and a
+/// backer that can't be settled stops nobody else, so calling again takes up what is left.
 pub async fn fraud_close(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
     let p = as_signer(owner_signer(keys)?).await?;
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
-    let tx = send!(court.close(pair), "closing the fraud case");
+    let was = court.cases(pair).call().await.map_err(|e| e.to_string())?;
+    let tx = if was.closed { String::new() } else { send!(court.close(pair), "closing the fraud case") };
     let case = court.cases(pair).call().await.map_err(|e| e.to_string())?;
     let st_addr = stakes_of(&p, &d).await?;
     let st = RouteStakes::new(st_addr, &p);
-    let r = route_key(route_id)?;
-    for w in route_stakers(&p, st_addr, d.block, r).await? {
-        if !st.frozenOf(r, case.proof, w).call().await.map_err(|e| e.to_string())?.frozen.is_zero() {
-            send!(st.unfreeze(r, case.proof, w), "settling a frozen backer");
-        }
+    let (settled, failed) = super::cases::settle_backers(&st, d.block, route_key(route_id)?, case.proof).await?;
+    if !failed.is_empty() {
+        return Err(format!("settled {settled} backers, and these wait for another call: {}", failed.join("; ")));
     }
     log("Closed a fraud case", "bond", None, &tx, None);
     Ok(tx)
@@ -341,14 +354,20 @@ pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u6
     Ok((out, to))
 }
 
-/// Commits a juror's vote on a case (R6.34), answering the salt to reveal it with.
+/// Commits a juror's vote on a case (R6.34), answering the salt to reveal it with. The salt is random and kept before
+/// the commitment is sent: a juror commits once, so a salt lost to a receipt that timed out is a vote that can't be
+/// revealed. The node reveals it in the vote's last epoch by itself (`cases_pass`).
 pub async fn vote_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, accidental: bool) -> Result<(String, String), String> {
     let d = chain.deployed()?;
     let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
     let me = owner_signer(keys)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
     let court = FraudCourt::new(court_of(&p, &d).await?, &p);
-    let salt = keccak256(format!("{me:#x}/{pair:#x}/{}", store::now()).as_bytes());
+    // A vote already on chain keeps its salt: a second commitment could only revert, and writing over it loses the reveal.
+    if !court.voteCommits(pair, me).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Err("this wallet already committed a vote on the case; the node reveals it in the vote's last epoch".into());
+    }
+    let salt = super::cases::vote_salt()?;
     let c = court.voteCommitment(pair, accidental, salt, me).call().await.map_err(|e| e.to_string())?;
     // The juror's own stake is read on the routes it has counted on throughout (R6.34): every route it holds stake on,
     // in ascending order, as the court takes them.
@@ -361,6 +380,8 @@ pub async fn vote_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str
         }
     }
     routes.sort();
+    let (id, kept) = (format!("{pair:#x}"), super::cases::KeptVote { accidental, salt: format!("{salt:#x}") });
+    super::cases::edit_book(|b| drop(b.votes.insert(id, kept)))?;
     let tx = send!(court.commitVote(pair, c, routes), "committing the vote");
     Ok((tx, format!("{salt:#x}")))
 }
