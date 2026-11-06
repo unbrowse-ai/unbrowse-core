@@ -2,8 +2,8 @@
 # it from the commits' `Release:` trailers), the programs for every machine (the Mac app on Apple silicon and Intel,
 # Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
 # machine's `@unbrowse/<platform>` go to npm, then `@unbrowse/updates`, the signed metadata nodes update from
-# (.github/scripts/updates.mjs): each release goes to canary first, and updates.yml promotes, halts and refreshes it. Run
-# it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
+# (.github/scripts/updates.mjs): a release takes canary when canary is free, and updates.yml promotes, halts and refreshes
+# it. Run it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
 # signing keys, so it runs only for main, in the `release` environment (release-check.yml tests a pull request's
 # changes to the release scripts, with no secret in reach).
 name: Release
