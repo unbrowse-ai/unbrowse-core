@@ -97,7 +97,28 @@ pub fn flush(state: &mut DaemonState, all: bool) {
 /// to be written when the command succeeds ([`log_done`]), so a fill aimed at a field that wasn't
 /// there never reads as typed. Every other action is written at once.
 pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> Option<Value> {
-    if state.capture.is_none() || !LOGGED_ACTIONS.contains(&action) {
+    if state.capture.is_none() {
+        return None;
+    }
+    // Before a line is held back or skipped: a command the log doesn't record still sends what it carries, and the
+    // request that sends it is written like any other.
+    for (value, name) in credentials_carried(action, cmd) {
+        name_secret(state, &value, &name);
+    }
+    // A login the node fills from its vault comes with its reference (`as`), which the log says instead of the
+    // password. Agents can't send one: it isn't a flag the CLI parses, only a field the node puts on the request.
+    let named = cmd.get("as").and_then(Value::as_str).filter(|_| matches!(action, "fill" | "type"));
+    let typing = typed_text(action, cmd);
+    let secret = match typing {
+        _ if named.is_some() => true,
+        Some((_, field)) => field_is_secret(state, field).await,
+        None => false,
+    };
+    // From here on the log, and every request that sends it, carries the secret's name, never the secret.
+    if let (true, Some((text, _)), Some(log)) = (secret, typing, state.capture.as_mut()) {
+        log.keep_secret(text, named);
+    }
+    if !LOGGED_ACTIONS.contains(&action) {
         return None;
     }
     let selector = cmd.get("selector").and_then(Value::as_str);
@@ -114,20 +135,6 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         "navigate" => cmd.get("url").cloned(),
         _ => None,
     };
-    // A login the node fills from its vault comes with its reference (`as`), which the log says instead of the
-    // password. Agents can't send one: it isn't a flag the CLI parses, only a field the node puts on the request.
-    let named = cmd.get("as").and_then(Value::as_str).filter(|_| matches!(action, "fill" | "type"));
-    let secret = match (action, selector) {
-        _ if named.is_some() => true,
-        ("fill" | "type", Some(sel)) => field_is_secret(state, sel).await,
-        _ => false,
-    };
-    // From here on the log, and every request that sends it, carries the secret's name, never the secret.
-    if secret {
-        if let (Some(text), Some(log)) = (value.as_ref().and_then(Value::as_str), state.capture.as_mut()) {
-            log.keep_secret(text, named);
-        }
-    }
     let t = now_secs();
     // The field's own name for the learner: its name attribute, id, aria-label,
     // label text or placeholder, so routes name inputs the way a person would
@@ -149,6 +156,48 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         log.write(line);
     }
     None
+}
+
+/// The text a command types on the page, and the field it names: none means whatever has the focus.
+fn typed_text<'a>(action: &str, cmd: &'a Value) -> Option<(&'a str, Option<&'a str>)> {
+    let text = match action {
+        "fill" | "setvalue" => cmd.get("value"),
+        "type" | "keyboard" | "inserttext" => cmd.get("text"),
+        _ => None,
+    };
+    Some((text?.as_str()?, cmd.get("selector").and_then(Value::as_str)))
+}
+
+/// The credentials a command carries, each with the name the log says instead. What makes one a secret is what it is, so
+/// the rule reads the command's fields, not its action: a `password` on any command, and the form HTTP Basic sends it in,
+/// which is what a request's headers then carry.
+fn credentials_carried(action: &str, cmd: &Value) -> Vec<(String, String)> {
+    let Some(password) = cmd.get("password").and_then(Value::as_str) else { return Vec::new() };
+    let username = cmd.get("username").and_then(Value::as_str).unwrap_or_default();
+    let who = cmd.get("name").and_then(Value::as_str).unwrap_or(username);
+    let mut carried = vec![(password.to_string(), format!("secret:{action}:{who}"))];
+    if action == "credentials" {
+        let basic = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{username}:{password}"));
+        carried.push((basic, format!("secret:basic:{who}")));
+    }
+    carried
+}
+
+/// Says `name` instead of `value` from now on, in every line the log writes. The name starts as the log's own do, so the
+/// learner reads it as a value only the owner has. Any length: this is a password by what it is, not by the look of it.
+pub fn name_secret(state: &mut DaemonState, value: &str, name: &str) {
+    if let Some(log) = state.capture.as_mut() {
+        log.keep_secret(value, Some(name));
+    }
+}
+
+/// Names `text` if the field it is going to is a secret one, for a command that finds its field itself (`find`, `getby*`).
+pub async fn name_if_secret(state: &mut DaemonState, field: &str, text: &str) {
+    if state.capture.is_some() && field_is_secret(state, Some(field)).await {
+        if let Some(log) = state.capture.as_mut() {
+            log.keep_secret(text, None);
+        }
+    }
 }
 
 /// Writes a typed action [`log_action`] held back, once its command succeeded.
@@ -267,9 +316,29 @@ async fn option_values(state: &DaemonState, selector: &str, chosen: Value) -> Va
         .unwrap_or(chosen)
 }
 
-async fn field_is_secret(state: &DaemonState, selector: &str) -> bool {
+/// What makes a field's value a secret, read from the field.
+const SECRET_FIELD: &str = "(e) => { const a = (e.autocomplete || '').toLowerCase(); \
+    return e.type === 'password' || a.includes('password') || a === 'one-time-code' || a.startsWith('cc-'); }";
+
+/// Whether a field is the kind whose value is secret. Reads the field named, or with none the one with the focus: typing
+/// with no selector goes wherever the focus is, in the page or in a frame of it.
+async fn field_is_secret(state: &DaemonState, selector: Option<&str>) -> bool {
     let Some(mgr) = state.browser.as_ref() else { return false };
     let Ok(session_id) = mgr.active_session_id() else { return false };
+    let Some(selector) = selector else {
+        let focused = format!(
+            "(() => {{ let e = document.activeElement; for (;;) {{ \
+             const inner = e && (e.shadowRoot ? e.shadowRoot.activeElement : e.contentDocument ? e.contentDocument.activeElement : null); \
+             if (!inner) break; e = inner; }} return !!e && ({SECRET_FIELD})(e); }})()"
+        );
+        for sid in std::iter::once(session_id).chain(state.active_iframe_sessions.iter().map(String::as_str)) {
+            let read = mgr.client.send_command("Runtime.evaluate", Some(json!({ "expression": focused, "returnByValue": true })), Some(sid));
+            if read.await.ok().and_then(|r| r.get("result")?.get("value")?.as_bool()).unwrap_or(false) {
+                return true;
+            }
+        }
+        return false;
+    };
     let Ok((object_id, sid)) = super::element::resolve_element_object_id(
         &mgr.client,
         session_id,
@@ -281,8 +350,7 @@ async fn field_is_secret(state: &DaemonState, selector: &str) -> bool {
     else {
         return false;
     };
-    let check = "function() { const a = (this.autocomplete || '').toLowerCase(); \
-        return this.type === 'password' || a.includes('password') || a === 'one-time-code' || a.startsWith('cc-'); }";
+    let check = format!("function() {{ return ({SECRET_FIELD})(this); }}");
     mgr.client
         .send_command(
             "Runtime.callFunctionOn",
@@ -334,6 +402,25 @@ pub fn socket_line(method: &str, params: &Value) -> Option<Value> {
 #[cfg(test)]
 mod unread_tests {
     use super::*;
+
+    /// A password is a credential on whichever command brings it, and HTTP Basic's is carried in the form its header sends.
+    #[test]
+    fn a_password_is_named_on_any_command_that_carries_it() {
+        let saved = credentials_carried("auth_save", &json!({ "name": "shop", "username": "me", "password": "pw" }));
+        assert_eq!(saved, [("pw".to_string(), "secret:auth_save:shop".to_string())]);
+        let basic = credentials_carried("credentials", &json!({ "username": "me", "password": "pw" }));
+        assert_eq!(basic[1], ("bWU6cHc=".to_string(), "secret:basic:me".to_string()));
+        assert!(credentials_carried("fill", &json!({ "value": "pw" })).is_empty(), "a typed value is judged by its field");
+    }
+
+    /// Every command that types text is read for where it goes: with no selector, that is the focused field.
+    #[test]
+    fn text_is_read_from_every_command_that_types() {
+        assert_eq!(typed_text("setvalue", &json!({ "selector": "#a", "value": "v" })), Some(("v", Some("#a"))));
+        assert_eq!(typed_text("keyboard", &json!({ "subaction": "type", "text": "v" })), Some(("v", None)));
+        assert_eq!(typed_text("inserttext", &json!({ "text": "v" })), Some(("v", None)));
+        assert_eq!(typed_text("click", &json!({ "selector": "#a" })), None);
+    }
 
     /// A call whose answer nobody read is written once it has waited, or as the session closes; one with no answer yet,
     /// and one still inside its wait, are left for the page to finish.
