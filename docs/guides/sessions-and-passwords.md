@@ -96,7 +96,8 @@ key. Read the risk before you rely on it, and turn it off for a site with
 prompt is refused at once, so the site offers its other ways in (Google's "Try another way") instead of waiting for good;
 the password and any second step are then the site's as usual. Cards are filled by reference
 (`vault:card:<label>:<field>`). Cards are the one payment the node asks about. With no limit set, every checkout asks. Set a
-limit with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only what costs more than that asks.
+limit in the app (Vault, Card limits) or with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only
+what costs more than that asks.
 The node can't see what a checkout really charges: it goes by the amount the agent states, which on a page must also be on
 the page, so give a limit only to agents and sites you trust. Every payment that goes without asking is in Activity.
 

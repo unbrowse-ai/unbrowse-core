@@ -24,7 +24,7 @@ const Slot = struct {
 };
 
 /// What an action's answer is for, so the app can take it.
-pub const Tag = enum { generic, settings, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, close };
+pub const Tag = enum { generic, settings, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, open_link, card_limit, close };
 
 pub const Done = struct {
     tag: Tag,
