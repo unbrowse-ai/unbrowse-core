@@ -179,6 +179,8 @@ pub struct BrowserMint {
     /// scores accumulate across runs. The difference between a fresh profile
     /// (challenged every time) and a warm one (passes without a click).
     pub profile: Option<String>,
+    /// Try the page's controls once it has settled (`MintOptions::try_controls`): only in a profile with no account.
+    pub try_controls: bool,
     /// Where pictures of the walk go while it runs, for whoever watches it.
     pub frames: Option<agent_browser_core::screencast::FrameSink>,
 }
@@ -528,6 +530,7 @@ impl BrowserMint {
             frames: self.frames.clone(),
             // Learning wants the site's data calls, and many pages make them only when the reader asks for more.
             browse: true,
+            try_controls: self.try_controls,
             // The walk presents the browser's own connection. A site reads the
             // handshake it was given, and one answered from Rust is not the
             // browser the identity above claims to be. The proxy is for the

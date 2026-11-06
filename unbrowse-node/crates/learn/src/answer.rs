@@ -242,7 +242,20 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
     if detour(asked, &got.url) {
         return Some(format!("the site sent it to another page ({}) that names this one to come back to: a sign-in or a wall", got.url.path()));
     }
+    if sent_to_sign_in(asked, got) {
+        return Some(format!("the site sent it to another page ({}), which asks for a password: the session is gone", got.url.path()));
+    }
     None
+}
+
+/// Whether a read landed on another page than the one asked, and that page asks for a password: a site that answers a
+/// lost session with its sign-in page says 200, and only where it landed tells that from the page asked for.
+fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
+    let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
+    moved && got.response_body.as_deref().is_some_and(|b| {
+        let password = scraper::Selector::parse("input[type=password i]").expect("static selector");
+        crate::page::is_html(b) && scraper::Html::parse_document(b).select(&password).next().is_some()
+    })
 }
 
 #[cfg(test)]
@@ -380,4 +393,21 @@ mod tests {
         assert!(!found_nothing(&write, &asked, &page("<html><body>No results for zqxjvbnmqw</body></html>")));
     }
 
+
+    /// The walk that exposed it: a lost session's `/secure` redirects to `/login`, which answers 200 with a form. Nothing
+    /// names the page asked for, so only where it landed says so. A page that moved elsewhere, or a sign-in page asked for
+    /// by name, is a page like any other.
+    #[test]
+    fn a_read_sent_to_a_password_form_has_lost_its_session() {
+        let asked = url::Url::parse("https://shop.example/secure").unwrap();
+        let form = "<html><body><form><input name=u><input type=password name=p></form></body></html>";
+        let mut got = ex("GET", "https://shop.example/login", 200, form);
+        got.response_mime = "text/html".into();
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &got).is_some_and(|w| w.contains("password")));
+        let at_login = url::Url::parse("https://shop.example/login").unwrap();
+        assert_eq!(replayed_not_an_answer(&step("GET", 200), &at_login, &got), None, "the sign-in page itself, asked for");
+        let mut moved = ex("GET", "https://shop.example/new-home", 200, "<html><body><h1>Lamps</h1></body></html>");
+        moved.response_mime = "text/html".into();
+        assert_eq!(replayed_not_an_answer(&step("GET", 200), &asked, &moved), None, "a page that moved is still the page");
+    }
 }

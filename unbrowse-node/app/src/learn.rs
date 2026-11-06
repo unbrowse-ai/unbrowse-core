@@ -226,6 +226,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         cdp_endpoint = crate::browse::browser_in(&host, &profile);
     }
     let mut mint = BrowserMint {
+        try_controls: false,
         // The walk runs in process; a step it falls back to the program for runs the node's own.
         browser: crate::browse::step_program().unwrap_or_else(|| "in-process".into()),
         session: session.clone(),
@@ -581,13 +582,13 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // without them.
     let lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
     let trace = &lean;
-    let (target, cursors) = first_of_repeats(trace, &picked);
+    let (target, readings) = first_of_repeats(trace, &picked);
     let mut graph = unbrowse_learn::build(std::slice::from_ref(trace), |e| {
         e.method == target.method && e.url == target.url && e.request_body == target.request_body
     })
     .map_err(|e| format!("couldn't build the route: {e}"))?;
     if let Some(step) = graph.steps.last_mut() {
-        drop_cursors(step, &cursors, &target);
+        readings.iter().for_each(|r| unbrowse_learn::paging::apply(step, r));
         // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
         step.on_load = on_load && (200..300).contains(&target.status) && target.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && !target.echoes_its_request();
     }
@@ -622,7 +623,12 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
         hex::encode(&h[..8])
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
-    let route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
+    let offered = offered_by(&target, &readings, &mut graph);
+    let mut route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
+    route.paging = offered.paging;
+    for i in &mut route.inputs {
+        i.options = offered.keys.get(&i.name).cloned().unwrap_or_default();
+    }
     // No session is kept for a host the owner excluded; the route itself is refused when it is kept.
     if let Some(name) = jar.filter(|_| !held.is_empty() && store::excluded_host(&route, &store::load_settings().excluded).is_none()) {
         let path = store::jar_path(&name);
@@ -631,6 +637,59 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
     }
     Ok(route)
+}
+
+/// What the target can do besides what the walk asked of it: what its repeats showed, and, when it is a page, what the
+/// page offers in its own markup (`controls::read`), each query key of it an input the route now takes. A value the
+/// call already sends stands as its default; an input of the caller's keeps its place and gains the choices.
+fn offered_by(target: &Exchange, readings: &[unbrowse_learn::paging::Reading], graph: &mut unbrowse_learn::Graph) -> unbrowse_learn::controls::Controls {
+    use unbrowse_learn::{controls::Choice, paging::Reading, slots::Loc, Class};
+    let mut offered = unbrowse_learn::controls::Controls::default();
+    for r in readings {
+        match r {
+            Reading::Paging { paging, .. } if offered.paging.is_none() => offered.paging = Some(paging.clone()),
+            Reading::Choice { name, values, .. } => {
+                offered.keys.insert(name.clone(), values.iter().map(|v| Choice { value: v.clone(), label: None }).collect());
+            }
+            _ => {}
+        }
+    }
+    let Some(step) = graph.steps.last_mut() else { return offered };
+    let page = target.response_body.as_deref().filter(|_| target.is_main_document() && target.method.eq_ignore_ascii_case("GET"));
+    let Some(page) = page else { return offered };
+    let read = unbrowse_learn::controls::read(page, &target.url);
+    let mut bind = |key: &str, sample: Option<&str>| {
+        let loc = Loc::Query(key.to_string());
+        match step.fields.iter_mut().find(|f| f.loc == loc) {
+            // The page's own value for it: a caller may set another, and a call that doesn't keeps this one.
+            Some(f) => {
+                if let Class::Constant { value, .. } | Class::Unconfirmed { value } = &f.class {
+                    f.class = Class::Input { name: key.to_string(), secret: false, default: Some(value.clone()), optional: true };
+                }
+            }
+            None => unbrowse_learn::paging::place_optional(step, &loc, key, sample),
+        }
+    };
+    if offered.paging.is_none() {
+        if let Some(p) = read.paging {
+            bind(p.input(), None);
+            offered.paging = Some(p);
+        }
+    }
+    for (key, choices) in read.keys {
+        if offered.paging.as_ref().is_some_and(|p| p.input() == key) {
+            continue;
+        }
+        bind(&key, choices.first().map(|c| c.value.as_str()));
+        let held = offered.keys.entry(key).or_default();
+        for c in choices {
+            match held.iter_mut().find(|h| h.value == c.value) {
+                Some(h) => h.label = h.label.take().or(c.label),
+                None => held.push(c),
+            }
+        }
+    }
+    offered
 }
 
 fn save_learned(route: Route, who: &str) -> Result<Route, String> {
@@ -669,18 +728,16 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     Ok(route)
 }
 
-/// Whether two requests to one address are the same operation, as a repeat of a call for the next page is: the same
-/// query keys, and the same value wherever both hold one that reads as a name (letters, no digits: `method=…`, a
-/// body's `operationName`), the caller's own values aside. A cursor or a page token carries digits and may differ;
-/// another method at the same address (`photos.search` beside `tags.getRelated`) is another call.
+/// Whether two requests to one address are the same operation, as a repeat of a call for the next page or with a filter
+/// set is: the same query keys, and the same value wherever both bodies hold, at their top, one that reads as a name
+/// (letters, no digits: a GraphQL `operationName`), the caller's own values aside. A cursor, or a filter's choice (a
+/// query's `sort=price`, a body's variables) may differ; another method at the same address (`method=photos.search`
+/// with its own keys, beside `tags.getRelated`) is another call.
 fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, asked: &[&str]) -> bool {
     let name = |v: &str| !v.is_empty() && v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit()) && !asked.contains(&v);
     let query = |e: &unbrowse_learn::Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<std::collections::BTreeMap<_, _>>();
     let (qa, qb) = (query(a), query(b));
     if qa.keys().ne(qb.keys()) {
-        return false;
-    }
-    if qa.iter().any(|(k, va)| qb.get(k).is_some_and(|vb| name(va) && name(vb) && va != vb)) {
         return false;
     }
     let json = |e: &unbrowse_learn::Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
@@ -692,12 +749,13 @@ fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, as
     }
 }
 
-/// When the reader asked for more, the walk holds the same call several times, one per page. The route is the
-/// first of them that sends what the caller asked for (the same call made before it, as the page opened with
-/// nothing typed yet, asked for something else), and whatever changed between it and the ones after it while the
-/// caller's values stayed put is the paging cursor (an offset, a page token): replayed, it would pin a new query to
-/// the old search's next page. A slot holding one of the caller's values is theirs, never a cursor.
-fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exchange) -> (unbrowse_learn::Exchange, Vec<unbrowse_learn::Loc>) {
+/// When the reader asked for more, or set a filter, the walk holds the same call several times. The route is the
+/// first of them that sends what the caller asked for (the same call made before it, as the page opened with nothing
+/// typed yet, asked for something else), and whatever changed between it and the ones after it while the caller's
+/// values stayed put says what the call can do besides (`paging::read`): read on, or take a choice. Replayed as it
+/// stood, such a value would pin a new query to the old search's next page, so the first call's value is the default.
+/// A slot holding one of the caller's values is theirs.
+fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exchange) -> (unbrowse_learn::Exchange, Vec<unbrowse_learn::paging::Reading>) {
     use unbrowse_learn::slots::slots;
     // A repeat that answered with nothing (a challenge's first load of the page, an interstitial the page replaced at
     // once) isn't the call, whatever it sent: the copy that answered is.
@@ -718,38 +776,8 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     if repeats.len() < 2 {
         return (first, Vec::new());
     }
-    let cursors = slots(&first)
-        .into_iter()
-        .filter(|s| !asked.contains(&s.value.as_str()))
-        .filter(|s| repeats[1..].iter().any(|r| slots(r).iter().find(|o| o.loc == s.loc).is_some_and(|o| o.value != s.value && !asked.contains(&o.value.as_str()))))
-        .map(|s| s.loc)
-        .collect();
-    (first, cursors)
-}
-
-/// Keeps the paging cursors at the first call's values, so the call asks for the first page: a value the site
-/// requires (a chart's `timeframe`, which changed as the page's tabs were clicked) is still sent. A cursor in a JSON
-/// body is left out of it.
-fn drop_cursors(step: &mut unbrowse_learn::Step, cursors: &[unbrowse_learn::Loc], first: &unbrowse_learn::Exchange) {
-    use unbrowse_learn::{Body, Loc};
-    let firsts = unbrowse_learn::slots::slots(first);
-    step.fields.retain(|f| !cursors.contains(&f.loc) || !matches!(f.loc, Loc::Json(_)));
-    for f in step.fields.iter_mut().filter(|f| cursors.contains(&f.loc)) {
-        if let Some(s) = firsts.iter().find(|s| s.loc == f.loc) {
-            f.class = unbrowse_learn::graph::Class::Constant { value: s.value.clone(), origin: None };
-        }
-    }
-    if let Some(Body::Json { template, types }) = step.body.as_mut() {
-        for c in cursors {
-            if let Loc::Json(pointer) = c {
-                types.remove(pointer);
-                let (parent, key) = pointer.rsplit_once('/').unwrap_or(("", pointer));
-                if let Some(serde_json::Value::Object(o)) = template.pointer_mut(parent) {
-                    o.remove(key);
-                }
-            }
-        }
-    }
+    let readings = unbrowse_learn::paging::read(&first, &repeats[1..], &asked);
+    (first, readings)
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -1338,14 +1366,15 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
 /// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
 #[cfg(test)]
 pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'static str), String> {
-    learn_goal_as(walks, url, goal, "You", &no_eye)
+    learn_goal_as(walks, url, goal, "You", &no_eye, None)
 }
 
 /// The same, for agent `who`, with the walk reported to `eye` as it happens.
-pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink) -> Result<(Route, &'static str), String> {
+/// `node` opens the vault, should the walk find the site asking for a sign-in the node knows.
+pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), String> {
     let id = walk_id(url);
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
-    let r = pick_and_keep(walks, url, goal, who, &id, eye);
+    let r = pick_and_keep(walks, url, goal, who, &id, eye, node);
     if let Err(e) = &r {
         eye(Eye::Failed { walk: id, error: e.clone() });
     }
@@ -1440,9 +1469,42 @@ fn pass_over(view: &mut WalkView, trace: &Trace, rejected: &[unbrowse_learn::Ste
     view.candidates.retain(|c| trace.exchanges.get(c.index).is_none_or(|e| !is_rejected(rejected, e)));
 }
 
-fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink) -> Result<(Route, &'static str), String> {
+/// The choice the site asked again on this walk, if its last page is a question the owner's browsing answered.
+fn choice_asked(trace: &Trace, site: &str) -> Option<unbrowse_learn::setup::Setup> {
+    let page = trace.exchanges.iter().rfind(|e| e.is_main_document() && e.status < 400)?;
+    let read = unbrowse_learn::page::read(page.response_body.as_deref()?, &page.url);
+    crate::setups::load(site).into_iter().find(|s| s.asked_by(&read))
+}
+
+/// The sign-in the node knows for `site`, when the walk of `url` was sent to the page it starts on.
+fn sign_in_asked(trace: &Trace, url: &str, site: &str) -> Option<unbrowse_learn::setup::Setup> {
+    let landed = trace.exchanges.iter().rfind(|e| e.is_main_document() && (200..300).contains(&e.status))?;
+    let same = |a: &url::Url, b: &url::Url| a.host_str() == b.host_str() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
+    if url::Url::parse(url).ok().is_some_and(|asked| same(&asked, &landed.url)) {
+        return None;
+    }
+    crate::setups::load(site).into_iter().find(|s| s.kind == unbrowse_learn::setup::Kind::SignIn && url::Url::parse(&s.page).ok().is_some_and(|p| same(&p, &landed.url)))
+}
+
+fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), String> {
     let mut view = walk_as(walks, url, id, who, eye)?;
     by_loading(goal)?;
+    // The site asked what the owner's browsing already answered once: a question, or the sign-in its page was sent to.
+    // It is answered the same way, in the browser the walk then runs in, so the walk reads what that leads to.
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let site = site_of(&host);
+    let asked = {
+        let guard = walks.0.locked();
+        guard.get(&view.walk).and_then(|w| choice_asked(&w.trace, &site).or_else(|| node.and_then(|_| sign_in_asked(&w.trace, url, &site))))
+    };
+    if let Some(setup) = asked {
+        let done = crate::setups::run(&setup, &site, who, node);
+        let again = done.is_ok().then(|| walk_as(walks, url, id, who, eye));
+        crate::browse::heal_done(&site);
+        if let Some(again) = again {
+            view = again?;
+        }
+    }
     let guard = walks.0.locked();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
     // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
@@ -1500,6 +1562,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         steps: route.steps,
         inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
     });
+    try_the_page_later(&route);
     Ok((route, by))
 }
 
@@ -1516,6 +1579,112 @@ fn by_loading(goal: &str) -> Result<(), String> {
 
 /// Why a walk kept no route: the page has to be driven.
 const NEEDS_HANDS: &str = "loading the page sends no call that answers the goal: it needs clicks or typing";
+
+/// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found.
+fn try_the_page_later(route: &Route) {
+    if !cfg!(test) && !route.write && !route.tried_page && route.socket.is_none() && route.fetched.is_none() {
+        let id = route.id.clone();
+        std::thread::spawn(move || try_the_page(&id));
+    }
+}
+
+/// Finds what the route's page offers by trying it: its filters and sort, one at a time, and its next page. A click on a
+/// page can change what an account holds, so this runs in a new, empty profile, thrown away after: nothing in it is signed
+/// in, whatever the page does. A site that won't answer an empty profile simply shows nothing here.
+fn try_the_page(id: &str) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let Ok(_one) = ONE_AT_A_TIME.try_lock() else { return };
+    let settings = store::load_settings();
+    let Some(route) = store::load_route(id).filter(|r| !settings.paused && store::excluded_host(r, &settings.excluded).is_none()) else { return };
+    let Some(host) = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)) else { return };
+    let dir = std::env::temp_dir().join("unbrowse-node-tries").join(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    let session = format!("try_{id}");
+    let mut mint = BrowserMint {
+        try_controls: true,
+        browser: crate::browse::step_program().unwrap_or_else(|| "in-process".into()),
+        session: session.clone(),
+        capture_dir: dir.clone(),
+        profile: Some(dir.join("profile").to_string_lossy().into_owned()),
+        _host: host,
+        user_agent: None,
+        cdp_endpoint: None,
+        frames: None,
+    };
+    let walked = url::Url::parse(&route.root).ok().map(|u| mint.mint(&u));
+    let trace = walked.filter(Result::is_ok).and_then(|_| trace_from_walk(&dir, &session));
+    let _ = std::fs::remove_dir_all(&dir);
+    let found = store::update_route(id, |r| {
+        r.tried_page = true;
+        if let Some(t) = &trace {
+            what_the_page_took(r, t);
+        }
+    });
+    if let Ok(Some(r)) = found {
+        eprintln!("   [try] {}: takes {}", r.what, r.inputs.iter().filter(|i| i.optional).map(|i| i.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+}
+
+/// Takes in what the page's own calls did when its controls were tried (`trace`): the values the route's target sent
+/// differently, read as any repeats are (`paging::read`). A value the route holds another way (one from an earlier
+/// answer, the session's) stays what it is, and nothing is taken from a call the route doesn't make.
+fn what_the_page_took(route: &mut Route, trace: &Trace) {
+    use unbrowse_learn::{controls::Choice, paging::Reading, Class};
+    let Some(step) = route.graph.steps.last_mut() else { return };
+    let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return };
+    let repeats: Vec<&Exchange> = trace.exchanges.iter().filter(|e| e.method == step.method && e.url.host_str() == at.host_str() && e.url.path() == at.path()).filter(|e| (200..300).contains(&e.status)).collect();
+    let Some((first, rest)) = repeats.split_first() else { return };
+    let asked: Vec<&str> = route.inputs.iter().filter(|i| !i.optional).filter_map(|i| i.default.as_deref()).collect();
+    let taken = |r: &Reading, loc: &unbrowse_learn::Loc, name: &str| {
+        let open = step.fields.iter().find(|f| f.loc == *loc).is_none_or(|f| matches!(f.class, Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Input { optional: true, .. }));
+        let free = !route.inputs.iter().any(|i| i.name == name && !i.optional);
+        (open && free).then(|| r.clone())
+    };
+    let readings: Vec<Reading> = unbrowse_learn::paging::read(first, rest, &asked)
+        .iter()
+        .filter_map(|r| match r {
+            Reading::Paging { loc, paging, .. } => taken(r, loc, paging.input()),
+            Reading::Choice { loc, name, .. } => taken(r, loc, name),
+            Reading::Pinned { .. } => None,
+        })
+        .collect();
+    readings.iter().for_each(|r| unbrowse_learn::paging::apply(step, r));
+    let kept = std::mem::take(&mut route.inputs);
+    let Some(fresh) = Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()) else {
+        route.inputs = kept;
+        return;
+    };
+    route.inputs = fresh.inputs;
+    for i in &mut route.inputs {
+        let had = kept.iter().find(|k| k.name == i.name);
+        i.options = had.map(|k| k.options.clone()).unwrap_or_default();
+        i.default = i.default.take().or(had.and_then(|k| k.default.clone()));
+    }
+    for r in readings {
+        match r {
+            Reading::Paging { paging, .. } => route.paging = route.paging.take().or(Some(paging)),
+            Reading::Choice { name, values, .. } => {
+                if let Some(i) = route.inputs.iter_mut().find(|i| i.name == name) {
+                    for value in values {
+                        if !i.options.iter().any(|c| c.value == value) {
+                            i.options.push(Choice { value, label: None });
+                        }
+                    }
+                }
+            }
+            Reading::Pinned { .. } => {}
+        }
+    }
+}
+
+/// Reads what the site's browsing shows it needs done (`setups::note`), apart from any learning.
+pub fn note_setups(site: &str) {
+    let site = site_of(site);
+    let _ = from_log(&site, Marks::read(&site).at, |session| {
+        crate::setups::note(&site, session);
+        Ok(())
+    });
+}
 
 /// Learns as the agent browses, with nobody asking: run after every command in the node's browser. A call that
 /// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
@@ -1555,6 +1724,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
     let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
     let outcome = from_log(&site, marks.at, |session| {
+        crate::setups::note(&site, session);
         learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
     });
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
@@ -1731,7 +1901,7 @@ fn browsed_from(site: &str, start: u64) -> Result<unbrowse_learn::session::Sessi
     // What the agent read off the pages, as actions of its own: the browser records what was done, the node what
     // was read.
     for (t, text) in crate::browse::reads(site) {
-        session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, value: Some(text), secret: false });
+        session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, locator: None, value: Some(text), secret: false });
     }
     session.actions.sort_by(|a, b| a.t.total_cmp(&b.t));
     Ok(session)
@@ -1749,7 +1919,7 @@ fn known(route: &Route) -> Option<Route> {
 
 /// The host's jar takes the cookies the node's browser would send it now: the session a route browsed again runs
 /// with from then on.
-fn refresh_jar(host: &str, site: &str) {
+pub(crate) fn refresh_jar(host: &str, site: &str) {
     let excluded = store::load_settings().excluded;
     if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
         return;
@@ -1784,6 +1954,7 @@ fn keep_browsed(mut route: Route, site: &str, who: &str, id: &str, eye: Sink) ->
         steps: route.steps,
         inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
     });
+    try_the_page_later(&route);
     Ok(route)
 }
 
@@ -1948,7 +2119,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
     for p in &pieces {
         if let Piece::Input { name } = p {
             if let (Some((_, v, secret)), false) = (values.iter().find(|(n, _, _)| n == name), inputs.iter().any(|i| &i.name == name)) {
-                inputs.push(RouteInput { name: name.clone(), secret: *secret, default: (!secret).then(|| v.clone()), file: false });
+                inputs.push(RouteInput { name: name.clone(), secret: *secret, default: (!secret).then(|| v.clone()), file: false, optional: false, options: Vec::new() });
             }
         }
     }
@@ -1962,6 +2133,8 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         None => format!("Send {} over the socket on {}", if word.is_empty() { "a message".to_string() } else { word.clone() }, site_of(&site)),
     };
     Ok(Route {
+        paging: None,
+        tried_page: false,
         id,
         site,
         what,
@@ -2455,6 +2628,74 @@ mod tests {
         assert!(cursors.is_empty());
     }
 
+    /// A walk that read on holds the call twice, a page apart. The route answers the caller's search from the list's
+    /// start, and says how to read on from it.
+    #[test]
+    fn a_route_reads_on_from_what_its_repeats_showed() {
+        let url = "https://shop.example/search?q=desk%20lamp";
+        let answer = |n: u32| serde_json::json!({ "results": [{ "id": n, "title": format!("desk lamp {n}") }] }).to_string();
+        let trace = Trace {
+            exchanges: vec![
+                walked("GET", "https://shop.example/api/search?q=desk+lamp&page=1", &answer(1), false),
+                walked("GET", "https://shop.example/api/search?q=desk+lamp&page=2", &answer(2), false),
+            ],
+            inputs: walk_inputs(url, &[]),
+        };
+        let route = route_of(&trace, 0, "search lamps", url, true).unwrap();
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
+        let page = route.inputs.iter().find(|i| i.name == "page").expect("the route takes the page");
+        assert_eq!(page.default.as_deref(), Some("1"), "a call that says nothing asks for the first page");
+    }
+
+    /// What a server-rendered list offers in its own markup becomes what its route takes, with nothing clicked: a
+    /// value left unset isn't sent, so the call is the page as it was walked.
+    #[test]
+    fn a_page_route_takes_what_the_page_offers() {
+        let url = "https://shop.example/search?q=desk";
+        let page = r#"<html><body><h1>desk lamps</h1><ul><li>desk lamp</li></ul>
+            <form action="/search"><input name="q"><select name="sort"><option value="price">Price</option><option value="new">Newest</option></select></form>
+            <a href="?q=desk&pg=2">2</a><a href="?q=desk&pg=3">3</a></body></html>"#;
+        let trace = Trace { exchanges: vec![walked("GET", url, page, true)], inputs: walk_inputs(url, &[]) };
+        let route = route_of(&trace, 0, "search lamps", url, true).unwrap();
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "pg".into(), step: 1 }));
+        let sort = route.inputs.iter().find(|i| i.name == "sort").expect("the page offers a sort");
+        assert!(sort.optional && sort.default.is_none());
+        assert_eq!(sort.options.iter().map(|c| c.label.as_deref().unwrap()).collect::<Vec<_>>(), ["Price", "Newest"]);
+        assert!(route.inputs.iter().any(|i| i.name == "q" && !i.optional), "the search stays the caller's");
+    }
+
+    /// What trying the page showed goes onto the route already kept: the filter each control sent, offered as an input,
+    /// and left unsent until a caller sets it. The caller's own search stays theirs, and nothing moves a session value.
+    #[test]
+    fn trying_the_page_adds_what_its_controls_sent() {
+        let url = "https://shop.example/search?q=desk%20lamp";
+        let answer = serde_json::json!({ "results": [{ "id": 1, "title": "desk lamp" }] }).to_string();
+        let call = |query: &str| walked("GET", &format!("https://shop.example/api/search?q=desk+lamp{query}"), &answer, false);
+        let learned = Trace { exchanges: vec![call("")], inputs: walk_inputs(url, &[]) };
+        let mut route = route_of(&learned, 0, "search lamps", url, true).unwrap();
+        let tried = Trace { exchanges: vec![call(""), call("&material=brass"), call(""), call("&sort=price_asc"), call("&page=2")], inputs: Vec::new() };
+        what_the_page_took(&mut route, &tried);
+        let input = |n: &str| route.inputs.iter().find(|i| i.name == n);
+        assert_eq!(input("material").unwrap().options.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["brass"]);
+        assert!(input("material").unwrap().optional && input("material").unwrap().default.is_none());
+        assert!(input("sort").unwrap().optional);
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
+        assert!(!input("q").unwrap().optional, "the search is the caller's");
+    }
+
+    /// The page's trial walk is no reason to change a call it didn't make.
+    #[test]
+    fn trying_the_page_leaves_other_calls_alone() {
+        let url = "https://shop.example/search?q=lamp";
+        let answer = serde_json::json!({ "results": [{ "id": 1, "title": "lamp" }] }).to_string();
+        let learned = Trace { exchanges: vec![walked("GET", "https://shop.example/api/search?q=lamp", &answer, false)], inputs: walk_inputs(url, &[]) };
+        let mut route = route_of(&learned, 0, "search lamps", url, true).unwrap();
+        let before = route.inputs.len();
+        let tried = Trace { exchanges: vec![walked("GET", "https://shop.example/api/recs?slot=a", &answer, false), walked("GET", "https://shop.example/api/recs?slot=b", &answer, false)], inputs: Vec::new() };
+        what_the_page_took(&mut route, &tried);
+        assert_eq!(route.inputs.len(), before);
+    }
+
     #[test]
     fn a_call_an_agent_rejected_is_passed_over_for_the_next_pick() {
         let url = "https://shop.example/search?q=desk%20lamp";
@@ -2527,9 +2768,13 @@ mod tests {
         let photos = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=1", r#"{"photos":{"photo":[{"title":"Lighthouse at dusk"}]}}"#, false);
         let page2 = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=2", r#"{"photos":{"photo":[{"title":"Old lighthouse"}]}}"#, false);
         let trace = Trace { exchanges: vec![tags.clone(), photos.clone(), page2.clone()], inputs: vec![unbrowse_learn::Input::new("text", "lighthouse")] };
-        let (first, cursors) = first_of_repeats(&trace, &photos);
+        let (first, readings) = first_of_repeats(&trace, &photos);
         assert!(first.url.query().unwrap_or_default().contains("photos.search"), "{}", first.url);
-        assert_eq!(cursors, vec![unbrowse_learn::Loc::Query("page".into())]);
+        use unbrowse_learn::paging::Reading;
+        let loc_of = |r: &Reading| match r {
+            Reading::Paging { loc, .. } | Reading::Choice { loc, .. } | Reading::Pinned { loc } => loc.clone(),
+        };
+        assert_eq!(readings.iter().map(loc_of).collect::<Vec<_>>(), vec![unbrowse_learn::Loc::Query("page".into())]);
         assert!(!same_operation(&tags, &photos, &["lighthouse"]) && same_operation(&photos, &page2, &["lighthouse"]));
     }
 

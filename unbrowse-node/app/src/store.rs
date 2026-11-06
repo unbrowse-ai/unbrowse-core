@@ -174,6 +174,12 @@ pub struct RouteInput {
     /// or `~/.agent-browser/files`), and the call reads the file from there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file: bool,
+    /// A call needn't give it: left out, nothing is sent for it (a filter, the next page).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// The values the page offers for it, as far as the walk saw: it may take others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<unbrowse_learn::controls::Choice>,
 }
 
 impl RouteInput {
@@ -240,6 +246,12 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
+    /// How the route reads on to its list's next page, when the walk showed that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<unbrowse_learn::paging::Paging>,
+    /// The node has tried the page's own controls for this route (`learn::try_the_page`), whatever it found.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tried_page: bool,
     /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
     /// Learned from one sighting; a value is unconfirmed until a second.
@@ -393,12 +405,12 @@ impl Route {
         let mut inputs: Vec<RouteInput> = Vec::new();
         for step in &graph.steps {
             for f in &step.fields {
-                if let Class::Input { name, secret, default } = &f.class {
+                if let Class::Input { name, secret, default, optional } = &f.class {
                     if !inputs.iter().any(|i| &i.name == name) {
                         // A secret's value is never kept, unless it is a login's or a card's name in the vault: then
                         // it is how every later call signs in again, or pays (asking the owner each time).
                         let kept = default.clone().filter(|d| !*secret || crate::vault::is_ref(d));
-                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept, file: false });
+                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept, file: false, optional: *optional, options: Vec::new() });
                     }
                 }
             }
@@ -413,7 +425,7 @@ impl Route {
             };
             for name in upload.into_iter().chain(files) {
                 if !inputs.iter().any(|i| i.name == name) {
-                    inputs.push(RouteInput { name, secret: false, default: None, file: true });
+                    inputs.push(RouteInput { name, secret: false, default: None, file: true, optional: false, options: Vec::new() });
                 }
             }
         }
@@ -427,6 +439,8 @@ impl Route {
             inputs,
             steps: graph.steps.len(),
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
+            paging: None,
+            tried_page: false,
             write: unbrowse_learn::ledger::writes(target),
             provisional: graph.provisional,
             learned_at: now(),
@@ -1297,7 +1311,7 @@ mod secret_tests {
         .unwrap();
         let input = |name: &str, secret: bool, value: &str| Field {
             loc: Loc::Header(name.into()),
-            class: Class::Input { name: name.into(), secret, default: Some(value.into()) },
+            class: Class::Input { name: name.into(), secret, default: Some(value.into()), optional: false },
         };
         step.fields = vec![input("user", false, "me"), input("password", true, "vault:example.com:me"), input("code", true, "secret:2")];
         let route = Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), Graph { steps: vec![step], provisional: false, page_origin: None }).unwrap();

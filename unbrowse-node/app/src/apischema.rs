@@ -67,7 +67,8 @@ pub fn types() -> Map<String, Value> {
     let named: Vec<(&str, Value)> = vec![
         // ---- the agent API ----
         // `kind` says a file input takes a path to upload; a route listed by a node that predates file inputs has none.
-        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]) }), &["name", "default", "secret"])),
+        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(),
+            "options": list(obj(json!({ "value": s(), "label": s() }), &["value"])) }), &["name", "default", "secret"])),
         (
             "Route",
             json!({ "anyOf": [
@@ -98,7 +99,7 @@ pub fn types() -> Map<String, Value> {
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
-                    "ignored_inputs": list(s()), "inputs": list(s()), "bounties": r("BountyAsks"),
+                    "ignored_inputs": list(s()), "inputs": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
