@@ -104,6 +104,10 @@ A browser that dies comes back from the `launch` command it came from, with its 
 
 A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click left down because a dialog opened mid-click is let go once no dialog is open, whoever answered it: the daemon answers alerts itself.
 
+## A ref lives as long as its document (`native/element.rs` `ref_still_in_its_document`, `native/actions.rs` `forget_document`)
+
+A ref carries the loader of the document a snapshot numbered it in, and is refused as stale once another document is loaded, however that happened: a click that navigated, a form sent, a page's own script. Upstream fell back to role and name, so an old `@e3` pressed the next page's same-named control and reported success. The fallback still serves a node re-rendered in the same document. `setcontent` replaces every node under one loader, so it drops the refs itself. A frame selection goes with its document too (`Page.frameNavigated`, `Page.frameDetached`). `back`, `forward` and `reload` wait for the page to get there instead of a fixed pause, and a navigation or new tab that fails leaves the caller's refs and frame alone. Ref numbers carry on across a session's pages rather than restarting at `e1`.
+
 ## Long scripts, and a client that outlasts the daemon's own timeout
 
 - `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s
