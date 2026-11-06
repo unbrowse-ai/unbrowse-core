@@ -613,11 +613,13 @@ async fn evict(node: &Node, content_id: &str) {
 pub fn cached(entry: &str) -> Option<store::Route> {
     let entry: FixedBytes<32> = entry.parse().ok()?;
     let entry = format!("{entry:#x}");
-    // A kept body is run from the cache only while it passes the check a fetched body passes now: one kept before a
-    // rule was added (`recipe::check_foreign`, external security review round 4) is not run from the cache. A route
-    // whose body bytes the store let go of can't be checked again and runs as it was kept.
+    // A kept body is run from the cache only while it passes every check a fetched body passes now (`recipe::recheck`):
+    // one kept before a rule was added is not run from the cache. A route whose body bytes the store let go of can't be
+    // checked again and runs as it was kept.
     store::load_routes().into_iter().find(|r| {
-        r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_none_or(|b| recipe::verify_body(&b, &f.content_id).is_ok()))
+        r.fetched.as_ref().is_some_and(|f| {
+            f.entry_id.eq_ignore_ascii_case(&entry) && recipe::load_body(&f.content_id).is_none_or(|b| recipe::recheck(&b, &f.content_id, body_rule(&f.content_id)).is_ok())
+        })
     })
 }
 
@@ -757,40 +759,35 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
                 continue;
             }
         };
-        // The listed bytes, whatever else they are, are read by the pinned detector before anything runs them (R6.36):
-        // a leak is set aside, never run, kept or paid for again, and recorded to prove.
-        if recipe::content_id(&body) == content_id {
-            if let Some(hit) = unbrowse_detector::scan(&body).first().copied() {
-                node.share.providers().served(content_id, peer);
-                crate::leak::found(node, &v.proven, &body, hit);
-                let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
-                return Err(NoBody { why: format!("the body leaks a credential ({name}): it is set aside, and this node reports it"), dark: false, refused: true });
-            }
-        }
-        let recipe = match recipe::verify_body(&body, content_id) {
-            Ok(r) => r,
-            // Never used and never paid for: the line is written for a use, and this was none (R7.19).
-            // The listed bytes themselves are refused (they set the session, the connection or a credential of their
-            // own): every provider serves the same, so the entry is set aside and no other is asked.
-            Err(e) if recipe::content_id(&body) == content_id && e.starts_with("this route can't be shared") => {
-                node.share.providers().served(content_id, peer);
-                node.share.set_aside(content_id, &e);
-                return Err(NoBody { why: e, dark: false, refused: true });
-            }
-            Err(e) => {
+        // Every check runs before anything runs the body (`recipe::admit`): the listed bytes are read by the pinned
+        // detector (R6.36), and a body that sets the session, the connection or a credential of its own, or goes
+        // where a route this node didn't learn itself may not, is the listed one all the same: every provider serves
+        // the same, so the entry is set aside and no other is asked. Never used and never paid for: the line is
+        // written for a use, and this was none (R7.19).
+        let route = match recipe::admit(&body, l, body_rule(content_id)) {
+            Ok(route) => route,
+            Err(recipe::Refusal::NotListed(e)) => {
                 node.share.providers().failed(content_id, peer, epoch);
                 why.push(format!("a provider served a body that isn't the listed one ({e})"));
                 continue;
             }
+            Err(recipe::Refusal::Leaks(hit)) => {
+                node.share.providers().served(content_id, peer);
+                crate::leak::found(node, &v.proven, &body, hit);
+                let why = format!("{}: it is set aside, and this node reports it", recipe::Refusal::Leaks(hit));
+                return Err(NoBody { why, dark: false, refused: true });
+            }
+            Err(recipe::Refusal::SetAside(e)) => {
+                node.share.providers().served(content_id, peer);
+                node.share.set_aside(content_id, &e);
+                return Err(NoBody { why: e, dark: false, refused: true });
+            }
+            Err(recipe::Refusal::Unrunnable(e)) => {
+                node.share.providers().served(content_id, peer);
+                return Err(fail(e));
+            }
         };
         node.share.providers().served(content_id, peer);
-        // The listed body, served as listed: if it goes where a route this node didn't learn itself may not, every
-        // provider serves the same, so it is set aside and no other is asked.
-        if let Err(why) = recipe::goes_where_it_may(&recipe, body_rule(content_id)) {
-            node.share.set_aside(content_id, &why);
-            return Err(NoBody { why, dark: false, refused: true });
-        }
-        let route = recipe::into_route(recipe, l).map_err(fail)?;
         // The payer keeps the listing it paid under, with its proof: its claim of the line carries it while no claim
         // has credited the entry (R2.18, spec §76 item 2).
         listing::remember(&node.chain, &v.proven);
