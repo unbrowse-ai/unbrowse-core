@@ -613,8 +613,11 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // beside the cookies, and the route on disk only names it.
     let held = unbrowse_learn::graph::session_headers(&mut graph);
     let jar = unbrowse_learn::client::jar_name(&graph);
+    // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
+    // of which call it is, so two operations are two routes, never one that a judgment of either rewrites.
     let id = {
-        let h = Keccak256::digest(format!("{} {}", target.method, target.url).as_bytes());
+        let operation = graph.steps.last().map(operation_of).unwrap_or_default();
+        let h = Keccak256::digest(format!("{} {}{operation}", target.method, target.url).as_bytes());
         hex::encode(&h[..8])
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
@@ -1304,22 +1307,42 @@ fn is_rejected(rejected: &[unbrowse_learn::Step], e: &Exchange) -> bool {
     rejected.iter().any(|s| same_call(s, &e.method, &e.url, e.request_body.as_deref()))
 }
 
+/// The value a field fixes that names which call it is: a constant, or a value seen once that reads as a name (letters,
+/// no digits), which a key or a token never does.
+fn naming_value(class: &unbrowse_learn::graph::Class) -> Option<&String> {
+    use unbrowse_learn::graph::Class;
+    match class {
+        Class::Constant { value, .. } => Some(value),
+        Class::Unconfirmed { value } if value.chars().any(char::is_alphabetic) && !value.chars().any(|c| c.is_ascii_digit()) => Some(value),
+        _ => None,
+    }
+}
+
+/// What a step's body says of which operation it is: each body key it fixes to a naming value (`naming_value`), in
+/// order. Empty for a body that fixes none, and for no body: such a call is told apart by its address alone.
+fn operation_of(step: &unbrowse_learn::Step) -> String {
+    use unbrowse_learn::slots::Loc;
+    let mut named: Vec<String> = step
+        .fields
+        .iter()
+        .filter(|f| matches!(f.loc, Loc::Json(_) | Loc::Form(_)))
+        .filter_map(|f| naming_value(&f.class).map(|v| format!("{:?}={v}", f.loc)))
+        .collect();
+    named.sort();
+    if named.is_empty() { String::new() } else { format!(" {}", named.join("&")) }
+}
+
 /// Whether a request names the operation `step` names, where the step's template can't say it: every value the step
 /// fixes at a key of the query or the body (`method=flickr.photos.search`, a JSON body's `operationName`) is the same
 /// in the request, where the request sends that key. A template writes a fixed query value as a placeholder too, and an
 /// API that answers every operation at one address (`POST /graphql`) tells them apart only by these. A value seen once
 /// counts when it reads as a name (letters, no digits): a key or a token seen once is still free to change.
 fn names_the_same_operation(step: &unbrowse_learn::Step, u: &url::Url, body: Option<&str>) -> bool {
-    use unbrowse_learn::graph::Class;
     use unbrowse_learn::slots::Loc;
     let json: Option<serde_json::Value> = body.and_then(|b| serde_json::from_str(b).ok());
     let form: Vec<(String, String)> = body.filter(|_| json.is_none()).map(|b| url::form_urlencoded::parse(b.as_bytes()).into_owned().collect()).unwrap_or_default();
     step.fields.iter().all(|f| {
-        let fixed = match &f.class {
-            Class::Constant { value, .. } => value,
-            Class::Unconfirmed { value } if value.chars().any(char::is_alphabetic) && !value.chars().any(|c| c.is_ascii_digit()) => value,
-            _ => return true,
-        };
+        let Some(fixed) = naming_value(&f.class) else { return true };
         let sent = match &f.loc {
             Loc::Query(k) => u.query_pairs().find(|(q, _)| q == k).map(|(_, v)| v.into_owned()),
             Loc::Form(k) => form.iter().find(|(q, _)| q == k).map(|(_, v)| v.clone()),
@@ -2409,6 +2432,19 @@ mod tests {
         assert!(same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=IA&visitor=1"), None));
         assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=CA"), None), "another fixed value is another call");
         assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/t?term=lego"), None), "another path is another call");
+    }
+
+    /// Two operations at one address are two routes: their ids differ by the body's naming values, and a body that
+    /// names none (or no body) leaves the id as the address alone.
+    #[test]
+    fn two_operations_at_one_address_are_two_routes() {
+        let step = |videos: bool| -> unbrowse_learn::Step {
+            serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false, "response_shape": {},
+                "fields": [{ "loc": { "in": "json", "key": "/operationName" }, "class": "unconfirmed", "value": "SEARCH_QUERY" }, { "loc": { "in": "json", "key": "/variables/shouldIncludeVideos" }, "class": "constant", "value": videos.to_string(), "origin": null }, { "loc": { "in": "json", "key": "/variables/query" }, "class": "input", "name": "search", "secret": false, "default": "cats" }] })).unwrap()
+        };
+        assert_ne!(operation_of(&step(true)), operation_of(&step(false)));
+        let plain: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/s?q={q}", "needs_browser": false, "response_shape": {}, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }] })).unwrap();
+        assert_eq!(operation_of(&plain), "");
     }
 
     /// One address that answers many operations (a REST method in the query, a GraphQL operation in the body) tells
