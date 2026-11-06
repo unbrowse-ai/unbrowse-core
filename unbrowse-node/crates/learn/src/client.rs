@@ -444,6 +444,11 @@ impl RouteClient {
             if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why }), ledger);
             }
+            // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
+            let mut answer = answer;
+            if let (true, Some(page)) = (run.target.status >= 400, answer.as_object_mut()) {
+                page.insert("status".into(), Value::from(run.target.status));
+            }
             return (Ok(answer), ledger);
         }
         if let Some(v) = run.target.json_body_like(like) {

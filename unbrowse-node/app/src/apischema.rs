@@ -89,7 +89,7 @@ pub fn types() -> Map<String, Value> {
         ("Retry", one_of(&["as_is", "check_first", "never"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
         ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
-        ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
+        ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
         (
             "Fields",
             obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s() }), &["returned", "more", "more_total", "whole"]),

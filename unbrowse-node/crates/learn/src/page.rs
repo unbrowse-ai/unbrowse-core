@@ -127,6 +127,17 @@ fn strings(v: &Value, out: &mut Vec<String>, depth: usize) {
     }
 }
 
+/// The page's headings, in its main part where it marks one, the first few, in order.
+pub fn headings(body: &str) -> Vec<String> {
+    let doc = Html::parse_document(body);
+    let read = |selector: &str| -> Vec<String> {
+        let selector = Selector::parse(selector).expect("static selector");
+        doc.select(&selector).map(|h| h.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).take(4).collect()
+    };
+    let main = read("main h1, main h2, main h3");
+    if main.is_empty() { read("h1, h2") } else { main }
+}
+
 /// A page's answer, as a route that targets it answers: the JSON state it embeds in a `application/json` script
 /// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
 /// it is the page read.
