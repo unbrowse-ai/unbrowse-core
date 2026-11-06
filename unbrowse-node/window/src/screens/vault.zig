@@ -100,8 +100,9 @@ pub fn view(a: *App, c: *ui.Context) void {
                 a.login_kind = @intFromBool(l.code);
             }
             if (derived and look.ghost(c, "Rotate", .{})) {
-                a.hideReveal();
-                a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = l.site, .account = l.account });
+                a.open(.rotate_login);
+                a.target.set(l.site);
+                a.target2.set(l.account);
             }
             if (look.ghost(c, "Remove", .{})) {
                 a.open(.remove_login);
@@ -151,6 +152,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
     switch (a.dialog) {
         .add_login => addLogin(a, c),
         .remove_login => removeLogin(a, c),
+        .rotate_login => rotateLogin(a, c),
         .code_key => codeKey(a, c),
         .forget_session => forget(a, c),
         .import_logins => importLogins(a, c),
@@ -229,6 +231,26 @@ fn codeKey(a: *App, c: *ui.Context) void {
         const key = a.field(0);
         if (look.primary(c, "Keep code key", .{ .size = .md, .disabled = key.len == 0, .loading = a.store.isBusy("code") }))
             a.store.actWith(.close, "code", "vault_code", .{ .site = site, .account = account, .key = key });
+    }
+    _ = d.end();
+}
+
+/// What rotating does, said before it is done: the vault's password moves on, and nothing tells the site (TRUST-12).
+pub const rotate_said = "The vault makes a new password for this login. The site isn't told: it keeps the old one until you change it there, and agents signing in fail until you do. The old password can't be brought back, so show it and keep it until the site has the new one.";
+
+fn rotateLogin(a: *App, c: *ui.Context) void {
+    const site = a.target.get();
+    const account = a.target2.get();
+    const d = kit.dialog(c, "rotatelogin", &a.dialog_open, .{ .title = c.print("Rotate the password for {s} on {s}?", .{ account, site }), .description = rotate_said, .ok = "", .cancel = "" }) orelse return;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Keep this password", .{ .size = .md })) a.close();
+        if (look.danger(c, "Rotate password", .{ .loading = a.store.isBusy("rotate") })) {
+            a.hideReveal();
+            a.store.actWith(.close, "rotate", "vault_rotate", .{ .site = site, .account = account });
+        }
     }
     _ = d.end();
 }
