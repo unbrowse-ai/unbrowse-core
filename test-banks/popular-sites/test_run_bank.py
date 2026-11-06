@@ -29,6 +29,7 @@ from run_bank import (
     pick_sample,
     problems,
     read_answer,
+    record_title,
     run_site,
     shorten,
     step_that_writes,
@@ -145,6 +146,19 @@ class EvidenceTests(unittest.TestCase):
         read = read_answer({"meta": {"total": 2}, "data": {"items": [{"title": "Steel kettle", "id": 1}, {"title": "Glass kettle", "id": 2}]}})
         self.assertEqual((read["kind"], read["count"]), ("records", 2))
         self.assertEqual(read["lines"], ["Steel kettle", "Glass kettle"])
+
+    def test_a_product_is_named_by_its_title_not_the_brand_beside_it(self):
+        product = {"item": {"primary_brand": {"name": "Owala"}, "product_description": {"title": "Owala 24 oz water bottle"}}, "fulfillment": {"product_id": "9"}}
+        self.assertEqual(record_title(product), "Owala 24 oz water bottle")
+
+    def test_a_records_own_name_beats_a_title_deeper_in_it(self):
+        self.assertEqual(record_title({"name": "Ana Lim", "profile": {"title": "Ms"}}), "Ana Lim")
+
+    def test_of_two_lists_as_long_the_one_that_names_itself_is_the_records(self):
+        slots = [{"component_id": f"950463{n}-sponsored-{n}"} for n in range(3)]
+        products = [{"item": {"product_description": {"title": f"LEGO set {n}"}}} for n in range(3)]
+        for answer in ({"layout": slots, "data": products}, {"data": products, "layout": slots}):
+            self.assertEqual(read_answer(answer)["lines"], ["LEGO set 0", "LEGO set 1", "LEGO set 2"])
 
     def test_a_record_with_obfuscated_keys_is_named_by_its_longest_text(self):
         read = read_answer({"A": [{"C": "Blue Film Poster", "A?": "A", "K": {"A?": "A"}}, {"C": "Modern Poster", "A?": "A"}]})
