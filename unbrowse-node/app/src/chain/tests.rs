@@ -176,6 +176,21 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     assert!(e.contains("UNBROWSE_ARC_MAINNET_V4_MANAGER"), "the refusal names the v4 way too: {e}");
 }
 
+/// The repayment comes out of the buffer before anything swaps, and a dry run never sees it (its base fee is zero). At
+/// Arc's 20 gwei floor and 6 decimals a batch repays 6,187 units with the next block's rise, so a quiet network's buffer
+/// of a few lines' burn share waits rather than cost the node a reverted transaction each pass.
+#[test]
+fn a_buffer_the_repayment_would_swallow_sends_no_batch() {
+    let gwei = 1_000_000_000;
+    assert!(!batch_pays(U256::from(6_187), 20 * gwei, 6), "all of it would go on the repayment");
+    assert!(batch_pays(U256::from(6_188), 20 * gwei, 6), "one unit left to swap");
+    assert!(!batch_pays(U256::ZERO, 0, 6), "an empty buffer has nothing to swap, base fee or not");
+    assert!(batch_pays(U256::from(1), 0, 6), "at a base fee of zero nothing is repaid");
+    let at_18 = 6_187_500_000_000_000u64;
+    assert!(!batch_pays(U256::from(at_18), 20 * gwei, 18), "the same gas on the devnet's 18 decimals");
+    assert!(batch_pays(U256::from(at_18 + 1), 20 * gwei, 18));
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;
