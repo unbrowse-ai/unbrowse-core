@@ -1075,7 +1075,7 @@ pub async fn tap_touch(
 /// thread, so the input ack cannot arrive until the dialog is resolved;
 /// without this the command hangs until the client read timeout and the agent
 /// never sees the pending-dialog warning.
-async fn dispatch_mouse_or_dialog(
+pub(super) async fn dispatch_mouse_or_dialog(
     client: &CdpClient,
     session_id: &str,
     accept_sessions: &[&str],

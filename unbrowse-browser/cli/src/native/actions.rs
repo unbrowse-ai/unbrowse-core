@@ -617,13 +617,18 @@ pub struct PerBrowser {
     /// Background task that auto-accepts `alert` and `beforeunload` dialogs
     /// so they never block the agent.
     dialog_handler_task: Option<tokio::task::JoinHandle<()>>,
+    /// The pointer on the active page. Chrome keeps one for each page, so a button held on one tab is not held on
+    /// another: `mouse_on_other_pages` keeps the rest, and `follow_pointer_to_active_page` swaps them.
     pub mouse_state: MouseState,
+    mouse_on_other_pages: HashMap<String, MouseState>,
+    /// The page `mouse_state` is the pointer of.
+    mouse_page: Option<String>,
     /// The JavaScript dialogs (alert/confirm/prompt) now open, at most one on each page or frame: a dialog pauses the
     /// page it opened on, whichever tab is active.
     pub pending_dialogs: Vec<PendingDialog>,
-    /// A mouse button left logically down because a dialog opened between
-    /// mousePressed and mouseReleased; released when the dialog is resolved.
-    pub pending_pointer_release: Option<super::interaction::PendingRelease>,
+    /// Mouse buttons left logically down because a dialog opened between
+    /// mousePressed and mouseReleased, each released once no dialog holds its page.
+    pub pending_pointer_releases: Vec<super::interaction::PendingRelease>,
     /// Hash of launch options used for the current browser, for relaunch detection.
     launch_hash: Option<u64>,
     /// Whether browser-level auto-attach has been enabled for the current
@@ -979,6 +984,43 @@ impl DaemonState {
 
     fn reset_input_state(&mut self) {
         self.mouse_state = MouseState::default();
+        self.mouse_on_other_pages.clear();
+        self.mouse_page = None;
+    }
+
+    /// Makes `mouse_state` the active page's pointer, keeping the one it was. A new page's starts with nothing held.
+    fn follow_pointer_to_active_page(&mut self) {
+        let Some(mgr) = self.browser.as_ref() else { return };
+        let active = mgr.active_target_id().ok().map(String::from);
+        if active == self.per_browser.mouse_page {
+            return;
+        }
+        let per_browser = &mut self.per_browser;
+        if let Some(left) = per_browser.mouse_page.take() {
+            per_browser.mouse_on_other_pages.insert(left, per_browser.mouse_state);
+        }
+        per_browser.mouse_on_other_pages.retain(|page, _| mgr.has_target(page));
+        per_browser.mouse_state = active
+            .as_ref()
+            .and_then(|page| per_browser.mouse_on_other_pages.remove(page))
+            .unwrap_or_default();
+        per_browser.mouse_page = active;
+    }
+
+    /// Records a button let go on the page or frame `session_id`, which needn't be the active one.
+    fn button_let_go(&mut self, session_id: &str) {
+        let elsewhere = self.browser.as_ref().and_then(|mgr| {
+            let page = self.per_browser.mouse_on_other_pages.keys().find(|page| mgr.session_id_for_target(page) == Some(session_id));
+            page.cloned()
+        });
+        if let Some(mouse) = elsewhere.and_then(|page| self.per_browser.mouse_on_other_pages.get_mut(&page)) {
+            mouse.buttons = 0;
+            return;
+        }
+        self.per_browser.mouse_state.buttons = 0;
+        if let Ok(mut cursor) = self.recording_state.shared_cursor.lock() {
+            cursor.record(self.per_browser.mouse_state.x, self.per_browser.mouse_state.y, 0);
+        }
     }
 
     /// Create state with an optional stream client slot and server instance
@@ -3450,6 +3492,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
             return error_response(&id, &super::browser::to_ai_friendly_error(&e));
         }
     }
+    state.follow_pointer_to_active_page();
 
     // WebDriver backend: reject unsupported CDP-only actions
     if matches!(state.backend_type, BackendType::WebDriver)
@@ -6901,7 +6944,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     );
 
     if result.dialog_opened {
-        state.pending_pointer_release = result.pending_release;
+        state.pending_pointer_releases.extend(result.pending_release);
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
     Ok(json!({ "clicked": selector }))
@@ -6929,7 +6972,7 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &state.recording_state.shared_cursor,
     );
     if result.dialog_opened {
-        state.pending_pointer_release = result.pending_release;
+        state.pending_pointer_releases.extend(result.pending_release);
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
     Ok(json!({ "clicked": selector }))
@@ -8572,7 +8615,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
-    state.per_browser.pending_pointer_release = result.pending_release;
+    state.per_browser.pending_pointer_releases.extend(result.pending_release);
 
     // Wait for download to complete
     const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
@@ -9337,20 +9380,22 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     Ok(json!({ "handled": true, "accepted": accept }))
 }
 
-/// Lets go of a button a click left down because a dialog opened between its press and its release, once no dialog is
-/// open: from then on the page reads the next click as a drag or a double-click. `dialog` isn't the only way one
-/// ends: the daemon answers an alert itself.
+/// Lets go of each button a click left down because a dialog opened between its press and its release, once no dialog
+/// holds its page: from then on the page reads the next click as a drag or a double-click. `dialog` isn't the only way
+/// one ends: the daemon answers an alert itself.
 async fn release_button_once_no_dialog_holds_it(state: &mut DaemonState) {
-    if !state.pending_dialogs.is_empty() {
-        return;
-    }
-    let Some(release) = state.per_browser.pending_pointer_release.take() else { return };
-    if let Some(ref mgr) = state.browser {
-        let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
-    }
-    state.per_browser.mouse_state.buttons = 0;
-    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
+    for release in std::mem::take(&mut state.per_browser.pending_pointer_releases) {
+        let held = state.pending_dialogs.iter().any(|dialog| {
+            dialog_holds_page(dialog.session_id.as_deref(), Some(&release.session_id), &state.active_iframe_sessions)
+        });
+        if held {
+            state.per_browser.pending_pointer_releases.push(release);
+            continue;
+        }
+        if let Some(ref mgr) = state.browser {
+            let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
+        }
+        state.button_let_go(&release.session_id);
     }
 }
 
@@ -10818,7 +10863,7 @@ async fn execute_subaction(
                 &state.recording_state.shared_cursor,
             );
             if result.dialog_opened {
-                state.pending_pointer_release = result.pending_release;
+                state.pending_pointer_releases.extend(result.pending_release);
                 return Ok(json!({ "clicked": selector, "dialogOpened": true }));
             }
             Ok(json!({ "clicked": selector }))
@@ -11607,7 +11652,8 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
-    move_mouse_interpolated(
+    let stopped_by_dialog = json!({ "dragged": false, "source": source, "target": target, "dialogOpened": true });
+    if move_mouse_interpolated(
         &mgr.client,
         &source_session_id,
         &mut state.per_browser.mouse_state,
@@ -11621,14 +11667,13 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         source_offset,
         &state.recording_state.shared_cursor,
     )
-    .await?;
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1 })),
-            Some(&source_session_id),
-        )
-        .await?;
+    .await?
+    {
+        return Ok(stopped_by_dialog);
+    }
+    let press = drag_button_event("mousePressed", sx, sy, 1);
+    let dialog_on_press =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &source_session_id, &[&source_session_id], &press).await?;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(sx + source_offset.0, sy + source_offset.1, 1);
     }
@@ -11638,7 +11683,17 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     state.per_browser.mouse_state.x = sx + source_offset.0;
     state.per_browser.mouse_state.y = sy + source_offset.1;
     state.per_browser.mouse_state.buttons = 1;
-    move_mouse_interpolated(
+    let held_at = |session_id: &str, x: f64, y: f64| interaction::PendingRelease {
+        session_id: session_id.to_string(),
+        x,
+        y,
+        button: "left".to_string(),
+    };
+    if dialog_on_press {
+        state.per_browser.pending_pointer_releases.push(held_at(&source_session_id, sx, sy));
+        return Ok(stopped_by_dialog);
+    }
+    let moved = move_mouse_interpolated(
         &mgr.client,
         &target_session_id,
         &mut state.per_browser.mouse_state,
@@ -11652,22 +11707,54 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         target_offset,
         &state.recording_state.shared_cursor,
     )
-    .await?;
+    .await;
+    let (at_x, at_y) = (
+        state.per_browser.mouse_state.x - target_offset.0,
+        state.per_browser.mouse_state.y - target_offset.1,
+    );
+    match moved {
+        Err(error) => {
+            // The button went down and nothing else will let it go: the page would read its next move as this drag.
+            let release = held_at(&source_session_id, sx, sy);
+            let letting_go = interaction::dispatch_pending_release(&mgr.client, &release);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), letting_go).await;
+            state.per_browser.mouse_state.buttons = 0;
+            return Err(error);
+        }
+        Ok(true) => {
+            state.per_browser.pending_pointer_releases.push(held_at(&target_session_id, at_x, at_y));
+            return Ok(stopped_by_dialog);
+        }
+        Ok(false) => {}
+    }
 
-    // Mouse up at target
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
-            Some(&target_session_id),
-        )
-        .await?;
+    // Mouse up at target. A dialog here came from the page's mouseup handler, with the button already up.
+    let release = drag_button_event("mouseReleased", tx, ty, 0);
+    let released =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &target_session_id, &[&target_session_id], &release).await;
     state.mouse_state.buttons = 0;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
     }
 
+    if released? {
+        return Ok(json!({ "dragged": true, "source": source, "target": target, "dialogOpened": true }));
+    }
     Ok(json!({ "dragged": true, "source": source, "target": target }))
+}
+
+fn drag_button_event(event_type: &str, x: f64, y: f64, buttons: i32) -> DispatchMouseEventParams {
+    DispatchMouseEventParams {
+        event_type: event_type.to_string(),
+        x,
+        y,
+        button: Some("left".to_string()),
+        buttons: Some(buttons),
+        click_count: Some(1),
+        delta_x: None,
+        delta_y: None,
+        modifiers: None,
+    }
 }
 
 async fn handle_expose(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -13742,7 +13829,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
-    state.per_browser.pending_pointer_release = result.pending_release;
+    state.per_browser.pending_pointer_releases.extend(result.pending_release);
 
     // Wait for navigation after submit (with fallback timeout)
     let mut rx = mgr.client.subscribe();
@@ -14076,8 +14163,10 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("mouseMoved");
+    // Kept once Chrome has the event: a refused press leaves no button down.
+    let mut next = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
+        &mut next,
         event_type,
         cmd.get("x").and_then(|v| v.as_f64()),
         cmd.get("y").and_then(|v| v.as_f64()),
@@ -14095,15 +14184,18 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
             .map(|v| v as i32),
     );
 
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
+    let dialog_opened =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &session_id, &[&session_id], &params).await?;
+    state.per_browser.mouse_state = next;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(
             state.mouse_state.x,
             state.mouse_state.y,
             state.mouse_state.buttons,
         );
+    }
+    if dialog_opened {
+        return Ok(json!({ "dispatched": event_type, "dialogOpened": true }));
     }
     Ok(json!({ "dispatched": event_type }))
 }
@@ -14223,7 +14315,7 @@ async fn move_mouse_interpolated(
     buttons: i32,
     viewport_offset: (f64, f64),
     recording_cursor: &recording::SharedRecordingCursor,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Cursor state stays in page coordinates even when dispatching to an OOPIF.
     let start_x = mouse_state.x - viewport_offset.0;
     let start_y = mouse_state.y - viewport_offset.1;
@@ -14264,7 +14356,7 @@ async fn move_mouse_interpolated(
             start_x, start_y, target_x, target_y, perp_x, perp_y, bend, i, steps,
         );
         let params = build_mouse_event_params(
-            mouse_state,
+            &mut { *mouse_state },
             "mouseMoved",
             Some(x),
             Some(y),
@@ -14275,9 +14367,10 @@ async fn move_mouse_interpolated(
             None,
             None,
         );
-        client
-            .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(session_id))
-            .await?;
+        if interaction::dispatch_mouse_or_dialog(client, session_id, &[session_id], &params).await? {
+            return Ok(true);
+        }
+        mouse_state.buttons = buttons;
         mouse_state.x = x + viewport_offset.0;
         mouse_state.y = y + viewport_offset.1;
         if let Ok(mut cursor) = recording_cursor.lock() {
@@ -14287,7 +14380,7 @@ async fn move_mouse_interpolated(
             tokio::time::sleep_until(started + duration.mul_f64(i as f64 / steps as f64)).await;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn interpolated_mouse_steps(
@@ -14349,7 +14442,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     }
     let seed = cmd.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let buttons = state.mouse_state.buttons;
-    move_mouse_interpolated(
+    let dialog_opened = move_mouse_interpolated(
         &mgr.client,
         &session_id,
         &mut state.per_browser.mouse_state,
@@ -14364,46 +14457,39 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         &state.recording_state.shared_cursor,
     )
     .await?;
+    if dialog_opened {
+        return Ok(json!({ "moved": true, "x": x, "y": y, "dialogOpened": true }));
+    }
     Ok(json!({ "moved": true, "x": x, "y": y }))
 }
 
 async fn handle_mousedown(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-    let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
-        "mousePressed",
-        None,
-        None,
-        Some(button),
-        None,
-        Some(1),
-        None,
-        None,
-        None,
-    );
-
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
-    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(
-            state.mouse_state.x,
-            state.mouse_state.y,
-            state.mouse_state.buttons,
-        );
+    let dialog_opened = press_or_release(cmd, state, "mousePressed").await?;
+    if dialog_opened {
+        return Ok(json!({ "pressed": true, "dialogOpened": true }));
     }
     Ok(json!({ "pressed": true }))
 }
 
 async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let dialog_opened = press_or_release(cmd, state, "mouseReleased").await?;
+    if dialog_opened {
+        return Ok(json!({ "released": true, "dialogOpened": true }));
+    }
+    Ok(json!({ "released": true }))
+}
+
+/// Presses or lets go of a button for a caller holding it by hand, who lets it go by hand: a dialog stops the command
+/// with the button as it now is, and says so. What it changed is kept once Chrome has the event: a press that failed
+/// leaves no button down here.
+async fn press_or_release(cmd: &Value, state: &mut DaemonState, event_type: &str) -> Result<bool, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+    let mut next = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.per_browser.mouse_state,
-        "mouseReleased",
+        &mut next,
+        event_type,
         None,
         None,
         Some(button),
@@ -14414,9 +14500,9 @@ async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         None,
     );
 
-    mgr.client
-        .send_command_typed::<_, Value>("Input.dispatchMouseEvent", &params, Some(&session_id))
-        .await?;
+    let dialog_opened =
+        interaction::dispatch_mouse_or_dialog(&mgr.client, &session_id, &[&session_id], &params).await?;
+    state.per_browser.mouse_state = next;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
         cursor.record(
             state.mouse_state.x,
@@ -14424,7 +14510,7 @@ async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
             state.mouse_state.buttons,
         );
     }
-    Ok(json!({ "released": true }))
+    Ok(dialog_opened)
 }
 
 // ---------------------------------------------------------------------------
