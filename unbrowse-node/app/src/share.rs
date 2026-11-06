@@ -57,9 +57,10 @@ pub struct Share {
     /// When a change notice last made the node begin reading the chain for each entry: a notice that arrived before
     /// that read began is one the read answers.
     rechecked: Mutex<HashMap<FixedBytes<32>, Instant>>,
-    /// The entries whose contributor signed a withdrawal of their listing before any claim put them on the chain, with
-    /// the version withdrawn (R2.16): neither run nor fetched again until a later version is listed.
-    withdrawn: Mutex<HashMap<FixedBytes<32>, u64>>,
+    /// The listings whose contributor signed a withdrawal before any claim put their entry on the chain (R2.16): neither
+    /// run nor fetched again until a later version is listed. Saved on every change: a restart must not bring back a
+    /// route its contributor took back.
+    withdrawn: Mutex<Withdrawn>,
 }
 
 /// The files the two schedules are kept in, under the node's home.
@@ -71,6 +72,9 @@ pub const DEMOTED_FILE: &str = "demoted.json";
 /// How long a body refused for what this network did rests (`Share::rest`).
 const RESTS_FOR: Duration = Duration::from_secs(600);
 
+/// The file signed withdrawals are kept in, under the node's home.
+pub const WITHDRAWN_FILE: &str = "withdrawn.json";
+
 impl Share {
     /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
     /// they were last saved under `home`, and saved there again on every change. A file that doesn't read is empty.
@@ -80,6 +84,7 @@ impl Share {
             dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
             demoted: Mutex::new(crate::rank::reputation::Demoted::open(home.join(DEMOTED_FILE))),
             resting: Mutex::default(),
+            withdrawn: Mutex::new(Withdrawn::open(home.join(WITHDRAWN_FILE))),
             ..Share::default()
         }
     }
@@ -105,28 +110,33 @@ impl Share {
             }
         }
         // Republishing restores a withdrawn listing (R2.16).
-        let mut withdrawn = self.withdrawn.locked();
-        if withdrawn.get(&id).is_some_and(|v| *v < p.listing.version) {
-            withdrawn.remove(&id);
-        }
+        self.withdrawn.locked().republished(&p.listing);
     }
 
-    /// Whether the contributor withdrew `entry`'s listing, as the version this node read last.
+    /// Whether `entry` is withdrawn: a contributor withdrew its listing, and no listing this node read still stands.
+    /// Listings of one body are one entry (R2.4), so one contributor's withdrawal says nothing of another's listing.
     pub fn withdrawn(&self, entry: FixedBytes<32>) -> bool {
-        self.withdrawn.locked().contains_key(&entry)
+        let all = self.listings.locked();
+        self.withdrawn.locked().whole(entry, all.get(&entry).map_or(&[], Vec::as_slice))
     }
 
-    fn withdraw(&self, entry: FixedBytes<32>, version: u64) {
-        self.withdrawn.locked().insert(entry, version);
+    fn withdraw(&self, listing: &listing::SignedListing, at: u64) {
+        self.withdrawn.locked().add(listing, at);
+    }
+
+    /// Every listing of `entry` this node read since it started, withdrawn or not.
+    fn listings_of(&self, entry: FixedBytes<32>) -> Vec<listing::Proven> {
+        self.listings.locked().get(&entry).cloned().unwrap_or_default()
     }
 
     /// The listings this node checked for the site `page` is on.
     pub fn known_on(&self, page: &str) -> Vec<listing::Proven> {
         let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
         let all = self.listings.locked();
+        let withdrawn = self.withdrawn.locked();
         all.values()
             .flatten()
-            .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !self.withdrawn(p.listing.entry()))
+            .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !withdrawn.covers(&p.listing))
             .cloned()
             .collect()
     }
@@ -137,16 +147,22 @@ impl Share {
         all.iter().find(|(_, ps)| ps.iter().any(|p| chain::route_key(&p.listing.route_id).ok() == Some(key))).map(|(e, _)| *e)
     }
 
-    /// The listing of `entry` this node read last: any listing of an entry names its body, which is all a fetch needs.
+    /// The listing of `entry` this node read last, of those not withdrawn while any stands: any listing of an entry
+    /// names its body, which is all a fetch needs, but the one it names is the contributor the fetch pays.
     pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
-        self.listings.locked().get(&entry).and_then(|ps| ps.last().cloned())
+        let all = self.listings.locked();
+        let ps = all.get(&entry)?;
+        let withdrawn = self.withdrawn.locked();
+        ps.iter().rev().find(|p| !withdrawn.covers(&p.listing)).or(ps.last()).cloned()
     }
 
-    /// The listing of `entry` whose words are `description`, else the one read last.
+    /// The listing of `entry` whose words are `description`, else the one `known` gives.
     pub(crate) fn known_as(&self, entry: FixedBytes<32>, description: &str) -> Option<listing::Proven> {
         let all = self.listings.locked();
         let ps = all.get(&entry)?;
-        ps.iter().rev().find(|p| p.listing.terms.description == description).or(ps.last()).cloned()
+        let withdrawn = self.withdrawn.locked();
+        let standing = || ps.iter().rev().filter(|p| !withdrawn.covers(&p.listing));
+        standing().find(|p| p.listing.terms.description == description).or(standing().next()).or(ps.last()).cloned()
     }
 
     /// A use of `entry` ran and failed: it goes last in this node's picks for `LOCAL_DEMOTION` (R5.4).
@@ -267,6 +283,10 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
         }
         // No claim has credited the body's entry yet, so nothing on the chain can have delisted it: it is withdrawn, if
         // at all, between nodes (R2.16).
+        Ok(None) if node.share.withdrawn(entry) => {
+            drop_kept(node, route, entry).await;
+            Err(NotRun::Delisted)
+        }
         Ok(None) => {
             node.share.saw_live(entry, Instant::now());
             Ok(())
@@ -309,6 +329,81 @@ pub async fn check_kept(node: &Node) {
         // Only the read's outcome matters here: a write route's unknown is the same as a read's.
         let read = store::Route { write: false, ..r };
         let _ = still_listed(node, &read).await;
+    }
+}
+
+/// The listings their contributors withdrew (R2.16), by entry: whose each was and the version withdrawn. A withdrawal
+/// is one contributor's word about its own listing: a body many list stays listed by the rest, and a contributor that
+/// lists a body someone else listed first can't take it from them. A later version of a listing restores it.
+#[derive(Clone, Debug, Default)]
+struct Withdrawn {
+    entries: HashMap<FixedBytes<32>, Vec<KeptWithdrawal>>,
+    /// The file they are kept in, if any.
+    kept: Option<std::path::PathBuf>,
+}
+
+/// One withdrawn listing, as the file keeps it: whose it was, the version, and when its contributor signed.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptWithdrawal {
+    entry: FixedBytes<32>,
+    agent_id: String,
+    version: u64,
+    at: u64,
+}
+
+impl Withdrawn {
+    /// The withdrawals kept at `path` (`unbrowse_net::load_kept`), saved there on every change.
+    fn open(path: std::path::PathBuf) -> Withdrawn {
+        let mut entries: HashMap<FixedBytes<32>, Vec<KeptWithdrawal>> = HashMap::new();
+        for k in unbrowse_net::load_kept::<KeptWithdrawal>(&path, &unbrowse_files::WITHDRAWN) {
+            entries.entry(k.entry).or_default().push(k);
+        }
+        Withdrawn { entries, kept: Some(path) }
+    }
+
+    /// Whether `l` is a listing its contributor withdrew: no later version of it was read since.
+    fn covers(&self, l: &listing::SignedListing) -> bool {
+        self.entries.get(&l.entry()).is_some_and(|ws| ws.iter().any(|w| w.agent_id == l.agent_id && w.version >= l.version))
+    }
+
+    /// Whether `entry` was withdrawn and none of `listings`, the ones read of it, still stands.
+    fn whole(&self, entry: FixedBytes<32>, listings: &[listing::Proven]) -> bool {
+        self.entries.contains_key(&entry) && listings.iter().all(|p| self.covers(&p.listing))
+    }
+
+    /// Notes that `l`'s contributor withdrew it, in a withdrawal signed at `at`.
+    fn add(&mut self, l: &listing::SignedListing, at: u64) {
+        let entry = l.entry();
+        let ws = self.entries.entry(entry).or_default();
+        ws.retain(|w| w.agent_id != l.agent_id);
+        ws.push(KeptWithdrawal { entry, agent_id: l.agent_id.clone(), version: l.version, at });
+        // Past the bound, the withdrawals signed longest ago are forgotten first.
+        while self.entries.len() > unbrowse_net::MAX_KEPT {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, ws)| ws.iter().map(|w| w.at).max()).map(|(e, _)| *e) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.save();
+    }
+
+    /// `l` was read: a later version than the one its contributor withdrew brings it back (R2.16).
+    fn republished(&mut self, l: &listing::SignedListing) {
+        let entry = l.entry();
+        let Some(ws) = self.entries.get_mut(&entry) else { return };
+        let before = ws.len();
+        ws.retain(|w| w.agent_id != l.agent_id || w.version >= l.version);
+        if ws.len() == before {
+            return;
+        }
+        if ws.is_empty() {
+            self.entries.remove(&entry);
+        }
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.kept else { return };
+        let items: Vec<&KeptWithdrawal> = self.entries.values().flatten().collect();
+        unbrowse_net::save_kept(path, &unbrowse_files::WITHDRAWN, &items);
     }
 }
 
@@ -1000,16 +1095,35 @@ pub async fn announce_delist(node: &Node, site: &str, entry: FixedBytes<32>) {
     }
 }
 
-/// Whether `sig` is the signed withdrawal, at `at`, of the listing this node read for `entry` and keeps the body of:
-/// the key that signed that listing signed it.
-fn withdrawn_by_lister(node: &Node, entry: FixedBytes<32>, content_id: &str, sig: &str, at: u64) -> bool {
-    let Some(p) = node.share.known(entry).filter(|p| p.listing.content_id == content_id) else { return false };
+/// The listings of `listings`, all of `entry`, that `sig`, a withdrawal signed at `at`, takes back: those the same key
+/// signed. Any other contributor's listing of the body is theirs to withdraw.
+fn withdrawn_by<'a>(listings: &'a [listing::Proven], domain: &alloy::sol_types::Eip712Domain, entry: FixedBytes<32>, sig: &str, at: u64) -> Vec<&'a listing::Proven> {
+    listings
+        .iter()
+        .filter(|p| match (p.listing.signer(domain), listing::withdrawal_signer(sig, domain, entry, &p.listing.content_id, at)) {
+            (Ok(lister), Ok(signer)) => lister == signer,
+            _ => false,
+        })
+        .collect()
+}
+
+/// Reads `sig`, the signed withdrawal of `entry` a notice carried: an entry no claim has put on the chain is withdrawn
+/// by its contributor's signature alone (R2.16). Noted whether or not this node keeps a copy, since a node that only
+/// read the listing must not fetch it either. The listings read before a restart are gone from memory, so those kept
+/// on disk are read too. Whether the entry is now withdrawn.
+async fn hear_withdrawal(node: &Node, entry: FixedBytes<32>, sig: &str, at: u64) -> bool {
     let Ok(d) = node.chain.deployed() else { return false };
-    let domain = chain::domain(&d);
-    match (p.listing.signer(&domain), listing::withdrawal_signer(sig, &domain, entry, content_id, at)) {
-        (Ok(lister), Ok(signer)) => lister == signer,
-        _ => false,
+    if !matches!(chain::entry_by_hash(&node.chain, entry).await, Ok(None)) {
+        return false;
     }
+    for p in listing::known_of(&d, entry) {
+        node.share.saw(&p);
+    }
+    let read = node.share.listings_of(entry);
+    for p in withdrawn_by(&read, &chain::domain(&d), entry, sig, at) {
+        node.share.withdraw(&p.listing, at);
+    }
+    node.share.withdrawn(entry)
 }
 
 /// Says on their sites' topics that this node's fee changed, which every entry it lists live charges.
@@ -1042,18 +1156,16 @@ pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
                 rechecked.retain(|_, began| now.saturating_duration_since(*began) < RECHECKED_FOR);
             }
         }
-        let withdrawal = heard.change.signed.get(i).filter(|_| heard.change.kind == ChangeKind::Delisted);
+        let withdrawn = match heard.change.signed.get(i).filter(|_| heard.change.kind == ChangeKind::Delisted) {
+            Some(sig) => hear_withdrawal(node, entry, sig, heard.change.at).await,
+            None => false,
+        };
         for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry))) {
             node.share.forget_live(entry);
-            // An entry no claim has put on the chain is withdrawn by its contributor's signature alone (R2.16).
-            if let (Some(sig), Some(f)) = (withdrawal, r.fetched.as_ref()) {
-                if matches!(chain::entry_by_hash(&node.chain, entry).await, Ok(None)) && withdrawn_by_lister(node, entry, &f.content_id, sig, heard.change.at) {
-                    let version = node.share.known(entry).map_or(0, |p| p.listing.version);
-                    node.share.withdraw(entry, version);
-                    drop_kept(node, &r, entry).await;
-                    eprintln!("peers: {} withdrew its route {id}, signed by the key that listed it: the copy this node kept is dropped", heard.identity);
-                    continue;
-                }
+            if withdrawn {
+                drop_kept(node, &r, entry).await;
+                eprintln!("peers: {} withdrew its route {id}, signed by the key that listed it: the copy this node kept is dropped", heard.identity);
+                continue;
             }
             let read = store::Route { write: false, ..r };
             if still_listed(node, &read).await == Err(NotRun::Delisted) {
@@ -1982,6 +2094,128 @@ mod tests {
         assert_eq!(spread.len(), 1, "with no poster left the node posts its own root");
         assert!(listing::load_book(&n.chain).latest("route-items").unwrap().root.is_some());
         assert!(listing::adopt_reserve_roots(&n.chain, keys).await.unwrap().is_empty(), "and only once");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ---- a listing its contributor withdrew ----
+
+    /// A node on a devnet of its own, its share state kept under its home as a running node's is, and a copy it keeps of
+    /// the route `listing_of_kept` lists.
+    async fn keeping(name: &str) -> (Arc<Node>, store::Route, FixedBytes<32>, String) {
+        let mut n = crate::testchain::node(name);
+        Arc::get_mut(&mut n).unwrap().share = Share::kept(&store::home());
+        n.chain.start().await.expect("the devnet");
+        let mut r = kept(1, "route-items", false);
+        let content_id = r.fetched.as_ref().unwrap().content_id.clone();
+        let entry = chain::content_entry_id(&content_id);
+        r.fetched.as_mut().unwrap().entry_id = format!("{entry:#x}");
+        store::save_route(&r).unwrap();
+        (n, r, entry, content_id)
+    }
+
+    /// `agent`'s listing of `content_id`, signed by `key`, as a node reads it.
+    fn listed_by(n: &Node, key: &alloy::signers::local::PrivateKeySigner, agent: &str, route: &str, content_id: &str, version: u64) -> listing::Proven {
+        let domain = chain::domain(&n.chain.deployed().unwrap());
+        let terms = listing::Terms { description: "Search items".into(), response: None, price: listing::Price::default() };
+        let l = listing::SignedListing { route_id: route.into(), site: "shop.example".into(), content_id: content_id.into(), agent_id: agent.into(), version, supersedes: None, terms, sig: String::new() };
+        listing::Proven { listing: l.signed(key, &domain).unwrap(), leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] }
+    }
+
+    /// The notice carrying the withdrawal `key` signs of `entry`.
+    fn withdrawal_by(n: &Node, key: &alloy::signers::local::PrivateKeySigner, entry: FixedBytes<32>, content_id: &str) -> Heard {
+        let domain = chain::domain(&n.chain.deployed().unwrap());
+        let mut change = Change::now("shop.example", ChangeKind::Delisted, vec![format!("{entry:#x}")]);
+        change.signed = vec![listing::sign_withdrawal(key, &domain, entry, content_id, change.at).unwrap()];
+        Heard { change, from: PeerId::random(), identity: "7".into() }
+    }
+
+    /// The listings a node read before it last started are gone from memory, and the one it paid under is on disk: a
+    /// signed withdrawal is checked against that one, and what it withdrew stays withdrawn past the next restart.
+    /// `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_withdrawal_reaches_a_copy_read_before_a_restart_and_outlasts_the_next() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("withdrawn-restart");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let (n, r, entry, cid) = keeping("withdrawn-restart").await;
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        listing::remember(&n.chain, &listed_by(&n, &key, "7", "route-items", &cid, 1));
+
+        on_change(&n, withdrawal_by(&n, &key, entry, &cid), Instant::now()).await;
+
+        assert!(store::load_route(&r.id).is_none(), "the copy is dropped");
+        assert!(Share::kept(&store::home()).withdrawn(entry), "and a restart doesn't bring the entry back");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A node that only read a listing has no copy to drop, and must still not offer or fetch what was withdrawn.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_node_with_no_copy_hears_a_withdrawal_too() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("withdrawn-read");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let (n, r, entry, cid) = keeping("withdrawn-read").await;
+        store::delete_route(&r.id).unwrap();
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        n.share.saw(&listed_by(&n, &key, "7", "route-items", &cid, 1));
+        assert_eq!(n.share.known_on("https://shop.example/").len(), 1);
+
+        on_change(&n, withdrawal_by(&n, &key, entry, &cid), Instant::now()).await;
+
+        assert!(n.share.withdrawn(entry));
+        assert!(n.share.known_on("https://shop.example/").is_empty(), "nothing is offered");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A later version of a withdrawn listing brings it back and the same one read again doesn't, since either contributor
+    /// spreading the old listing would otherwise undo the withdrawal.
+    #[test]
+    fn only_a_later_version_brings_a_withdrawn_listing_back() {
+        let listing = |version: u64| -> listing::SignedListing {
+            serde_json::from_value(serde_json::json!({
+                "route_id": "r1", "site": "shop.example", "content_id": "sha256:ab", "agent_id": "7", "version": version,
+                "supersedes": null, "terms": { "description": "search", "response": null, "price": listing::Price::default() }, "sig": ""
+            }))
+            .unwrap()
+        };
+        let mut w = Withdrawn::default();
+        w.add(&listing(2), 100);
+        for read in [1, 2] {
+            w.republished(&listing(read));
+            assert!(w.covers(&listing(read)), "version {read}");
+        }
+        w.republished(&listing(3));
+        assert!(!w.covers(&listing(3)) && w.entries.is_empty());
+    }
+
+    /// Two contributors list one body, so it is one entry (R2.4). Either can withdraw only its own listing: a second
+    /// lister can't take the route from the first, or from the nodes that keep it, and the copy goes once both have.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn one_contributors_withdrawal_leaves_anothers_listing_standing() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("withdrawn-one");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let (n, r, entry, cid) = keeping("withdrawn-one").await;
+        let (a, b) = (alloy::signers::local::PrivateKeySigner::random(), alloy::signers::local::PrivateKeySigner::random());
+        n.share.saw(&listed_by(&n, &a, "7", "route-items", &cid, 1));
+        n.share.saw(&listed_by(&n, &b, "8", "route-copied", &cid, 1));
+
+        on_change(&n, withdrawal_by(&n, &b, entry, &cid), Instant::now()).await;
+
+        assert!(store::load_route(&r.id).is_some(), "the first contributor's listing still stands, so the copy does");
+        assert!(!n.share.withdrawn(entry));
+        assert_eq!(n.share.known(entry).unwrap().listing.agent_id, "7", "and it is the one a fetch pays");
+
+        on_change(&n, withdrawal_by(&n, &a, entry, &cid), Instant::now()).await;
+
+        assert!(store::load_route(&r.id).is_none(), "both withdrew");
+        assert!(n.share.withdrawn(entry));
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
