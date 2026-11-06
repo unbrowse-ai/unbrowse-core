@@ -237,6 +237,11 @@ pub struct Route {
     pub site: String,
     /// What the route does, in the owner's words.
     pub what: String,
+    /// The other goals this same call was learned for, newest last: a route is named by its call, so two goals that
+    /// land on one call share one record, and each still finds it without walking the page again. Empty once an agent
+    /// names the route (`Judged::named`): a goal in the old words is then one the agent said it doesn't do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
     pub method: String,
     /// The target's URL with every non-constant value as `{name}`.
     pub path: String,
@@ -385,6 +390,14 @@ pub enum Piece {
 }
 
 impl Route {
+    /// Whether something stands on this record that a learn has no say over: a place on the chain (its entry names it,
+    /// and peers pay for it), the owner's own (learned from their browsing, acting as them), or an agent's verdict
+    /// (`unbrowse_judge`: a page it doesn't do, its name, its fields, or that it changes the site, which only this
+    /// record remembers). A learn adds to such a record and never removes it; the owner still can.
+    pub fn stands(&self) -> bool {
+        self.listing.is_some() || self.yours || !self.judged.is_empty()
+    }
+
     /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
     /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
     pub fn local_since(&self, since: Option<u64>) -> bool {
@@ -477,6 +490,7 @@ impl Route {
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
             paging: None,
             tried_page: false,
+            asked: Vec::new(),
             write: unbrowse_learn::ledger::writes(target),
             provisional: graph.provisional,
             learned_at: now(),
@@ -597,6 +611,8 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         // and fields over the learn's goal and the node's own choice.
         if old.judged.named {
             route.what = old.what;
+        } else {
+            route.asked = goals_asked(&route.what, old.asked, old.what);
         }
         if old.judged.fields {
             route.fields = old.fields;
@@ -608,12 +624,31 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     Ok((route, true))
 }
 
-/// Deletes route `id` because a newer one does what it did, unless, as it is on disk now, it has a place on the
-/// chain or is the owner's own: a learn never removes those. Whether it was deleted.
+/// How many other goals one call keeps as its own.
+const ASKED_KEPT: usize = 8;
+
+/// The goals a call was learned for other than `what`, its name from now on: those it had, and the name it had.
+fn goals_asked(what: &str, mut asked: Vec<String>, had: String) -> Vec<String> {
+    asked.push(had);
+    let name = unbrowse_learn::goal::words(what);
+    let mut seen = Vec::new();
+    asked.retain(|a| {
+        let words = unbrowse_learn::goal::words(a);
+        let fresh = words != name && !seen.contains(&words);
+        seen.push(words);
+        fresh
+    });
+    let over = asked.len().saturating_sub(ASKED_KEPT);
+    asked.drain(..over);
+    asked
+}
+
+/// Deletes route `id` because a newer one does what it did, unless, as it is on disk now, it `stands`: a learn never
+/// removes those. Whether it was deleted.
 pub fn retire_route(id: &str) -> Result<bool, String> {
     let _held = routes_held();
     match load_route(id) {
-        Some(r) if r.listing.is_none() && !r.yours => {
+        Some(r) if !r.stands() => {
             // Kept aside a while: the agent that was answered by it may still judge what it read (`restore_retired`).
             let aside = retired_dir();
             let _ = fs::create_dir_all(&aside);
@@ -642,6 +677,26 @@ fn trim_retired(aside: &Path) {
     for (_, path) in kept.into_iter().take(over) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// Drops route `id`, just learned for a goal it turned out not to answer, unless, as it is on disk now, it `stands`:
+/// a learn lands on the record already under its call, so what it found can be far older than the learn. Whether it
+/// was dropped.
+pub fn drop_learned(id: &str) -> Result<bool, String> {
+    let _held = routes_held();
+    match load_route(id) {
+        Some(r) if !r.stands() => fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string()),
+        _ => Ok(false),
+    }
+}
+
+/// A route a newer one replaced, as it lies aside, moved nowhere: a verdict is checked against it before it brings the
+/// route back (`restore_retired`), so one refused leaves it retired.
+pub fn load_retired(id: &str) -> Option<Route> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    read_json_opt(&retired_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
 }
 
 /// Brings back a route a newer one replaced, for a verdict on what it answered: the agent read that answer, and its
@@ -1527,6 +1582,22 @@ mod route_record_tests {
         assert!(!retire_route("l1").unwrap() && load_route("l1").is_some());
         assert!(!retire_route("m1").unwrap() && load_route("m1").is_some());
         assert!(retire_route("p1").unwrap() && load_route("p1").is_none());
+    }
+
+    /// A learn checks a snapshot of the routes before it retires one: a verdict that lands in between is read here, on
+    /// the record as it is, or the verdict would leave with the route and the next learn walk back to the same call.
+    #[test]
+    fn a_route_judged_since_the_learn_looked_is_never_retired_or_dropped() {
+        scratch_home("retire-judged");
+        let mut judged = route("j1");
+        judged.judged.writes = true;
+        save_route(&judged).unwrap();
+        assert!(!retire_route("j1").unwrap() && !drop_learned("j1").unwrap());
+        assert!(load_route("j1").is_some_and(|r| r.judged.writes));
+        save_route(&route("p2")).unwrap();
+        assert!(drop_learned("p2").unwrap() && load_route("p2").is_none());
+        save_route(&listed(route("l2"))).unwrap();
+        assert!(!drop_learned("l2").unwrap() && load_route("l2").is_some());
     }
 
     /// A change made from a copy read before is made on the record as it is now: a route deleted meanwhile stays
