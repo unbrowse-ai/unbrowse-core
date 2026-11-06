@@ -123,6 +123,22 @@ jobs:
       # Type-checks the window and the SDK source it imports, then bundles.
       - run: bun run build
 
+  dashboard:
+    name: Browser dashboard
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-browser/packages/dashboard
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      # The dashboard's rules are plain modules, so their tests need no install.
+      - run: bun test src
+
   engine:
     name: Browser engine
     runs-on: blacksmith-4vcpu-ubuntu-2404
