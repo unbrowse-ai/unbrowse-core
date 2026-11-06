@@ -1369,7 +1369,13 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // lists its price, `STARTING_FEE` while the wallet has set none). Under a posted root before the network hears of
     // it (R2.19): this node's, or the reserve's next one (R2.20), until which it waits unspread. The chain learns of it
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
-    let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?;
+    // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
+    // reads it as back (R2.16).
+    let again = route.listing.as_ref().is_some_and(|l| !l.live);
+    let listed = match again {
+        true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
+        false => listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
+    };
     let content = listing::load_book(&node.chain).latest(&id).map(|k| k.listing.content_id.clone()).ok_or("the listing wasn't kept")?;
     // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16). One the chain
     // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing

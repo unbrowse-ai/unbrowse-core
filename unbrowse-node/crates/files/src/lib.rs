@@ -354,6 +354,7 @@ pub const PEER_TABLE: Format = items("peer-table", "peer-table.json");
 pub const SET_ASIDE: Format = items("set-aside", "set-aside.json");
 pub const DARK_ENTRIES: Format = items("dark-entries", "dark-entries.json");
 pub const DEMOTED: Format = items("demoted", "demoted.json");
+pub const WITHDRAWN: Format = items("withdrawn", "withdrawn.json");
 /// A node's advertisement to the other nodes on this machine, in `~/.unbrowse-network` (`app/src/network.rs`).
 pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.json");
 // Leaked credentials (`app/src/leak.rs`): this node's findings, what it took down, and the last block it read.
@@ -414,6 +415,7 @@ pub const ALL: &[&Format] = &[
     &LEAKS,
     &DARK_ENTRIES,
     &DEMOTED,
+    &WITHDRAWN,
     &NODE_AD,
     &JAR,
     &SETUPS,
