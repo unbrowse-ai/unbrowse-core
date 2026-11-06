@@ -75,6 +75,11 @@ leaves the walk record before any later line is written; `tab_list` and `cdp_url
 last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
 refused instead of launching a browser, which would have none of the site's launch settings.
 
+## A daemon writes down what it was started with (`cli/src/connection.rs` `DAEMON_CONFIG_ENV`, `native/daemon.rs`)
+
+The CLI hands the fingerprint in `AGENT_BROWSER_DAEMON_CONFIG` and the daemon writes `<session>.config` before it listens,
+so a CLI dying right after a start can't make the next one stop a healthy daemon.
+
 ## A session belongs to the process that holds it (`cli/src/connection.rs` `claim_session`, `native/daemon.rs` `run_daemon`)
 
 Upstream took a session's files by their presence: any daemon could replace them and any CLI could delete them. Here a
