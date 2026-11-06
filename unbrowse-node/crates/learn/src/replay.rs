@@ -549,11 +549,11 @@ fn realize(
     let mut out = Vec::new();
     for f in &step.fields {
         let value = match &f.class {
-            Class::Input { name, default, .. } => inputs
-                .get(name)
-                .cloned()
-                .or_else(|| default.clone())
-                .ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
+            Class::Input { name, default, optional, .. } => match inputs.get(name).cloned().or_else(|| default.clone()) {
+                Some(v) => v,
+                None if *optional => continue,
+                None => return Err(ReplayError::MissingInput(name.clone())),
+            },
             // A session value the store lacks is simply not sent, the way a
             // browser omits a cookie it does not hold. If the site truly needs
             // it, the call fails and the heal re-mints.
@@ -666,6 +666,11 @@ fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, St
     }
 }
 
+/// Whether `loc` is an optional input of `step`: when no value came for it, it isn't sent.
+fn unset_optional(step: &Step, loc: &Loc) -> bool {
+    step.fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { optional: true, .. }))
+}
+
 fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {
     match &step.body {
         None => Ok(None),
@@ -673,17 +678,23 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
         Some(Body::Form { fields }) => {
             let mut out = url::form_urlencoded::Serializer::new(String::new());
             for (name, constant) in fields {
-                let value = constant
-                    .clone()
-                    .or_else(|| values.iter().find(|(l, _)| l == &Loc::Form(name.clone())).map(|(_, v)| v.clone()))
-                    .unwrap_or_default();
-                out.append_pair(name, &value);
+                let given = constant.clone().or_else(|| values.iter().find(|(l, _)| l == &Loc::Form(name.clone())).map(|(_, v)| v.clone()));
+                if given.is_none() && unset_optional(step, &Loc::Form(name.clone())) {
+                    continue;
+                }
+                out.append_pair(name, &given.unwrap_or_default());
             }
             Ok(Some(out.finish()))
         }
         Some(Body::Json { template, types }) => {
             let mut body = template.clone();
             fill_json(&mut body, types, values.iter().filter_map(|(loc, v)| if let Loc::Json(p) = loc { Some((p.as_str(), v)) } else { None }));
+            // A key the caller left unset goes unsent: `null` is a value to a site, and not the one the first call sent.
+            for f in step.fields.iter().filter(|f| !values.iter().any(|(l, _)| *l == f.loc)) {
+                if let (Loc::Json(pointer), true) = (&f.loc, unset_optional(step, &f.loc)) {
+                    crate::paging::remove_pointer(&mut body, pointer);
+                }
+            }
             Ok(Some(body.to_string()))
         }
         Some(Body::Multipart { boundary, parts }) => {
@@ -1010,4 +1021,28 @@ mod rekey_tests {
         assert_eq!(rekeyed(&at, &graph, &inputs), At::Json { pointer: "/items/88002/uuid".into() });
         assert_eq!(rekeyed(&at, &graph, &HashMap::new()), at, "with the recorded value it reads where it read");
     }
+
+    /// An optional input nobody set isn't sent, in any place a value can sit: `null` and an empty value are values to a
+    /// site, and the call must be the one the walk made.
+    #[test]
+    fn an_unset_optional_input_is_not_sent() {
+        use crate::graph::{Body, Class, Field, Step};
+        let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
+        let step = |body: Option<Body>, fields: Vec<Field>| Step {
+            exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false,
+        };
+        let json = step(
+            Some(Body::Json { template: serde_json::json!({"q": "lamp", "after": null}), types: [("/after".to_string(), "string".to_string())].into() }),
+            vec![optional(Loc::Json("/after".into()), "after")],
+        );
+        assert_eq!(request_body(0, &json, &[]).unwrap().unwrap(), r#"{"q":"lamp"}"#);
+        let given = [(Loc::Json("/after".into()), "n3xt".to_string())];
+        assert_eq!(request_body(0, &json, &given).unwrap().unwrap(), r#"{"q":"lamp","after":"n3xt"}"#);
+        let form = step(Some(Body::Form { fields: vec![("q".into(), Some("lamp".into())), ("sort".into(), None)] }), vec![optional(Loc::Form("sort".into()), "sort")]);
+        assert_eq!(request_body(0, &form, &[]).unwrap().unwrap(), "q=lamp");
+        let given = [(Loc::Form("sort".into()), "price".to_string())];
+        assert_eq!(request_body(0, &form, &given).unwrap().unwrap(), "q=lamp&sort=price");
+    }
+
 }
