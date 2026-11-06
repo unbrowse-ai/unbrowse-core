@@ -115,6 +115,10 @@ window open (`idle_daemon_waits`). On Windows a session is ready only at the por
 `close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
 never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
 
+## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
+
+A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords

@@ -1053,28 +1053,52 @@ async fn kill_session(body: &str) -> Result<String, String> {
         .parse()
         .map_err(|_| format!("Invalid PID in file: {}", pid_str.trim()))?;
 
+    // A pidfile outlives a daemon that was killed, and its number can come to name any process of the owner's. Only a
+    // daemon answering on the session's socket is the one the file speaks of.
+    let answering = crate::connection::daemon_ready(session);
     #[cfg(unix)]
-    {
-        // SAFETY: The PID came from the daemon-managed pidfile and is only used
-        // to send standard termination signals to that process.
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // SAFETY: A signal value of 0 performs an existence check on the same pid.
-        if unsafe { libc::kill(pid as i32, 0) } == 0 {
-            // SAFETY: The process still exists after SIGTERM, so escalate to SIGKILL.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
+    if answering {
+        stop_daemon(pid, DAEMON_STOP_GRACE).await;
     }
 
-    for ext in &["pid", "sock", "stream", "engine", "extensions"] {
+    // One list with the CLI's, plus what only a daemon writes: a daemon that was killed cleaned up nothing.
+    crate::connection::cleanup_stale_files(session);
+    for ext in &["engine", "provider", "extensions"] {
         let _ = std::fs::remove_file(dir.join(format!("{}.{}", session, ext)));
     }
 
-    Ok(json!({ "success": true, "killed_pid": pid }).to_string())
+    // The session is gone either way, which is what was asked. A pid is named only if one was stopped.
+    let mut answer = json!({ "success": true });
+    if answering {
+        answer["killed_pid"] = json!(pid);
+    }
+    Ok(answer.to_string())
+}
+
+/// How long a daemon gets to act on SIGTERM. It saves the session's state and closes its browser first, which can take
+/// the 5 s a close is allowed and then the save: past this it is stuck, not busy.
+#[cfg(unix)]
+const DAEMON_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks a daemon to stop, and forces it only once it has had `grace` to go. Forced early, the session's autosave is lost
+/// and its Chrome left running with nobody to close it.
+#[cfg(unix)]
+async fn stop_daemon(pid: u32, grace: std::time::Duration) {
+    // SAFETY: the caller has seen this daemon answer on its socket, and these are standard termination signals.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    while tokio::time::Instant::now() < deadline {
+        if !crate::connection::is_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // SAFETY: as above; the process has outlived its grace.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
 }
 
 pub(super) async fn spawn_session(body: &str) -> Result<String, String> {
@@ -1123,6 +1147,58 @@ mod tests {
     use crate::test_utils::EnvGuard;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// A process that takes `seconds` over SIGTERM, then leaves `mark` behind: what a daemon saving its session looks like.
+    #[cfg(unix)]
+    fn process_slow_to_stop(seconds: &str, mark: &std::path::Path) -> std::process::Child {
+        let script = format!("trap 'sleep {seconds}; touch \"{}\"; exit 0' TERM; while :; do sleep 0.05; done", mark.display());
+        let child = std::process::Command::new("sh").arg("-c").arg(script).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        child
+    }
+
+    /// Stopping a session from the dashboard must leave its daemon the time its own shutdown takes: 500 ms cut off the
+    /// autosave and orphaned Chrome.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_stopped_from_the_dashboard_gets_to_finish_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let mark = dir.path().join("saved");
+        let mut daemon = process_slow_to_stop("1", &mark);
+        std::fs::write(dir.path().join("s.pid"), daemon.id().to_string()).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s.sock")).unwrap();
+
+        let reaper = std::thread::spawn(move || daemon.wait());
+        let answer: Value = serde_json::from_str(&kill_session(r#"{"session":"s"}"#).await.unwrap()).unwrap();
+        reaper.join().unwrap().unwrap();
+
+        assert_eq!(answer["success"], true);
+        assert!(mark.exists(), "the daemon was forced before it finished");
+    }
+
+    /// A pidfile left by a daemon that died can name a process that has nothing to do with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stale_pidfile_never_signals_the_process_now_holding_that_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let mut bystander = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(dir.path().join("s.pid"), bystander.id().to_string()).unwrap();
+        std::fs::write(dir.path().join("s.provider"), "x").unwrap();
+
+        let answer: Value = serde_json::from_str(&kill_session(r#"{"session":"s"}"#).await.unwrap()).unwrap();
+
+        let untouched = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(untouched, "a process that was never the daemon was signalled");
+        assert_eq!(answer["success"], true, "the session is gone, as asked: {answer}");
+        assert!(answer.get("killed_pid").is_none(), "nothing was stopped: {answer}");
+        assert!(!dir.path().join("s.pid").exists() && !dir.path().join("s.provider").exists());
+    }
 
     async fn send_request_to_dashboard_handler(request: &str) -> String {
         send_request_to_dashboard_handler_at(|_| request.to_string()).await
