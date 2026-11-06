@@ -711,7 +711,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     if crate::leak::taken_down(content_id) {
         return Err(NoBody { why: "the body was proven to leak a credential and is taken down".into(), dark: false, refused: true });
     }
-    let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
+    let net = node.peers().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
     let domain = chain::domain(&d);
     let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
@@ -755,6 +755,8 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
             }
             // The ask itself is out of bounds: no provider would take it.
             Err(FetchError::Invalid(r)) => return Err(fail(r)),
+            // This node's network stopped under the ask: the failure is its own, and is no mark against the peer.
+            Err(_) if net.stopped() => return Err(fail("the node left the peer network".into())),
             Err(e) => {
                 node.share.providers().failed(content_id, peer, epoch);
                 why.push(e.to_string());
@@ -1486,6 +1488,21 @@ mod tests {
 
     async fn provides(net: &unbrowse_net::Net, content_id: &str) -> bool {
         net.recorded_body_providers(content_id).await.contains(&net.peer_id())
+    }
+
+    /// A network that stopped (a restart that went no further) answers every ask with an error that reads as the peer
+    /// not answering. The node doesn't take that for the peer's doing: to it the network is gone, and health says so.
+    #[tokio::test]
+    async fn a_stopped_network_is_not_taken_for_peers_that_dont_answer() {
+        let _home = store::scratch_home("stopped-net");
+        store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap();
+        let n = store_node();
+        let net = alone(&n).await;
+        assert!(n.peers().is_some());
+        net.stop().await;
+        assert!(n.net.get().is_some() && n.peers().is_none(), "it stays set, and isn't the network any more");
+        let said = crate::health::network_said(&n).unwrap_err();
+        assert!(said.contains("restart the node"), "{said}");
     }
 
     /// Filling the store past `storage_gb` lets go of the least recently used unpinned bodies, just enough of them,
