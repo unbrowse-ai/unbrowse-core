@@ -121,6 +121,25 @@ jobs:
             '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:7788/mcp", headers: {Authorization: $auth}}}}' \
             > "$RUNNER_TEMP/mcp.json"
 
+      # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
+      # can't show this. Before QA, so its verdict is out of the agent's reach. It has no shell and no file tools, and a
+      # failure here doesn't stop QA: the verdict step at the end reads it.
+      - name: Tool choice
+        id: choice
+        if: steps.auth.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          (cd .github/qa && python3 -m unittest test_tool_choice)
+          npm install --silent --prefix "$RUNNER_TEMP/claude-cli" @anthropic-ai/claude-code@2.1.318
+          if [ -n "$API_KEY" ]; then export ANTHROPIC_API_KEY="$API_KEY"; else export CLAUDE_CODE_OAUTH_TOKEN="$OAUTH_TOKEN"; fi
+          python3 .github/qa/tool_choice.py --mcp-config "$RUNNER_TEMP/mcp.json" --out "$RUNNER_TEMP/tool-choice" \
+            --claude "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude"
+          echo "pass=$(jq -r .pass "$RUNNER_TEMP/tool-choice/tool-choice.json")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/tool-choice/tool-choice.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: QA
         if: steps.auth.outputs.ok == 'true'
         uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
@@ -150,6 +169,10 @@ jobs:
             s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
             s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
           ' qa-report.md
+      - name: Tool choice in the report
+        if: always() && steps.auth.outputs.ok == 'true'
+        run: |
+          { echo; cat "$RUNNER_TEMP/tool-choice/tool-choice.md" 2>/dev/null || echo "**Tool choice: didn't finish.** See the step's log."; } >> qa-report.md
       - if: always() && steps.auth.outputs.ok == 'true'
         uses: actions/upload-artifact@v7
         with:
@@ -158,6 +181,11 @@ jobs:
       - name: Verdict
         if: always() && steps.auth.outputs.ok == 'true'
         run: jq -e '.pass == true' qa-verdict.json > /dev/null || { echo "::error::Claude QA found a failing check"; exit 1; }
+      - name: Tool choice verdict
+        if: always() && steps.auth.outputs.ok == 'true'
+        env:
+          CHOSE: ${{ steps.choice.outputs.pass }}
+        run: '[ "$CHOSE" = true ] || { echo "::error::An agent with other web tools on hand did not reach for the node: see the report"; exit 1; }'
 
       - if: always() && steps.auth.outputs.ok == 'true'
         uses: actions/upload-artifact@v7
