@@ -160,6 +160,21 @@ class EvidenceTests(unittest.TestCase):
         for answer in ({"layout": slots, "data": products}, {"data": products, "layout": slots}):
             self.assertEqual(read_answer(answer)["lines"], ["LEGO set 0", "LEGO set 1", "LEGO set 2"])
 
+    def test_a_list_with_text_beats_a_longer_list_known_only_by_ids(self):
+        pins = [{"id": f"e1_AfqPShz{n}jKlSE0u0kXU4eGV9N3", "images": {"orig": {"url": f"https://img.test/{n}.jpg"}}} for n in range(25)]
+        guides = [{"term": f"kitchen {w}", "image_medium_url": f"https://img.test/{w}.jpg"} for w in ("cabinets", "islands", "tiles")]
+        for answer in ({"results": pins, "rankedGuides": guides}, {"rankedGuides": guides, "results": pins}):
+            self.assertEqual(read_answer(answer)["lines"], ["kitchen cabinets", "kitchen islands", "kitchen tiles"])
+
+    def test_ids_alone_are_still_read_when_nothing_has_text(self):
+        pins = [{"id": f"e1_AfqPShz{n}jKlSE0u0kXU4eGV9N3", "images": {"orig": {"url": f"https://img.test/{n}.jpg"}}} for n in range(25)]
+        self.assertEqual(read_answer({"results": pins})["count"], 25)
+
+    def test_of_two_lists_with_text_the_longer_is_the_records(self):
+        crumbs = [{"title": w} for w in ("Home", "Lamps", "Brass")]
+        items = [{"title": f"Brass lamp {n}"} for n in range(9)]
+        self.assertEqual(read_answer({"crumbs": crumbs, "items": items})["count"], 9)
+
     def test_a_record_with_obfuscated_keys_is_named_by_its_longest_text(self):
         read = read_answer({"A": [{"C": "Blue Film Poster", "A?": "A", "K": {"A?": "A"}}, {"C": "Modern Poster", "A?": "A"}]})
         self.assertEqual(read["lines"], ["Blue Film Poster", "Modern Poster"])

@@ -207,8 +207,10 @@ def record_title(record, depth=3):
     keyed = keyed_title(record, depth)
     if keyed:
         return keyed
-    # An answer with obfuscated keys (Canva's {"C": "Film Poster", "A?": "A"}): the longest of its own texts is its name.
-    own = max((v for v in record.values() if isinstance(v, str) and v.strip()), key=len, default="")
+    # An answer with obfuscated keys (Canva's {"C": "Film Poster", "A?": "A"}): the longest of its own texts is its name,
+    # and an address is where something is, not what it's called.
+    texts = [v for v in record.values() if isinstance(v, str) and v.strip()]
+    own = max((v for v in texts if "://" not in v) or texts, key=len, default="")
     if len(own) > 3 or not depth:
         return own
     for value in record.values():
@@ -218,10 +220,17 @@ def record_title(record, depth=3):
     return own
 
 
+def says_words(title):
+    """Whether a record's title holds a word a person could read, not only an id or an address."""
+    return any(word.isalpha() and 3 <= len(word) <= 40 for word in str(title).split())
+
+
 def largest_records(value):
-    """The longest list of objects anywhere in `value`: the records, when an answer is a site's data. Of two as long, the
-    one whose records name themselves: a layout can list as many slots, holding only ids, as the results it lays out."""
-    best, best_named = [], 0
+    """The longest list of objects anywhere in `value`: the records, when an answer is a site's data. A list that says
+    words comes before one known only by ids, whatever their lengths: an id says nothing of what was asked. Of two as
+    long, the one whose records name themselves: a layout can list as many slots, holding only ids, as the results it
+    lays out."""
+    best, best_rank = [], (False, 0, 0)
     stack = [value]
     while stack:
         node = stack.pop()
@@ -230,8 +239,9 @@ def largest_records(value):
         elif isinstance(node, list):
             objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
             named = sum(1 for n in objects if keyed_title(n))
-            if (len(objects), named) > (len(best), best_named):
-                best, best_named = objects, named
+            words = len(objects) >= 3 and sum(says_words(record_title(n)) for n in objects) * 2 >= len(objects)
+            if (words, len(objects), named) > best_rank:
+                best, best_rank = objects, (words, len(objects), named)
             stack.extend(node)
     return best
 
