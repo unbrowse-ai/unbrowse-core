@@ -284,6 +284,11 @@ impl StreamServer {
         *guard = active;
     }
 
+    #[cfg(test)]
+    pub async fn is_recording(&self) -> bool {
+        *self.recording.lock().await
+    }
+
     /// Update and broadcast the recording state.
     pub async fn set_recording(&self, active: bool, engine: &str) {
         *self.recording.lock().await = active;
