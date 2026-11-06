@@ -31,7 +31,7 @@ pub enum ReplayError {
     UnsupportedBody { step: usize, url: String },
     #[error("step {step} ({url}): the value for part `{part}` holds the form's boundary, so it would end the part")]
     BreaksBody { step: usize, url: String, part: String },
-    #[error("step {step} ({url}) answered {status}: {body}")]
+    #[error("step {step} ({url}) answered {status}: {}", crate::answer::site_said(.body))]
     Failed { step: usize, url: String, status: u16, body: String },
     #[error("the target answered, but not in the recorded shape")]
     ShapeMismatch { expected: Value, got: Value },
@@ -1078,4 +1078,12 @@ mod rekey_tests {
         assert_eq!(request_body(0, &form, &given).unwrap().unwrap(), "q=lamp&sort=price");
     }
 
+
+    /// A failed step's error goes to the owner's log and the route's record: what the site said, never the page.
+    #[test]
+    fn a_failed_step_says_what_the_page_said_not_the_page() {
+        let e = ReplayError::Failed { step: 1, url: "https://shop.example/x".into(), status: 404, body: "<!doctype html><html><head><title>Gone</title><script>var a=1</script></head><body><h1>Nothing here</h1></body></html>".into() };
+        let said = e.to_string();
+        assert!(said.contains("Gone") && said.contains("Nothing here") && !said.contains('<'), "{said}");
+    }
 }
