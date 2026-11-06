@@ -348,6 +348,7 @@ pub const PEER_PUBLISHED: Format = fields("peer-published", "peer-published.json
 pub const PEER_TABLE: Format = items("peer-table", "peer-table.json");
 pub const SET_ASIDE: Format = items("set-aside", "set-aside.json");
 pub const DARK_ENTRIES: Format = items("dark-entries", "dark-entries.json");
+pub const DEMOTED: Format = items("demoted", "demoted.json");
 /// A node's advertisement to the other nodes on this machine, in `~/.unbrowse-network` (`app/src/network.rs`).
 pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.json");
 // Leaked credentials (`app/src/leak.rs`): this node's findings, what it took down, and the last block it read.
@@ -356,7 +357,6 @@ pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 pub const JAR: Format = items("jar", "jars/<host>.json");
 /// What a site needs done by hand before it answers (`unbrowse_learn::setup`): the owner's, never shared.
 pub const SETUPS: Format = items("setups", "setups/<site>.json");
-pub const GRAPH: Format = fields("graph", "jars/<host>.graph.json");
 
 /// Every format, one entry per file.
 pub const ALL: &[&Format] = &[
@@ -405,10 +405,10 @@ pub const ALL: &[&Format] = &[
     &SET_ASIDE,
     &LEAKS,
     &DARK_ENTRIES,
+    &DEMOTED,
     &NODE_AD,
     &JAR,
     &SETUPS,
-    &GRAPH,
 ];
 
 /// The fixture of the oldest form a node ever wrote a format's file in, which its reader is tested on:

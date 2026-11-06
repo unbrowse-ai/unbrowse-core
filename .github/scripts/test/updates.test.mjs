@@ -19,13 +19,13 @@ const pem = (seed) => testKey(seed).key.export({ type: "pkcs8", format: "pem" })
 const [release, rootA, rootB, targetsKey, timestampKey, stranger] = [1, 2, 3, 4, 5, 6].map(testKey);
 
 /** A folder with a release's manifest, as pack-platforms.sh writes it. */
-function dist(dir, version) {
+function dist(dir, version, min = "13.0.0") {
   const d = join(dir, `dist-${version}`);
   mkdirSync(d, { recursive: true });
   const platforms = Object.fromEntries(
     ["darwin-arm64", "linux-x64"].map((p) => [p, { name: `@unbrowse/${p}`, integrity: `sha512-${Buffer.from(`${p} ${version}`).toString("base64")}` }]),
   );
-  writeFileSync(join(d, "manifest.json"), JSON.stringify({ version, min_version: "13.0.0", platforms }));
+  writeFileSync(join(d, "manifest.json"), JSON.stringify({ version, min_version: min, platforms }));
   return d;
 }
 
@@ -151,4 +151,175 @@ test("the daily refresh signs a new timestamp, and promotes canary once it has r
   const due = join(dir, "due");
   await main(["refresh", "--from", at, "--out", due, ...clock(NOW + PROMOTE_AFTER)]);
   assert.equal(read(due, "targets.json").signed.channels.stable, "13.6.0");
+});
+
+/** A run of steps, each on what the last one wrote, with the clock each names. */
+async function rollout() {
+  const { dir, at: clock, empty } = await world();
+  let n = 0;
+  let at = empty;
+  const step = async (when, ...args) => {
+    const out = join(dir, `step-${n++}`);
+    await main([...args, "--from", at, "--out", out, ...clock(when)]);
+    at = out;
+    return read(out, "targets.json").signed;
+  };
+  return { dir, step };
+}
+
+const HOUR = 3600;
+const DAY = 24 * HOUR;
+// What the replay below promotes: one soaked release at a time, in the order they took canary.
+const PROMOTED_IN_THE_REPLAY = ["0.2.0", "13.5.2", "13.7.3", "13.13.2"];
+
+test("a halt stops the two-day clock, and a resume doesn't count the time it was halted", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  await step(NOW + HOUR, "halt", "13.6.0 loses calls");
+  await step(NOW + 3 * DAY, "resume");
+  // One hour run, then three days halted: the release has run an hour, however long ago it was made.
+  assert.equal((await step(NOW + 3 * DAY + 60, "refresh")).channels.stable, "13.5.0");
+  assert.equal((await step(NOW + 3 * DAY + PROMOTE_AFTER - HOUR - 1, "refresh")).channels.stable, "13.5.0");
+  assert.equal((await step(NOW + 3 * DAY + PROMOTE_AFTER - HOUR, "refresh")).channels.stable, "13.6.0");
+});
+
+test("a release made during a soak waits, and the soak goes on to promote what canary ran", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  await step(NOW + DAY, "release", "13.7.0", dist(dir, "13.7.0"));
+  const t = await step(NOW + DAY + HOUR, "release", "13.8.0", dist(dir, "13.8.0"));
+  assert.deepEqual(t.channels, { stable: "13.5.0", canary: "13.6.0" }, "canary keeps the release it is soaking");
+  assert.equal(t.waiting, "13.8.0", "only the newest waits");
+  assert.equal(t.canary_since, NOW, "the clock isn't restarted");
+  assert.deepEqual(Object.keys(t.releases).sort(), ["13.5.0", "13.6.0", "13.8.0"]);
+  const next = await step(NOW + PROMOTE_AFTER, "refresh");
+  assert.deepEqual(next.channels, { stable: "13.6.0", canary: "13.8.0" }, "the soaked release goes to stable and the newest takes canary");
+  assert.equal(next.waiting, undefined);
+  assert.equal(next.canary_since, NOW + PROMOTE_AFTER, "the new canary's clock starts now");
+});
+
+test("a release that was never canary's is refused promotion by hand", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  await step(NOW, "release", "13.7.0", dist(dir, "13.7.0"));
+  await assert.rejects(step(NOW, "promote", "13.7.0"), /isn't canary's release/);
+  assert.deepEqual((await step(NOW, "promote", "13.6.0")).channels, { stable: "13.6.0", canary: "13.7.0" });
+});
+
+test("a halt puts the newest release on canary, so a fix already made is what a resume runs", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  await step(NOW + DAY, "release", "13.7.0", dist(dir, "13.7.0"));
+  const halted = await step(NOW + 36 * HOUR, "halt", "13.6.0 loses calls");
+  assert.equal(halted.channels.canary, "13.7.0");
+  assert.equal(halted.waiting, undefined);
+  assert.deepEqual(Object.keys(halted.releases).sort(), ["13.5.0", "13.7.0"], "the halted release can't reach stable now");
+  await step(NOW + 3 * DAY, "resume");
+  // Its clock starts at the resume: nothing ran while the rollout was halted.
+  assert.equal((await step(NOW + 3 * DAY + PROMOTE_AFTER - 1, "refresh")).channels.stable, "13.5.0");
+  assert.equal((await step(NOW + 3 * DAY + PROMOTE_AFTER, "refresh")).channels.stable, "13.7.0");
+});
+
+test("a release made during a halt takes canary at once, and its clock starts at the resume", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  await step(NOW + HOUR, "halt", "13.6.0 loses calls");
+  const fix = await step(NOW + DAY, "release", "13.7.0", dist(dir, "13.7.0"));
+  assert.deepEqual(fix.channels, { stable: "13.5.0", canary: "13.7.0" });
+  assert.equal(fix.halt, "13.6.0 loses calls", "a release lifts no halt");
+  await step(NOW + 2 * DAY, "resume");
+  assert.equal((await step(NOW + 2 * DAY + PROMOTE_AFTER - 1, "refresh")).channels.stable, "13.5.0");
+  assert.equal((await step(NOW + 2 * DAY + PROMOTE_AFTER, "refresh")).channels.stable, "13.7.0");
+});
+
+test("signing a release again changes nothing about its place in the rollout", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  await step(NOW, "release", "13.6.0", dist(dir, "13.6.0"));
+  const again = await step(NOW + DAY, "release", "13.6.0", dist(dir, "13.6.0"));
+  assert.equal(again.waiting, undefined);
+  assert.equal(again.canary_since, NOW);
+  const stable = await step(NOW + DAY, "release", "13.5.0", dist(dir, "13.5.0"));
+  assert.deepEqual(stable.channels, { stable: "13.5.0", canary: "13.6.0" });
+});
+
+test("stable advances under the real release history, each release having run two days on canary", async () => {
+  const tags = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "release-tags.txt"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => l.split(" "))
+    .map(([at, tag]) => ({ at: Number(at), version: tag.slice(1) }));
+  assert.equal(tags.length, 52);
+  const { dir, step } = await rollout();
+  const first = tags[0].at;
+  const last = tags.at(-1).at;
+  // The daily refresh, at updates.yml's 03:17 UTC.
+  const events = [...tags];
+  for (let d = Math.floor(first / DAY) * DAY + 3 * HOUR + 17 * 60; d <= last; d += DAY) if (d > first) events.push({ at: d });
+  events.sort((a, b) => a.at - b.at);
+  const onCanary = new Map();
+  const promoted = [];
+  let stable;
+  for (const e of events) {
+    const t = await (e.version ? step(e.at, "release", e.version, dist(dir, e.version)) : step(e.at, "refresh"));
+    if (t.channels.canary && !onCanary.has(t.channels.canary)) onCanary.set(t.channels.canary, e.at);
+    if (stable && t.channels.stable !== stable) {
+      promoted.push(t.channels.stable);
+      assert.ok(e.at - onCanary.get(t.channels.stable) >= PROMOTE_AFTER, `${t.channels.stable} reached stable after under two days on canary`);
+    }
+    stable = t.channels.stable;
+  }
+  assert.deepEqual(promoted, PROMOTED_IN_THE_REPLAY);
+});
+
+test("no run of releases, halts and resumes promotes a release with under two unhalted days on canary", async () => {
+  // A fixed generator, so a failure is the same failure every run.
+  let seed = 7;
+  const rand = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const { dir, step } = await rollout();
+  let now = NOW;
+  let patch = 0;
+  let t = await step(now, "release", "13.5.0", dist(dir, "13.5.0"));
+  const ran = new Map();
+  for (let i = 0; i < 300; i++) {
+    const was = t;
+    const after = now + (1 + rand(30)) * HOUR;
+    if (was.channels.canary && !was.halt) ran.set(was.channels.canary, (ran.get(was.channels.canary) ?? 0) + (after - now));
+    now = after;
+    const kind = rand(10);
+    if (kind < 2) {
+      const v = `13.6.${patch++}`;
+      t = await step(now, "release", v, dist(dir, v));
+    } else if (kind < 4) t = await step(now, "halt", "stop");
+    else if (kind < 6) t = await step(now, "resume");
+    else t = await step(now, "refresh");
+    if (t.channels.stable !== was.channels.stable) {
+      assert.ok(ran.get(t.channels.stable) >= PROMOTE_AFTER, `${t.channels.stable} ran ${ran.get(t.channels.stable)}s unhalted`);
+    }
+    assert.ok(!t.halt || t.waiting === undefined, "nothing waits behind a halt");
+  }
+  assert.notEqual(t.channels.stable, "13.5.0", "the run promoted something");
+});
+
+test("a minimum above what stable runs holds until stable runs it", async () => {
+  const { dir, step } = await rollout();
+  await step(NOW, "release", "13.5.0", dist(dir, "13.5.0"));
+  const raised = await step(NOW + DAY, "release", "13.6.0", dist(dir, "13.6.0", "13.6.0"));
+  assert.deepEqual(raised.channels, { stable: "13.5.0", canary: "13.6.0" });
+  assert.equal(raised.min_version, "13.0.0", "a stable node isn't put below the minimum by a release it can't run yet");
+  const still = await step(NOW + DAY + HOUR, "release", "13.7.0", dist(dir, "13.7.0", "13.6.0"));
+  assert.equal(still.min_version, "13.0.0");
+  const reached = await step(NOW + DAY + PROMOTE_AFTER, "refresh");
+  assert.equal(reached.channels.stable, "13.6.0");
+  assert.equal(reached.min_version, "13.6.0", "it applies the moment stable reaches it");
+});
+
+test("the minimum never stands above stable, a first release that asks for more included", async () => {
+  const { dir, step } = await rollout();
+  assert.equal((await step(NOW, "release", "13.5.0", dist(dir, "13.5.0", "13.6.0"))).min_version, "13.5.0");
 });

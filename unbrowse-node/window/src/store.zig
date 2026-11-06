@@ -59,11 +59,17 @@ pub const Store = struct {
     /// The action running, by its label ("" for none).
     busy_buf: [32]u8 = undefined,
     busy_len: usize = 0,
+    /// Settings changes waiting to go, and whether one is on its way. They go one at a time, each on what the node says
+    /// now: the window's last read can predate a change made in a shell, and the node saves the whole object it's given.
+    pending_arena: ?std.heap.ArenaAllocator = null,
+    pending: std.json.ObjectMap = .empty,
+    patching: bool = false,
     /// Actions asked for with no node behind the store (tests): "cmd body".
     log: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(s: *Store) void {
         for (&s.slots) |*sl| if (sl.arena) |*a| a.deinit();
+        if (s.pending_arena) |*a| a.deinit();
         for (s.log.items) |l| s.gpa.free(l);
         s.log.deinit(s.gpa);
     }
@@ -171,6 +177,38 @@ pub const Store = struct {
         s.act(tag, label, cmd, body);
     }
 
+    /// Changes one setting. Changes made while one is on its way go together after it.
+    pub fn patchSettings(s: *Store, key: []const u8, value: std.json.Value) void {
+        if (s.pending_arena == null) s.pending_arena = .init(s.gpa);
+        const a = s.pending_arena.?.allocator();
+        const text = std.json.Stringify.valueAlloc(a, value, .{}) catch return;
+        const copy = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch return;
+        s.pending.put(a, a.dupe(u8, key) catch return, copy) catch return;
+        s.sendPatches();
+    }
+
+    fn sendPatches(s: *Store) void {
+        if (s.patching or s.pending.count() == 0) return;
+        var arena = s.pending_arena.?;
+        defer {
+            arena.deinit();
+            s.pending_arena = null;
+            s.pending = .empty;
+        }
+        const a = arena.allocator();
+        const body = std.json.Stringify.valueAlloc(a, std.json.Value{ .object = s.pending }, .{}) catch return;
+        const net = s.net orelse {
+            const all = merged(a, s.raw(.settings), body) catch return;
+            const line = std.fmt.allocPrint(s.gpa, "save_settings {s}", .{all}) catch return;
+            s.log.append(s.gpa, line) catch s.gpa.free(line);
+            return;
+        };
+        s.patching = true;
+        s.spawn(net, .patch, "save_settings", body) catch {
+            s.patching = false;
+        };
+    }
+
     /// The last action's line in the test log, if any.
     pub fn lastLog(s: *Store) []const u8 {
         return if (s.log.items.len > 0) s.log.items[s.log.items.len - 1] else "";
@@ -231,6 +269,15 @@ pub const Store = struct {
                 } else setErr(sl, api.errorText(job.arena.allocator(), job.reply));
                 if (sl.dirty) s.fetch(r);
             },
+            .patch => {
+                s.patching = false;
+                s.note(job.reply);
+                const ok = job.reply.status == 200;
+                const a = job.arena.allocator();
+                if (ok) s.put(.settings, job.reply.body);
+                if (h) |hk| hk.done(hk.ctx, .{ .tag = .settings, .label = "settings", .ok = ok, .text = if (ok) job.reply.body else api.errorText(a, job.reply), .arena = a });
+                s.sendPatches();
+            },
             .action => |ac| {
                 if (std.mem.eql(u8, s.busy(), ac.label[0..ac.label_len])) s.busy_len = 0;
                 s.note(job.reply);
@@ -249,6 +296,17 @@ pub const Store = struct {
         if (r.status == 503 and std.mem.indexOf(u8, r.body, "Keychain") != null) s.keychain = true;
     }
 };
+
+/// `save_settings`'s body: the node's settings as they are now, with `patch` on them. Fields this window doesn't know
+/// survive, since nothing here reads them.
+fn merged(a: std.mem.Allocator, now: []const u8, patch: []const u8) ![]u8 {
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, a, now, .{ .allocate = .alloc_always });
+    const p = try std.json.parseFromSliceLeaky(std.json.Value, a, patch, .{ .allocate = .alloc_always });
+    if (v != .object or p != .object) return error.NotAnObject;
+    var it = p.object.iterator();
+    while (it.next()) |e| try v.object.put(a, e.key_ptr.*, e.value_ptr.*);
+    return std.json.Stringify.valueAlloc(a, .{ .settings = v }, .{});
+}
 
 fn parse(r: Res, a: std.mem.Allocator, body: []const u8) !*const anyopaque {
     switch (r) {
@@ -275,15 +333,24 @@ const Job = struct {
         fetch: Res,
         action: struct { tag: Tag, label: [32]u8, label_len: usize },
         event,
+        patch,
     };
 
     fn run(job: *Job) void {
         const a = job.arena.allocator();
-        job.reply = job.net.post(a, job.cmd, job.body);
+        job.reply = if (job.kind == .patch) job.savePatch(a) else job.net.post(a, job.cmd, job.body);
         // What was sent may hold a password: gone before the answer is read.
         std.crypto.secureZero(u8, @constCast(job.body));
         if (job.kind == .fetch and job.reply.status == 200) job.value = parse(job.kind.fetch, a, job.reply.body) catch null;
         nanoui.App.onMain(job, done);
+    }
+
+    /// Reads the node's settings and saves them with this job's changes on them.
+    fn savePatch(job: *Job, a: std.mem.Allocator) api.Reply {
+        const now = job.net.post(a, "settings", "{}");
+        if (now.status != 200) return now;
+        const body = merged(a, now.body, job.body) catch return .{ .status = 500, .body = @constCast("{\"error\":\"The node's settings couldn't be read.\"}") };
+        return job.net.post(a, "save_settings", body);
     }
 
     fn done(ctx: ?*anyopaque) callconv(.c) void {
@@ -296,6 +363,30 @@ const Job = struct {
         s.gpa.destroy(job);
     }
 };
+
+test "a settings change lands on what the node says now, not on the window's last read" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const out = try merged(arena.allocator(), "{\"paused\":false,\"share_routes\":\"off\",\"future\":1}", "{\"paused\":true}");
+    try std.testing.expectEqualStrings("{\"settings\":{\"paused\":true,\"share_routes\":\"off\",\"future\":1}}", out);
+}
+
+test "two quick settings changes both land" {
+    var s: Store = .{ .gpa = std.testing.allocator, .net = null };
+    defer s.deinit();
+    s.put(.settings, "{\"paused\":false,\"api_port\":7788}");
+    // One is on its way: these wait for it, and go together.
+    s.patching = true;
+    s.patchSettings("paused", .{ .bool = true });
+    s.patchSettings("api_port", .{ .integer = 7799 });
+    try std.testing.expectEqual(@as(usize, 0), s.log.items.len);
+    s.patching = false;
+    s.sendPatches();
+    try std.testing.expectEqual(@as(usize, 1), s.log.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, s.lastLog(), "\"paused\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.lastLog(), "\"api_port\":7799") != null);
+}
 
 test "put and get" {
     var s: Store = .{ .gpa = std.testing.allocator, .net = null };

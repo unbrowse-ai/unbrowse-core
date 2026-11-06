@@ -289,7 +289,7 @@ pub fn joined_since() -> Option<u64> {
 
 /// This node's address, kept when its key is read (`set_node`), for code with no node at hand (a route's record as it
 /// is learned, the listing plan).
-static NODE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+pub(crate) static NODE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub fn set_node(address: &str) {
     *NODE.writing() = Some(address.to_string());

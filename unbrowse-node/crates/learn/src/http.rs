@@ -166,6 +166,14 @@ pub(crate) fn next_hop(egress: crate::egress::Egress, began: &str, req: &Request
     Ok(Request { method, url: to, exchange: req.exchange, headers, body })
 }
 
+/// A refusal once the site has answered: the first request was made, so it can't say the call wasn't.
+fn past_the_first_hop(e: ReplayError) -> ReplayError {
+    match e {
+        ReplayError::Refused(why) => ReplayError::RefusedHop(why),
+        other => other,
+    }
+}
+
 impl ChromeFetch {
     fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
         let began = req.url.host_str().unwrap_or_default().to_string();
@@ -175,8 +183,8 @@ impl ChromeFetch {
         // What the request's own origin set on the way (a sign-in's session, set on its redirect): handed on with the
         // answer, before the answer's own, so the route's jar keeps it for the calls after this one.
         let mut set_on_the_way: Vec<(String, String)> = Vec::new();
-        for _ in 0..=crate::egress::MAX_REDIRECTS {
-            let (status, headers, body) = self.send_once(&at)?;
+        for hop in 0..=crate::egress::MAX_REDIRECTS {
+            let (status, headers, body) = self.send_once(&at).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
@@ -184,7 +192,7 @@ impl ChromeFetch {
                     if at.url.origin() == req.url.origin() {
                         set_on_the_way.extend(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).cloned());
                     }
-                    at = next_hop(self.egress, &began, &at, status, &location)?;
+                    at = next_hop(self.egress, &began, &at, status, &location).map_err(past_the_first_hop)?;
                     send_hop_cookies(&mut at, &kept);
                 }
                 _ => {
@@ -549,6 +557,14 @@ mod tests {
         send_hop_cookies(&mut next, &kept);
         let cookie = next.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(cookie, "other=y; wide=1", "the domain cookie goes; the host-only one stays on its host; the deleted ones are taken off");
+    }
+
+    /// A hop refused after the site answered never says the call wasn't made: its first request was.
+    #[test]
+    fn a_refused_hop_never_says_the_call_wasnt_made() {
+        let e = past_the_first_hop(ReplayError::Refused("it leads off HTTPS".into()));
+        assert!(matches!(e, ReplayError::RefusedHop(_)));
+        assert!(!e.to_string().contains("wasn't made"), "{e}");
     }
 
     /// A route this node didn't learn itself follows no redirect off HTTPS or off the public internet, and the hop

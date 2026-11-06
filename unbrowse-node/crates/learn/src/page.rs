@@ -184,6 +184,32 @@ pub fn a_check_not_the_page(page: &Value, asked: &[&str]) -> Option<String> {
     Some(format!("the site answered with a page that links nowhere and says nothing of what was asked ({} characters: {}): a check or a wall, not the page", said.chars().count(), said.trim().chars().take(80).collect::<String>().replace('\n', " ")))
 }
 
+/// Whether an answer to a request for a page at `at` is a door rather than the page: the site refused it while it
+/// decides (`trace::REFUSED`), or it is a page that only waits on its own code. Such a page runs a script, leaves the
+/// reader nothing to type in, says a few lines at most and links nowhere on its site: at most to whoever runs the
+/// check. Read from the page itself, never from the words a vendor chose or from an address, so a door at the site's
+/// own address is one, and one nobody has met yet is one too. A page with no script is a plain page however little it
+/// says, and a sign-in, which asks for something, is a page of the site.
+pub fn a_door(status: u16, body: &str, at: &url::Url) -> bool {
+    if crate::trace::REFUSED.contains(&status) {
+        return true;
+    }
+    if !is_html(body) {
+        return false;
+    }
+    let sel = |s: &str| Selector::parse(s).expect("static selector");
+    let doc = Html::parse_document(body);
+    let runs_code = doc.select(&sel("script")).next().is_some();
+    let asks = doc.select(&sel("input:not([type=hidden]):not([type=checkbox]), textarea, select")).next().is_some();
+    let own = |h: &str| !h.starts_with('#') && at.join(h).ok().and_then(|u| u.host_str().map(String::from)).zip(at.host_str()).is_some_and(|(to, here)| crate::identity::same_site(&to, here));
+    let links_home = doc.select(&sel("a[href]")).filter_map(|a| a.value().attr("href")).any(own);
+    if !runs_code || asks || links_home {
+        return false;
+    }
+    let page = read(body, at);
+    format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default()).chars().count() <= A_CHECK_SAYS_AT_MOST
+}
+
 /// The value a page's `<option>` showing `label` sends, when it has one.
 pub fn option_value(body: &str, label: &str) -> Option<String> {
     let option = Selector::parse("option[value]").expect("static selector");
@@ -475,6 +501,56 @@ mod tests {
         assert!(!says_any(&json!({ "title": "Search", "text": "Menu\nFooter", "links": [] }), &["creeper"]));
         assert!(says_any(&json!({ "title": "Search", "text": "" }), &["ab"]), "too short to say either way");
         assert!(says_any(&json!({ "title": "Search", "text": "" }), &[]), "nothing asked");
+    }
+
+    /// Doors as they are met, by what the page does and not by the words its vendor chose. Each of these was named in a
+    /// list once, or would have needed to be.
+    #[test]
+    fn a_door_is_read_from_the_page_not_its_vendors_words() {
+        let at = url::Url::parse("https://shop.example/items").unwrap();
+        let doors = [
+            // Served 200 at the site's own address: the status says nothing, and the address nothing.
+            r#"<!DOCTYPE html><html><head><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/orchestrate.js"></script></head><body><h1>shop.example</h1><p>Verifying you are human. This may take a few seconds.</p><noscript>Enable JavaScript and cookies to continue</noscript><a href="https://www.cloudflare.com?utm_source=challenge">Performance &amp; security by Cloudflare</a></body></html>"#,
+            r#"<html><head><title>Human Verification</title><script src="https://token.awswaf.example/challenge.js"></script></head><body><div id="captcha-container"></div></body></html>"#,
+            r#"<html><head><title>Un instant</title><script>window.__check={};</script></head><body><p>Nous vérifions votre navigateur.</p></body></html>"#,
+            r#"<html><head><title>Pardon Our Interruption</title><script src="/check.js"></script></head><body><input type="hidden" name="t" value="1"><p>Please wait.</p></body></html>"#,
+        ];
+        for door in doors {
+            assert!(a_door(200, door, &at), "{door}");
+        }
+        assert!(a_door(403, "<html><body><h1>Access Denied</h1></body></html>", &at), "a refusal is one whatever it says");
+        assert!(a_door(503, "", &at));
+        assert!(a_door(429, "{}", &at));
+
+        let pages = [
+            ("a plain page of a few lines", r#"<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>For use in documents.</p><a href="https://www.iana.org/domains/example">More</a></body></html>"#),
+            ("a sign-in asks for something", r#"<html><head><title>Sign in</title><script src="/app.js"></script></head><body><form><input type="email" name="e"><input type="password" name="p"></form></body></html>"#),
+            ("a page with a way into the site", r#"<html><head><title>No results</title><script src="/app.js"></script></head><body><p>Nothing found.</p><a href="/items">All items</a></body></html>"#),
+            ("not a page at all", r#"{"items":[]}"#),
+        ];
+        for (why, page) in pages {
+            assert!(!a_door(200, page, &at), "{why}");
+        }
+    }
+
+    /// Checked against pages that aren't the ones this rule was written from: every document in the walks the node
+    /// recorded is a page of its site.
+    #[test]
+    fn a_walked_page_is_no_door() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/tests/fixtures/walks");
+        let mut read = 0;
+        for walk in std::fs::read_dir(dir).unwrap().flatten() {
+            for line in std::fs::read_to_string(walk.path()).unwrap().lines() {
+                let o: Value = serde_json::from_str(line).unwrap();
+                if o["type"] == "exchange" && o["resourceType"] == "Document" {
+                    let url: url::Url = o["entry"]["request"]["url"].as_str().unwrap().parse().unwrap();
+                    let status = o["entry"]["response"]["status"].as_u64().unwrap() as u16;
+                    assert!(!a_door(status, o["entry"]["response"]["content"]["text"].as_str().unwrap_or_default(), &url), "{url}");
+                    read += 1;
+                }
+            }
+        }
+        assert!(read >= 3, "the walks hold their pages");
     }
 
     #[test]

@@ -163,7 +163,7 @@ function ShareNotice({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
   const s = node.settings.data;
   if (!s || s.share_notice_seen || (s.share_routes ?? "used") === "off") return null;
-  const seen = () => node.saveSettings({ ...s, share_notice_seen: true }).catch(() => {});
+  const seen = () => node.saveSettings({ share_notice_seen: true }).catch(() => {});
   return (
     <div className="flex flex-col gap-3 rounded-xl bg-well p-4 sm:flex-row sm:items-center">
       <p className="type-body text-text-1">

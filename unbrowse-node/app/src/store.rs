@@ -218,6 +218,12 @@ pub struct RouteStats {
 }
 
 impl RouteStats {
+    /// Whether what a route sends has been seen working more than once: passes on two days. Two passes in one sitting
+    /// say less: a value that lasts a session would pass them both.
+    pub fn sighted(&self) -> bool {
+        self.pass_days >= 2
+    }
+
     /// Counts a call that passed at `at` (seconds).
     pub fn passed_at(&mut self, at: u64) {
         self.passed += 1;
@@ -287,7 +293,10 @@ pub struct Route {
     pub page_tries: PageTries,
     /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
-    /// Learned from one sighting; a value is unconfirmed until a second.
+    /// Learned from one sighting: it sends a value with no source the walk shows, unconfirmed until a second. A call that
+    /// passes is a sighting of the site taking that value, and one on another day is the second (`RouteStats::sighted`).
+    /// This says what the route has been through, and nothing more: the value stays what the graph says it is, so it
+    /// still never goes out in a listing (`recipe`).
     pub provisional: bool,
     pub learned_at: u64,
     #[serde(default)]
@@ -637,6 +646,7 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         route.stats = old.stats;
         // Learning the call again says nothing of whether the site lets an empty profile see the page.
         route.page_tries = old.page_tries;
+        route.provisional &= !route.stats.sighted();
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
         // What agents judged of the call stands through a learn of it: the pages it doesn't do, and an agent's name
@@ -866,8 +876,8 @@ pub struct Settings {
     /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
     #[serde(default)]
     pub share_notice_seen: bool,
-    /// Whether the owner has been shown which routes the node will share (`share_status`), which the first listing
-    /// after sign-in waits for (R2.8).
+    /// Whether the owner has looked at which routes the node will share and let them go (`share_approve`). The first
+    /// listing after sign-in waits for that, or for a day after the node told them (R2.8).
     #[serde(default)]
     pub share_previewed: bool,
     /// When the node first told the owner which routes it will share, in its activity log and its output, without the
