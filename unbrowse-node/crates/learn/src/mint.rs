@@ -303,6 +303,28 @@ impl BrowserMint {
         // block page sits on it) re-opens.
         let current = ab(&["get", "url"]).unwrap_or_default();
         let warm = current.starts_with(&origin) && !at_a_door(&ab, &req.url)?;
+        let outcome = self.fetched(req, warm);
+        // A call that fails has nothing of its own left to close what it opened: the caller closes only after a step
+        // was walled, and a failed step never is (the Eden report's browsers left open by failed learns). A failure
+        // ends the route's call, so this session's browser goes here — what a later step would have reused is not
+        // coming, and a browser left up holds the site's profile against the next walk.
+        if outcome.is_err() {
+            let _ = ab(&["close"]);
+        }
+        outcome
+    }
+
+    /// Everything [`Self::execute`] does past the keep-alive check: in the page it finds warm, or one it opens (four
+    /// tries at the door, headless first), the fetch running in that page's own context.
+    fn fetched(&self, req: &crate::replay::Request, warm: bool) -> Result<crate::trace::Exchange, MintError> {
+        let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
+        let ab = |args: &[&str]| -> Result<String, MintError> {
+            let out = cli(&self.browser, &self.session, self.profile.as_deref())
+                .args(args)
+                .output()
+                .map_err(|e| MintError::Browser(format!("{e}")))?;
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        };
         if !warm {
             ab(&["close"])?;
             std::thread::sleep(CLOSE_WAIT);
@@ -735,6 +757,29 @@ mod tests {
         assert_eq!(opening("https://site.example/", 3, false, &[]), ["open", "https://site.example/"]);
         let source = include_str!("mint.rs");
         assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 3, "one in `opening`, one in the assert above: no other place names a window");
+    }
+
+    #[cfg(unix)]
+    /// A replay that fails closes this session's browser: the caller closes only after a step was walled, and a
+    /// failed step never is — the Eden report's browsers left open by failed learns.
+    #[test]
+    fn a_replay_that_fails_closes_the_browser_it_opened() {
+        let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("mint-execute-close-{}", std::process::id()));
+        let (program, log) = a_program(&dir, "Verify you are human");
+        let mut mint = a_mint(program, &dir);
+        let req = crate::replay::Request {
+            method: "GET".into(),
+            url: "https://site.example/search?q=lamp".parse().unwrap(),
+            exchange: 0,
+            headers: vec![],
+            body: None,
+        };
+        let err = mint.execute(&req).expect_err("the site kept challenging the browser");
+        assert!(matches!(err, MintError::Browser(_)), "{err:?}");
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "the failed call closed its browser: {said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

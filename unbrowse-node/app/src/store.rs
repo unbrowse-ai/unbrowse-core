@@ -459,7 +459,9 @@ impl Route {
         if learned.len() == mine.len() {
             let is_input = |piece: &str| {
                 let piece = percent_encoding::percent_decode_str(piece).decode_utf8_lossy();
-                self.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&piece)))
+                // Two bytes, as a path piece ever has: a one-byte input default (`adults=1`) came from the query,
+                // and matching a path piece against it would read `/news/1` and `/news/2` as one page.
+                self.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.len() >= 2 && d.eq_ignore_ascii_case(&piece)))
             };
             let path: Vec<&str> = mine.iter().zip(&learned).map(|(now, was)| if is_input(was) { "-" } else { now.as_str() }).collect();
             u.set_path(&path.join("/"));
