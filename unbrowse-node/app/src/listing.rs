@@ -677,6 +677,12 @@ pub fn held_names(d: &chain::Deployment) -> std::collections::HashMap<FixedBytes
     read.into_iter().chain(own).map(|l| (l.entry(), (l.site, l.terms.description))).collect()
 }
 
+/// Every listing of `entry` this node read and kept, whoever's.
+pub fn known_of(d: &chain::Deployment, entry: FixedBytes<32>) -> Vec<Proven> {
+    let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
+    all.into_values().filter(|p| p.listing.entry() == entry).collect()
+}
+
 /// `held_listing`, for the deployment `d`.
 pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<Proven> {
     let book: Book = store::read_json(&book_path(d), &unbrowse_files::LISTINGS);
@@ -693,6 +699,27 @@ pub fn held_listing_at(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<P
 /// listing as it now spreads, or `None` while it waits for the reserve's root. `fee` prices it when the wallet has set
 /// no fee on the chain, as a wallet that lists with no gas hasn't.
 pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
+    publish_as(chain, keys, name, route_id, description, recipe, fee, false).await
+}
+
+/// `publish`, for a route its owner delisted and lists again: even the same body takes a new version. A node that
+/// heard the withdrawal holds the version withdrawn, and only a later one tells it the listing is back (R2.16).
+pub async fn republish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64) -> Result<Option<Proven>, String> {
+    publish_as(chain, keys, name, route_id, description, recipe, fee, true).await
+}
+
+/// The version a listing of `content_id` on `terms` takes for `route_id`, and the one it supersedes, or `None` when
+/// the latest already says all of it. `again` is a listing withdrawn and now put back.
+fn next_listing(book: &Book, route_id: &str, content_id: &str, terms: &Terms, again: bool) -> Option<(u64, Option<String>)> {
+    book.next_version(route_id, content_id).or_else(|| {
+        let k = book.latest(route_id)?;
+        // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
+        (again || k.listing.terms != *terms).then(|| (k.listing.version + 1, Some(k.listing.content_id.clone())))
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // Two callers, each `publish`'s own arguments and whether it lists again.
+async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_id: &str, description: &str, recipe: &Recipe, fee: f64, again: bool) -> Result<Option<Proven>, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let bytes = recipe::canonical(recipe);
@@ -712,12 +739,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
-    // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
-    let next = book.next_version(route_id, &content_id).or_else(|| {
-        let k = book.latest(route_id)?;
-        (k.listing.terms != terms).then(|| (k.listing.version + 1, Some(k.listing.content_id.clone())))
-    });
-    if let Some((version, supersedes)) = next {
+    if let Some((version, supersedes)) = next_listing(&book, route_id, &content_id, &terms, again) {
         let listing = SignedListing {
             route_id: route_id.into(),
             site: recipe.site.clone(),
@@ -869,6 +891,17 @@ mod tests {
         assert!(!signer_grant_stands(false, Some((0, true)), now), "unclaimed, revoked");
         assert!(signer_grant_stands(false, Some((2_000, false)), now) && signer_grant_stands(false, Some((0, false)), now), "unclaimed, live");
         assert!(!signer_grant_stands(true, None, now) && !signer_grant_stands(false, None, now), "never granted");
+    }
+
+    /// A body listed again after its withdrawal takes a new version: a node that heard the withdrawal reads a later
+    /// one as the listing put back, and the same version as the listing it already took back (R2.16).
+    #[test]
+    fn a_listing_put_back_takes_a_new_version_of_the_same_body() {
+        let terms = Terms { description: "search".into(), response: None, price: Price::default() };
+        let listing = SignedListing { route_id: "r1".into(), site: "shop.example".into(), content_id: "sha256:ab".into(), agent_id: "7".into(), version: 2, supersedes: None, terms: terms.clone(), sig: String::new() };
+        let book = Book { listings: vec![Kept { listing, leaf: FixedBytes::ZERO, root: None }], ..Book::default() };
+        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, false), None, "listing it again changes nothing");
+        assert_eq!(next_listing(&book, "r1", "sha256:ab", &terms, true), Some((3, Some("sha256:ab".into()))));
     }
 
     /// A withdrawal recovers to the key that signed it, and only for the entry, body and time it names.
