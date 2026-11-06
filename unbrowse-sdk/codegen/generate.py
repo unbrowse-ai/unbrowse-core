@@ -232,6 +232,28 @@ def ts_params(command: Schema) -> Tuple[List[str], str]:
     return params, "{ " + ", ".join(sent) + " }" if sent else ""
 
 
+def ts_contract(api: Schema) -> List[str]:
+    """The node's local contract and its errors, as constants."""
+    local = api["local"]
+    out = [
+        "// ---- the node's contract ----",
+        "",
+        "/** The port a node listens on until its owner names another. */",
+        f"export const DEFAULT_PORT = {local['default_port']};",
+        "/** How long a client waits for one call: `do` may walk a page, and a call may heal by walking it again. */",
+        f"export const CALL_WAIT_MS = {local['call_wait_secs'] * 1000};",
+        "/** A bounty stake is a whole number of this many UNB. */",
+        f"export const BOUNTY_UNIT = {local['bounty_unit_unb']};",
+        "",
+        "/** What a failed call means: its code (from the answer's status, or the code its body names), the status, the",
+        " * class the SDK raises for it (none: a plain `UnbrowseError`) and what it says. Status 0 is the client's own. */",
+        "export const ERRORS = [",
+    ]
+    for e in api["errors"]:
+        out.append(f"  {{ code: {ts_literal(e['code'])}, status: {e['status']}, class: {ts_literal(e['class'])}, means: {ts_literal(e['means'])} }},")
+    return out + ["] as const;", ""]
+
+
 def ts_file(api: Schema) -> str:
     out: List[str] = header(
         "//",
@@ -239,8 +261,7 @@ def ts_file(api: Schema) -> str:
         "The node's records as they cross the wire, in its own snake case, exactly as its schemas say; the agent "
         "primitives' requests; and the owner client's base, with one method per owner command. The hand-written "
         "client (client.ts, owner.ts) sits on top of it.",
-    ) + [
-        "",
+    ) + [""] + ts_contract(api) + [
         "// ---- the node's records ----",
         "",
     ]
@@ -593,6 +614,22 @@ def py_file(api: Schema) -> str:
         "",
         "import urllib.parse",
         "from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union",
+        "",
+        "",
+        "# ---- the node's contract ----",
+        "",
+        "#: The port a node listens on until its owner names another.",
+        f"DEFAULT_PORT = {api['local']['default_port']}",
+        "#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may heal by walking it again.",
+        f"CALL_WAIT_SECS = {api['local']['call_wait_secs']}",
+        "#: A bounty stake is a whole number of this many UNB.",
+        f"BOUNTY_UNIT = {api['local']['bounty_unit_unb']}",
+        "",
+        "#: What a failed call means: (code, status, the class the SDK raises, or '' for a plain ``UnbrowseError``, what it",
+        "#: says). The code comes from the answer's status, or the code its body names; status 0 is the client's own.",
+        "ERRORS: Tuple[Tuple[str, int, str, str], ...] = (",
+        *[f"    ({py_lit(e['code'])}, {e['status']}, {py_lit(e['class'])}, {py_lit(e['means'])})," for e in api["errors"]],
+        ")",
         "",
         "",
         "# ---- the node's records ----",
