@@ -45,6 +45,11 @@ pub fn build(b: *std.Build) void {
         \\  <key>CFBundleVersion</key><string>{s}</string>
         \\  <key>LSMinimumSystemVersion</key><string>13.0</string>
         \\  <key>NSHighResolutionCapable</key><true/>
+        \\  <key>CFBundleURLTypes</key>
+        \\  <array><dict>
+        \\    <key>CFBundleURLName</key><string>network.unbrowse.link</string>
+        \\    <key>CFBundleURLSchemes</key><array><string>unbrowse</string></array>
+        \\  </dict></array>
         \\</dict>
         \\</plist>
         \\

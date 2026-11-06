@@ -29,7 +29,7 @@ pub fn network_dir() -> PathBuf {
     std::env::var_os("UNBROWSE_NETWORK_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            store::user_home().join(".unbrowse-network")
+            unbrowse_files::private::user_home().join(".unbrowse-network")
         })
 }
 

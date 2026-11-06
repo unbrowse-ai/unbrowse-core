@@ -117,7 +117,7 @@ pub fn found(node: &Node, proven: &crate::listing::Proven, body: &[u8], hit: unb
     }
     if let Some(p) = body_path(&content_id) {
         let _ = std::fs::create_dir_all(dir());
-        if let Err(e) = unbrowse_learn::client::write_private(&p, body) {
+        if let Err(e) = unbrowse_files::private::write(&p, body) {
             eprintln!("leaks: couldn't keep the body to prove: {e}");
         }
     }

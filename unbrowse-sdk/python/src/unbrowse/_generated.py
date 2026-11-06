@@ -797,6 +797,19 @@ class LinkMessage(TypedDict):
     owner: str
 
 
+class _LinkPreviewRequired(TypedDict):
+    link: str
+    site: str
+    routes: List[Route]
+    next: str
+
+
+class LinkPreview(_LinkPreviewRequired, total=False):
+    entry: str
+    checked: bool
+    unavailable: str
+
+
 class LinkStart(TypedDict):
     url: str
     opened: bool
@@ -894,6 +907,11 @@ class NodeInfo(TypedDict):
     version: str
     api_port: int
     dev: bool
+
+
+class OpenArgs(TypedDict):
+    link: str
+    """unbrowse://<site>, or unbrowse://<site>/<entry id>"""
 
 
 class OwnerCallResult(TypedDict):
@@ -1097,7 +1115,7 @@ class Restored(TypedDict):
     previous: Optional[str]
 
 
-class Route1(TypedDict):
+class _Route1Required(TypedDict):
     id: str
     site: str
     what: str
@@ -1107,6 +1125,10 @@ class Route1(TypedDict):
     listed: bool
     yours: bool
     inputs: List[RouteInput]
+
+
+class Route1(_Route1Required, total=False):
+    link: str
 
 
 class _Route2Required(TypedDict):
@@ -1121,6 +1143,7 @@ class _Route2Required(TypedDict):
 
 class Route2(_Route2Required, total=False):
     over_max: str
+    link: str
 
 
 class Route2ListedAs(TypedDict):
@@ -1539,6 +1562,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
+    "unbrowse_open": {"tool": "unbrowse_open", "method": "POST", "path": "/v1/open", "renamed": [], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
@@ -1649,6 +1673,7 @@ OWNER_WEB: Dict[str, str] = {
     "mark_broken": "sent",
     "money": "sent",
     "node_info": "sent",
+    "open_link": "sent",
     "owner_nodes": "sent",
     "passkey_enrol": "never",
     "passkey_never": "never",
@@ -2012,6 +2037,10 @@ class OwnerCommands:
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
         return self.command("node_info")
+
+    def open_link(self, link: str) -> LinkPreview:
+        """What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing."""
+        return self.command("open_link", {"link": link})
 
     def owner_nodes(self) -> OwnerNodes:
         """The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked."""

@@ -71,12 +71,18 @@ pub fn types() -> Map<String, Value> {
         (
             "Route",
             json!({ "anyOf": [
-                all(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
-                    "inputs": list(r("RouteInput")) })),
+                obj(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
+                    "inputs": list(r("RouteInput")), "link": s() }),
+                    &["id", "site", "what", "method", "path", "write", "listed", "yours", "inputs"]),
                 obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
-                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation") }),
+                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation"), "link": s() }),
                     &["id", "remote", "contributor", "fee", "listed_as", "unverified", "reputation"]),
             ] }),
+        ),
+        (
+            "LinkPreview",
+            obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
+                &["link", "site", "routes", "next"]),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),

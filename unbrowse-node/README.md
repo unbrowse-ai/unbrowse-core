@@ -33,7 +33,6 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
-| `design/` | Screen mockups |
 
 ## Build and run
 

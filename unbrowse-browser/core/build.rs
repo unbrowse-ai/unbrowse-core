@@ -5,7 +5,7 @@ use std::path::Path;
 
 fn main() {
 
-    let protocol_dir = Path::new("../cli/cdp-protocol");
+    let protocol_dir = Path::new("cdp-protocol");
     let out_dir = env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("cdp_generated.rs");
 
