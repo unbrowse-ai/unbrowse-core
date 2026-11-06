@@ -22,6 +22,8 @@ ARTIFACTS = {
     "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
     "Domains": ("Domains.sol", "Domains"),
     "Bounties": ("Bounties.sol", "Bounties"),
+    "Royalties": ("Royalties.sol", "Royalties"),  # made by LeanSettlement, called for royalty units (route token)
+    "RoyaltyUnits": ("RoyaltyUnits.sol", "RoyaltyUnits"),
     "UNB": ("UNB.sol", "UNB"),
     "USDC": ("USDC.sol", "USDC"),
     "UnbPool": ("Pool.sol", "UnbPool"),

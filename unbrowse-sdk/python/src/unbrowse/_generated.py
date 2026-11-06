@@ -1179,6 +1179,16 @@ class RouteStake(TypedDict):
     cool_until: int
 
 
+class RoyaltyStatus(TypedDict):
+    entry: str
+    units: Optional[str]
+    credit_final: bool
+    staked: float
+    unstaked: float
+    total_staked: float
+    earned: float
+
+
 class _SaveSettingsSettingsRequired(TypedDict):
     map_while_browsing: bool
     hold_routes: bool
@@ -1645,6 +1655,11 @@ OWNER_WEB: Dict[str, str] = {
     "restart": "sent",
     "routes": "sent",
     "routes_on_chain": "sent",
+    "royalty_claim": "sent",
+    "royalty_send": "asked",
+    "royalty_stake": "sent",
+    "royalty_status": "sent",
+    "royalty_unstake": "sent",
     "save_settings": "asked",
     "sessions": "sent",
     "set_pricing": "sent",
@@ -1988,6 +2003,26 @@ class OwnerCommands:
     def routes_on_chain(self) -> List[RouteChain]:
         """What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it."""
         return self.command("routes_on_chain")
+
+    def royalty_claim(self, entry: str) -> str:
+        """Claims what the wallet's staked royalty units on one entry earned, answering the transaction: paid as a claim, half withheld and staked on the entry's route, half vesting. Refused, with nothing sent, when they earned nothing. The claim loop does this by itself once a claim is worth its gas."""
+        return self.command("royalty_claim", {"entry": entry})
+
+    def royalty_send(self, entry: str, to: str, units: float) -> str:
+        """Sends some of the wallet's unstaked royalty units of one entry to another address, in whole units, answering the transaction: a plain token transfer, and whoever stakes them earns."""
+        return self.command("royalty_send", {"entry": entry, "to": to, "units": units})
+
+    def royalty_stake(self, entry: str, units: float) -> str:
+        """Stakes some of the wallet's unstaked royalty units of one entry, in whole units, answering the transaction: they earn the entry's share of each line from the next one on."""
+        return self.command("royalty_stake", {"entry": entry, "units": units})
+
+    def royalty_status(self, entry: str) -> RoyaltyStatus:
+        """Where the wallet stands on one entry's royalty units (an entry id, or a route this node lists): the units' token address, null until the entry's credit is final and a claimed line has minted them (1,000,000 units, staked for its credited contributor); whether its credit is final (7 epochs after a paying claim opened its window); the wallet's staked and unstaked units; every unit staked; and the USDC its staked units earned and haven't claimed."""
+        return self.command("royalty_status", {"entry": entry})
+
+    def royalty_unstake(self, entry: str, units: float) -> str:
+        """Unstakes some of the wallet's staked royalty units of one entry to the wallet, in whole units, answering the transaction: they earn nothing until staked again, and what they earned stays to claim. Units must be unstaked before they are sent."""
+        return self.command("royalty_unstake", {"entry": entry, "units": units})
 
     def save_settings(self, settings: SaveSettingsSettings) -> Settings:
         """Checks and keeps the owner's settings, answering them as kept."""

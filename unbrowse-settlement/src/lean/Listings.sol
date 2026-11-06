@@ -108,6 +108,7 @@ contract Listings {
     error NotEarlier();
     error NotCredited();
     error LengthMismatch();
+    error NotRoyalties();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -211,6 +212,25 @@ contract Listings {
             bytes(l.site).length == 0 ? bytes32(0) : keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
         settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
+    }
+
+    /// @notice Whether `entryId`'s credit is final: a listing shown opened its window `CREDIT_FINAL_EPOCHS` or more
+    ///         epochs ago, so no earlier listing can take the credit (R2.18). An entry no listing was shown for is never
+    ///         final. Its royalty units are minted only then (`Royalties`, spec §96 item 3).
+    function creditFinal(bytes32 entryId) public view returns (bool) {
+        Place memory p = _place[entryId];
+        return p.rootBlock != 0 && p.since != 0 && settlement.epoch() >= p.since + CREDIT_FINAL_EPOCHS;
+    }
+
+    /// @notice `Royalties` asks, for a claimed line that pays `entryId`'s entry share, whether its credit is final; a
+    ///         credited entry whose window never opened (a listing shown with no claim paying it, `show`) opens it now,
+    ///         at its first paid line, as a paying claim showing it would have. Without this, anyone could show a
+    ///         listing before its first claim and keep its credit, and its royalty units, from ever becoming final.
+    function finalOrOpen(bytes32 entryId) external returns (bool) {
+        if (msg.sender != address(settlement.royalties())) revert NotRoyalties();
+        Place storage p = _place[entryId];
+        if (p.rootBlock != 0 && p.since == 0) p.since = settlement.epoch() + 1;
+        return creditFinal(entryId);
     }
 
     /// @notice Where the listing an entry is credited to sits, and whose it is (Settlement's entry). A `rootBlock` of

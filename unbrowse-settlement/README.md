@@ -598,6 +598,26 @@ Events: `BreakReported`, `BreakVoided`, `BreakConfirmed`, `Bounties.RepairPosted
 Tests: `test/lean/Breaks.t.sol`, including a false report and two washes (§96.2): against an honest poster the owner
 of the reporter and the builder recovers nothing; an owner that is also the poster gets back 90% of what it posted.
 
+## 2d. Royalties: an entry's credit as units its lister can sell (route token, PROPOSED)
+
+The route token (papers PR #95, its spec §96; waits on steefpls). `LeanSettlement`'s constructor makes `Royalties`,
+so the two always name each other.
+
+- **Units.** Once an entry's credit is final (`Listings.creditFinal`: `CREDIT_FINAL_EPOCHS` after a listing shown opened
+  its window, so no correction can move it), the first claimed line on the entry mints `UNITS` (1,000,000, with 18
+  decimals; `royalty.units`, proposed) as an ERC-20 clone of `RoyaltyUnits` (EIP-1167), staked in `Royalties` for the
+  credited contributor. The claim that mints pays for it; entries that never earn after their credit is final never get
+  units.
+- **The entry share pays staked units.** Settlement offers each claimed line's entry share (R6.25: the contributor
+  share less what the route's pool takes) to `Royalties.take`. With units and some of them staked, it is added to the
+  entry's running sum and Settlement keeps the USDC; otherwise Settlement pays the contributor, as before. Units held
+  without staking earn nothing.
+- **Claims are Settlement's.** `Royalties.claim` has Settlement pay the holder through `payRoyalty`: the holder joins,
+  half is withheld and staked on the entry's route as UNB, and the rest vests, like any claim (spec §96 item 4).
+- **Units move freely.** `stake`, `unstake` and the token's own `transfer`. The protocol runs no market for them.
+
+`test/lean/Royalties.t.sol` covers each of these, and a fuzz test that holders are never owed more than the units took.
+
 ## 3. Bond, the bond arithmetic
 
 [`src/lean/Bond.sol`](src/lean/Bond.sol) is a library of pure functions, matched to the machine-checked proofs in the
@@ -914,7 +934,7 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 The node doesn't compile Solidity. It embeds the forge artifacts of the deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `Domains.json`,
 `UNB.json`, `USDC.json`, `UnbPool.json`, `V4UnbPool.json` (the adapter a mainnet deploy puts over UNB's v4 pool),
-`Bounties.json` (deployed with every Settlement, and called as the bounties its Settlement names) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
+`Bounties.json` (deployed with every Settlement, and called as the bounties its Settlement names), `Royalties.json` and `RoyaltyUnits.json` (made by Settlement's constructor, and called for royalty units: the route token, papers PR #95) and the leak verifiers'. `FixedDNSSEC` needs no artifact of its own: `Domains`'s creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain/` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -934,6 +954,7 @@ and again for spec §87 and the open values' constructor checks (`Domains`, `Rou
 On 4 November 2026 `RouteStakes`, `LeanSettlement` and `Domains` were copied again for spec §89 (no delegation), `Bounties` with them (metadata only).
 On 5 November 2026 `Bounties` (which now carries `Breaks`' creation code) and `RouteStakes` were copied again for spec §96 (proposed).
 On 5 November `LeanSettlement` was copied again for held withholding (`stakeHeld`, spec §92 item D9).
+On 6 November `LeanSettlement` was copied again, and `Royalties` and `RoyaltyUnits` added, for the route token (papers PR #95, its spec §96: royalty units).
 The others are unchanged since 31 October, when the artifacts were copied from a fresh `forge build` for the route
 pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
@@ -947,7 +968,7 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 5. `RouteStakes`, naming the address the key's third contract from here will have;
 6. `Domains`, naming the same address, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS`;
 7. `Bounties`, naming the same address (every deployment ships them, R8.11);
-8. `LeanSettlement`, whose constructor checks that all three name it.
+8. `LeanSettlement`, whose constructor checks that all three name it, and makes `Listings`, `FailureCap` and `Royalties` (whose own constructor makes the `RoyaltyUnits` implementation every entry's units clone).
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
 contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain/`).

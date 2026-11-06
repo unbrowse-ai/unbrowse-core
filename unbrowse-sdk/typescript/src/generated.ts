@@ -617,6 +617,15 @@ export type RouteStake = {
   cooling: number;
   cool_until: number;
 };
+export type RoyaltyStatus = {
+  entry: string;
+  units: string | null;
+  credit_final: boolean;
+  staked: number;
+  unstaked: number;
+  total_staked: number;
+  earned: number;
+};
 export type Session = { host: string; cookies: number; updated: number | null };
 export type Settings = {
   map_while_browsing: boolean;
@@ -1229,6 +1238,26 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: RouteChain[];
   };
+  royalty_claim: {
+    args: { entry: string };
+    result: string;
+  };
+  royalty_send: {
+    args: { entry: string; to: string; units: number };
+    result: string;
+  };
+  royalty_stake: {
+    args: { entry: string; units: number };
+    result: string;
+  };
+  royalty_status: {
+    args: { entry: string };
+    result: RoyaltyStatus;
+  };
+  royalty_unstake: {
+    args: { entry: string; units: number };
+    result: string;
+  };
   save_settings: {
     args: {
       settings: {
@@ -1391,7 +1420,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, those the node runs only on the owner's yes in its own dialog (asked), and those it never sends. */
-export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", add_funds: "sent", advance_day: "sent", agent_create: "asked", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", bounty_auto: "sent", bounty_decline: "asked", bounty_list: "sent", bounty_post: "sent", bounty_report: "sent", bounty_show: "sent", bounty_verify: "asked", bounty_withdraw: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_earnings: "sent", collect_pool: "sent", confirm: "never", confirmations: "never", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", domain_prove_http: "sent", domain_status: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "asked", list_route: "sent", mark_broken: "sent", money: "sent", node_info: "sent", open_link: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", register_backers: "sent", release_route: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", royalty_claim: "sent", royalty_send: "asked", royalty_stake: "sent", royalty_status: "sent", royalty_unstake: "sent", save_settings: "asked", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1770,6 +1799,31 @@ export abstract class OwnerCommands {
   /** What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it. */
   routesOnChain(): Promise<RouteChain[]> {
     return this.command<OwnerResult<"routes_on_chain">>("routes_on_chain");
+  }
+
+  /** Claims what the wallet's staked royalty units on one entry earned, answering the transaction: paid as a claim, half withheld and staked on the entry's route, half vesting. Refused, with nothing sent, when they earned nothing. The claim loop does this by itself once a claim is worth its gas. */
+  royaltyClaim(entry: string): Promise<string> {
+    return this.command<OwnerResult<"royalty_claim">>("royalty_claim", { entry });
+  }
+
+  /** Sends some of the wallet's unstaked royalty units of one entry to another address, in whole units, answering the transaction: a plain token transfer, and whoever stakes them earns. */
+  royaltySend(entry: string, to: string, units: number): Promise<string> {
+    return this.command<OwnerResult<"royalty_send">>("royalty_send", { entry, to, units });
+  }
+
+  /** Stakes some of the wallet's unstaked royalty units of one entry, in whole units, answering the transaction: they earn the entry's share of each line from the next one on. */
+  royaltyStake(entry: string, units: number): Promise<string> {
+    return this.command<OwnerResult<"royalty_stake">>("royalty_stake", { entry, units });
+  }
+
+  /** Where the wallet stands on one entry's royalty units (an entry id, or a route this node lists): the units' token address, null until the entry's credit is final and a claimed line has minted them (1,000,000 units, staked for its credited contributor); whether its credit is final (7 epochs after a paying claim opened its window); the wallet's staked and unstaked units; every unit staked; and the USDC its staked units earned and haven't claimed. */
+  royaltyStatus(entry: string): Promise<RoyaltyStatus> {
+    return this.command<OwnerResult<"royalty_status">>("royalty_status", { entry });
+  }
+
+  /** Unstakes some of the wallet's staked royalty units of one entry to the wallet, in whole units, answering the transaction: they earn nothing until staked again, and what they earned stays to claim. Units must be unstaked before they are sent. */
+  royaltyUnstake(entry: string, units: number): Promise<string> {
+    return this.command<OwnerResult<"royalty_unstake">>("royalty_unstake", { entry, units });
   }
 
   /** Checks and keeps the owner's settings, answering them as kept. */

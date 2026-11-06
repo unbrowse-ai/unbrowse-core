@@ -25,7 +25,7 @@ pub fn entry_of(route: &str, routes: &[store::Route]) -> Result<FixedBytes<32>, 
         return route.parse().map_err(|_| format!("route: {route} isn't an entry id"));
     }
     let kept = routes.iter().find(|r| r.id == route).ok_or_else(|| format!("route: this node keeps no route {route}"))?;
-    let listing = kept.listing.as_ref().ok_or_else(|| format!("route: {route} isn't listed yet; list it first (`list_route`), then report it"))?;
+    let listing = kept.listing.as_ref().ok_or_else(|| format!("route: {route} isn't listed yet; list it first (`list_route`)"))?;
     listing.entry_id.parse().map_err(|_| format!("route: {route}'s entry id {} doesn't read", listing.entry_id))
 }
 

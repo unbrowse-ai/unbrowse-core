@@ -21,6 +21,8 @@ CONTRACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Listings": ("Listings.sol", "Listings"),
     "FailureCap": ("FailureCap.sol", "FailureCap"),
+    "Royalties": ("Royalties.sol", "Royalties"),
+    "RoyaltyUnits": ("RoyaltyUnits.sol", "RoyaltyUnits"),
     "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
     "FraudCourt": ("FraudCourt.sol", "FraudCourt"),
     "SP1VerifierGroth16": ("SP1VerifierGroth16.sol", "SP1Verifier"),

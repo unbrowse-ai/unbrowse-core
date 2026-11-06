@@ -145,6 +145,15 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     same_code(p, net, "Settlement's failure cap", "FailureCap", at).await?;
     names(net, "The failure cap's Settlement", read!(net, "the failure cap's Settlement", NamesSettlement::new(at, p).settlement()), me)?;
 
+    // Royalty units (spec §96): Settlement's constructor makes `Royalties`, whose own constructor makes the token every
+    // entry's units are a clone of.
+    let at = read!(net, "Settlement's royalties", s.royalties());
+    same_code(p, net, "Settlement's royalties", "Royalties", at).await?;
+    let royalties = Royalties::new(at, p);
+    names(net, "The royalties' Settlement", read!(net, "the royalties' Settlement", royalties.settlement()), me)?;
+    let units = read!(net, "the royalty units' implementation", royalties.implementation());
+    same_code(p, net, "The royalty units' implementation", "RoyaltyUnits", units).await?;
+
     let stakes = read!(net, "Settlement's route stakes", s.stakes());
     same_code(p, net, "Settlement's route stakes", "RouteStakes", stakes).await?;
     let books = RouteStakes::new(stakes, p);
@@ -199,6 +208,8 @@ mod tests {
     fn the_manifest_is_what_the_node_carries() {
         for (name, code) in [
             ("LeanSettlement", &LeanSettlement::DEPLOYED_BYTECODE),
+            ("Royalties", &Royalties::DEPLOYED_BYTECODE),
+            ("RoyaltyUnits", &RoyaltyUnits::DEPLOYED_BYTECODE),
             ("RouteStakes", &RouteStakes::DEPLOYED_BYTECODE),
             ("Domains", &Domains::DEPLOYED_BYTECODE),
             ("SP1VerifierGroth16", &SP1VerifierGroth16::DEPLOYED_BYTECODE),

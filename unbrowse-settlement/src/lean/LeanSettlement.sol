@@ -14,6 +14,7 @@ import {IUnbPool} from "./IUnbPool.sol";
 import {Domains} from "./Domains.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
 import {FailureCap} from "./FailureCap.sol";
+import {Royalties, ICreditFinal} from "./Royalties.sol";
 
 /// @dev The EIP-3009 pull USDC has on Arc (FiatTokenV2_2), in its `bytes` form: an account with code (a smart
 ///      wallet) answers by ERC-1271, any other by ECDSA.
@@ -292,6 +293,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         alone writes to it, in claims. Its `failFree` and `chargeableFailures` say whether a payer's failed line
     ///         is free.
     FailureCap public immutable failures;
+    /// @notice Each entry's royalty units, and the entry shares they take once its credit is final (spec §96, R2.18a):
+    ///         made by this contract's constructor, which alone offers it entry shares and alone pays its holders.
+    Royalties public immutable royalties;
     /// @notice The bounties (`Bounties`, spec §80, §84), deployed just before this contract and naming it; zero for
     ///         none. Their one power here is `bounty`: staking UNB they pay in on a route in a wallet's name, the
     ///         builder's part as its ordinary stake (R8.10) and the poster's rest as bounty stake (R8.27). Each claimed
@@ -469,6 +473,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
         failures = new FailureCap(address(this));
+        royalties = new Royalties(ICreditFinal(address(listings)));
         if (bounties_ != address(0) && INamesSettlement(bounties_).settlement() != address(this)) revert WrongStakes();
         bounties = bounties_;
     }
@@ -969,6 +974,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── listing
 
+    /// @notice Pays a royalty holder its claim of the entry shares its staked units on `entryId` took (`Royalties.claim`,
+    ///         spec §96 item 4): withheld and staked on the entry's route, and vested, like any claim, whoever holds
+    ///         the units, so the holder joins (R6.8).
+    function payRoyalty(address who, bytes32 entryId, uint256 amount) external {
+        if (msg.sender != address(royalties)) revert NotAuthorized();
+        Owed memory o = _owed(1);
+        _join(who);
+        _earn(who, _routeOf(_entries[entryId], entryId), amount, o);
+        _settle(o);
+    }
+
     /// @notice Credits an entry to the contributor of the earliest listing of its content shown to `listings` (R2.18),
     ///         for the site that listing names, in place of whoever held it: `listings` judges which listing is
     ///         earliest, and any listing shown outranks a `listEntry`. Moving an entry to another contributor makes it
@@ -1297,7 +1313,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             if (line.passed && amount != 0 && amount >= feeOf[contributor]) checker = v.payer;
         }
         uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId);
-        if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
+        // The entry share goes to the entry's staked royalty units once its credit is final (spec §96, R6.25), and
+        // otherwise to its contributor, as before.
+        if (toContributor > pooled && !royalties.take(line.entryId, contributor, toContributor - pooled)) {
+            _earn(contributor, route, toContributor - pooled, o);
+        }
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
         // It joins the burn buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.

@@ -629,7 +629,7 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
 }
 
 /// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines paying one contributor and one server take
-/// about 2.7 million gas, well under a block, so a backlog is paid in several transactions rather than never.
+/// about 2.9 million gas, well under a block, so a backlog is paid in several transactions rather than never.
 pub const CLAIM_BATCH: usize = 40;
 
 /// What a claim transaction takes in gas: once for the call, once more for each line it carries, and once for each
@@ -653,14 +653,15 @@ impl ClaimGas {
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
 /// it). One contributor that lists, so each claim withholds half of its share, swaps it and stakes it on the route
-/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`): 302,795 gas for 1
-/// line, 825,715 for 10 and 2,622,144 for 40 (60,100 a line past the twentieth). Ten contributors and one server:
-/// 1,933,241 for 10 lines, some 123,000 for each wallet past the first two (3 November 2026, on the stake-only bond; the
-/// model sits 1% to 5% above each). An earner's very first claim writes its storage fresh and costs about 320,000
+/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`) and offered to the
+/// entry's royalty units (`Royalties.take`, which asks `Listings.finalOrOpen` until the credit is final, spec §96): 320,138
+/// gas for 1 line, 912,180 for 10 and 2,937,731 for 40 (67,800 a line past the twentieth). Ten contributors and one
+/// server: 2,059,505 for 10 lines, some 124,000 for each
+/// wallet past the first two (6 November 2026, with royalty units; the model sits 1% to 4% above each). An earner's very first claim writes its storage fresh and costs about 320,000
 /// more, and its next, the first to renew the stake the first withheld onto its route, about 70,000 more, once each
 /// per route; the model leaves those out, and the write's own estimate, checked as it is sent, shrinks a batch that
 /// can't pay for them (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 10_000, line: 60_500, earner: 122_000 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 10_000, line: 68_000, earner: 125_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
