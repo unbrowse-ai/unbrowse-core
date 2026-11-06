@@ -4,6 +4,7 @@
 
 pub mod answer;
 pub mod client;
+pub mod controls;
 pub mod decision;
 pub mod egress;
 pub mod fields;
@@ -17,6 +18,7 @@ pub mod judge;
 pub mod ledger;
 pub mod mint;
 pub mod page;
+pub mod paging;
 pub mod provenance;
 pub mod proxy;
 pub mod replay;
@@ -26,6 +28,7 @@ pub use agent_browser_core::screencast;
 /// The engine's DevTools line: the owner's hands on a browsing page go over it (the node's `hands`).
 pub use agent_browser_core::cdp;
 pub mod session;
+pub mod setup;
 pub mod shown;
 pub mod site;
 pub mod snapshot;

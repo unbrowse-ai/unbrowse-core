@@ -48,10 +48,28 @@ pub fn apply_queued(state: &mut DaemonState) {
     }
 }
 
+/// How long a request that has its answer waits to be called finished before it is written anyway. A body still arriving
+/// that long after its headers is rare, and writing it early would cost the walk that body.
+const UNREAD_WAIT_SECS: f64 = 8.0;
+
+/// The requests answered but never finished. Chrome calls a request finished once the page has read its body, so a call
+/// the page sent and ignored the answer of (saving a store, a preference, a choice) would never be written: yet it is the
+/// call that changed something. Its answer and headers are all there is, and they are written once it has waited, or when
+/// the session closes.
+fn answered_but_unread<'a>(entries: impl Iterator<Item = (&'a str, Option<i64>, f64)>, now: f64, all: bool) -> Vec<String> {
+    entries.filter(|(_, status, seen_at)| status.is_some() && (all || now - seen_at >= UNREAD_WAIT_SECS)).map(|(id, _, _)| id.to_string()).collect()
+}
+
 /// Writes finished requests that have settled, or all of them when `all` (the session is
 /// closing). Written requests leave memory unless a HAR recording is also running.
 pub fn flush(state: &mut DaemonState, all: bool) {
     apply_queued(state);
+    if !state.har_explicit {
+        let unread = answered_but_unread(state.har_entries.iter().map(|e| (e.request_id.as_str(), e.status, e.seen_at)), now_secs(), all);
+        if let Some(log) = state.capture.as_mut() {
+            unread.iter().for_each(|id| log.queue(id));
+        }
+    }
     let Some(log) = state.capture.as_mut() else { return };
     let due = if all { log.drain_pending() } else { log.settled() };
     for request_id in due {
@@ -118,7 +136,12 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         ("fill" | "type" | "select", Some(sel)) => field_name(state, sel).await,
         _ => None,
     };
-    let line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "value": value, "secret": secret });
+    // What finds the element again on a later visit: a snapshot's ref names it for that snapshot alone.
+    let locator = match selector {
+        Some(sel) if STEPS_ON_AN_ELEMENT.contains(&action) => element_locator(state, sel).await,
+        _ => None,
+    };
+    let line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "locator": locator, "value": value, "secret": secret });
     if matches!(action, "fill" | "type" | "select") {
         return Some(line);
     }
@@ -138,6 +161,61 @@ pub fn log_done(state: &mut DaemonState, line: Option<Value>) {
 /// The field's identity, in the order a person would read it: `name`, then `id`,
 /// then `aria-label`, then its label's text, then its placeholder. None if the
 /// element can't be resolved.
+/// The steps the node can take again by themselves (`unbrowse_learn::setup`).
+const STEPS_ON_AN_ELEMENT: &[&str] = &["click", "fill", "type", "select", "check", "uncheck"];
+
+/// Finds the first selector that names only this element, from what lasts about it: an id a person wrote, its name, a
+/// test id or label, where a link goes, what a button does. An id a page's code made up changes between loads and names
+/// nothing: it counts its way through the page, so one holding a number or a colon is passed over for what else there is.
+/// With nothing else, its place on the page stands: it holds until the page is laid out anew, and a step that misses fails.
+const UNIQUE_SELECTOR: &str = r#"function() {
+  const doc = this.ownerDocument, tag = this.tagName.toLowerCase();
+  const one = (s) => { try { const f = doc.querySelectorAll(s); return f.length === 1 && f[0] === this; } catch (e) { return false; } };
+  const quoted = (v) => '"' + String(v).replace(/["\\]/g, '\\$&') + '"';
+  const made = (v) => /[\d:]/.test(v);
+  const tries = [];
+  if (this.id && !made(this.id)) tries.push('#' + CSS.escape(this.id));
+  for (const a of ['name', 'data-testid', 'data-test', 'aria-label', 'autocomplete']) {
+    const v = this.getAttribute(a);
+    if (v) tries.push(tag + '[' + a + '=' + quoted(v) + ']');
+  }
+  const href = this.getAttribute('href');
+  if (href) tries.push(tag + '[href=' + quoted(href) + ']');
+  const type = this.getAttribute('type');
+  if (type) tries.push(tag + '[type=' + quoted(type) + ']');
+  const value = this.getAttribute('value');
+  if (value && tag === 'input') tries.push(tag + '[value=' + quoted(value) + ']');
+  const classes = [...this.classList].filter((c) => !made(c)).map((c) => CSS.escape(c));
+  if (classes.length) tries.push(tag + '.' + classes.join('.'));
+  tries.push('form ' + tag, tag);
+  // Nothing about it holds: its place on the page does, from the nearest ancestor that has a name of its own.
+  const path = [];
+  for (let e = this; e && e !== doc.body && e.parentElement; e = e.parentElement) {
+    if (e !== this && e.id && !made(e.id)) { path.unshift('#' + CSS.escape(e.id)); break; }
+    const same = [...e.parentElement.children].filter((c) => c.tagName === e.tagName);
+    path.unshift(e.tagName.toLowerCase() + (same.length > 1 ? ':nth-of-type(' + (same.indexOf(e) + 1) + ')' : ''));
+  }
+  tries.push((path[0] && path[0][0] === '#' ? '' : 'body > ') + path.join(' > '));
+  return tries.find(one) || null;
+}"#;
+
+/// A selector that names the element at `selector` alone, when the page gives one. None for an element in a frame or a
+/// shadow root the document can't reach: the step stays one only an agent can take.
+pub(super) async fn element_locator(state: &DaemonState, selector: &str) -> Option<String> {
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (object_id, sid) = super::element::resolve_element_object_id(&mgr.client, session_id, &state.ref_map, selector, &state.iframe_sessions).await.ok()?;
+    mgr.client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({ "objectId": object_id, "functionDeclaration": UNIQUE_SELECTOR, "returnByValue": true })),
+            Some(&sid),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.get("result")?.get("value")?.as_str().map(String::from))
+}
+
 async fn field_name(state: &DaemonState, selector: &str) -> Option<String> {
     let mgr = state.browser.as_ref()?;
     let session_id = mgr.active_session_id().ok()?;
@@ -250,5 +328,19 @@ pub fn socket_line(method: &str, params: &Value) -> Option<Value> {
         "Network.webSocketFrameReceived" => frame("received"),
         "Network.webSocketClosed" => Some(json!({ "type": "socket", "t": t, "id": id, "event": "closed" })),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::*;
+
+    /// A call whose answer nobody read is written once it has waited, or as the session closes; one with no answer yet,
+    /// and one still inside its wait, are left for the page to finish.
+    #[test]
+    fn an_answer_nobody_read_is_still_written() {
+        let entries = [("waited", Some(200), 100.0), ("recent", Some(200), 107.0), ("no-answer", None, 100.0)];
+        assert_eq!(answered_but_unread(entries.iter().copied(), 110.0, false), ["waited"]);
+        assert_eq!(answered_but_unread(entries.iter().copied(), 110.0, true), ["waited", "recent"]);
     }
 }

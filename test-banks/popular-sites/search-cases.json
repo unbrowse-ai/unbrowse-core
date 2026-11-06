@@ -1,0 +1,676 @@
+{
+ "schema_version": 1,
+ "note": "One public search per site, for run_bank.py. url_source says how far the URL can be trusted: known is the tester's memory of the site, unverified until a run reads the answer; previous_run was used by the run named; scouted was found with unbrowse_browse. Values are in the site's market language.",
+ "cases": [
+  {
+   "site": "amazon.co.jp",
+   "goal": "search Amazon Japan products",
+   "url": "https://www.amazon.co.jp/s?k={q}",
+   "values": [
+    "水筒",
+    "傘",
+    "折りたたみ 椅子"
+   ],
+   "category": "commerce_marketplace",
+   "market": "JP",
+   "url_source": "known"
+  },
+  {
+   "site": "asos.com",
+   "goal": "search ASOS products",
+   "url": "https://www.asos.com/search/?q={q}",
+   "values": [
+    "dress",
+    "jacket",
+    "waterproof walking boots"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "ebay.de",
+   "goal": "search eBay Germany listings",
+   "url": "https://www.ebay.de/sch/i.html?_nkw={q}",
+   "values": [
+    "fahrrad",
+    "kaffeemaschine",
+    "antike wanduhr"
+   ],
+   "category": "commerce_marketplace",
+   "market": "DE",
+   "url_source": "known"
+  },
+  {
+   "site": "vivo.com.cn",
+   "goal": "search vivo products",
+   "url": "https://www.vivo.com.cn/search?q={q}",
+   "values": [
+    "手机",
+    "耳机",
+    "折叠屏 保护壳"
+   ],
+   "category": "consumer_technology",
+   "market": "CN",
+   "url_source": "known",
+   "url_note": "this URL is a 404 page; no search URL observed"
+  },
+  {
+   "site": "huawei.com",
+   "goal": "search Huawei site",
+   "url": "https://www.huawei.com/en/searchresult?keyword={q}&pageIndex=1",
+   "values": [
+    "5G",
+    "router",
+    "solar inverter maintenance"
+   ],
+   "category": "consumer_technology",
+   "market": "GLOBAL",
+   "url_source": "scouted"
+  },
+  {
+   "site": "mi.com",
+   "goal": "search Xiaomi products",
+   "url": "https://www.mi.com/global/search/{q}?tab=product",
+   "values": [
+    "phone",
+    "vacuum",
+    "smart air purifier filter"
+   ],
+   "category": "consumer_technology",
+   "market": "GLOBAL",
+   "url_source": "scouted"
+  },
+  {
+   "site": "postgresql.org",
+   "goal": "search PostgreSQL docs and site",
+   "url": "https://www.postgresql.org/search/?q={q}",
+   "values": [
+    "vacuum",
+    "index",
+    "logical replication slots"
+   ],
+   "category": "developer_technical",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "mysql.com",
+   "goal": "search MySQL site",
+   "url": "https://www.mysql.com/search/?q={q}",
+   "values": [
+    "innodb",
+    "replication",
+    "full text stopwords"
+   ],
+   "category": "developer_technical",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "kubernetes.io",
+   "goal": "search Kubernetes docs",
+   "url": "https://kubernetes.io/search/?q={q}",
+   "values": [
+    "pod",
+    "ingress",
+    "persistent volume claim"
+   ],
+   "category": "developer_technical",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "britannica.com",
+   "goal": "search Britannica articles",
+   "url": "https://www.britannica.com/search?query={q}",
+   "values": [
+    "volcano",
+    "photosynthesis",
+    "roman road network"
+   ],
+   "category": "education_research",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "nasa.gov",
+   "goal": "search NASA site",
+   "url": "https://www.nasa.gov/?search={q}",
+   "values": [
+    "mars",
+    "artemis",
+    "solar sail propulsion"
+   ],
+   "category": "education_research",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "ieee.org",
+   "goal": "search IEEE Xplore papers",
+   "url": "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText={q}",
+   "values": [
+    "antenna",
+    "robotics",
+    "low power sensor networks"
+   ],
+   "category": "education_research",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "sberbank.ru",
+   "goal": "search Sberbank site",
+   "url": "https://www.sberbank.ru/ru/search?query={q}",
+   "values": [
+    "вклад",
+    "ипотека",
+    "кредитная карта для студентов"
+   ],
+   "category": "finance_payments",
+   "market": "RU",
+   "url_source": "known"
+  },
+  {
+   "site": "chase.com",
+   "goal": "search Chase site",
+   "url": "https://www.chase.com/digital/resources/search?q={q}",
+   "values": [
+    "mortgage",
+    "savings",
+    "student checking account"
+   ],
+   "category": "finance_payments",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "url_note": "this URL is a 404 page; no search URL observed"
+  },
+  {
+   "site": "vanguard.com",
+   "goal": "search Vanguard site",
+   "url": "https://investor.vanguard.com/search#q={q}",
+   "values": [
+    "dividend",
+    "retirement",
+    "index fund expense ratio"
+   ],
+   "category": "finance_payments",
+   "market": "GLOBAL",
+   "url_source": "scouted"
+  },
+  {
+   "site": "roblox.com",
+   "goal": "search Roblox games",
+   "url": "https://www.roblox.com/discover/?Keyword={q}",
+   "values": [
+    "adopt",
+    "tycoon",
+    "obstacle course parkour"
+   ],
+   "category": "gaming",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "minecraft.net",
+   "goal": "search Minecraft site",
+   "url": "https://www.minecraft.net/en-us/search?q={q}",
+   "values": [
+    "creeper",
+    "redstone",
+    "snapshot release notes"
+   ],
+   "category": "gaming",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "itch.io",
+   "goal": "search itch.io games",
+   "url": "https://itch.io/search?q={q}",
+   "values": [
+    "platformer",
+    "roguelike",
+    "farming simulator pixel"
+   ],
+   "category": "gaming",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "service.gov.uk",
+   "goal": "search GOV.UK services",
+   "url": "https://www.service.gov.uk/search?q={q}",
+   "values": [
+    "passport",
+    "visa",
+    "driving licence renewal"
+   ],
+   "category": "government_health",
+   "market": "UK",
+   "url_source": "known"
+  },
+  {
+   "site": "loc.gov",
+   "goal": "search Library of Congress",
+   "url": "https://www.loc.gov/search/?q={q}",
+   "values": [
+    "lincoln",
+    "jazz",
+    "civil war maps"
+   ],
+   "category": "government_health",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "mayoclinic.org",
+   "goal": "search Mayo Clinic health information",
+   "url": "https://www.mayoclinic.org/search/search-results?q={q}",
+   "values": [
+    "asthma",
+    "migraine",
+    "vitamin d deficiency"
+   ],
+   "category": "government_health",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "bild.de",
+   "goal": "search Bild articles",
+   "url": "https://www.bild.de/suche.bild.html",
+   "values": [
+    "bundesliga",
+    "wetter",
+    "energiepreise heizung"
+   ],
+   "category": "news_media",
+   "market": "DE",
+   "url_source": "scouted",
+   "url_note": "the search box hands the query to an AI chat on hey.bild.de; no classic search"
+  },
+  {
+   "site": "usatoday.com",
+   "goal": "search USA Today articles",
+   "url": "https://www.usatoday.com/search/?q={q}",
+   "values": [
+    "election",
+    "hurricane",
+    "college football rankings"
+   ],
+   "category": "news_media",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "aljazeera.com",
+   "goal": "search Al Jazeera articles",
+   "url": "https://www.aljazeera.com/search/{q}",
+   "values": [
+    "climate",
+    "election",
+    "solar energy subsidies"
+   ],
+   "category": "news_media",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "canva.com",
+   "goal": "search Canva templates",
+   "url": "https://www.canva.com/templates/?query={q}",
+   "values": [
+    "poster",
+    "resume",
+    "wedding invitation floral"
+   ],
+   "category": "productivity_saas",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "substack.com",
+   "goal": "search Substack posts",
+   "url": "https://substack.com/search/{q}?searching=all_posts",
+   "values": [
+    "climate",
+    "startups",
+    "rural broadband policy"
+   ],
+   "category": "productivity_saas",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "wordpress.com",
+   "goal": "search WordPress.com support",
+   "url": "https://wordpress.com/support/?s={q}",
+   "values": [
+    "domain",
+    "theme",
+    "custom css mobile menu"
+   ],
+   "category": "productivity_saas",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "foodnetwork.com",
+   "goal": "search Food Network recipes",
+   "url": "https://www.foodnetwork.com/search/{q}-",
+   "values": [
+    "chicken",
+    "pasta",
+    "gluten free pancakes"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "space": "-"
+  },
+  {
+   "site": "accuweather.com",
+   "goal": "search AccuWeather locations",
+   "url": "https://www.accuweather.com/en/search-locations?query={q}",
+   "values": [
+    "london",
+    "tokyo",
+    "santa cruz de tenerife"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "pexels.com",
+   "goal": "search Pexels photos",
+   "url": "https://www.pexels.com/search/{q}/",
+   "values": [
+    "mountains",
+    "ocean",
+    "old typewriter"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "wp.pl",
+   "goal": "search WP Poland",
+   "url": "https://szukaj.wp.pl/szukaj.html?q={q}",
+   "values": [
+    "pogoda",
+    "piłka",
+    "ceny mieszkań w krakowie"
+   ],
+   "category": "search_portals",
+   "market": "PL",
+   "url_source": "known"
+  },
+  {
+   "site": "sogou.com",
+   "goal": "search Sogou web",
+   "url": "https://www.sogou.com/web?query={q}",
+   "values": [
+    "天气",
+    "音乐",
+    "太阳能 电池板 效率"
+   ],
+   "category": "search_portals",
+   "market": "CN",
+   "url_source": "known"
+  },
+  {
+   "site": "google.co.jp",
+   "goal": "search Google Japan",
+   "url": "https://www.google.co.jp/search?q={q}",
+   "values": [
+    "天気",
+    "地図",
+    "折りたたみ 自転車 比較"
+   ],
+   "category": "search_portals",
+   "market": "JP",
+   "url_source": "known"
+  },
+  {
+   "site": "discord.com",
+   "goal": "search Discord public servers",
+   "url": "https://discord.com/servers?query={q}",
+   "values": [
+    "minecraft",
+    "anime",
+    "open source hardware"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "pinterest.com",
+   "goal": "search Pinterest pins",
+   "url": "https://www.pinterest.com/search/pins/?q={q}",
+   "values": [
+    "kitchen",
+    "garden",
+    "tiny house loft"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "mastodon.social",
+   "goal": "search Mastodon posts and people",
+   "url": "https://mastodon.social/search?q={q}",
+   "values": [
+    "linux",
+    "fediverse",
+    "open source gardening"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "makemytrip.com",
+   "goal": "search MakeMyTrip hotels",
+   "url": "https://www.makemytrip.com/hotels/hotel-listing/?city={q}",
+   "values": [
+    "goa",
+    "jaipur",
+    "hill stations near delhi"
+   ],
+   "category": "travel_transport",
+   "market": "IN",
+   "url_source": "known"
+  },
+  {
+   "site": "hilton.com",
+   "goal": "search Hilton hotels",
+   "url": "https://www.hilton.com/en/search/?query={q}",
+   "values": [
+    "paris",
+    "tokyo",
+    "beach resort maldives"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "marriott.com",
+   "goal": "search Marriott hotels",
+   "url": "https://www.marriott.com/search/findHotels.mi?destinationAddress.destination={q}",
+   "values": [
+    "paris",
+    "tokyo",
+    "beach resort maldives"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "hbo.com",
+   "goal": "search HBO shows",
+   "url": "https://www.hbo.com/search?q={q}",
+   "values": [
+    "succession",
+    "westworld",
+    "historical drama miniseries"
+   ],
+   "category": "video_music",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "youku.com",
+   "goal": "search Youku videos",
+   "url": "https://so.youku.com/search_video/q_{q}",
+   "values": [
+    "电影",
+    "音乐",
+    "老式 蒸汽 火车"
+   ],
+   "category": "video_music",
+   "market": "CN",
+   "url_source": "known"
+  },
+  {
+   "site": "dailymotion.com",
+   "goal": "search Dailymotion videos",
+   "url": "https://www.dailymotion.com/search/{q}/videos",
+   "values": [
+    "football",
+    "cooking",
+    "vintage train documentary"
+   ],
+   "category": "video_music",
+   "market": "GLOBAL",
+   "url_source": "known"
+  },
+  {
+   "site": "target.com",
+   "goal": "search Target products",
+   "url": "https://www.target.com/s?searchTerm={q}",
+   "values": [
+    "water bottle",
+    "towels",
+    "lego"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "fail_then_pass_after_fix"
+  },
+  {
+   "site": "archive.org",
+   "goal": "search Internet Archive items",
+   "url": "https://archive.org/search?query={q}",
+   "values": [
+    "apollo 11",
+    "jazz",
+    "public domain films"
+   ],
+   "category": "education_research",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "fail_then_pass_after_fix"
+  },
+  {
+   "site": "allrecipes.com",
+   "goal": "search Allrecipes recipes",
+   "url": "https://www.allrecipes.com/search?q={q}",
+   "values": [
+    "banana bread",
+    "lasagna",
+    "vegan curry"
+   ],
+   "category": "reference_lifestyle",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_false_failure"
+  },
+  {
+   "site": "pypi.org",
+   "goal": "search PyPI packages",
+   "url": "https://pypi.org/search/?q={q}",
+   "values": [
+    "requests",
+    "flask",
+    "geospatial raster"
+   ],
+   "category": "developer_technical",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_retry"
+  },
+  {
+   "site": "reddit.com",
+   "goal": "search Reddit posts",
+   "url": "https://www.reddit.com/search/?q={q}",
+   "values": [
+    "rust programming",
+    "sourdough",
+    "mechanical keyboards"
+   ],
+   "category": "social_community",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_retry"
+  },
+  {
+   "site": "etsy.com",
+   "goal": "search Etsy listings",
+   "url": "https://www.etsy.com/search?q={q}",
+   "values": [
+    "ceramic mug",
+    "wool scarf",
+    "wedding invitation"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_retry"
+  },
+  {
+   "site": "bestbuy.com",
+   "goal": "search Best Buy products",
+   "url": "https://www.bestbuy.com/site/searchpage.jsp?st={q}",
+   "values": [
+    "headphones",
+    "monitor",
+    "air fryer"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "blocked_region_gate"
+  },
+  {
+   "site": "ebay.com",
+   "goal": "search eBay listings",
+   "url": "https://www.ebay.com/sch/i.html?_nkw={q}",
+   "values": [
+    "desk lamp",
+    "office chair",
+    "vinyl record"
+   ],
+   "category": "commerce_marketplace",
+   "market": "GLOBAL",
+   "url_source": "previous_run",
+   "retest": true,
+   "classification_2026_11_02": "pass_after_judge"
+  }
+ ]
+}

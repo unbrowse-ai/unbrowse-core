@@ -277,6 +277,7 @@ class CallResult(_CallResultRequired, total=False):
     fields: Optional[Fields]
     ignored_inputs: List[str]
     inputs: List[str]
+    more: Dict[str, str]
     bounties: BountyAsks
     network: CallResultNetwork
 
@@ -1167,6 +1168,16 @@ class _RouteInputRequired(TypedDict):
 
 class RouteInput(_RouteInputRequired, total=False):
     kind: Literal["text", "file"]
+    optional: bool
+    options: List[RouteInputOptionsItem]
+
+
+class _RouteInputOptionsItemRequired(TypedDict):
+    value: str
+
+
+class RouteInputOptionsItem(_RouteInputOptionsItemRequired, total=False):
+    label: str
 
 
 class RouteStake(TypedDict):

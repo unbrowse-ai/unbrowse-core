@@ -27,8 +27,9 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              no stake. The request names a seed block a few blocks ahead, so nobody sending it can know the seed.
 ///           2. `draw`, by anyone once that block is mined: `WITNESSES` wallets are drawn by the seed block's hash, each
 ///              with a chance in proportion to its pledge at the request, none the requester, the wallet claimed, or an
-///              agent key of either. Splitting a pledge across wallets changes nothing: a majority costs a majority of
-///              the pledged stake.
+///              agent key of either. A wallet takes at most one seat, so splitting a pledge across wallets keeps its
+///              weight but can win more seats: an open economy-design item (external security review round 3,
+///              2026-11-04), not yet changed here.
 ///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
 ///              found there (or none) within one epoch (`commit`), its stake still counting, posting an answer deposit
 ///              of `STAKE_BPS` of its pledge in UNB from its own UNB, which this contract holds, and reveals it in the
@@ -79,8 +80,15 @@ contract Domains is ReentrancyGuard {
     uint256 public constant REPORTER_BPS = 2_500;
     /// @notice Blocks between a request and the block whose hash seeds its draw (`domain.seed_delay`).
     uint64 public constant SEED_DELAY = 8;
-    /// @notice Draws of the witness list one draw makes at most, before it gives up (`domain.max_probes`).
+    /// @notice Draws of the witness list one call of `draw` makes at most (`domain.max_probes`), which bounds its gas.
     uint256 public constant MAX_PROBES = 64;
+    /// @notice Draws of the list a round makes at most, over as many calls of `draw` as it takes, before it gives up
+    ///         with its deposit returned. Wallets that left, lowered their pledge or can't post an answer deposit keep
+    ///         their tickets, so their weight is probed and passed over; a round goes on drawing past them, rather than
+    ///         end after one call's probes (external security review round 3, 2026-11-04: with most of the list's weight
+    ///         dead, one call's probes found fewer than five witnesses most of the time, and any large pledger could
+    ///         make that so by setting its allowance to zero).
+    uint256 public constant MAX_DRAW_PROBES = 1_024;
     /// @notice Hosts a site policy may list (`routes.site_hosts_max`, R4.17).
     uint256 public constant HOSTS_MAX = 64;
     uint256 private constant BPS = 10_000;
@@ -173,6 +181,9 @@ contract Domains is ReentrancyGuard {
         uint64 link;
         uint8 named;
         uint8 held;
+        // While it is drawn: the probes made so far, and the witnesses found by them, in `witnesses` and `pledges`.
+        uint16 probed;
+        uint8 found;
         uint256 deposit;
         uint256 unbIn;
         address[WITNESSES] witnesses;
@@ -693,9 +704,10 @@ contract Domains is ReentrancyGuard {
     ///         marked, it holds and has let this contract take its answer deposit, and
     ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
     ///         (`LeanSettlement.linked`), or, for a re-check, one of the first
-    ///         witnesses or their requester. Too few found in `MAX_PROBES` tries ends the round with its deposit
-    ///         returned. A seed block whose hash is gone ends it with the deposit burned, so drawing late never re-rolls
-    ///         the seed.
+    ///         witnesses or their requester. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
+    ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
+    ///         with its deposit returned. A seed block whose hash is gone ends it with the deposit burned, so drawing
+    ///         late never re-rolls the seed.
     function draw(uint256 id) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Waiting) revert Closed();
@@ -708,9 +720,11 @@ contract Domains is ReentrancyGuard {
         address firstBy;
         if (r.recheck) (first, firstBy) = (_rounds[r.link].witnesses, _rounds[r.link].by);
         uint64 asked = r.seedBlock - SEED_DELAY;
-        address[WITNESSES] memory ws;
-        uint256 n;
-        for (uint256 i; i < MAX_PROBES && n < WITNESSES && r.weight != 0; ++i) {
+        address[WITNESSES] memory ws = r.witnesses;
+        uint256 n = r.found;
+        uint256 i = r.probed;
+        uint256 stop = i + MAX_PROBES < MAX_DRAW_PROBES ? i + MAX_PROBES : MAX_DRAW_PROBES;
+        for (; i < stop && n < WITNESSES && r.weight != 0; ++i) {
             (address w, uint256 at) = _ticketAt(uint256(keccak256(abi.encode(seed, i))) % r.weight, r.tickets);
             Witness storage W = _witnesses[w];
             uint256 pledge = W.pledge;
@@ -721,8 +735,16 @@ contract Domains is ReentrancyGuard {
             r.pledges[n] = uint128(pledge);
             ws[n++] = w;
         }
-        if (n < WITNESSES) return _end(id, r, Outcome.NoWitnesses);
         r.witnesses = ws;
+        r.found = uint8(n);
+        r.probed = uint16(i);
+        if (n < WITNESSES) {
+            // More probes to make: the round waits for the next call.
+            if (i < MAX_DRAW_PROBES && r.weight != 0) return;
+            delete r.witnesses;
+            delete r.pledges;
+            return _end(id, r, Outcome.NoWitnesses);
+        }
         r.state = State.Drawn;
         r.commitEnd = uint64(block.timestamp) + epochLength;
         r.revealEnd = r.commitEnd + epochLength;
