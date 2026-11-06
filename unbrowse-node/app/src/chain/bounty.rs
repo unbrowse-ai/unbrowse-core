@@ -197,8 +197,17 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
     let me = signer.address();
     let p = as_signer(signer).await?;
     let b = bounties_of(&p, &d).await?;
-    approve(&p, b, d.unb, me, units).await?;
-    let receipt = crate::rpc::mined!(Bounties::new(b, &p).post(intent.to_string(), units), "posting the bounty stake");
+    // The owner asking again after a post that timed out would stake the amount twice. A post that is out is waited for,
+    // and one that landed is the answer to the same ask.
+    let key = format!("bounty {:#x} {amount}", keccak256(intent));
+    let receipt = match crate::inflight::settle(&p, &key).await? {
+        crate::inflight::Settled::Waiting(s) => return Err(format!("posting this stake ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
+        crate::inflight::Settled::Landed(_, receipt) => receipt,
+        crate::inflight::Settled::Clear => {
+            approve(&p, b, d.unb, me, units).await?;
+            crate::rpc::once!(Bounties::new(b, &p).post(intent.to_string(), units), &key, amount, None, "posting the bounty stake")
+        }
+    };
     if !receipt.status() {
         return Err("posting the bounty stake was reverted".into());
     }
@@ -206,6 +215,7 @@ pub async fn bounty_post(chain: &Chain, keys: &(dyn KeyStore + Sync), intent: &s
     let id = receipt.inner.logs().iter().find_map(|l| Bounties::Posted::decode_log(&l.inner).ok()).map(|e| e.data.id).unwrap_or_default();
     let id: u64 = id.try_into().unwrap_or(0);
     log("Posted a bounty stake", "bond", Some(-amount), &tx, Some(format!("Released only by your own named call to a route a builder reports for \"{intent}\"")));
+    crate::inflight::done(&key)?;
     Ok(BountyDone {
         id,
         did: "posted".into(),
