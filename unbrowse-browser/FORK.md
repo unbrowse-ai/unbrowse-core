@@ -70,6 +70,14 @@ leaves the walk record before any later line is written; `tab_list` and `cdp_url
 last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
 refused instead of launching a browser, which would have none of the site's launch settings.
 
+## A profile a running Chrome holds keeps that Chrome (`core/src/cdp/chrome.rs` `profile_held`)
+
+Measured with Chrome 156 on macOS: a second Chrome on a live user-data-dir exits 21 within a second, except when both
+have windows, where it hands its arguments to the first (a new window) and exits 0. Neither gives a debugger. Upstream's
+launch deleted `DevToolsActivePort` first, which is the only way back to the live browser. So a launch checks the
+profile's singleton socket and, if something listens there, starts nothing, touches nothing and says the profile is
+open. The port file counts only at the port the launch asked for, and the runtime pid file is written before it.
+
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
