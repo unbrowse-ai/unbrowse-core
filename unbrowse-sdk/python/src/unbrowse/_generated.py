@@ -1372,6 +1372,11 @@ class ShareStandingNotShareable(TypedDict):
     reason: str
 
 
+class ShareStandingUnspread(TypedDict):
+    why: Literal["unspread"]
+    poster: bool
+
+
 class ShareStatus(TypedDict):
     mode: ShareMode
     per_day: int
@@ -1565,7 +1570,7 @@ ShareBlocked = Union[ShareBlockedLocked, ShareBlockedNoSettlement, ShareBlockedN
 ShareMode = Literal["used", "all", "off"]
 
 
-ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingExcluded, ShareStandingNotShareable, ShareStandingBelowThreshold, ShareStandingCapReached, ShareStandingBlocked, ShareStandingFailed]
+ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingUnspread, ShareStandingExcluded, ShareStandingNotShareable, ShareStandingBelowThreshold, ShareStandingCapReached, ShareStandingBlocked, ShareStandingFailed]
 
 
 # ---- the agent API ----

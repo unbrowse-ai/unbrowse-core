@@ -675,6 +675,7 @@ export type ShareRoute = { id: string; site: string; what: string; share: boolea
 export type ShareStanding =
   | { why: "listed" | "off" | "opted_out" | "not_run_yet" | "queued" | "preview" }
   | { why: "local"; signed_in: boolean }
+  | { why: "unspread"; poster: boolean }
   | { why: "excluded"; host: string }
   | { why: "not_shareable"; reason: string }
   | { why: "below_threshold"; days: number; runs: number; days_needed: number; runs_needed: number }

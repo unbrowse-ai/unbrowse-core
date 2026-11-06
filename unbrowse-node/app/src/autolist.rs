@@ -46,6 +46,9 @@ const RETRY_AFTER: u64 = 3_600;
 pub enum Waiting {
     /// Listed and live.
     Listed,
+    /// Signed and kept, under no posted root yet, so nobody can check it and it isn't spread (R2.19). `poster` is whether
+    /// a reserve's poster will post that root; with none, the node's own next pass does, and needs gas to.
+    Unspread { poster: bool },
     /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
     Local { signed_in: bool },
     /// It will be listed once the owner has seen which routes the node shares (`share_status`).
@@ -401,7 +404,19 @@ pub fn view() -> View {
 
 /// `view` as the running node sees it: routes listed under another deployment read as not listed (`listed_here`).
 pub fn view_on(chain: &chain::Chain) -> View {
-    view_of(listed_here(store::load_routes(), &crate::listing::load_book(chain)))
+    let book = crate::listing::load_book(chain);
+    let mut v = view_of(listed_here(store::load_routes(), &book));
+    unspread(&mut v, &book, crate::reserve::endpoint().is_some());
+    v
+}
+
+/// A route marked listed whose latest listing has no posted root reads as what it is: nobody else can see it yet.
+fn unspread(v: &mut View, book: &crate::listing::Book, poster: bool) {
+    for r in v.routes.iter_mut().filter(|r| r.standing == Waiting::Listed) {
+        if book.latest(&r.id).is_some_and(|k| k.root.is_none()) {
+            r.standing = Waiting::Unspread { poster };
+        }
+    }
 }
 
 fn view_of(routes: Vec<Route>) -> View {
@@ -500,6 +515,33 @@ pub fn announce() {
 
 #[cfg(test)]
 mod tests {
+    /// Listed means others can find it: a listing no root holds yet says it is waiting, whatever the route's mark says.
+    #[test]
+    fn a_listing_under_no_root_is_not_shown_listed() {
+        let kept = |id: &str, root: Option<alloy::primitives::FixedBytes<32>>| crate::listing::Kept {
+            listing: crate::listing::SignedListing {
+                route_id: id.into(),
+                site: "shop.example".into(),
+                content_id: format!("sha256:{}", "ab".repeat(32)),
+                agent_id: "42".into(),
+                version: 1,
+                supersedes: None,
+                terms: crate::listing::Terms { description: "search items".into(), response: None, price: Default::default() },
+                sig: String::new(),
+            },
+            leaf: alloy::primitives::FixedBytes::ZERO,
+            root,
+        };
+        let mut book = crate::listing::Book::default();
+        book.listings.push(kept("waits", None));
+        book.listings.push(kept("spread", Some(alloy::primitives::FixedBytes::repeat_byte(1))));
+        let row = |id: &str| RouteView { standing: Waiting::Listed, id: id.into(), site: String::new(), what: String::new(), share: None, passed: 0, days: 0 };
+        let mut v = View { mode: ShareMode::Used, per_day: 1, listed_today: 0, blocked: None, routes: vec![row("waits"), row("spread")] };
+        unspread(&mut v, &book, false);
+        assert_eq!(v.routes[0].standing, Waiting::Unspread { poster: false });
+        assert_eq!(v.routes[1].standing, Waiting::Listed);
+    }
+
     use super::*;
     use crate::store::{Listing, RouteStats};
 
