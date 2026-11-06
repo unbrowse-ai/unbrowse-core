@@ -93,11 +93,11 @@ pub const LOCAL: &str = "local: the owner keeps this node off the network, so ro
 /// wallet holds no USDC yet for its identity's registration.
 pub static JOIN_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Whether the node is on the network (`link::on_network_since`): on its own wallet from its first run with the peer
-/// network on, or since its owner linked a wallet. A local node joins nothing.
+/// Whether the node is on the network now (`link::on_network`): it has joined, on its own wallet or by a linked one,
+/// and its owner keeps it on. A local node joins nothing.
 fn on_network(n: &Node) -> bool {
     let Some(me) = n.key().ok().and_then(|k| chain::owner_address(k).ok()) else { return false };
-    crate::link::on_network_since(&format!("{me:#x}")).is_some()
+    crate::link::on_network_since(&format!("{me:#x}")).is_some() && crate::network_on()
 }
 
 /// What must be ready before the node joins the peer network: that it is on the network, its chain, Settlement, and its
