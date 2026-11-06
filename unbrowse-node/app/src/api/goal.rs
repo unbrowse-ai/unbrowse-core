@@ -67,6 +67,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let fail = |e: Value| Some(json!({ "route_id": route.id, "error": e }));
+        // A route whose answer never hears a value this page asks for would answer the walk's: the page is learned.
+        let deaf = unreached(&route, &inputs);
+        if !route.write && !url.is_empty() && !deaf.is_empty() {
+            failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
+            continue;
+        }
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
         // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
         // page is walked again.
@@ -661,6 +667,18 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
         }
     }
     read
+}
+
+/// The inputs `given` sets to something other than the route's own value that can't change what it answers
+/// (`reaches_the_answer`). A value that goes nowhere near the answer must never look as if it was asked.
+pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -> Vec<String> {
+    route
+        .inputs
+        .iter()
+        .filter(|i| given.get(&i.name).is_some_and(|v| Some(v) != i.default.as_ref()))
+        .filter(|i| !unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
+        .map(|i| i.name.clone())
+        .collect()
 }
 
 /// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends

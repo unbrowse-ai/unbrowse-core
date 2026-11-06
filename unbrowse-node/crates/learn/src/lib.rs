@@ -39,7 +39,7 @@ pub mod upload;
 pub mod verify;
 pub mod walk;
 
-pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step};
+pub use graph::{build, reaches_the_answer, Body, Class, Field, Graph, GraphError, Held, PartTemplate, Step, Written};
 pub use client::RouteClient;
 pub use identity::{at_or_under, on_site, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
