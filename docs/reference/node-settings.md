@@ -9,7 +9,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 |---|---|---|---|
 | `paused` | `false` | Agents' calls, browsing and asks get HTTP 503, "the node is paused by its owner"; the node lists nothing by itself | Settings, Paused |
 | `map_while_browsing` | `true` | Walks can be kept as routes. Off: browsing teaches nothing, and `unbrowse_do` with no route is refused (`api/goal.rs` `do_goal`) | Settings, Map while browsing |
-| `peer_network` | `true` | Advertise the node and find other nodes' routes. Off: from the next start, the node keeps to itself ([NETWORK.md §10](../NETWORK.md#10-opting-out)) | Settings, Join the peer network (web window); `network on\|off` |
+| `peer_network` | `true` | Advertise the node and find other nodes' routes. Off: from the next start, the node keeps to itself ([NETWORK.md §10](../NETWORK.md#10-opting-out)) | Settings, Join the peer network; the first-run screen; `network on\|off` |
 | `light` | `false` | Light mode: on the peer network the node only asks, and seeds no body it fetched ([NETWORK.md §8](../NETWORK.md#8-seeding-light-mode-and-the-dark-set)) | `network light\|full`, next start |
 | `private_network` | `false` | Let the node's calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused before anything is sent (`crates/learn/src/egress.rs`) | Settings, Reach private networks |
 | `hold_routes` | `false` | Hold and serve other nodes' routes, for the serving share (`peers.rs` `hold_tick`) | Settings, Serve routes for others |
@@ -27,7 +27,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 | `gas_reserve_usdc` | `0.25` | Where USDC is also the gas, what a top-up leaves in the wallet; never less than a claim batch takes | no control |
 | `claim_gas_share` | `0.1` | The node claims a batch by itself once its gas is at most this share of what it pays (`chain::claim_due`) | no control |
 | `chain` | a new file: the build's `UNBROWSE_DEFAULT_CHAIN`, else `devnet`; a file without the field reads `devnet` | `devnet` or an Arc network's name. Next start. `UNBROWSE_CHAIN` wins over it | `chain <name>` |
-| `terms_accepted` | none | The TERMS.md and PRIVACY.md version the owner acknowledged; the window shows a new one once | Welcome; `terms accept` |
+| `terms_accepted` | none | The TERMS.md and PRIVACY.md version the owner acknowledged. The node joins the network only with the current one here, and `save_settings` never changes it | The first-run screen (`accept_terms`); `terms accept` |
 | `passkeys` | `true` | Keep website passkeys and sign in with them (`passkey.rs`). `UNBROWSE_PASSKEYS` wins over it | `passkey on\|off` |
 | `passkeys_never` | `[]` | Sites never to enrol a passkey on or sign in to with one | `passkey never\|allow <site>` |
 | `signed_in_calls` | `true` | Nothing reads it | no control |
