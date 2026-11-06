@@ -86,6 +86,10 @@ reach is stopped after 10 s (`settle_held_session`). Once a close has gone throu
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said. On Windows a session is ready only at the port its daemon wrote.
 
+## An MCP timeout says the outcome is unknown (`cli/src/mcp.rs` `append_timeout_message`)
+
+The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
