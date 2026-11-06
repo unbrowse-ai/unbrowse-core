@@ -29,7 +29,7 @@
 //! - **A failure counts only from a verified person** (R1.33, R5.4), at most once per person per route per epoch,
 //!   weighted the same way, and in switch evidence only from one not linked to the contributor. No proof of
 //!   personhood is chosen yet (R1.34), so the hook (`Personhood`) verifies nobody, and failures reach shared reputation
-//!   from nobody. A failure this node saw demotes the entry in this node only, for `LOCAL_DEMOTION` (`demote`).
+//!   from nobody. A failure this node saw demotes the entry in this node only, for `LOCAL_DEMOTION` (`Demoted`).
 //! - **The pass rate** is `θ̂ = (a₀ + P) / (a₀ + b₀ + P + F)` (R5.16), with `P` and `F` each use's weight, decayed by
 //!   `δ` per epoch (`decay`, a half-life of `HALF_LIFE` epochs). Volume enters only as evidence, never as a term.
 //! - **The default** is a route's earliest live listing until a challenger shows `P(θ_c − θ_i > SWITCH_MARGIN) ≥
@@ -45,11 +45,9 @@
 //!   has no standing for `CANARY_PENALTY` epochs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy::primitives::{keccak256, Address, B256};
-use crate::sync::Locked;
 
 /// The ranking function's version (R5.20): two clients on the same version, reading the same chain, pick the same
 /// default.
@@ -741,26 +739,42 @@ pub fn draws() -> (f64, f64) {
     (unit(b[..8].try_into().unwrap()), unit(b[8..].try_into().unwrap()))
 }
 
-/// Entries that failed in this node, and when (R5.4): a failure that doesn't count in shared reputation demotes the
-/// entry here only, for `LOCAL_DEMOTION`.
-static DEMOTED: Mutex<Vec<(B256, Instant)>> = Mutex::new(Vec::new());
-
-pub fn demote(entry: B256) {
-    demote_at(entry, Instant::now());
+/// Entries that failed in this node, and when, in seconds (R5.4): a failure that doesn't count in shared reputation
+/// demotes the entry here only, for `LOCAL_DEMOTION`. Kept under the node's home like the dark set, so a restart inside
+/// those two hours doesn't pick the entry first again.
+#[derive(Clone, Debug, Default)]
+pub struct Demoted {
+    entries: HashMap<B256, u64>,
+    /// The file they are kept in, if any.
+    kept: Option<std::path::PathBuf>,
 }
 
-fn demote_at(entry: B256, at: Instant) {
-    let mut d = DEMOTED.locked();
-    d.retain(|(e, when)| *e != entry && at.saturating_duration_since(*when) < LOCAL_DEMOTION);
-    d.push((entry, at));
+/// One demotion, as the file keeps it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptDemotion {
+    entry: B256,
+    at: u64,
 }
 
-pub fn demoted(entry: B256) -> bool {
-    demoted_at(entry, Instant::now())
-}
+impl Demoted {
+    /// The demotions kept at `path` (`unbrowse_net::load_kept`), saved there on every change.
+    pub fn open(path: std::path::PathBuf) -> Demoted {
+        let entries = unbrowse_net::load_kept::<KeptDemotion>(&path, &unbrowse_files::DEMOTED).into_iter().map(|k| (k.entry, k.at)).collect();
+        Demoted { entries, kept: Some(path) }
+    }
 
-fn demoted_at(entry: B256, now: Instant) -> bool {
-    DEMOTED.locked().iter().any(|(e, when)| *e == entry && now.saturating_duration_since(*when) < LOCAL_DEMOTION)
+    /// `entry` failed at `now`. Those whose time has run out go, so the file holds two hours of failures.
+    pub fn demote(&mut self, entry: B256, now: u64) {
+        self.entries.retain(|_, at| now.saturating_sub(*at) < LOCAL_DEMOTION.as_secs());
+        self.entries.insert(entry, now);
+        let Some(path) = &self.kept else { return };
+        let items: Vec<KeptDemotion> = self.entries.iter().map(|(e, at)| KeptDemotion { entry: *e, at: *at }).collect();
+        unbrowse_net::save_kept(path, &unbrowse_files::DEMOTED, &items);
+    }
+
+    pub fn demoted(&self, entry: B256, now: u64) -> bool {
+        self.entries.get(&entry).is_some_and(|at| now.saturating_sub(*at) < LOCAL_DEMOTION.as_secs())
+    }
 }
 
 /// Test only: a history in which `entries` of one route are listed in order at epoch 1, and forty payers with records
@@ -1180,13 +1194,14 @@ mod tests {
     fn an_entry_that_failed_here_goes_last_for_two_hours() {
         let st = Standings::default();
         let (a, b) = (id(4242), id(4343));
-        let now = Instant::now();
-        demote_at(a, now);
-        assert!(demoted_at(a, now + Duration::from_secs(3600)));
-        assert!(!demoted_at(a, now + LOCAL_DEMOTION));
-        assert!(!demoted_at(b, now));
+        let now = 1_000_000u64;
+        let mut demotions = Demoted::default();
+        demotions.demote(a, now);
+        assert!(demotions.demoted(a, now + 3600));
+        assert!(!demotions.demoted(a, now + LOCAL_DEMOTION.as_secs()));
+        assert!(!demotions.demoted(b, now));
         let of = |t: &B256| Candidate { entry: *t, contributor: wallet(1), site: "shop.example".into(), fee: FEE };
-        let p = order(&st, vec![a, b], of, true, (1.0, 0.0), |e| demoted_at(e, now));
+        let p = order(&st, vec![a, b], of, true, (1.0, 0.0), |e| demotions.demoted(e, now));
         assert_eq!(p.order, vec![b, a]);
     }
 
