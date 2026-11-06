@@ -112,14 +112,40 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
     agent_browser_core::paths::find_installed_chrome()
 }
 
+/// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
+/// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
+/// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
+/// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
+/// folder of the node's.
+pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), String> {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
+            cmd.env_remove(&key);
+        }
+    }
+    let _ = std::fs::create_dir_all(home);
+    let config = home.join("browser-config.json");
+    if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
+        let fresh = home.join(format!("browser-config.json.{}", std::process::id()));
+        std::fs::write(&fresh, "{}").and_then(|_| std::fs::rename(&fresh, &config)).map_err(|e| format!("the node's browser has no settings: {e}"))?;
+    }
+    cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
+    Ok(())
+}
+
 /// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
 /// profile) goes with every command alike: a command that names a launch the browser isn't running, its profile left
 /// out included, relaunches it, and the page it had open is gone.
+/// It runs on the node's settings alone ([`on_its_own`]): its `close --all` and its sessions are the node's, never those
+/// of an agent-browser the user runs with their own settings.
 fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
     if let Some(p) = profile {
         cmd.args(["--profile", p]);
+    }
+    if let Err(e) = on_its_own(&mut cmd, &unbrowse_files::private::home()) {
+        eprintln!("   [mint] {e}");
     }
     if let Some(p) = chromium() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
