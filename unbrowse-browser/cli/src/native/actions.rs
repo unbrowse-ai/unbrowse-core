@@ -590,8 +590,9 @@ pub struct PerBrowser {
     /// so they never block the agent.
     dialog_handler_task: Option<tokio::task::JoinHandle<()>>,
     pub mouse_state: MouseState,
-    /// Tracks the currently open JavaScript dialog (alert/confirm/prompt), if any.
-    pub pending_dialog: Option<PendingDialog>,
+    /// The JavaScript dialogs (alert/confirm/prompt) now open, at most one on each page or frame: a dialog pauses the
+    /// page it opened on, whichever tab is active.
+    pub pending_dialogs: Vec<PendingDialog>,
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
@@ -805,7 +806,33 @@ impl std::ops::DerefMut for DaemonState {
     }
 }
 
+/// Whether a dialog opened on `dialog` holds the page on `page`: it does if it opened there or in a frame of that page.
+/// An event with no session is the top-level page's, on a connection that has only one.
+fn dialog_holds_page(dialog: Option<&str>, page: Option<&str>, frames: &HashSet<String>) -> bool {
+    match (dialog, page) {
+        (None, Some(_)) => true,
+        (Some(dialog), Some(page)) => dialog == page || frames.contains(dialog),
+        (_, None) => false,
+    }
+}
+
 impl DaemonState {
+    /// The dialog holding the active page, if one is.
+    fn dialog_on_active_page(&self) -> Option<&PendingDialog> {
+        let active = self.browser.as_ref().and_then(|m| m.active_session_id().ok());
+        self.pending_dialogs.iter().find(|d| dialog_holds_page(d.session_id.as_deref(), active, &self.active_iframe_sessions))
+    }
+
+    /// The dialog `dialog accept` speaks of: the active page's, else the newest on another page.
+    fn dialog_to_answer(&self) -> Option<&PendingDialog> {
+        self.dialog_on_active_page().or(self.pending_dialogs.last())
+    }
+
+    /// The sessions a dialog holds paused, which look dead to a probe but aren't.
+    fn dialog_sessions(&self) -> Vec<String> {
+        self.pending_dialogs.iter().filter_map(|d| d.session_id.clone()).collect()
+    }
+
     pub fn new() -> Self {
         let session_id =
             env::var("AGENT_BROWSER_SESSION").unwrap_or_else(|_| "default".to_string());
@@ -2054,6 +2081,8 @@ impl DaemonState {
                             if let Some(sid) =
                                 event.params.get("sessionId").and_then(|v| v.as_str())
                             {
+                                // Chrome says no more about a dialog on a page that has gone.
+                                self.per_browser.pending_dialogs.retain(|d| d.session_id.as_deref() != Some(sid));
                                 if let Some(frame_id) =
                                     self.per_browser.iframe_sessions
                                         .iter()
@@ -2116,7 +2145,15 @@ impl DaemonState {
                                     || self.per_browser.iframe_sessions.values().any(|known| known == sid)))
                     });
 
-                    if !session_matches && !iframe_network_event && !webmcp_event {
+                    // A dialog holds its own page, active or not: the slot has to know, or a tab it paused can
+                    // only time out, and an answer can't reach it.
+                    let dialog_event = matches!(event.method.as_str(), "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed")
+                        && event.session_id.as_deref().is_some_and(|sid| {
+                            self.browser.as_ref().is_some_and(|browser| browser.has_page_session(sid))
+                                || self.per_browser.iframe_sessions.values().any(|known| known == sid)
+                        });
+
+                    if !session_matches && !iframe_network_event && !webmcp_event && !dialog_event {
                         continue;
                     }
 
@@ -2556,7 +2593,8 @@ impl DaemonState {
                                         "beforeunload" | "alert"
                                     );
                                 if !auto_handled {
-                                    self.per_browser.pending_dialog = Some(PendingDialog {
+                                    self.per_browser.pending_dialogs.retain(|d| d.session_id != event.session_id);
+                                    self.per_browser.pending_dialogs.push(PendingDialog {
                                         dialog_type: dialog_event.dialog_type,
                                         message: dialog_event.message,
                                         url: dialog_event.url,
@@ -2567,7 +2605,7 @@ impl DaemonState {
                             }
                         }
                         "Page.javascriptDialogClosed" => {
-                            self.per_browser.pending_dialog = None;
+                            self.per_browser.pending_dialogs.retain(|d| d.session_id != event.session_id);
                         }
                         // Fetch.requestPaused is handled by the background
                         // fetch_handler_task — no need to collect here.
@@ -3203,6 +3241,8 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         return error_response(&id, &super::browser::to_ai_friendly_error(&e));
     }
 
+    release_button_once_no_dialog_holds_it(state).await;
+
     // Keep element resolution in sync with the `frame` selection (see
     // element::set_active_frame for why this is mirrored).
     super::element::set_active_frame(state.active_frame_id.as_deref());
@@ -3418,16 +3458,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     // never touch the page; dialog/screenshot/url/title are browser-side.
     // Only a dialog on the ACTIVE tab blocks: one on a background tab leaves
     // the active tab's renderer responsive.
-    if let Some(ref dialog) = state.pending_dialog {
-        let active_session = state
-            .browser
-            .as_ref()
-            .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
-        let on_active_tab = match (&dialog.session_id, &active_session) {
-            (Some(dialog_sid), Some(active_sid)) => dialog_sid == active_sid,
-            // No session on the event = top-level page dialog; no browser = be safe.
-            _ => true,
-        };
+    if let Some(dialog) = state.dialog_on_active_page() {
         // Tab and session management must stay usable: switching or closing
         // tabs is exactly how an agent escapes a tab blocked by a dialog.
         let read_touches_active_tab = action == "read"
@@ -3449,7 +3480,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
                     | "tab_switch"
                     | "tab_close"
             );
-        if on_active_tab && !safe_during_dialog {
+        if !safe_during_dialog {
             return error_response(
                 &id,
                 &format!(
@@ -3722,7 +3753,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // Auto-report pending JavaScript dialog so agents know why commands may hang
     if action != "dialog" {
-        if let Some(ref dialog) = state.pending_dialog {
+        if let Some(dialog) = state.dialog_to_answer() {
             if let Some(obj) = resp.as_object_mut() {
                 obj.insert(
                     "warning".to_string(),
@@ -5177,7 +5208,7 @@ fn autosave_due(state: &DaemonState, interval_ms: u64) -> bool {
     }
     // A JS dialog blocks the renderer's main thread, so the storage-collection
     // evaluate would hang until its CDP timeout. Wait for the dialog instead.
-    if state.pending_dialog.is_some() {
+    if !state.pending_dialogs.is_empty() {
         return false;
     }
     let now = std::time::Instant::now();
@@ -8156,14 +8187,10 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.resolve_tab_ref(&tab_ref)?
     };
-    let dialog_session = state
-        .pending_dialog
-        .as_ref()
-        .and_then(|d| d.session_id.clone());
+    let dialog_sessions = state.dialog_sessions();
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        mgr.tab_switch_by_id(tab_id, dialog_session.as_deref())
-            .await?
+        mgr.tab_switch_by_id(tab_id, &dialog_sessions).await?
     };
     // Clear only after the switch commits, so a failed switch does not strand
     // the user on the old tab with dead refs and frame scope.
@@ -8325,18 +8352,14 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             None => None,
         }
     };
-    let dialog_session = state
-        .pending_dialog
-        .as_ref()
-        .and_then(|d| d.session_id.clone());
+    let dialog_sessions = state.dialog_sessions();
     let refs_on = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         state.refs_target.clone().or_else(|| mgr.active_target_id().ok().map(String::from))
     };
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
-            .await?
+        mgr.tab_close_by_id(tab_id, &dialog_sessions).await?
     };
     // Clear only after the close commits; a rejected close (last tab, bad
     // index) must not wipe the caller's refs and frame scope.
@@ -8503,6 +8526,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
+    state.per_browser.pending_pointer_release = result.pending_release;
 
     // Wait for download to complete
     const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
@@ -9232,7 +9256,7 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 
     // dialog status — return pending dialog info
     if response == Some("status") {
-        return Ok(match &state.pending_dialog {
+        return Ok(match state.dialog_to_answer() {
             Some(dialog) => {
                 let mut obj = json!({
                     "hasDialog": true,
@@ -9255,26 +9279,33 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .unwrap_or(true);
     let prompt_text = cmd.get("promptText").and_then(|v| v.as_str());
 
-    // Clear tracked state even if Chrome reports no dialog (e.g. it was
-    // already resolved and the closed event was missed); otherwise a stale
-    // pending_dialog would make every page command fail fast forever.
-    let result = mgr.handle_dialog(accept, prompt_text).await;
-    state.pending_dialog = None;
+    // The answer goes to the page the dialog is holding, which need not be the active one. Clear tracked state even if
+    // Chrome reports no dialog (e.g. it was already resolved and the closed event was missed); otherwise a stale dialog
+    // would make every page command fail fast forever.
+    let answering = state.dialog_to_answer().and_then(|d| d.session_id.clone());
+    let result = mgr.handle_dialog(answering.as_deref(), accept, prompt_text).await;
+    let answered = answering.or_else(|| mgr.active_session_id().ok().map(String::from));
+    state.per_browser.pending_dialogs.retain(|d| d.session_id.is_some() && d.session_id != answered);
     result?;
-
-    // If a click's mousedown opened this dialog, the button is still logically
-    // down. Release it now that the page is unblocked so the next click does
-    // not register as a drag or double-click.
-    if let Some(release) = state.pending_pointer_release.take() {
-        if let Some(ref mgr) = state.browser {
-            let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
-        }
-        state.mouse_state.buttons = 0;
-        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-            cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
-        }
-    }
+    release_button_once_no_dialog_holds_it(state).await;
     Ok(json!({ "handled": true, "accepted": accept }))
+}
+
+/// Lets go of a button a click left down because a dialog opened between its press and its release, once no dialog is
+/// open: from then on the page reads the next click as a drag or a double-click. `dialog` isn't the only way one
+/// ends: the daemon answers an alert itself.
+async fn release_button_once_no_dialog_holds_it(state: &mut DaemonState) {
+    if !state.pending_dialogs.is_empty() {
+        return;
+    }
+    let Some(release) = state.per_browser.pending_pointer_release.take() else { return };
+    if let Some(ref mgr) = state.browser {
+        let _ = interaction::dispatch_pending_release(&mgr.client, &release).await;
+    }
+    state.per_browser.mouse_state.buttons = 0;
+    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
+        cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
+    }
 }
 
 async fn handle_upload(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -13657,6 +13688,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
+    state.per_browser.pending_pointer_release = result.pending_release;
 
     // Wait for navigation after submit (with fallback timeout)
     let mut rx = mgr.client.subscribe();
@@ -15300,7 +15332,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_browser_leaves_nothing_behind() {
         let mut state = DaemonState::new();
-        state.pending_dialog = Some(PendingDialog {
+        state.pending_dialogs.push(PendingDialog {
             dialog_type: "confirm".to_string(),
             message: "sure?".to_string(),
             url: String::new(),
@@ -15318,7 +15350,7 @@ mod tests {
 
         close_current_browser(&mut state).await.unwrap();
 
-        assert!(state.pending_dialog.is_none());
+        assert!(state.pending_dialogs.is_empty());
         assert!(state.active_frame_id.is_none() && state.refs_target.is_none());
         assert!(state.opened_from.is_empty() && !state.tabs_by_session);
         assert!(!state.tracing_state.active, "a trace can't outlive the browser it was recording");
@@ -15377,7 +15409,7 @@ mod tests {
     #[test]
     fn test_autosave_blocked_while_dialog_open() {
         let mut state = DaemonState::new();
-        state.pending_dialog = Some(PendingDialog {
+        state.pending_dialogs.push(PendingDialog {
             dialog_type: "confirm".to_string(),
             message: "Are you sure?".to_string(),
             url: "https://example.com".to_string(),
@@ -15385,6 +15417,17 @@ mod tests {
             session_id: None,
         });
         assert!(!autosave_due(&state, 30_000));
+    }
+
+    /// A dialog pauses its own page or frame, and nothing else: a page beside it stays usable.
+    #[test]
+    fn a_dialog_holds_its_page_and_only_its_page() {
+        let frames = HashSet::from(["frame".to_string()]);
+        assert!(dialog_holds_page(Some("page"), Some("page"), &frames));
+        assert!(dialog_holds_page(Some("frame"), Some("page"), &frames), "a frame's dialog pauses the page it is in");
+        assert!(!dialog_holds_page(Some("other"), Some("page"), &frames));
+        assert!(dialog_holds_page(None, Some("page"), &frames));
+        assert!(!dialog_holds_page(Some("page"), None, &frames), "with no page, nothing is held");
     }
 
     #[tokio::test]
