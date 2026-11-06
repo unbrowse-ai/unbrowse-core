@@ -612,6 +612,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // A header value seen once with no source (a bearer token the page held) is the session's: the jar keeps it,
     // beside the cookies, and the route on disk only names it.
     let held = unbrowse_learn::graph::session_headers(&mut graph);
+    graph.page_origin = unbrowse_learn::graph::origin_of(root);
     let jar = unbrowse_learn::client::jar_name(&graph);
     // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
     // of which call it is, so two operations are two routes, never one that a judgment of either rewrites.
@@ -1958,7 +1959,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         share: None,
         fields: Vec::new(),
         judged: Default::default(),
-        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
+        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None },
     })
 }
 
