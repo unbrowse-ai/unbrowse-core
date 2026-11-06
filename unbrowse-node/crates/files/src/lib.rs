@@ -356,7 +356,6 @@ pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 pub const JAR: Format = items("jar", "jars/<host>.json");
 /// What a site needs done by hand before it answers (`unbrowse_learn::setup`): the owner's, never shared.
 pub const SETUPS: Format = items("setups", "setups/<site>.json");
-pub const GRAPH: Format = fields("graph", "jars/<host>.graph.json");
 
 /// Every format, one entry per file.
 pub const ALL: &[&Format] = &[
@@ -408,7 +407,6 @@ pub const ALL: &[&Format] = &[
     &NODE_AD,
     &JAR,
     &SETUPS,
-    &GRAPH,
 ];
 
 /// The fixture of the oldest form a node ever wrote a format's file in, which its reader is tested on:
