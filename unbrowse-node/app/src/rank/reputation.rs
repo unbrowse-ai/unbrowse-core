@@ -332,9 +332,9 @@ fn mass((p, f): (f64, f64)) -> Vec<f64> {
 }
 
 /// The route an entry is an entry of: its site and the words of what it does, in any order and case, as a goal
-/// finds it (`api::goal_words`).
+/// finds it (`unbrowse_learn::goal::words`).
 fn route_key(site: &str, what: &str) -> (String, BTreeSet<String>) {
-    (site.to_lowercase(), crate::api::goal_words(what))
+    (site.to_lowercase(), unbrowse_learn::goal::words(what))
 }
 
 /// The payment graph: who each wallet reaches in one edge.
