@@ -146,6 +146,10 @@ Consequences worth knowing:
 - profile launches (`--profile`) are unchanged: copied to a temp dir as before;
 - the launch records the runtime Chrome's process id in the runtime dir (`agent-browser-chrome.pid`, owner-only). A later daemon reattaches only while that process is alive and the endpoint names it as its browser (`SystemInfo.getProcessInfo`), so a stale `DevToolsActivePort` never hands the session to another process that took the port. A runtime Chrome started before this record existed is not reattached; `close --all` once clears it.
 
+## A trace keeps every event (`native/tracing.rs`)
+
+`trace stop` and `profiler stop` read Chrome's events through `subscribe_methods`, which loses nothing, not the broadcast. Upstream's reader read falling behind as the trace being over, and saved what it had as a whole trace. A browser that goes away mid-stop is now an error, with nothing saved.
+
 ## Upstream tests that fail by design
 
 These 16 tests exercise refused features. Each fails because the policy refuses the feature first.
