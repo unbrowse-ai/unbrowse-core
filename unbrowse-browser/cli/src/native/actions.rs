@@ -619,6 +619,8 @@ pub struct PerBrowser {
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
+    /// A close has gone through: the daemon is leaving, and runs nothing more.
+    pub closing: bool,
     pub safari_driver: Option<safari::SafariDriverProcess>,
     pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
     pub backend_type: BackendType,
@@ -848,6 +850,7 @@ impl DaemonState {
         Self {
             browser: None,
             appium: None,
+            closing: false,
             safari_driver: None,
             webdriver_backend: None,
             backend_type: BackendType::Cdp,
