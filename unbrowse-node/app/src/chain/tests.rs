@@ -2200,3 +2200,16 @@ async fn a_stuck_write_gives_way_and_a_kept_one_goes_again_once() {
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A server keeps what a claim would pay (CHAIN-16): a key revoked in epoch 9 has `revokedAt` 10, and a line under a
+/// voucher of epoch 9 or earlier stays good, as does one of the epoch a key expires in.
+#[test]
+fn a_voucher_key_is_judged_at_its_vouchers_epoch() {
+    let (cap, day) = (U256::from(1u8), 100);
+    assert_eq!(voucher_refused(U256::ZERO, 0, 0, 9, day), Some("the agent isn't authorized by the payer"));
+    assert_eq!(voucher_refused(cap, 10, 0, 9, day), None, "the revoking epoch's vouchers stay claimable");
+    assert_eq!(voucher_refused(cap, 10, 0, 10, day), Some("the agent has been revoked"));
+    assert_eq!(voucher_refused(cap, 0, 950, 9, day), None, "expires inside the voucher's epoch");
+    assert_eq!(voucher_refused(cap, 0, 900, 9, day), Some("the agent's key has expired"));
+    assert_eq!(voucher_refused(cap, 0, 0, 9, day), None);
+}

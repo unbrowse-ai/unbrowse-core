@@ -111,8 +111,43 @@ pub async fn agent_room(chain: &Chain, payer: Address, agent: Address, epoch: u6
     Ok(cap.saturating_sub(paid))
 }
 
+/// Why the chain's claim refuses a voucher of `epoch` by this key, as `LeanSettlement._verify` judges it: it was never
+/// granted, it is revoked from `revoked_at` on (zero: never), or its expiry falls at or before the epoch's start.
+/// Revoking leaves the vouchers of earlier epochs and of the revoking epoch itself claimable, so a line for a body
+/// already served stays good after the payer revokes its key.
+pub(crate) fn voucher_refused(cap: U256, revoked_at: u64, expiry: u64, epoch: u64, length: u64) -> Option<&'static str> {
+    if cap.is_zero() {
+        return Some("the agent isn't authorized by the payer");
+    }
+    if revoked_at != 0 && epoch >= revoked_at {
+        return Some("the agent has been revoked");
+    }
+    if expiry != 0 && expiry <= epoch.saturating_mul(length) {
+        return Some("the agent's key has expired");
+    }
+    None
+}
+
+/// Checks that a line under a voucher of `epoch` by `agent` is one the chain would pay (`voucher_refused`): what a server
+/// asks of the line for a body it already served, where `check_agent`, which is for releasing one, would turn away
+/// money a claim still pays.
+pub async fn check_voucher_key(chain: &Chain, payer: Address, agent: Address, epoch: u64) -> Result<(), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let terms = s.termsFor(payer, agent, epoch).call().await.map_err(|e| format!("checking agent: {e}"))?;
+    let revoked_at = s.revokedAt(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
+    let length = s.epochLength().call().await.map_err(|e| e.to_string())?;
+    match voucher_refused(terms.capPerEpoch, revoked_at, terms.expiry, epoch, length) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
+}
+
 /// Checks that `agent` is authorized by `payer` on the chain, hasn't been revoked and hasn't expired: as the contract
-/// judges a voucher of this epoch, a key whose expiry falls at or before the epoch's start has expired.
+/// judges a voucher of this epoch, a key whose expiry falls at or before the epoch's start has expired. Stricter than a
+/// claim, which still pays the epoch a key was revoked in: a server releases no new body on a key its payer has revoked
+/// (R3.11).
 pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Result<(), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
