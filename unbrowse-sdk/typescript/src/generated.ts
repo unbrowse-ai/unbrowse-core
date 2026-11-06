@@ -65,7 +65,7 @@ export type Agent = {
 export type AgentSpend = { index: number; spent: number; cap: number };
 export type AnswerField = {
   path: string;
-  kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "list" | "object" | "empty";
+  kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "address" | "list" | "object" | "empty";
   example?: string;
 };
 export type Backed = {
