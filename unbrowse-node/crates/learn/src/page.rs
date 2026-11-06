@@ -36,6 +36,7 @@ pub fn read(body: &str, base: &url::Url) -> Value {
             states.extend(assigned_objects(&src));
         }
     }
+    states.extend(attribute_states(&doc));
     let state = states.into_iter().filter(|(_, v)| v.is_object() || v.is_array()).max_by_key(|(n, _)| *n).map(|(_, v)| v);
 
     let skip = sel("script, style, noscript, template, svg");
@@ -138,21 +139,33 @@ pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>) -> (Value,
     }
 }
 
-/// Objects a script assigns whole, the way server-rendered pages hand their data to the client:
-/// `window.__context__ = {…}`, `self.__STATE__={…}`. Each is parsed from the brace to its matching end.
+/// The fewest bytes a value must take to count as state a page handed its scripts, rather than a small setting.
+const SMALLEST_STATE: usize = 64;
+
+/// Values a script assigns whole, the way server-rendered pages hand their data to the client:
+/// `window.__context__ = {…}`, `self.__STATE__=[…]`, `window["__STATE__"] = {…}`, and the same as a string the script
+/// parses (`= JSON.parse("{…}")`). Each is parsed from its opening to its matching end.
 fn assigned_objects(src: &str) -> Vec<(usize, Value)> {
     let mut out = Vec::new();
     let mut rest = src;
     while let Some(eq) = rest.find('=') {
         let after = rest[eq + 1..].trim_start();
         let lhs = rest[..eq].trim_end();
-        let named = lhs.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$')).next().unwrap_or_default();
-        if after.starts_with('{') && !named.is_empty() && !lhs.ends_with(['=', '!', '<', '>']) {
-            let mut stream = serde_json::Deserializer::from_str(after).into_iter::<Value>();
-            if let Some(Ok(v)) = stream.next() {
-                let n = stream.byte_offset();
-                if n > 64 {
-                    out.push((n, v));
+        let named = lhs.ends_with(']') || !lhs.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$')).next().unwrap_or_default().is_empty();
+        if named && !lhs.ends_with(['=', '!', '<', '>']) {
+            if after.starts_with(['{', '[']) {
+                let mut stream = serde_json::Deserializer::from_str(after).into_iter::<Value>();
+                if let Some(Ok(v)) = stream.next() {
+                    let n = stream.byte_offset();
+                    if n > SMALLEST_STATE {
+                        out.push((n, v));
+                    }
+                    rest = &after[n..];
+                    continue;
+                }
+            } else if let Some((text, n)) = after.strip_prefix("JSON.parse(").and_then(|a| string_literal(a.trim_start()).map(|(t, n)| (t, n + after.len() - a.len()))) {
+                if let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| text.len() > SMALLEST_STATE && (v.is_object() || v.is_array())) {
+                    out.push((text.len(), v));
                 }
                 rest = &after[n..];
                 continue;
@@ -161,6 +174,68 @@ fn assigned_objects(src: &str) -> Vec<(usize, Value)> {
         rest = &rest[eq + 1..];
     }
     out
+}
+
+/// The next `n` characters as a hexadecimal number.
+fn hex_digits(chars: &mut impl Iterator<Item = (usize, char)>, n: usize) -> Option<u32> {
+    let digits: String = chars.take(n).map(|(_, d)| d).collect();
+    (digits.len() == n).then(|| u32::from_str_radix(&digits, 16).ok()).flatten()
+}
+
+/// The JavaScript string literal `src` opens with, its escapes undone, and how many bytes of `src` it took.
+fn string_literal(src: &str) -> Option<(String, usize)> {
+    let quote = src.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let mut out = String::new();
+    // A `\uD83D` waiting for the `\uDE00` that completes its character.
+    let mut high: Option<u32> = None;
+    let mut chars = src.char_indices().skip(1).peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == quote {
+            return Some((out, at + c.len_utf8()));
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let (_, e) = chars.next()?;
+        let code = match e {
+            'n' => '\n' as u32,
+            't' => '\t' as u32,
+            'r' => '\r' as u32,
+            'b' => 8,
+            'f' => 12,
+            'v' => 11,
+            '0' => 0,
+            // A backslash before a line's end joins the lines.
+            '\n' => continue,
+            'x' => hex_digits(&mut chars, 2)?,
+            'u' if chars.peek().is_some_and(|(_, d)| *d == '{') => {
+                chars.next();
+                let digits: String = chars.by_ref().map(|(_, d)| d).take_while(|d| *d != '}').collect();
+                u32::from_str_radix(&digits, 16).ok()?
+            }
+            'u' => hex_digits(&mut chars, 4)?,
+            other => other as u32,
+        };
+        match (high.take(), code) {
+            (None, 0xD800..=0xDBFF) => high = Some(code),
+            (Some(h), 0xDC00..=0xDFFF) => out.extend(char::from_u32(0x10000 + ((h - 0xD800) << 10) + (code - 0xDC00))),
+            (_, code) => out.extend(char::from_u32(code)),
+        }
+    }
+    None
+}
+
+/// JSON a page hands its scripts in an element's attribute (`<div id="app" data-page="{…}">`). Read from the
+/// attribute's value alone, so no attribute is named: a value that opens as JSON and parses as it is state.
+fn attribute_states(doc: &Html) -> Vec<(usize, Value)> {
+    doc.root_element()
+        .descendants()
+        .filter_map(|n| n.value().as_element().map(|e| e.attrs().map(|(_, v)| v).collect::<Vec<_>>()))
+        .flatten()
+        .filter(|v| v.len() > SMALLEST_STATE && v.trim_start().starts_with(['{', '[']))
+        .filter_map(|v| serde_json::from_str::<Value>(v).ok().map(|parsed| (v.len(), parsed)))
+        .collect()
 }
 
 fn squash(s: &str) -> String {
@@ -235,6 +310,48 @@ mod tests {
         let (state, read) = answer(&fixture("blog-post-its-state-holds.html"), &post);
         assert!(!read, "the state holds the post");
         assert!(state.to_string().contains("Ether Sale: A Statistical Overview"));
+    }
+
+    /// The shapes a page hands its scripts data in, each read as the page's state whatever the site calls it.
+    #[test]
+    fn a_page_hands_its_state_over_in_any_of_its_shapes() {
+        let base = url::Url::parse("https://shop.example/search?q=lamp").unwrap();
+        let items = r#"{"items":[{"title":"Brass lamp","price":120},{"title":"Paper lamp","price":45}],"total":2}"#;
+        let quoted = items.replace('"', "\\\"");
+        let attribute = items.replace('"', "&quot;");
+        let list = r#"[{"title":"Brass lamp","price":120},{"title":"Paper lamp","price":45}]"#;
+        for page in [
+            format!(r#"<script>window.__APP__ = JSON.parse("{quoted}");</script>"#),
+            format!("<script>self.__APP__ = JSON.parse('{items}');</script>"),
+            format!(r#"<script>window["__APP__"] = {items};</script>"#),
+            format!("<script>window.__APP__ = {list};</script>"),
+            format!(r#"<div id="app" data-page="{attribute}"></div>"#),
+        ] {
+            let v = read(&format!("<html><body>{page}</body></html>"), &base);
+            assert!(v["state"].to_string().contains("Brass lamp"), "{page}: {v}");
+        }
+    }
+
+    /// A string's escapes are undone the way a script's engine undoes them, so the state holds what the page shows.
+    #[test]
+    fn a_parsed_string_says_what_the_script_would_read() {
+        let (text, took) = string_literal(r#""a\"b\u00e9\x41\ud83d\ude00\u{1F600}\/" + 1"#).unwrap();
+        assert_eq!(text, "a\"béA😀😀/");
+        assert_eq!(&r#""a\"b\u00e9\x41\ud83d\ude00\u{1F600}\/" + 1"#[took..], " + 1");
+        assert!(string_literal("no quote").is_none());
+        assert!(string_literal(r#""never closes"#).is_none());
+    }
+
+    /// A small setting is no page's state, and neither is an attribute that only looks like JSON, or a comparison.
+    #[test]
+    fn a_setting_is_not_the_pages_state() {
+        let base = url::Url::parse("https://shop.example/").unwrap();
+        let v = read(
+            r#"<html><body><div data-config="{&quot;theme&quot;:&quot;dark&quot;}" title="{not json at all, however long this attribute happens to run on for}"></div>
+            <script>var flags = [1, 2]; if (a == {}) {}; var parsed = JSON.parse("{}");</script></body></html>"#,
+            &base,
+        );
+        assert!(v["state"].is_null(), "{v}");
     }
 
     #[test]

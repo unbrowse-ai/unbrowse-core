@@ -1615,8 +1615,8 @@ mod tests {
         }))
         .unwrap();
         r.inputs = vec![
-            store::RouteInput { name: "q".into(), secret: false, default: Some("lewis@unbrowse.ai".into()), file: false },
-            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:lewis".into()), file: false },
+            store::RouteInput { name: "q".into(), secret: false, default: Some("lewis@unbrowse.ai".into()), file: false, optional: false, options: Vec::new() },
+            store::RouteInput { name: "password".into(), secret: true, default: Some("vault:github.com:lewis".into()), file: false, optional: false, options: Vec::new() },
         ];
         r
     }

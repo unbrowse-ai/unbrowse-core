@@ -27,17 +27,23 @@ A node never runs a route for another node. What it shares is the route's **body
 compiled from the route record by `recipe::of_route`. The same record always compiles to the same recipe (R2.11), so
 anyone holding the recording can check a published body.
 
-A recipe (`recipe::Recipe`, format `unbrowse.recipe/1`) holds:
+A recipe (`recipe::Recipe`, format `unbrowse.recipe/1`, or `unbrowse.recipe/2` for a route with optional inputs or a next
+page) holds:
 
 | Field | What it is |
 |---|---|
 | `site`, `method`, `endpoint` | the host and the target step's method and URL template |
 | `root` | the page the flow starts from, walked again when the site drifts, without its query or fragment |
-| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type |
+| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type. Version 2 adds `optional`, the page's own `default` for one, and on a call that needs no session the `options` the page offers |
 | `session` | the kind of session the call needs: `none`, `cookie` or `bearer`. The caller's own session supplies it |
 | `response` | the target's response shape: field names and types, no values |
 | `write`, `browser_assisted` | whether a step changes state on the site; whether a value only page code computes |
 | `steps` | the setup graph, in order, the target last. Every field names where its value comes from at call time |
+| `paging` | version 2: how the call reads on to the list's next page |
+
+A route with neither optional inputs nor paging compiles to version 1, byte for byte, so its content identifier doesn't
+change. A node older than version 2 refuses a version 2 body after paying for it, so a release that lists one raises
+`MIN_VERSION`.
 
 A field's source (`recipe::Source`) is one of: `param` (the caller's value), `constant` (the same for everyone, with
 where the site serves it when the walk showed that), `response` (read from an earlier step's answer), `session` (a
