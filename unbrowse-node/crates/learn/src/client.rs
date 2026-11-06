@@ -311,13 +311,7 @@ impl RouteClient {
         // chain runs instead — so the fast path only wins when it can, and a
         // route's side effects (a login POST that refreshes the session) are
         // only skipped when the minted values already answer.
-        //
-        // A route that uploads, or sends an id made up for the call, has no target to run alone: the target names a
-        // file the earlier steps send, under an id they make, and alone it would name one the site never got.
-        let tied = self.graph.steps.iter().any(|s| {
-            matches!(s.body, Some(crate::graph::Body::Upload { .. })) || s.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Fresh { .. }))
-        });
-        if self.graph.steps.len() > 1 && !tied {
+        if target_may_run_alone(&self.graph, self.judged_write) {
             let mut target_only = self.graph.clone();
             let target = target_only.steps.pop().expect("steps.len() > 1");
             target_only.steps = vec![target];
@@ -338,6 +332,10 @@ impl RouteClient {
         }
         if let Err(e) = &first {
             eprintln!("   [call] failed before any heal: {}", e.to_string().chars().take(300).collect::<String>());
+        }
+        // What the caller or the rule got wrong, and a site that is down, a walk can't mend: no browser opens for it.
+        if first.as_ref().err().is_some_and(|e| !a_walk_can_mend(e)) {
+            return (first, first_ledger);
         }
         // A write the site may already hold is not healed: a re-walk and a retry would send the commit twice.
         let retry = first_ledger.retry(self.writes);
@@ -475,7 +473,7 @@ impl RouteClient {
             let asked: Vec<&str> = inputs.values().map(String::as_str).collect();
             let (answer, read) = crate::page::answer_like(body, &run.target.url, like, &asked);
             if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
-                return (Err(ReplayError::NotAnAnswer { status: run.target.status, why }), ledger);
+                return (Err(ReplayError::NotAnAnswer { status: run.target.status, why, challenge: true }), ledger);
             }
             // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
             let mut answer = answer;
@@ -698,12 +696,15 @@ impl Fetch for Runner {
 /// takes from their answer is a cookie, so the store serves those values (fresh from the last mint) and the step never
 /// touches the network, and an ads endpoint whose body the capture lost can't break the route. A step that carries the
 /// caller's own value does more than that (`graph::reaches_the_answer`): skipped, the value would never reach the site.
-/// So does a step the ledger marks, which is a write the route exists to make: `judged` as [`Ledger::of_route`].
+/// So does a step the ledger marks, which is a write the route exists to make: `judged` as [`Ledger::of_route`]. So
+/// does any write the node can send: the cookie it answers with is the state it made, and the jar's copy is the state
+/// a previous call made. Only a write whose body the capture lost is left to the store, having no other way to run.
 fn session_steps(graph: &Graph, judged: bool) -> HashMap<usize, Vec<String>> {
     let marked = Ledger::of_route(graph, judged);
     let mut steps: HashMap<usize, Vec<String>> = HashMap::new();
     for (n, step) in graph.steps.iter().enumerate() {
-        if crate::graph::carries_the_caller(step) || marked.marks.iter().any(|m| m.step == n + 1) {
+        let sendable_write = crate::ledger::writes(step) && !matches!(step.body, Some(crate::graph::Body::Other));
+        if sendable_write || crate::graph::carries_the_caller(step) || marked.marks.iter().any(|m| m.step == n + 1) {
             continue;
         }
         let mut serves: Vec<String> = Vec::new();
@@ -828,9 +829,43 @@ pub fn secure_context(url: &url::Url) -> bool {
 pub type SignIn = Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>;
 
 /// Whether an answer says the session is gone, rather than that the site moved: a refusal, a value only a session
-/// holds, or a page that isn't the answer (a sign-in the site sent the call to).
+/// holds, or a page that isn't the answer (a sign-in the site sent the call to). A challenge is the site checking the
+/// caller, not the session: signing in again answers nothing, and it spends the owner's login.
 fn session_gone(e: &ReplayError) -> bool {
-    matches!(e, ReplayError::Failed { status: 401 | 403, .. } | ReplayError::MissingMinted(_) | ReplayError::NotAnAnswer { .. })
+    matches!(e, ReplayError::Failed { status: 401 | 403, .. } | ReplayError::MissingMinted(_) | ReplayError::NotAnAnswer { challenge: false, .. })
+}
+
+/// Whether a fresh walk of the route's page could mend this failure. A value the caller didn't give, a file it named
+/// wrongly, a request the call's rule refused and an address that can't be made are the same after any walk, and a
+/// site answering 5xx is down rather than moved. 503 is the exception: it is how a door refuses (`Trace::door`).
+fn a_walk_can_mend(e: &ReplayError) -> bool {
+    match e {
+        ReplayError::MissingInput(_) | ReplayError::File { .. } | ReplayError::BreaksBody { .. } | ReplayError::BadUrl(_) | ReplayError::Refused(_) => false,
+        ReplayError::Failed { status, .. } => *status < 500 || *status == 503,
+        _ => true,
+    }
+}
+
+/// Whether the target may be tried alone, on what the jar already holds. Not when the steps before it do something a
+/// warm jar can't stand in for:
+/// - an upload, or an id made up for the call: the target names a file the earlier steps send, under an id they make;
+/// - a step that changes what the site holds, which skipped is a write the caller was told happened;
+/// - a target that writes on a cookie an earlier write gave it: alone it falls back to the jar's copy, the state a
+///   previous call left, and a checkout goes through on the last cart.
+///
+/// A step that sends a secret is a sign-in, the case this path exists for: a warm jar is what it would earn.
+fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
+    use crate::graph::{Body, Class};
+    let Some((target, before)) = graph.steps.split_last() else { return false };
+    let signs_in = |s: &crate::graph::Step| s.fields.iter().any(|f| matches!(f.class, Class::Input { secret: true, .. }));
+    let tied = graph.steps.iter().any(|s| matches!(s.body, Some(Body::Upload { .. })) || s.fields.iter().any(|f| matches!(f.class, Class::Fresh { .. })));
+    let changes_the_site = before.iter().any(|s| crate::ledger::writes(s) && !s.sets_cookie && !signs_in(s));
+    let writes_on_a_writes_cookie = (judged || crate::ledger::writes(target))
+        && target.fields.iter().any(|f| match (&f.loc, &f.class) {
+            (Loc::Cookie(_), Class::Derived { origin }) => before.iter().any(|s| s.exchange == origin.exchange && crate::ledger::writes(s) && !signs_in(s)),
+            _ => false,
+        });
+    !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie
 }
 
 fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
@@ -999,9 +1034,73 @@ mod tests {
     fn a_sign_in_is_for_a_session_gone() {
         let failed = |status| ReplayError::Failed { step: 0, url: String::new(), status, body: String::new() };
         assert!(session_gone(&failed(401)) && session_gone(&failed(403)));
-        assert!(session_gone(&ReplayError::NotAnAnswer { status: 200, why: String::new() }));
+        assert!(session_gone(&ReplayError::NotAnAnswer { status: 200, why: String::new(), challenge: false }));
         assert!(!session_gone(&failed(404)) && !session_gone(&failed(500)));
         assert!(!session_gone(&ReplayError::MissingInput("q".into())));
+    }
+
+    /// A challenge checks the caller, not the session: it never spends the owner's login.
+    #[test]
+    fn a_challenge_never_spends_the_owners_login() {
+        assert!(!session_gone(&ReplayError::NotAnAnswer { status: 200, why: String::new(), challenge: true }));
+    }
+
+    /// A walk mends a site that moved. What the caller got wrong, what the rule refused and a site that is down are the
+    /// same after any walk, and no browser opens for them. A door's 503 is a wall, and a walk is what passes one.
+    #[test]
+    fn a_walk_is_only_for_what_a_walk_can_mend() {
+        let failed = |status| ReplayError::Failed { step: 1, url: String::new(), status, body: String::new() };
+        for e in [ReplayError::MissingInput("q".into()), ReplayError::BadUrl("x".into()), ReplayError::Refused("x".into()), failed(500), failed(502), failed(504)] {
+            assert!(!a_walk_can_mend(&e), "{e}");
+        }
+        for e in [failed(403), failed(404), failed(422), failed(429), failed(503), ReplayError::Transport("x".into())] {
+            assert!(a_walk_can_mend(&e), "{e}");
+        }
+    }
+
+    fn write_chain(first_method: &str, target_method: &str, cookie_from_first: bool, first_extra: serde_json::Value) -> Graph {
+        let target_fields = if cookie_from_first {
+            serde_json::json!([{ "loc": { "in": "cookie", "key": "sid" }, "class": "derived",
+                "origin": { "exchange": 0, "url": "https://shop.example/api/cart", "at": { "from": "set_cookie", "name": "sid" } } }])
+        } else {
+            serde_json::json!([])
+        };
+        serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": first_method, "status": 200, "url": "https://shop.example/api/cart", "fields": first_extra, "needs_browser": false, "sets_cookie": true },
+            { "exchange": 1, "method": target_method, "status": 200, "url": "https://shop.example/api/checkout", "fields": target_fields, "needs_browser": false }
+        ]}))
+        .unwrap()
+    }
+
+    /// Who the target leans on decides whether it may go alone. A write that lives on an earlier write's cookie never
+    /// does; a sign-in's cookie is the warm jar's to stand in for; a read on any cookie reads what the jar has.
+    #[test]
+    fn a_target_runs_alone_only_on_what_a_warm_jar_can_stand_in_for() {
+        let none = serde_json::json!([]);
+        let secret = serde_json::json!([{ "loc": { "in": "json", "key": "/password" }, "class": "input", "name": "password", "secret": true, "default": null }]);
+        assert!(!target_may_run_alone(&write_chain("POST", "POST", true, none.clone()), false), "a checkout on the last cart");
+        assert!(target_may_run_alone(&write_chain("POST", "POST", true, secret), false), "a post on a signed-in session");
+        assert!(target_may_run_alone(&write_chain("POST", "GET", true, none.clone()), false), "a read of what the jar's session holds");
+        assert!(!target_may_run_alone(&write_chain("POST", "GET", true, none.clone()), true), "a target someone saw write is a write");
+        let mut state = write_chain("POST", "GET", false, none);
+        state.steps[0].sets_cookie = false;
+        assert!(!target_may_run_alone(&state, false), "a vote before the results: skipped, it was never cast");
+    }
+
+    /// The whole of it, against a site: a checkout whose cookie comes from the cart step runs the cart step, on a warm
+    /// jar too, and doesn't go through on the cart the last call left.
+    #[test]
+    fn a_checkout_never_goes_through_on_the_last_carts_cookie() {
+        let (port, hits) = site_counting(vec![("/api/cart", 200, "application/json", r#"{"ok":true}"#), ("/api/checkout", 200, "application/json", r#"{"ok":true}"#)]);
+        let mut g = write_chain("POST", "POST", true, serde_json::json!([]));
+        for s in &mut g.steps {
+            s.url = s.url.replace("https://shop.example", &format!("http://127.0.0.1:{port}"));
+        }
+        let mut client = RouteClient::new(g);
+        client.jar.insert("sid".into(), "the-last-cart".into());
+        let (answer, _) = client.call_with_ledger(&HashMap::new());
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(*hits.lock().unwrap(), ["/api/cart", "/api/checkout"]);
     }
 
     /// A heal walks the page with its example query; the caller's input goes back where the old route had it,
@@ -1619,7 +1718,9 @@ mod tests {
     /// exists to make: the store can't stand in for either.
     #[test]
     fn a_step_with_the_callers_value_or_a_commit_is_never_the_stores_to_answer() {
-        assert!(session_steps(&session_step_route(|_| {}), false).contains_key(&0), "a step that only sets the cookie");
+        assert!(session_steps(&session_step_route(|s| s.method = "GET".into()), false).contains_key(&0), "a step that only sets the cookie");
+        assert!(session_steps(&session_step_route(|s| s.body = Some(crate::graph::Body::Other)), false).contains_key(&0), "a probe whose body the capture lost");
+        assert!(session_steps(&session_step_route(|_| {}), false).is_empty(), "a write the node can send makes its own state");
         let word = session_step_route(|s| s.fields.push(crate::graph::Field { loc: Loc::Json("/name".into()), class: crate::graph::Class::Input { name: "name".into(), secret: false, default: None, optional: false } }));
         assert!(session_steps(&word, false).is_empty(), "the caller's word has to reach the site");
         let mut commit = session_step_route(|s| s.sets_cookie = true);
@@ -1872,7 +1973,15 @@ mod tests {
 
     /// A site on 127.0.0.1 answering each path with its status, type and body.
     fn site(pages: Vec<(&'static str, u16, &'static str, &'static str)>) -> u16 {
+        site_counting(pages).0
+    }
+
+    /// [`site`], and the paths it was asked for, in order.
+    #[allow(clippy::type_complexity)]
+    fn site_counting(pages: Vec<(&'static str, u16, &'static str, &'static str)>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, Write};
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = hits.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1887,12 +1996,13 @@ mod tests {
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
                 let (status, kind, body) = pages.iter().find(|(p, ..)| *p == path).map(|(_, s, k, b)| (*s, *k, *b)).unwrap_or((404, "text/plain", ""));
                 let mut out = stream;
                 let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             }
         });
-        port
+        (port, hits)
     }
 
     fn one_read(url: &str) -> Graph {
@@ -1915,11 +2025,11 @@ mod tests {
         ]);
         let call = |path: &str| RouteClient::new(one_read(&format!("http://127.0.0.1:{port}{path}"))).with_chrome_transport().call(&HashMap::new());
         match call("/html/") {
-            Err(ReplayError::NotAnAnswer { status: 202, why }) => assert!(why.contains("202") && why.contains("200"), "{why}"),
+            Err(ReplayError::NotAnAnswer { status: 202, why, .. }) => assert!(why.contains("202") && why.contains("200"), "{why}"),
             other => panic!("a challenge is no answer: {other:?}"),
         }
         match call("/data/v2/histoday") {
-            Err(ReplayError::NotAnAnswer { status: 200, why }) => assert!(why.contains("valid auth key"), "{why}"),
+            Err(ReplayError::NotAnAnswer { status: 200, why, .. }) => assert!(why.contains("valid auth key"), "{why}"),
             other => panic!("an error in the site's words is no answer: {other:?}"),
         }
         let feed = call("/rss/search").expect("a feed is an answer");
