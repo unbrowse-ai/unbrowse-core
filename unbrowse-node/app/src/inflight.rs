@@ -1,0 +1,291 @@
+//! The writes that must not go twice. Most of the node's writes are safe to make again: a line is spent once, a root
+//! posted once, a fee set to a value, so whoever made one sends it again on its next pass if it can't tell what became
+//! of it. A deposit, a registration, a stake and a bounty stake aren't: the chain takes a second one as a second one,
+//! and a write can be out of the node's sight and still land. It may be waiting in the chain's pool past `RECEIPT_TIMEOUT`,
+//! its RPC may have dropped the connection after taking it, or the node may have stopped. A read of the chain then shows
+//! nothing changed, and a pass that trusted it would pay again.
+//!
+//! So such a write is signed first and kept here, its hash, its nonce and its signed bytes, before it goes out
+//! (`once!`). Until its record is gone, nothing sends that write again: whoever would asks `settle`, which reads the
+//! chain. A record stays until what the write was for is written down (`done`), so a node that stops between the
+//! chain taking it and its own book counting it finds it on the next pass. Sending the kept bytes again can't make a
+//! second write: the same signed transaction is one transaction, and any other at its nonce rules it out.
+//!
+//! One file per chain (`<chain>/sending.json`). A file that doesn't read stops these writes, never the rest: it is the
+//! only thing that says whether one is out.
+
+use std::sync::Mutex;
+
+use alloy::consensus::TxEnvelope;
+use alloy::eips::eip2718::Encodable2718;
+use alloy::network::{Ethereum, TransactionBuilder};
+use alloy::primitives::{Address, Bytes, B256};
+use alloy::providers::Provider;
+use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
+use serde::{Deserialize, Serialize};
+
+use crate::rpc::{self, NodeWallet};
+use crate::store;
+use crate::sync::Locked;
+
+/// How long a write whose nonce another transaction took, or whose bytes the RPC refused, is given before it is read as
+/// gone. A load-balanced RPC can answer the count from a node ahead of the one it asks for the receipt, so one look
+/// isn't enough: by the next pass or two, both have the block.
+const GONE_AFTER: u64 = 180;
+
+/// A write that is out, or about to be.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sending {
+    /// What it is for, the same for every try: only one write of a key can be out.
+    pub key: String,
+    /// What the write is, as the owner is told.
+    pub what: String,
+    pub signer: Address,
+    pub nonce: u64,
+    pub tx: B256,
+    /// The signed transaction: sent again as it is while the chain hasn't taken it.
+    pub raw: Bytes,
+    /// When it was signed, by this machine's clock.
+    pub at: u64,
+    /// What it moves, in the write's own token, for whoever counts it once it lands.
+    #[serde(default)]
+    pub amount: f64,
+    /// The book that counts it, when one must before the record goes (`autostake`). Nobody's is `pass`'s to clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<String>,
+}
+
+/// What a kept write came to, by what the chain says of it now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    /// In a final block, and it did what it says.
+    Landed,
+    /// In a final block, and it did nothing.
+    Reverted,
+    /// It can't land: another transaction took its nonce, or the RPC won't take its bytes, and it stayed that way.
+    Gone,
+    /// None of those yet.
+    Waiting,
+}
+
+/// The rule, with the chain's answers as plain values. `mined` is the status of its final receipt, `taken` whether the
+/// signer's count has passed its nonce, `refused` whether the RPC turned its bytes away, `age` seconds since it was
+/// signed. A refused write isn't in that RPC's pool, so what the node sends next takes the same nonce and at most one
+/// of them can land.
+pub fn seen(mined: Option<bool>, taken: bool, refused: bool, age: u64) -> Seen {
+    match mined {
+        Some(true) => Seen::Landed,
+        Some(false) => Seen::Reverted,
+        None if (taken || refused) && age >= GONE_AFTER => Seen::Gone,
+        None => Seen::Waiting,
+    }
+}
+
+/// Whether what an RPC answered to a signed write means it holds that nonce already: the write isn't refused, it may
+/// be the one that took it.
+pub fn holds_nonce(said: &str) -> bool {
+    ["nonce too low", "replacement transaction underpriced", "already known", "already imported"].iter().any(|w| said.contains(w))
+}
+
+/// What `settle` found.
+#[derive(Debug)]
+pub enum Settled {
+    /// No write of this key is out: it may be sent.
+    Clear,
+    /// The write landed, in this final receipt, and its record stays until whoever asked calls `done`.
+    Landed(Sending, TransactionReceipt),
+    /// It may still land: nothing of this key may be sent.
+    Waiting(Sending),
+}
+
+/// One change to the file at a time.
+static FILE: Mutex<()> = Mutex::new(());
+
+fn path() -> std::path::PathBuf {
+    crate::chain::dir().join("sending.json")
+}
+
+/// Every write kept. A file that doesn't read is an error: it is what says whether one is out.
+pub fn all() -> Result<Vec<Sending>, String> {
+    store::read_json_strict(&path(), &unbrowse_files::SENDING)
+}
+
+fn of(key: &str) -> Result<Option<Sending>, String> {
+    Ok(all()?.into_iter().find(|s| s.key == key))
+}
+
+fn keep(s: Sending) -> Result<(), String> {
+    let _one = FILE.locked();
+    let mut kept = all()?;
+    if let Some(there) = kept.iter().find(|k| k.key == s.key) {
+        return Err(format!("{} is already out ({:#x}), so another wasn't sent", there.what, there.tx));
+    }
+    kept.push(s);
+    store::write_json(&path(), &unbrowse_files::SENDING, &kept)
+}
+
+/// Lets go of the write of `key`, once what it was for is written down or it came to nothing.
+pub fn done(key: &str) -> Result<(), String> {
+    let _one = FILE.locked();
+    let mut kept = all()?;
+    let had = kept.len();
+    kept.retain(|s| s.key != key);
+    if kept.len() == had {
+        return Ok(());
+    }
+    store::write_json(&path(), &unbrowse_files::SENDING, &kept)
+}
+
+/// Reads the chain for the write of `key`: what a caller does first, before it reads anything that write would change.
+/// A write that came to nothing is let go here, and the owner told, so `Clear` is all the caller sees of it. One that
+/// may still land is sent again as it was signed, in case the chain never had it.
+pub async fn settle<P: Provider>(p: &P, key: &str) -> Result<Settled, String> {
+    let Some(s) = of(key)? else { return Ok(Settled::Clear) };
+    let receipt = match p.get_transaction_receipt(s.tx).await.map_err(|e| e.to_string())? {
+        // A block that isn't final yet can still drop it, so it counts as waiting.
+        Some(r) => match rpc::finalized(p, r).await {
+            Ok(r) => Some(r),
+            Err(_) => return Ok(Settled::Waiting(s)),
+        },
+        None => None,
+    };
+    let taken = receipt.is_none() && p.get_transaction_count(s.signer).latest().await.map_err(|e| e.to_string())? > s.nonce;
+    let refused = match receipt.is_none() && !taken {
+        true => p.send_raw_transaction(&s.raw).await.err().is_some_and(|e| e.as_error_resp().is_some_and(|r| !holds_nonce(&r.message))),
+        false => false,
+    };
+    match (seen(receipt.as_ref().map(|r| r.status()), taken, refused, store::now().saturating_sub(s.at)), receipt) {
+        (Seen::Landed, Some(r)) => Ok(Settled::Landed(s, r)),
+        (Seen::Waiting, _) => Ok(Settled::Waiting(s)),
+        (_, _) => {
+            done(key)?;
+            tell(&s, "failed", "It never took effect: nothing moved, and the node sends it again if it is still wanted");
+            Ok(Settled::Clear)
+        }
+    }
+}
+
+fn tell(s: &Sending, result: &str, note: &str) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: format!("Looked again at {}", s.what),
+        kind: "bond".into(),
+        result: result.into(),
+        ms: None,
+        unb: None,
+        tx: Some(format!("{:#x}", s.tx)),
+        note: Some(note.into()),
+    });
+}
+
+/// Run with each claim pass: what became of each kept write nothing else is waiting on, so a record never outlives the
+/// write and the owner hears what became of one the node lost sight of. One a book must count first is that book's.
+pub async fn pass<P: Provider>(p: &P) {
+    let Ok(kept) = all() else { return };
+    for s in kept.into_iter().filter(|s| s.book.is_none()) {
+        if let Ok(Settled::Landed(s, _)) = settle(p, &s.key).await {
+            if done(&s.key).is_ok() {
+                tell(&s, "done", "It landed after the node stopped waiting for it");
+            }
+        }
+    }
+}
+
+/// `call` as a signed transaction of `me`'s, filled as the node's provider fills every write: the next nonce by the
+/// RPC's pending count, its own gas estimate and its fee estimate.
+async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<TxEnvelope, String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    let p = &call.provider;
+    let mut tx: TransactionRequest = call.as_ref().clone();
+    tx.from = Some(me);
+    tx.chain_id = Some(p.get_chain_id().await.map_err(|e| e.to_string())?);
+    tx.nonce = Some(p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?);
+    tx.gas = Some(p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?);
+    let fees = p.estimate_eip1559_fees().await.map_err(|e| e.to_string())?;
+    tx.max_fee_per_gas = Some(fees.max_fee_per_gas);
+    tx.max_priority_fee_per_gas = Some(fees.max_priority_fee_per_gas);
+    <TransactionRequest as TransactionBuilder<Ethereum>>::build(tx, wallet).await.map_err(|e| e.to_string())
+}
+
+/// What `once!` does on the node's turn to write: signs `call`, keeps it, then sends it and waits, a bounded time, for
+/// its receipt. Refused before it goes (no gas, a call that would revert, a file that can't be kept), nothing is kept.
+/// Refused by the RPC, nothing was sent and the record goes. Anything else leaves the record for `settle`.
+pub async fn send<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet, key: &str, amount: f64, book: Option<String>, what: &str) -> Result<TransactionReceipt, String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    if let Some(short) = crate::chain::short_of(call, me).await.map_err(|e| format!("{what}: {e}"))? {
+        return Err(format!("{what}: {short}"));
+    }
+    let signed = signed(call, me, wallet).await.map_err(|e| format!("{what}: {e}"))?;
+    let tx = *signed.tx_hash();
+    let raw: Bytes = signed.encoded_2718().into();
+    let nonce = alloy::consensus::Transaction::nonce(&signed);
+    keep(Sending { key: key.into(), what: what.into(), signer: me, nonce, tx, raw: raw.clone(), at: store::now(), amount, book })?;
+    match call.provider.send_raw_transaction(&raw).await {
+        Ok(pending) => pending.with_timeout(Some(rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| rpc::unsettled_error(what, e)),
+        Err(e) => match e.as_error_resp() {
+            Some(r) if !holds_nonce(&r.message) => {
+                done(key)?;
+                Err(format!("{what}: {}", r.message))
+            }
+            _ => Err(rpc::unsettled_error(what, e)),
+        },
+    }
+}
+
+/// Makes the kept write of `key` older by `secs`, for a test that can't wait for it.
+#[cfg(test)]
+pub fn age(key: &str, secs: u64) {
+    let _one = FILE.locked();
+    let mut kept = all().unwrap();
+    kept.iter_mut().filter(|s| s.key == key).for_each(|s| s.at -= secs);
+    store::write_json(&path(), &unbrowse_files::SENDING, &kept).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sending(key: &str) -> Sending {
+        Sending { key: key.into(), what: "the deposit".into(), signer: Address::ZERO, nonce: 7, tx: B256::ZERO, raw: Bytes::new(), at: 1, amount: 5.0, book: None }
+    }
+
+    /// Only the chain's own word lets a kept write go: a write with no receipt is waiting however long it has been, until
+    /// its nonce is taken or its bytes refused and that has held past one look.
+    #[test]
+    fn a_write_with_no_receipt_is_waiting_until_it_cannot_land() {
+        assert_eq!(seen(Some(true), true, false, 0), Seen::Landed);
+        assert_eq!(seen(Some(false), true, false, 0), Seen::Reverted);
+        assert_eq!(seen(None, false, false, 1_000_000), Seen::Waiting, "time alone never says a write is gone");
+        assert_eq!(seen(None, true, false, GONE_AFTER - 1), Seen::Waiting, "one look can be a node ahead of another");
+        assert_eq!(seen(None, true, false, GONE_AFTER), Seen::Gone);
+        assert_eq!(seen(None, false, true, GONE_AFTER), Seen::Gone);
+    }
+
+    /// An RPC that says it holds the nonce hasn't refused the write: that may be the write itself.
+    #[test]
+    fn an_rpc_that_holds_the_nonce_has_not_refused_the_write() {
+        assert!(holds_nonce("already known") && holds_nonce("nonce too low: next nonce 8, tx nonce 7"));
+        assert!(!holds_nonce("max fee per gas less than block base fee"));
+    }
+
+    /// Only one write of a key is kept, and the file that says so is never read as empty.
+    #[test]
+    fn a_key_holds_one_write_and_a_spoiled_file_stops_the_next() {
+        let _home = store::scratch_home("sending");
+        keep(sending("deposit")).unwrap();
+        assert!(keep(sending("deposit")).is_err(), "a second of the same key");
+        keep(sending("identity")).unwrap();
+        done("deposit").unwrap();
+        assert_eq!(all().unwrap().len(), 1);
+        std::fs::write(path(), b"{ not json").unwrap();
+        assert!(all().is_err() && keep(sending("deposit")).is_err());
+    }
+}
