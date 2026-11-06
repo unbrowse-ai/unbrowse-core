@@ -189,6 +189,8 @@ export type OwnerEvents = {
   frame: FrameNote;
   /** A browser download started or ended: refetch `browsers`. */
   browser: null;
+  /** A check for a release started or ended, or one is ready: refetch `updateStatus`. */
+  update: null;
   /** A site's page changed hands: an agent asked for the owner, the owner took it or gave it back, it moved on. Refetch `hands`. */
   hands: { kind: "ask" | "held" | "given_back" | "lapsed" | "page" | "stopped"; site: string; url?: string; ask?: HandsAsk };
   /** A new picture of the watched page: fetch it with `frame(walk)`. */

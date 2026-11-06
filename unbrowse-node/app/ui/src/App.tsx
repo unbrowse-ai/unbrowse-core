@@ -72,8 +72,8 @@ export function App() {
 
   const paused = node.settings.data?.paused ?? false;
   const pay = payments(node.chain.data);
-  const mood = paused ? "sleepy" : pay === "offline" ? "nervous" : "neutral";
-  const state = paused ? "Paused" : pay === "offline" ? PAYMENTS_WORD.offline : "Online";
+  const mood = paused ? "sleepy" : !node.live || pay === "offline" ? "nervous" : "neutral";
+  const state = !node.live ? "Not reachable" : paused ? "Paused" : pay === "offline" ? PAYMENTS_WORD.offline : "Online";
 
   const nav = (
     <nav aria-label="Areas" className="flex flex-col gap-0.5">
