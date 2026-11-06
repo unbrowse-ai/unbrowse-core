@@ -1575,11 +1575,9 @@ async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
 #[test]
 fn the_verifier_checks_once_and_never_runs_repeated_refresh_checks() {
     let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
-    assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: initial check is due");
-    assert!(!check_due(&st(14), 10, 0.05, 0.01), "already checked: no repeated check");
-    assert!(!check_due(&st(14), 13, 0.05, 0.01), "spec §91: no synthetic refresh check before lapse");
-    assert!(!check_due(&st(14), 16, 0.02, 0.01), "spec §91: no synthetic refresh check after lapse; ongoing checks come from frecent users");
-    assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
+    assert!(check_due(&st(0)), "never checked: initial check is due");
+    assert!(!check_due(&st(14)), "spec §91: counting stake takes no refresh check; ongoing checks come from use");
+    assert!(!check_due(&RouteStake::default()), "nothing staked: no check");
 }
 
 
