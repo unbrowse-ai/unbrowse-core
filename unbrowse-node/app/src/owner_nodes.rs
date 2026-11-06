@@ -49,10 +49,43 @@ pub struct Grant {
     pub calls: Vec<Call>,
 }
 
-/// The owner's wallet linked to this node.
+/// The owner's wallet linked to this node, once they confirmed it (`link::confirmed`): keys pay from it and listings
+/// earn for it, so a link this user's other programs could have written never counts.
 fn wallet(node: St) -> Result<Address, String> {
     let l = link::signed_in(node).ok_or(NO_LINK)?;
-    l.owner.parse().map_err(|_| format!("the sign-in names no wallet: {}", l.owner))
+    link::confirmed(node.key()?).ok_or_else(|| format!("the linked wallet {} isn't one you confirmed: `unbrowse-node nodes grant` shows it to you and asks", l.owner))
+}
+
+/// The keys naming a payer that isn't `wallet`, the one the owner has confirmed now, if any: a wallet unlinked or
+/// never confirmed has no say over them, and a key left naming one fails every paid fetch once it stops granting.
+fn named_elsewhere(all: &[agents::Agent], wallet: Option<Address>) -> Vec<agents::Agent> {
+    all.iter().filter(|a| !a.revoked && a.pays_from().is_some() && a.pays_from() != wallet).cloned().collect()
+}
+
+/// Has key `a` pay from `want` from here, as `follow` does: a stream already begun in epoch `now` keeps its payer until
+/// the next.
+fn move_payer(a: &agents::Agent, want: Option<Address>, now: u64, note: impl FnOnce(u64) -> String) {
+    let begun = chain::receipts(a.index, now).is_ok_and(|r| !r.is_empty());
+    let from = if begun { now + 1 } else { now };
+    if let Err(e) = agents::set_payer(a.index, from, want) {
+        eprintln!("owner's nodes: {}: {e}", a.name);
+        return;
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "This node".into(),
+        site: String::new(),
+        what: match want {
+            Some(_) => format!("{} pays from your account's balance", a.name),
+            None => format!("{} pays from this node's own balance", a.name),
+        },
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(note(from)),
+    });
 }
 
 /// What `nodes` says on a node with no linked wallet: it isn't missing anything, since it pays from its own (§86).
@@ -66,6 +99,8 @@ fn covers(have: Option<(f64, u64)>, cap: f64, expires: u64) -> bool {
 /// The calls the owner's wallet sends to grant this node's live keys against its own deposit, at the cap and expiry
 /// each has here. The node can't send them: a grant is its payer's own.
 pub async fn grant(node: St<'_>) -> Result<Grant, String> {
+    // The owner is at the node here: a link they never confirmed is shown to them now, and only a yes goes on.
+    link::payout(node).await?;
     let w = wallet(node)?;
     // A grant the wallet has sent since the last pass is taken now, not at the next hourly one.
     follow(node).await;
@@ -135,8 +170,15 @@ pub fn pays_from_wallet(granted: bool, free: f64, need: f64) -> bool {
 /// under. Run each background pass, with the keys' upkeep (`agents::keep_granted`), and whenever the owner looks
 /// (`grant`, `list`), so a grant the wallet just sent is taken at once.
 pub async fn follow(node: St<'_>) {
-    let Ok(w) = wallet(node) else { return };
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
+    let Ok(w) = wallet(node) else {
+        // Unlinked, or never confirmed: nothing the wallet does reaches this node any more, so its keys go back to the
+        // node's own deposit now, not when a pass that has a wallet comes.
+        for a in named_elsewhere(&agents::list(), None) {
+            move_payer(&a, None, now, |from| format!("No wallet you confirmed is linked to this node; from epoch {from}"));
+        }
+        return;
+    };
     // A deposit that couldn't be read leaves every key's payer as it is, until a pass that can read it.
     let Ok(free) = chain::spendable_usdc(&node.chain, w).await else { return };
     let need = store::load_settings().max_fetch();
@@ -168,30 +210,11 @@ pub async fn follow(node: St<'_>) {
         if a.pays_from() == want {
             continue;
         }
-        let begun = chain::receipts(a.index, now).is_ok_and(|r| !r.is_empty());
-        let from = if begun { now + 1 } else { now };
-        match agents::set_payer(a.index, from, want) {
-            Ok(()) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "This node".into(),
-                site: String::new(),
-                what: match want {
-                    Some(_) => format!("{} pays from your account's balance", a.name),
-                    None => format!("{} pays from this node's own balance", a.name),
-                },
-                kind: "key".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(match want {
-                    Some(w) => format!("Your account {w:#x} allowed this agent to spend from its deposit; from epoch {from}"),
-                    None if live => format!("Your account {w:#x} allows this agent, but its deposit of {free} USDC can't cover a call of up to {need} USDC, so the agent pays from this node's own deposit; from epoch {from}"),
-                    None => format!("Your account's grant of this agent ended; from epoch {from}"),
-                }),
-            }),
-            Err(e) => eprintln!("owner's nodes: {}: {e}", a.name),
-        }
+        move_payer(&a, want, now, |from| match want {
+            Some(w) => format!("Your account {w:#x} allowed this agent to spend from its deposit; from epoch {from}"),
+            None if live => format!("Your account {w:#x} allows this agent, but its deposit of {free} USDC can't cover a call of up to {need} USDC, so the agent pays from this node's own deposit; from epoch {from}"),
+            None => format!("Your account's grant of this agent ended; from epoch {from}"),
+        });
     }
 }
 
@@ -259,6 +282,31 @@ mod tests {
         assert!(e.contains("pays from its own wallet") && !e.contains("sign in first"), "{e}");
     }
 
+    /// A key that names a wallet no longer confirmed goes back to the node's own: unlinking stops the schedule the
+    /// wallet set, rather than freezing it at its last entry.
+    #[test]
+    fn a_key_naming_a_wallet_the_owner_did_not_confirm_is_named_for_moving() {
+        let (w, other): (Address, Address) = ("0x00000000000000000000000000000000000000a1".parse().unwrap(), "0x00000000000000000000000000000000000000b2".parse().unwrap());
+        let key = |index: u32, payer: Option<Address>, revoked: bool| agents::Agent {
+            index,
+            name: "a".into(),
+            address: String::new(),
+            cap_usdc: 1.0,
+            expires: 1,
+            created: 1,
+            revoked,
+            tx: None,
+            salt: None,
+            auto: false,
+            cap_set: false,
+            payers: vec![(1, payer.map(|p| p.to_checksum(None)))],
+        };
+        let all = [key(0, Some(w), false), key(1, None, false), key(2, Some(w), true), key(3, Some(other), false)];
+        let named = |wallet| named_elsewhere(&all, wallet).iter().map(|a| a.index).collect::<Vec<_>>();
+        assert_eq!(named(None), [0, 3], "no wallet confirmed: every live key naming one");
+        assert_eq!(named(Some(w)), [3], "the confirmed wallet keeps its keys");
+    }
+
     /// A grant covers what the node asks only at the same cap and an expiry as late or later.
     #[test]
     fn a_grant_covers_the_cap_and_expiry_the_node_asks() {
@@ -297,6 +345,57 @@ mod tests {
         let root = chain::owner_address(&keys).unwrap();
         assert_eq!(chain::payer_of(&keys, a.index, 15).unwrap(), w);
         assert_eq!(chain::payer_of(&keys, a.index, 25).unwrap(), root);
+    }
+
+    /// A program running as this user writes a link file naming its own wallet, signed by that wallet, and grants the
+    /// node's key from a funded deposit: nothing the owner confirmed, so the key doesn't move, and naming the wallet in
+    /// `agents.json` too moves no earnings to it. A wallet the owner did confirm takes the key, and unlinking it brings the
+    /// key back, where it used to stay naming a wallet the node no longer follows.
+    /// `cargo test -p unbrowse-node-app owner_nodes -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn only_a_wallet_the_owner_confirmed_takes_a_key_or_its_earnings() {
+        use alloy::providers::Provider;
+        use alloy::signers::SignerSync;
+        use crate::testchain;
+        let _one = testchain::one_at_a_time().await;
+        let _home = testchain::home("owner-nodes-forged");
+        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let attacker = alloy::signers::local::PrivateKeySigner::random();
+        let attacker_keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::KeyStore::set(&attacker_keys, &attacker.credential().to_bytes()).unwrap();
+        let n = testchain::node("forged");
+        let me = crate::identity(&n).unwrap().address;
+        link::set_node(&me);
+        n.chain.start().await.expect("the devnet");
+        chain::faucet(&n.chain, &attacker_keys, 20.0).await.unwrap();
+        chain::deposit(&n.chain, &attacker_keys, 10.0).await.unwrap();
+        let key = agents::ensure_first(n.keys.as_ref(), 0).unwrap().unwrap();
+        let (to, data) = chain::authorize_call(&n.chain, key.address.parse().unwrap(), key.cap_usdc, key.expires).unwrap();
+        let p = chain::as_signer(attacker.clone()).await.unwrap();
+        let tx = alloy::rpc::types::TransactionRequest::default().to(to).input(data.into());
+        assert!(p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap().status(), "the wallet's grant");
+
+        let owner = attacker.address().to_string();
+        let signature = format!("0x{}", hex::encode(attacker.sign_message_sync(link::message(&me, &owner, "ab12").as_bytes()).unwrap().as_bytes()));
+        let forged = link::Link { owner, nonce: "ab12".into(), signature, linked: 1, seal: None };
+        store::write_json(&store::home().join("owner.json"), &unbrowse_files::LINK, &forged).unwrap();
+        assert!(link::signed_in(&n).is_some(), "the file checks as a link");
+        let (now, own) = (chain::current_epoch(&n.chain).await.unwrap(), chain::owner_address(n.keys.as_ref()).unwrap());
+        follow(&n).await;
+        assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), own, "the key stays on the node's own deposit");
+        agents::set_payer(key.index, now, Some(attacker.address())).unwrap();
+        assert_eq!(crate::listing::lister_wallet(&n.chain, n.keys.as_ref()).await.unwrap(), own, "and nothing lists under that wallet");
+        follow(&n).await;
+        assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), own, "a key made to name it goes back");
+
+        // The owner confirms that wallet after all, and later unlinks it.
+        testchain::sign_in_as(&n, &attacker);
+        follow(&n).await;
+        assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), attacker.address(), "a confirmed wallet takes the key");
+        link::forget().unwrap();
+        follow(&n).await;
+        assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), own, "unlinking brings it back");
     }
 
     /// Two nodes signed in with one wallet share its deposit, each with its own agent key and cap, once the wallet sends

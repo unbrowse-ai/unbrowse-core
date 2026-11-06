@@ -338,7 +338,7 @@ pub struct Lister {
 }
 
 pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Lister, String> {
-    if let Some((w, index)) = granted(chain).await? {
+    if let Some((w, index)) = granted(chain, keys).await? {
         let agent_id = match erc8004::registry_of(chain) {
             Some(_) => erc8004::identity_of(chain, w).await?,
             None => Some(format!("{w:#x}")),
@@ -352,10 +352,16 @@ pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key })
 }
 
-/// The owner's wallet and the index of this node's agent key it granted, live, when there is one (`owner_nodes`).
-async fn granted(chain: &chain::Chain) -> Result<Option<(Address, u32)>, String> {
+/// The owner's wallet and the index of this node's agent key it granted, live, when there is one (`owner_nodes`). Only
+/// the wallet the owner confirmed (`link::confirmed`): what is listed under a wallet earns for it, and neither the link
+/// file nor `agents.json` is more than this user's other programs can write.
+async fn granted(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<(Address, u32)>, String> {
+    let Some(w) = crate::link::confirmed(keys) else { return Ok(None) };
     for a in crate::agents::list().into_iter().filter(|a| !a.revoked) {
-        let (Some(w), Ok(k)) = (a.pays_from(), a.address.parse::<Address>()) else { continue };
+        let Ok(k) = a.address.parse::<Address>() else { continue };
+        if a.pays_from() != Some(w) {
+            continue;
+        }
         if chain::grant_of(chain, w, k).await?.is_some_and(|(_, e)| e == 0 || e > store::now()) {
             return Ok(Some((w, a.index)));
         }
@@ -366,7 +372,7 @@ async fn granted(chain: &chain::Chain) -> Result<Option<(Address, u32)>, String>
 /// The wallet this node's listings are credited to (`lister`): the owner's wallet when the node lists under it, else
 /// its own. Registers nothing.
 pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
-    if let Some((w, _)) = granted(chain).await? {
+    if let Some((w, _)) = granted(chain, keys).await? {
         if erc8004::registry_of(chain).is_none() || erc8004::identity_of(chain, w).await?.is_some() {
             return Ok(w);
         }
