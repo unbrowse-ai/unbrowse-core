@@ -1373,7 +1373,8 @@ impl BrowserManager {
         rx: &mut broadcast::Receiver<CdpEvent>,
     ) -> Result<(), String> {
         let timeout = tokio::time::Duration::from_millis(self.default_timeout_ms);
-        poll_network_idle(session_id, rx, timeout).await
+        let on_their_way = self.client.requests_in_flight(session_id);
+        poll_network_idle(session_id, rx, on_their_way, timeout).await
     }
 
     pub async fn get_url(&self) -> Result<String, String> {
@@ -2444,9 +2445,10 @@ impl BrowserManager {
 async fn poll_network_idle(
     session_id: &str,
     rx: &mut broadcast::Receiver<CdpEvent>,
+    on_their_way: HashSet<String>,
     overall_timeout: tokio::time::Duration,
 ) -> Result<(), String> {
-    let pending = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let pending = Arc::new(Mutex::new(on_their_way));
 
     tokio::time::timeout(overall_timeout, async {
         let mut idle_start: Option<tokio::time::Instant> = None;
@@ -3345,7 +3347,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            poll_network_idle(session, &mut rx, Duration::from_secs(5)),
+            poll_network_idle(session, &mut rx, HashSet::new(), Duration::from_secs(5)),
         )
         .await
         .expect("outer timeout should not fire");
@@ -3387,7 +3389,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            poll_network_idle(session, &mut rx, Duration::from_secs(5)),
+            poll_network_idle(session, &mut rx, HashSet::new(), Duration::from_secs(5)),
         )
         .await
         .expect("outer timeout should not fire");
@@ -3439,7 +3441,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            poll_network_idle(session, &mut rx, Duration::from_secs(5)),
+            poll_network_idle(session, &mut rx, HashSet::new(), Duration::from_secs(5)),
         )
         .await
         .expect("outer timeout should not fire");
@@ -4506,11 +4508,27 @@ mod tests {
             }
         });
 
-        let result = poll_network_idle(session, &mut rx, Duration::from_millis(800)).await;
+        let result = poll_network_idle(session, &mut rx, HashSet::new(), Duration::from_millis(800)).await;
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
             .contains("Timeout waiting for networkidle"));
+    }
+
+    /// A call sent before the wait began holds the wait as one sent during it does.
+    #[tokio::test]
+    async fn a_call_already_on_its_way_holds_off_idle() {
+        let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(1_500)).await;
+            let _ = tx.send(cdp_event("Network.loadingFinished", "s1", json!({ "requestId": "r1" })));
+            sleep(Duration::from_secs(3)).await;
+        });
+        let started = tokio::time::Instant::now();
+        let on_their_way = HashSet::from(["r1".to_string()]);
+        let result = poll_network_idle("s1", &mut rx, on_their_way, Duration::from_secs(4)).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() >= Duration::from_millis(1_500), "idle before the call answered");
     }
 
     /// A stream that closes means the browser went, and "the network is idle" would send the caller on to a page that
@@ -4519,7 +4537,7 @@ mod tests {
     async fn a_closed_stream_is_not_an_idle_network() {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
         drop(tx);
-        let result = poll_network_idle("s1", &mut rx, Duration::from_secs(5)).await;
+        let result = poll_network_idle("s1", &mut rx, HashSet::new(), Duration::from_secs(5)).await;
         assert!(result.unwrap_err().contains("closed"));
     }
 
@@ -4536,7 +4554,7 @@ mod tests {
                 sleep(Duration::from_millis(100)).await;
             }
         });
-        let result = poll_network_idle("s1", &mut rx, Duration::from_secs(4)).await;
+        let result = poll_network_idle("s1", &mut rx, HashSet::new(), Duration::from_secs(4)).await;
         assert!(result.is_ok(), "{result:?}");
     }
 
@@ -4546,7 +4564,7 @@ mod tests {
     async fn events_lost_leave_no_request_pending_for_good() {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(2);
         tx.send(cdp_event("Network.requestWillBeSent", "s1", json!({ "requestId": "lost" }))).unwrap();
-        let wait = tokio::spawn(async move { poll_network_idle("s1", &mut rx, Duration::from_secs(4)).await });
+        let wait = tokio::spawn(async move { poll_network_idle("s1", &mut rx, HashSet::new(), Duration::from_secs(4)).await });
         sleep(Duration::from_millis(50)).await;
         for _ in 0..8 {
             let _ = tx.send(cdp_event("Network.dataReceived", "other-tab", json!({})));
