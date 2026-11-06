@@ -6975,6 +6975,176 @@ async fn start_delayed_login_server(
 /// Starts a stateful login page whose form appears only after an in-page
 /// action. The counter covers top-level documents so tests can prove that
 /// no-navigation login did not reload or replace the page.
+/// Answers each request with what `route` says for its method and path: a status, extra header lines and a body.
+async fn start_routed_server(route: fn(&str, &str) -> (u16, String, String)) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = vec![0u8; 65536];
+                let head_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    if let Some(i) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&seen[..head_end]).to_string();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                    .unwrap_or(0);
+                while seen.len() < head_end + length {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let mut first = head.lines().next().unwrap_or("").split_whitespace();
+                let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or("/"));
+                let (status, headers, body) = route(method, path);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// What a walk's log holds once the session closes, which writes everything held back.
+async fn walk_after_close(state: &mut DaemonState, dir: &std::path::Path) -> Vec<Value> {
+    assert_success(&execute_command(&json!({ "id": "close", "action": "close" }), state).await);
+    let log = std::fs::read_to_string(dir.join(format!("{}.jsonl", state.session_id))).unwrap_or_default();
+    log.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// The exchanges of a capture log, by the end of their request's address.
+fn exchange<'a>(lines: &'a [Value], path: &str) -> Option<&'a Value> {
+    lines.iter().find(|l| {
+        l["type"] == "exchange" && l["entry"]["request"]["url"].as_str().is_some_and(|u| u.ends_with(path))
+    })
+}
+
+fn header_says(entry: &Value, side: &str, name: &str) -> String {
+    entry["entry"][side]["headers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .filter_map(|h| h["value"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn walk_route(method: &str, path: &str) -> (u16, String, String) {
+    let page = "<!doctype html><title>t</title><link rel=icon href='data:,'><h1>page</h1>".to_string();
+    match (method, path) {
+        ("GET", "/signin") => (302, "Location: /second\r\nSet-Cookie: first=one; Path=/\r\n".into(), String::new()),
+        ("GET", "/second") => (302, "Location: /landed\r\nSet-Cookie: second=two; Path=/\r\n".into(), String::new()),
+        ("GET", "/landed") => (200, "Set-Cookie: landed=three; Path=/\r\n".into(), page),
+        ("POST", "/held-back-blob") => (200, String::new(), "{}".into()),
+        ("GET", "/frame") => (200, String::new(), "<script>setTimeout(() => fetch('/from-the-frame'), 1000)</script>".into()),
+        _ => (200, String::new(), page),
+    }
+}
+
+/// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
+/// and the cookies it sent.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_redirect_hop_keeps_its_own_cookies_in_the_log() {
+    let env = EnvGuard::new(&["UNBROWSE_CAPTURE_DIR"]);
+    let dir = tempfile::tempdir().unwrap();
+    env.set("UNBROWSE_CAPTURE_DIR", dir.path().to_str().unwrap());
+    let (base_url, server) = start_routed_server(walk_route).await;
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "launch", "action": "launch", "headless": true }),
+        json!({ "id": "open", "action": "navigate", "url": format!("{base_url}/signin") }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let lines = walk_after_close(&mut state, dir.path()).await;
+    server.abort();
+    let (signin, second, landed) = (
+        exchange(&lines, "/signin").expect("the first hop"),
+        exchange(&lines, "/second").expect("the second hop"),
+        exchange(&lines, "/landed").expect("the last hop"),
+    );
+    assert!(header_says(signin, "response", "set-cookie").contains("first=one"), "{signin}");
+    assert!(header_says(second, "response", "set-cookie").contains("second=two"), "{second}");
+    assert!(header_says(landed, "response", "set-cookie").contains("landed=three"), "{landed}");
+    assert!(!header_says(landed, "response", "set-cookie").contains("first"), "{landed}");
+    assert!(!header_says(signin, "request", "cookie").contains("first=one"), "{signin}");
+    assert!(header_says(second, "request", "cookie").contains("first=one"), "{second}");
+    assert!(!header_says(second, "request", "cookie").contains("second=two"), "{second}");
+    assert!(header_says(landed, "request", "cookie").contains("second=two"), "{landed}");
+}
+
+/// A session's page keeps working while another tab is active, and that holds for a frame of it in its own process too.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_frame_in_a_tab_not_active_is_in_the_walk() {
+    let env = EnvGuard::new(&["UNBROWSE_CAPTURE_DIR"]);
+    let dir = tempfile::tempdir().unwrap();
+    env.set("UNBROWSE_CAPTURE_DIR", dir.path().to_str().unwrap());
+    let (base_url, server) = start_routed_server(walk_route).await;
+    let mut state = DaemonState::new();
+    let frame = "const f = document.createElement('iframe'); \
+        f.src = location.href.replace('127.0.0.1', 'localhost') + 'frame'; document.body.append(f); true";
+    for command in [
+        json!({ "id": "launch", "action": "launch", "headless": true }),
+        json!({ "id": "open", "action": "navigate", "url": base_url }),
+        json!({ "id": "frame", "action": "evaluate", "script": frame }),
+        json!({ "id": "other", "action": "tab_new" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let lines = walk_after_close(&mut state, dir.path()).await;
+    server.abort();
+    assert!(exchange(&lines, "/frame").is_some(), "the frame loaded");
+    assert!(exchange(&lines, "/from-the-frame").is_some());
+}
+
+/// Chrome sends a string's body with the request, however long, but holds back a blob's (`hasPostData` with no
+/// `postData`). The learner needs it: without it the call has no input. A blob answered by a redirect stays bodyless:
+/// measured, Chrome has moved the id on to the next hop by the time it can be asked.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_body_chrome_held_back_reaches_the_log() {
+    let env = EnvGuard::new(&["UNBROWSE_CAPTURE_DIR"]);
+    let dir = tempfile::tempdir().unwrap();
+    env.set("UNBROWSE_CAPTURE_DIR", dir.path().to_str().unwrap());
+    let (base_url, server) = start_routed_server(walk_route).await;
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "launch", "action": "launch", "headless": true }),
+        json!({ "id": "open", "action": "navigate", "url": base_url }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let send = "(async () => { const body = 'q='.padEnd(200000, 'x'); \
+        await fetch('/held-back-blob', { method: 'POST', body: new Blob([body]) }); return true; })()";
+    assert_success(&execute_command(&json!({ "id": "send", "action": "evaluate", "script": send }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let lines = walk_after_close(&mut state, dir.path()).await;
+    server.abort();
+    let entry = exchange(&lines, "/held-back-blob").expect("the call is in the log");
+    assert_eq!(entry["entry"]["request"]["postData"]["text"].as_str().unwrap_or("").len(), 200000);
+}
+
 async fn start_stateful_auth_login_server(
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
