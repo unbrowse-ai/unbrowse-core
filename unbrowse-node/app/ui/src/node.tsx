@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, on, type ChainStatus, type Identity, type NodeInfo, type Settings } from "./core";
+import { settingsPatcher } from "./lib/settings";
 
 // Live data from the node. A screen asks for a command's answer with useLive; it reloads when the node reports
 // something changed (activity, the chain coming up, the key handed over), when the line to it comes back (open: what
@@ -58,7 +59,8 @@ type NodeState = {
   identity: Live<Identity>;
   settings: Live<Settings>;
   chain: Live<ChainStatus>;
-  saveSettings: (s: Settings) => Promise<void>;
+  /** Changes these settings, on what the node says now. */
+  saveSettings: (patch: Partial<Settings>) => Promise<void>;
   /** Records that the owner was shown the node's current terms, and whether they keep it off the network. */
   acceptTerms: (keepOff: boolean) => Promise<void>;
 };
@@ -71,11 +73,15 @@ export function NodeProvider({ children }: { children: ReactNode }) {
   const identity = useLive<Identity>("identity");
   const settings = useLive<Settings>("settings");
   const chain = useLive<ChainStatus>("chain_status", undefined, 5000);
-  const saveSettings = useCallback(
-    async (s: Settings) => {
-      await call("save_settings", { settings: s });
-      settings.reload();
-    },
+  const saveSettings = useMemo(
+    () =>
+      settingsPatcher(
+        () => call<Settings>("settings"),
+        async (s: Settings) => {
+          await call("save_settings", { settings: s });
+          settings.reload();
+        },
+      ),
     [settings.reload],
   );
   const acceptTerms = useCallback(
