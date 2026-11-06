@@ -738,6 +738,12 @@ pub struct Settings {
     /// the owner runs `unbrowse browser install`.
     #[serde(default = "on")]
     pub fetch_browser: bool,
+    /// Whether the node's browser stays headless whatever a site does. Off, the default: a walk a site refused opens a
+    /// window (a window passes doors a headless browser can't), and an ask for the owner opens theirs. On (`unbrowse
+    /// browser headless on`, for a server or a test bank): nothing opens one, and a walk that would need a window ends
+    /// as `how: browse` or says why it can't. `UNBROWSE_HEADLESS` overrides it either way (`browsers::headless_only`).
+    #[serde(default)]
+    pub headless_only: bool,
     /// The release channel the node updates on (`stable` or `canary`), or none to be placed by a hash of its identity
     /// (`update::choose`). `unbrowse-node update channel` sets it.
     #[serde(default)]
@@ -965,6 +971,7 @@ impl Default for Settings {
             light: false,
             auto_update: true,
             fetch_browser: true,
+            headless_only: false,
             update_channel: None,
             passkeys: true,
             passkeys_never: Vec::new(),

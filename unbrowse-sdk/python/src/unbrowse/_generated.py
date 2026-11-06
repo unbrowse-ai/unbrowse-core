@@ -1221,6 +1221,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     light: bool
     auto_update: bool
     fetch_browser: bool
+    headless_only: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
@@ -1271,6 +1272,7 @@ class _SettingsRequired(TypedDict):
     light: bool
     auto_update: bool
     fetch_browser: bool
+    headless_only: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
