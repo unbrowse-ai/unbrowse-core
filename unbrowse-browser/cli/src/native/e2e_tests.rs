@@ -7669,6 +7669,113 @@ async fn e2e_headers_persist_same_origin_navigation() {
     assert_success(&resp);
 }
 
+/// A site that counts what it's asked. Every answer is the same empty page.
+async fn start_counting_site() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let body = "<!doctype html><title>site</title>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, asked, handle)
+}
+
+/// Saving reads an origin's storage on a blank page the save serves itself. The site is not asked: a save must not load a
+/// page the agent left, with the session's cookies, on its own.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_save_never_asks_a_visited_site() {
+    let (visited, asked, site) = start_counting_site().await;
+    let (current, _, other) = start_counting_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json").to_string_lossy().into_owned();
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(
+        &execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{visited}/") }), &mut state).await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "evaluate", "script": "localStorage.setItem('kept', 'yes')" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(&json!({ "id": "4", "action": "navigate", "url": format!("{current}/") }), &mut state).await,
+    );
+    let before = asked.load(Ordering::SeqCst);
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "state_save", "path": path }), &mut state).await);
+
+    assert_eq!(asked.load(Ordering::SeqCst), before, "the save went to the site");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let origins = saved["origins"].as_array().unwrap();
+    assert!(
+        origins.iter().any(|o| o["origin"] == visited.as_str() && o["localStorage"][0]["name"] == "kept"),
+        "the visited origin's storage must still be saved: {origins:?}"
+    );
+    let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+    site.abort();
+    other.abort();
+}
+
+/// `--headers` reaches every tab: one open before the first `--headers`, for a new origin and for one already set.
+#[tokio::test]
+#[ignore]
+async fn e2e_headers_reach_a_tab_opened_before_them() {
+    let (first_origin, _first) = start_echo_server().await;
+    let (second_origin, _second) = start_echo_server().await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "tab_new" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "tab_switch", "tabId": "t1" }), &mut state).await);
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "navigate", "url": format!("{first_origin}/a"), "headers": { "X-Test": "first" } }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&execute_command(&json!({ "id": "5", "action": "tab_switch", "tabId": "t2" }), &mut state).await);
+
+    let echoed = |id: &'static str| json!({ "id": id, "action": "evaluate", "script": "JSON.parse(document.body.innerText)" });
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "navigate", "url": format!("{second_origin}/b"), "headers": { "X-Test": "second" } }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(&echoed("7"), &mut state).await;
+    assert_eq!(get_data(&resp)["result"]["headers"]["X-Test"], "second", "got: {resp}");
+
+    assert_success(
+        &execute_command(&json!({ "id": "8", "action": "navigate", "url": format!("{first_origin}/c") }), &mut state).await,
+    );
+    let resp = execute_command(&echoed("9"), &mut state).await;
+    assert_eq!(get_data(&resp)["result"]["headers"]["X-Test"], "first", "got: {resp}");
+
+    let _ = execute_command(&json!({ "id": "10", "action": "close" }), &mut state).await;
+}
+
 /// Headers passed via --headers on open persist for in-page fetch/XHR to
 /// the same origin.
 #[tokio::test]
