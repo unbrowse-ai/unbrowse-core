@@ -244,24 +244,56 @@ fn joined_path() -> std::path::PathBuf {
 
 /// When the node whose address is `node` went on the network (spec §86): the earlier of when it first ran with the peer
 /// network on under this key and when its owner linked a wallet. A node that has done neither and runs with the peer
-/// network on now goes on the network now, and that time is kept. `None` while the owner keeps a node that never
-/// joined off the network: it is local, and what it learns stays on it.
+/// network on now counts from now, until `note_joined` keeps that time. `None` while the owner keeps a node that never
+/// joined off the network: it is local, and what it learns stays on it. Only a read: a window asking, or a command in
+/// another process, starts no clock.
 pub fn on_network_since(node: &str) -> Option<u64> {
     let linked = load(node).map(|l| l.linked);
     let joined = store::read_json_opt::<Joined>(&joined_path(), &unbrowse_files::JOINED)
         .filter(|j| j.node.eq_ignore_ascii_case(node))
         .map(|j| j.since);
-    let on = crate::network_on();
-    let since = [linked, joined].into_iter().flatten().min();
-    if !on && since.is_none() {
-        return None;
+    if let Some(t) = [linked, joined].into_iter().flatten().min() {
+        return Some(t);
     }
-    let since = since.unwrap_or_else(store::now);
-    // Kept, so a wallet unlinked later can't move the day a node that is on the network joined.
-    if on && joined != Some(since) {
-        let _ = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since });
+    crate::network_on().then(store::now)
+}
+
+#[cfg(test)]
+mod joined_tests {
+    use super::*;
+
+    /// A read of when the node went on the network starts no clock: asked before it ever ran with the network on, by a
+    /// window or a command in another process, it says now and keeps nothing. The running node keeps the time, once.
+    #[test]
+    fn asking_when_the_node_joined_writes_nothing() {
+        let home = store::scratch_home("joined-read");
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        let _ = on_network_since("0xabc");
+        assert!(!joined_path().exists(), "a read wrote the clock");
+        note_joined("0xabc");
+        let kept = std::fs::read_to_string(joined_path()).unwrap();
+        note_joined("0xabc");
+        assert_eq!(std::fs::read_to_string(joined_path()).unwrap(), kept, "kept once");
+        let _ = std::fs::remove_dir_all(home);
     }
-    Some(since)
+}
+
+/// The running node, with the peer network on under key `node`: the first time it is, that time is kept.
+/// What it keeps is the earliest day it knows, a linked wallet's included, so a wallet unlinked later can't move it.
+pub fn note_joined(node: &str) {
+    if !crate::network_on() {
+        return;
+    }
+    let Some(since) = on_network_since(node) else { return };
+    let kept = store::read_json_opt::<Joined>(&joined_path(), &unbrowse_files::JOINED)
+        .filter(|j| j.node.eq_ignore_ascii_case(node))
+        .map(|j| j.since);
+    if kept == Some(since) {
+        return;
+    }
+    if let Err(e) = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since }) {
+        eprintln!("network: couldn't keep when this node joined: {e}");
+    }
 }
 
 /// When a node that joined at `since` joined, while it is on the network now. Joining once is no standing: an owner
@@ -862,6 +894,7 @@ mod tests {
         store::scratch_home("off-after-joining");
         let node = PrivateKeySigner::random().address().to_string();
         store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        note_joined(&node);
         let since = on_network_since(&node);
         assert!(since.is_some(), "on the network");
         assert_eq!(on_now(since, crate::network_on()), since, "on while the owner keeps it on");
@@ -887,6 +920,7 @@ mod tests {
         store::write_json(&path(), &unbrowse_files::LINK, &link).unwrap();
         store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
         assert_eq!(on_network_since(&node), Some(1000), "joined when it linked");
+        note_joined(&node);
         forget().unwrap();
         assert_eq!(on_network_since(&node), Some(1000));
     }

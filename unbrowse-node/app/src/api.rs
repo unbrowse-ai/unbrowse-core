@@ -103,7 +103,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
     if !node.unlocked() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, node.locked_because()));
     }
     agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, STALE_KEY.into()))
 }
