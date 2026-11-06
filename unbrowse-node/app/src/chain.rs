@@ -460,6 +460,7 @@ pub struct Deployment {
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
+    /// A live network is never judged by it: the node reads what runs there (`conform`).
     #[serde(default)]
     pub code: String,
 }
@@ -832,6 +833,7 @@ macro_rules! send {
 }
 
 mod network;
+mod conform;
 mod amounts;
 mod deploy;
 mod gas;

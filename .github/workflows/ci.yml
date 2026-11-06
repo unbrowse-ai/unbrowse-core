@@ -305,3 +305,5 @@ jobs:
         with:
           version: v1.8.5
       - run: forge test
+      # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
+      - run: forge build && python3 script/runtime-manifest.py --check
