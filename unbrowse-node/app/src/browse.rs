@@ -1812,8 +1812,9 @@ pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
     url.starts_with("http").then_some(url)
 }
 
-/// What `tab` of `site`'s browser shows: the page's address, and its readable text (the body's), compared by a digest.
-/// None when the browser can't say.
+/// What `tab` of `site`'s browser shows: the page's address, and its readable text (the body's) with the state of its
+/// controls (what is checked, selected, typed: the snapshot's), compared by a digest. A click on a radio or a box
+/// changes no text, only a control's state. None when the browser can't say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
     pub url: String,
@@ -1827,7 +1828,29 @@ pub fn look(site: &str, tab: &str) -> Option<Look> {
     let out = run(site, Some(tab), &["get", "text", "body"]).ok().filter(|o| o.status.success())?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     String::from_utf8_lossy(&out.stdout).split_whitespace().for_each(|w| w.hash(&mut h));
+    if let Some(controls) = run(site, Some(tab), &["snapshot", "-i"]).ok().filter(|o| o.status.success()) {
+        controls_state(&String::from_utf8_lossy(&controls.stdout)).hash(&mut h);
+    }
     Some(Look { url, content: h.finish() })
+}
+
+/// The state of a page's controls, from its interactive snapshot (`snapshot -i`), without the refs the browser numbers
+/// them by: the same controls in the same state read the same, whatever refs a new snapshot hands out.
+fn controls_state(snapshot: &str) -> String {
+    snapshot
+        .lines()
+        .map(|l| {
+            let mut out = String::new();
+            let mut rest = l;
+            while let Some(at) = rest.find("ref=") {
+                out.push_str(&rest[..at]);
+                rest = rest[at..].trim_start_matches("ref=").trim_start_matches(|c: char| c.is_alphanumeric());
+            }
+            out.push_str(rest);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What a step came to, read from the walk: what it asked for, against what landed.
@@ -1884,6 +1907,17 @@ mod tests {
         }
         assert!(may_have_run(false, &["t-2".to_string()], Scope::Tab("t-2"), page), "this tab");
         assert!(may_have_run(false, &["t-3".to_string()], Scope::Page("T-2"), page), "a scripted tab whose page can't be named");
+    }
+
+    /// A click on a radio or a box changes what the page's controls hold, not its text: read without their refs, the
+    /// snapshot tells the two apart, and two snapshots of the same state read the same whatever refs they hand out.
+    #[test]
+    fn a_control_that_changed_state_is_a_change() {
+        let before = "- radio \"Small\" [checked=false, ref=e5]\n- radio \"Large\" [checked=false, ref=e7]";
+        let after = "- radio \"Small\" [checked=false, ref=e5]\n- radio \"Large\" [checked=true, ref=e7]";
+        let renumbered = "- radio \"Small\" [checked=false, ref=e15]\n- radio \"Large\" [checked=false, ref=e17]";
+        assert_ne!(controls_state(before), controls_state(after));
+        assert_eq!(controls_state(before), controls_state(renumbered));
     }
 
     /// A walled step (a call the site answers 403) runs in the browser by shelling out to the node's browser program:
