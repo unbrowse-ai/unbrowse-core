@@ -79,6 +79,12 @@ pub fn line_take(amount: U256, skill: bool, pooled: U256) -> U256 {
     }
 }
 
+/// Who held an entry's credit at `at` (block, log index), from its `credits` in the order made: the last one at or
+/// before it. None for a line older than any credit read.
+fn credit_at(credits: &[((u64, u64), Address)], at: (u64, u64)) -> Option<Address> {
+    credits.iter().rev().find(|(when, _)| *when <= at).map(|(_, who)| *who)
+}
+
 /// One claimed line, as the contributor of its entry was paid for it: the line's transaction, the entry's contributor,
 /// and its take ([`line_take`]: a skill's author share, or the contributor share less what the route's pool took in
 /// that transaction since the line before it).
@@ -110,6 +116,7 @@ pub async fn takes(p: &impl Provider, d: &chain::Deployment) -> Result<Vec<Take>
         }
     }
     let mut entries: HashMap<FixedBytes<32>, (Address, bool, FixedBytes<32>)> = HashMap::new();
+    let credits = chain::credit_history(p, d).await?;
     let mut out = Vec::new();
     for (tx, lines) in by_tx.iter_mut() {
         lines.sort_by_key(|l| l.log_index);
@@ -123,7 +130,10 @@ pub async fn takes(p: &impl Provider, d: &chain::Deployment) -> Result<Vec<Take>
                 let route = s.entryRoute(ev.entryId).call().await.map_err(e)?;
                 entries.insert(ev.entryId, (en.contributor, en.domainHash.is_zero(), route));
             }
-            let (contributor, skill, route) = entries[&ev.entryId];
+            let (now, skill, route) = entries[&ev.entryId];
+            // The chain paid whoever held the credit then: a credit that moved since doesn't move what was paid.
+            let at = (l.block_number.unwrap_or(0), idx);
+            let contributor = credits.get(&ev.entryId).and_then(|c| credit_at(c, at)).unwrap_or(now);
             let took = pooled_by_tx
                 .get(tx)
                 .map(|ps| ps.iter().filter(|(i, r, _)| *r == route && *i < idx && prev.is_none_or(|p| *i > p)).fold(U256::ZERO, |t, (_, _, a)| t + *a))
@@ -284,6 +294,18 @@ pub async fn collect_all(chain: &Chain, keys: &(dyn unbrowse_core::KeyStore + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A credit that moves leaves past lines with whoever held it when they were claimed, and a line claimed in the same
+    /// transaction as its entry's first credit is that credit's.
+    #[test]
+    fn a_line_stays_with_whoever_held_the_credit_when_it_paid() {
+        let (first, second) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let credits = [((10, 3), first), ((50, 0), second)];
+        assert_eq!(credit_at(&credits, (10, 4)), Some(first), "shown and claimed in one transaction");
+        assert_eq!(credit_at(&credits, (49, 9)), Some(first), "before the credit moved");
+        assert_eq!(credit_at(&credits, (50, 1)), Some(second), "after it");
+        assert_eq!(credit_at(&credits, (9, 0)), None, "older than any credit read");
+    }
 
     /// The contributor's take is the contract's: 55% less the pool's part, or a skill author's 90%, in whole units.
     #[test]
