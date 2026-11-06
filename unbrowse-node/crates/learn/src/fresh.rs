@@ -139,7 +139,7 @@ pub(crate) fn ids(a: &Trace, b: Option<&Trace>) -> Vec<(String, Clock)> {
                 // Steps, not requests: an upload's chunks and the probes among them go to one address.
                 let places: BTreeSet<String> = a.exchanges[i..]
                     .iter()
-                    .filter(|e| e.method != "OPTIONS" && sent(e).iter().any(|v| v.contains(&id)))
+                    .filter(|e| e.method != "OPTIONS" && sent(e).iter().any(|v| holds(v, &id)))
                     .map(|e| format!("{}{}", e.url.host_str().unwrap_or_default(), e.url.path()))
                     .collect();
                 if made_here && places.len() >= 2 {
@@ -153,9 +153,15 @@ pub(crate) fn ids(a: &Trace, b: Option<&Trace>) -> Vec<(String, Clock)> {
     out
 }
 
+/// Whether `value` holds `id` as a reading of its own: the same digits at the head of a longer run are another number,
+/// and most often a server's token saying when it was issued, which a new id would break.
+pub(crate) fn holds(value: &str, id: &str) -> bool {
+    readings(value).iter().any(|(r, _)| r == id)
+}
+
 /// Whether a request sends `id` anywhere but its cookies.
 pub(crate) fn carries(ex: &Exchange, id: &str) -> bool {
-    sent(ex).iter().any(|v| v.contains(id))
+    sent(ex).iter().any(|v| holds(v, id))
 }
 
 #[cfg(test)]
@@ -167,6 +173,15 @@ mod tests {
         assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(http_date("Fri, 30 Oct 2026 18:09:54 GMT"), Some(1_793_383_794));
         assert_eq!(http_date("not a date"), None);
+    }
+
+    /// Seconds are the head of the same moment in milliseconds, so an id read off the clock and a token a server stamped
+    /// at that moment share their digits. The token holds no such id.
+    #[test]
+    fn digits_at_the_head_of_a_longer_run_are_not_the_id() {
+        assert!(holds("1735108752.1793970892", "1793970892"));
+        assert!(holds("fb_uploader_1793970892", "1793970892"));
+        assert!(!holds("AHbIdTjQ-:1793970892572", "1793970892"));
     }
 
     #[test]

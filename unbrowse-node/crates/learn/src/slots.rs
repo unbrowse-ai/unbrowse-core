@@ -205,6 +205,26 @@ pub fn is_flag(v: &str) -> bool {
     v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false")
 }
 
+/// A path piece read the way a form writes a value, a space for each `+` (`/maps/search/coffee+shops/` searching for
+/// "coffee shops"), when it holds a plus and no space. Whether the piece means that is the walk's to say: the value
+/// stands for the piece only where a call the page made carries it so.
+pub fn plus_spaced(piece: &str) -> Option<String> {
+    (piece.contains('+') && !piece.contains(' ')).then(|| piece.replace('+', " ").trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Whether a path piece holds `value`: as it is, or, for a piece written the way a form writes (`plus_spaced`), as
+/// that. Case aside: a site may canonicalise it on a redirect.
+pub fn piece_holds(piece: &str, value: &str) -> bool {
+    piece.eq_ignore_ascii_case(value) || plus_spaced(piece).is_some_and(|p| p.eq_ignore_ascii_case(value))
+}
+
+/// Whether a value says too little to tell where it sits by itself: a flag, or one character (`adults=2`, `sort=a`).
+/// Any call may send the same for its own reasons (`version=2`, `limit=1`), so such a value is a caller's only under
+/// the key the caller gave it.
+pub fn bound_by_key(v: &str) -> bool {
+    is_flag(v) || v.chars().count() < 2
+}
+
 /// Every scalar in a JSON value, with its pointer, as text.
 pub fn json_leaves(value: &Value) -> Vec<(String, String)> {
     fn walk(v: &Value, path: String, out: &mut Vec<(String, String)>) {
