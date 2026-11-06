@@ -43,6 +43,18 @@ pub fn test_entry(route_id: &str) -> FixedBytes<32> {
 /// What tests from before signed listings did with `listEntry`, which this deployment has none of.
 #[cfg(test)]
 pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, site: &str, what: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let proven = keep_listing(chain, keys, route_id, site, what).await?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let ls = ListingsDigest::new(listings_of(&p, &d).await?, &p);
+    Ok(send!(ls.show(vec![proven.shown()?]), "showing the listing"))
+}
+
+/// Lists `route_id` as `list_entry` does but shows the listing to nobody: its root is posted and the node keeps it in
+/// its book, so the first claim of a line on its entry shows it (`Listings.showAndClaim`), as a node's own listings
+/// are, which opens the entry's credit window (tests only).
+#[cfg(test)]
+pub async fn keep_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, site: &str, what: &str) -> Result<crate::listing::Proven, String> {
     use crate::listing::{Price, SignedListing, Terms};
     let d = chain.deployed()?;
     let key = owner_signer(keys)?;
@@ -67,8 +79,7 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
     book.listings.push(crate::listing::Kept { listing, leaf, root: Some(leaf) });
     book.roots.push(crate::listing::Posted { root: leaf, leaves: vec![leaf], block: root_block(chain, leaf).await?, tx: String::new() });
     crate::listing::keep_book(chain, &book);
-    let ls = ListingsDigest::new(listings_of(&p, &d).await?, &p);
-    Ok(send!(ls.show(vec![proven.shown()?]), "showing the listing"))
+    Ok(proven)
 }
 
 /// A route listed with `list_entry`'s entry on the chain (tests only).

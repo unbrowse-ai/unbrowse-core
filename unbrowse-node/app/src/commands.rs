@@ -100,6 +100,11 @@ fn route_id() -> Value {
     args(json!({ "id": s() }), &["id"])
 }
 
+/// The argument of the commands that name one entry: its id, or a route this node lists.
+fn entry() -> Value {
+    args(json!({ "entry": s() }), &["entry"])
+}
+
 /// A bounty stake's id, as `bounty_list` answers it.
 fn bounty_id() -> Value {
     json!({ "type": "integer", "minimum": 1 })
@@ -144,6 +149,12 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to release your bounty stake {} to the builder of report {}: the node's next paid call to that report's entry releases it. {only}",
             number("id"),
             number("report")
+        )),
+        "royalty_send" => Some(format!(
+            "Something on this computer is asking Unbrowse to send {} of this wallet's royalty units of entry {} to {}: whoever holds them earns that entry's share. {only}",
+            number("units"),
+            said("entry"),
+            said("to")
         )),
         "bounty_decline" => Some(match a.get("report").filter(|v| !v.is_null()) {
             Some(_) => format!("Something on this computer is asking Unbrowse to decline report {} on your bounty stake {}: a decline is final and public. {only}", number("report"), number("id")),
@@ -840,6 +851,58 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "releaseRoute",
         sdk_py: "release_route",
         run: |node, a| Box::pin(async move { out(release_route(node, arg(a, "id")?).await?) }),
+    },
+    // ---- royalty units (spec §96): once an entry's credit is final, its share of each line goes to its staked units ----
+    OwnerCommand {
+        name: "royalty_status",
+        description: "Where the wallet stands on one entry's royalty units (an entry id, or a route this node lists): the units' token address, null until the entry's credit is final and a claimed line has minted them (1,000,000 units, staked for its credited contributor); whether its credit is final (7 epochs after a paying claim opened its window); the wallet's staked and unstaked units; every unit staked; and the USDC its staked units earned and haven't claimed.",
+        input: entry,
+        returns: || r("RoyaltyStatus"),
+        web: Web::Sent,
+        sdk_ts: "royaltyStatus",
+        sdk_py: "royalty_status",
+        run: |node, a| Box::pin(async move { out(royalty_status(node, arg(a, "entry")?).await?) }),
+    },
+    OwnerCommand {
+        name: "royalty_claim",
+        description: "Claims what the wallet's staked royalty units on one entry earned, answering the transaction: paid as a claim, half withheld and staked on the entry's route, half vesting. Refused, with nothing sent, when they earned nothing. The claim loop does this by itself once a claim is worth its gas.",
+        input: entry,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "royaltyClaim",
+        sdk_py: "royalty_claim",
+        run: |node, a| Box::pin(async move { out(royalty_claim(node, arg(a, "entry")?).await?) }),
+    },
+    OwnerCommand {
+        name: "royalty_stake",
+        description: "Stakes some of the wallet's unstaked royalty units of one entry, in whole units, answering the transaction: they earn the entry's share of each line from the next one on.",
+        input: || args(json!({ "entry": s(), "units": num() }), &["entry", "units"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "royaltyStake",
+        sdk_py: "royalty_stake",
+        run: |node, a| Box::pin(async move { out(royalty_stake(node, arg(a, "entry")?, arg(a, "units")?).await?) }),
+    },
+    OwnerCommand {
+        name: "royalty_unstake",
+        description: "Unstakes some of the wallet's staked royalty units of one entry to the wallet, in whole units, answering the transaction: they earn nothing until staked again, and what they earned stays to claim. Units must be unstaked before they are sent.",
+        input: || args(json!({ "entry": s(), "units": num() }), &["entry", "units"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "royaltyUnstake",
+        sdk_py: "royalty_unstake",
+        run: |node, a| Box::pin(async move { out(royalty_unstake(node, arg(a, "entry")?, arg(a, "units")?).await?) }),
+    },
+    OwnerCommand {
+        name: "royalty_send",
+        description: "Sends some of the wallet's unstaked royalty units of one entry to another address, in whole units, answering the transaction: a plain token transfer, and whoever stakes them earns.",
+        input: || args(json!({ "entry": s(), "to": s(), "units": num() }), &["entry", "to", "units"]),
+        returns: tx,
+        // It moves value to any address, so the window asks the owner first.
+        web: Web::Asked,
+        sdk_ts: "royaltySend",
+        sdk_py: "royalty_send",
+        run: |node, a| Box::pin(async move { out(royalty_send(node, arg(a, "entry")?, arg(a, "to")?, arg(a, "units")?).await?) }),
     },
     OwnerCommand {
         name: "check_route",
@@ -1555,6 +1618,11 @@ mod tests {
             ("unstake_route", "writes to the chain"),
             ("collect_pool", "writes to the chain"),
             ("release_route", "writes to the chain"),
+            ("royalty_status", "reads the chain (its answer is checked in the royalty Anvil test)"),
+            ("royalty_claim", "writes to the chain"),
+            ("royalty_stake", "writes to the chain"),
+            ("royalty_unstake", "writes to the chain"),
+            ("royalty_send", "writes to the chain"),
             ("check_route", "pays for a route on the chain"),
             ("backing", "reads the chain"),
             ("wallet_grant", "reads the chain"),

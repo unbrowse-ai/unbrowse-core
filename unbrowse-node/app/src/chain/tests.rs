@@ -328,10 +328,13 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     let verifier = FraudCourt::new(court, &p).verifier().call().await.unwrap();
     let bounties = s.bounties().call().await.unwrap();
     let breaks = conform::BountiesLinks::new(bounties, &p).breaks().call().await.unwrap();
+    let royalties = s.royalties().call().await.unwrap();
     let every = [
         ("LeanSettlement", d.settlement),
         ("Listings", s.listings().call().await.unwrap()),
         ("FailureCap", s.failures().call().await.unwrap()),
+        ("Royalties", royalties),
+        ("RoyaltyUnits", Royalties::new(royalties, &p).implementation().call().await.unwrap()),
         ("RouteStakes", *books.address()),
         ("FraudCourt", court),
         ("SP1VerifierGroth16", verifier),
@@ -386,6 +389,23 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     assert!(swapped > 0, "Settlement holds the books' address in its code");
     set_code(d.settlement, &rewired).await;
     refused(usable(&p, net, &d).await, "route stakes' Settlement", "books made for another Settlement");
+    set_code(d.settlement, &good).await;
+
+    // The same for royalty units: `Royalties` of the right code that some other contract made names that one back.
+    let r = Royalties::deploy_builder(&signer, Address::ZERO).send().await.unwrap().get_receipt().await.unwrap();
+    let other = r.contract_address.unwrap();
+    let at = royalties.to_vec();
+    let mut rewired = good.clone();
+    let mut swapped = 0;
+    for i in 0..good.len() - 20 {
+        if good[i..i + 20] == at[..] {
+            rewired[i..i + 20].copy_from_slice(other.as_slice());
+            swapped += 1;
+        }
+    }
+    assert!(swapped > 0, "Settlement holds its royalties' address in its code");
+    set_code(d.settlement, &rewired).await;
+    refused(usable(&p, net, &d).await, "royalties' Settlement", "royalties made for another Settlement");
     set_code(d.settlement, &good).await;
     usable(&p, net, &d).await.expect("put back");
 }
@@ -2004,6 +2024,117 @@ async fn claim_gas_is_a_call_plus_its_lines() {
         assert!(used <= model, "{n} lines took {used} gas, past the model's {model}");
         assert!((model as f64) < used as f64 * 1.15, "the model is far above what {n} lines took: {model} for {used}");
     }
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Royalty units (spec §96, R2.18a). An entry's first paying claim shows its listing and opens its credit window; no
+/// units exist while the credit can move. Once it is final (7 epochs on), the next claimed line mints 1,000,000 units
+/// staked for the lister, and the entry share of the line is owed to them rather than paid with the line's claim: the
+/// node shows it, claims it, and units the lister unstakes and sends earn for whoever stakes them, pro rata.
+/// `cargo test -p unbrowse-node-app --locked royalty_units_take -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn royalty_units_take_the_entry_share_once_the_credit_is_final() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let home = crate::testchain::home("royalties");
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let chain = Chain::default();
+    let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+    let fee = 0.5;
+    faucet(&chain, &keys, 10_000.0).await.unwrap();
+    deposit(&chain, &keys, 1_000.0).await.unwrap();
+    set_fee(&chain, &keys, fee, None).await.unwrap();
+    // Kept, not shown: the first claim shows it, as the node's own listings are.
+    keep_listing(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+    authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+    let entry = test_entry("route-a");
+    let p = ProviderBuilder::new().connect_http(url());
+    let r = Royalties::new(royalties_of(&p, &d).await.unwrap(), &p);
+    // One passed line on the entry, paid by this wallet, claimed now; the entry share it should owe, the contributor's
+    // 55% less what the route's pool took this epoch.
+    let line = || async {
+        let epoch = current_epoch(&chain).await.unwrap();
+        add_receipt(0, epoch, "route-a", fee, true, 0.0, 100.0, 1_000.0).unwrap();
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line is claimed");
+        let route = entry_route(&chain, entry).await.unwrap();
+        fee * 0.55 - pool_inflow(&chain, route, epoch).await.unwrap()
+    };
+
+    line().await;
+    let s = royalty_status(&chain, &keys, entry).await.unwrap();
+    println!("after the first claim: {s:?}");
+    assert!(s.units.is_none() && !s.credit_final && s.staked == 0.0 && s.total_staked == 0.0 && s.earned == 0.0, "no units while the credit can move");
+    assert!(royalty_stake(&chain, &keys, entry, 1.0).await.unwrap_err().contains("no royalty units yet"));
+    for _ in 0..7 {
+        advance_day(&chain).await.unwrap();
+    }
+    assert!(!royalty_status(&chain, &keys, entry).await.unwrap().credit_final, "the window opened the epoch after the claim");
+    advance_day(&chain).await.unwrap();
+    let s = royalty_status(&chain, &keys, entry).await.unwrap();
+    assert!(s.credit_final && s.units.is_none(), "final, and nothing minted until a line is claimed: {s:?}");
+
+    let share = line().await;
+    let s = royalty_status(&chain, &keys, entry).await.unwrap();
+    println!("after the first line once final (entry share {share}): {s:?}");
+    let units = s.units.clone().expect("minted");
+    assert_eq!((s.staked, s.unstaked, s.total_staked), (1_000_000.0, 0.0, 1_000_000.0), "staked for the lister");
+    assert!((s.earned - share).abs() < 1e-12, "the entry share, owed to the staked units: {} for {share}", s.earned);
+    {
+        let u = RoyaltyUnits::new(units.parse().unwrap(), &p);
+        assert_eq!(u.entryId().call().await.unwrap(), entry);
+        assert_eq!(u.totalSupply().call().await.unwrap(), royalty_units(1_000_000.0));
+    }
+    let me = owner_address(&keys).unwrap();
+    assert_eq!(royalty_entries(&p, *r.address(), d.block, me).await.unwrap(), [entry], "the mint's Staked log names the lister");
+
+    // The claim loop claims it: half staked on the route, half vesting, like any claim.
+    let vesting = wallet(&chain, &keys).await.unwrap().vesting;
+    let tx = claim_royalties(&chain, &keys, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let used = p.get_transaction_receipt(tx.parse().unwrap()).await.unwrap().expect("its receipt").gas_used;
+    println!("a royalty claim of a wallet that already joined: {used} gas; the model says {ROYALTY_CLAIM_GAS}");
+    assert!(used <= ROYALTY_CLAIM_GAS, "a royalty claim took {used} gas, past {ROYALTY_CLAIM_GAS}");
+    assert!((ROYALTY_CLAIM_GAS as f64) < used as f64 * 1.15, "the model is far above what a royalty claim took: {ROYALTY_CLAIM_GAS} for {used}");
+    assert_eq!(royalty_status(&chain, &keys, entry).await.unwrap().earned, 0.0);
+    let vested = wallet(&chain, &keys).await.unwrap().vesting - vesting;
+    assert!((vested - share / 2.0).abs() < 1e-9, "half the claim vests: {vested} of {share}");
+    assert!(claim_royalties(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "nothing left to claim");
+    assert!(royalty_claim(&chain, &keys, entry).await.unwrap_err().contains("earned nothing"), "and the owner's claim sends nothing");
+
+    // The lister unstakes half and sells a quarter to another wallet, which stakes it: staked 500,000 to 250,000.
+    let buyer = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&buyer).unwrap();
+    let b = owner_address(&buyer).unwrap();
+    royalty_unstake(&chain, &keys, entry, 500_000.0).await.unwrap();
+    assert!(royalty_send(&chain, &keys, entry, b, 600_000.0).await.unwrap_err().contains("fewer than"), "only unstaked units move");
+    royalty_send(&chain, &keys, entry, b, 250_000.0).await.unwrap();
+    assert!(royalty_stake(&chain, &buyer, entry, 300_000.0).await.unwrap_err().contains("fewer than"));
+    royalty_stake(&chain, &buyer, entry, 250_000.0).await.unwrap();
+    let mine = royalty_status(&chain, &keys, entry).await.unwrap();
+    let theirs = royalty_status(&chain, &buyer, entry).await.unwrap();
+    assert_eq!((mine.staked, mine.unstaked, mine.total_staked), (500_000.0, 250_000.0, 750_000.0));
+    assert_eq!((theirs.staked, theirs.unstaked, theirs.total_staked), (250_000.0, 0.0, 750_000.0));
+    assert!(royalty_claim(&chain, &buyer, entry).await.is_err(), "nothing earned yet");
+
+    // The next line splits 2:1 between them; held units earn nothing.
+    let share = line().await;
+    let (a, bb) = (r.earned(entry, me).call().await.unwrap(), r.earned(entry, b).call().await.unwrap());
+    println!("the next line's entry share {share}: lister {} buyer {}", d.usdc_f(a), d.usdc_f(bb));
+    assert!(!bb.is_zero(), "the buyer's staked units earn");
+    let twice = bb * U256::from(2u8);
+    assert!(a.abs_diff(twice) <= U256::from(2u8), "staked 500,000 against 250,000: 2 to 1 ({a} and {bb})");
+    assert!((d.usdc_f(a + bb) - share).abs() < 1e-12, "together the entry share");
+
+    // The buyer's claim pays it (it joins, so it is withheld like the lister's); the lister's claim loop pays its own.
+    let tx = royalty_claim(&chain, &buyer, entry).await.unwrap();
+    let first = p.get_transaction_receipt(tx.parse().unwrap()).await.unwrap().expect("its receipt").gas_used;
+    println!("a royalty claim that joins its holder, its first claim ever: {first} gas (left out of the model)");
+    assert_eq!(royalty_status(&chain, &buyer, entry).await.unwrap().earned, 0.0);
+    assert!((wallet(&chain, &buyer).await.unwrap().vesting - d.usdc_f(bb) / 2.0).abs() < 1e-9, "half the buyer's claim vests");
+    claim_royalties(&chain, &keys, ClaimWhen::Now).await.unwrap().expect("the lister's share is claimed");
+    assert_eq!(royalty_status(&chain, &keys, entry).await.unwrap().earned, 0.0);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

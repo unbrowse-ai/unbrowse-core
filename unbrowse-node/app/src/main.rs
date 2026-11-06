@@ -884,6 +884,38 @@ async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
     done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
 }
 
+// ---- royalty units (spec §96): an entry's credit as units its holders stake, claim and send ----
+
+/// The entry a royalty command names: its id (`0x` and 64 hex digits), or a route this node lists.
+fn royalty_entry(entry: &str) -> Result<alloy::primitives::FixedBytes<32>, String> {
+    bounty::entry_of(entry, &store::load_routes())
+}
+
+async fn royalty_status(node: St<'_>, entry: String) -> Result<chain::RoyaltyStatus, String> {
+    chain::royalty_status(&node.chain, node.key()?, royalty_entry(&entry)?).await
+}
+
+async fn royalty_claim(node: St<'_>, entry: String) -> Result<String, String> {
+    let entry = royalty_entry(&entry)?;
+    done(node, chain::royalty_claim(&node.chain, node.key()?, entry).await).await
+}
+
+async fn royalty_stake(node: St<'_>, entry: String, units: f64) -> Result<String, String> {
+    let entry = royalty_entry(&entry)?;
+    done(node, chain::royalty_stake(&node.chain, node.key()?, entry, units).await).await
+}
+
+async fn royalty_unstake(node: St<'_>, entry: String, units: f64) -> Result<String, String> {
+    let entry = royalty_entry(&entry)?;
+    done(node, chain::royalty_unstake(&node.chain, node.key()?, entry, units).await).await
+}
+
+async fn royalty_send(node: St<'_>, entry: String, to: String, units: f64) -> Result<String, String> {
+    let entry = royalty_entry(&entry)?;
+    let to: alloy::primitives::Address = to.trim().parse().map_err(|_| format!("to: {to} isn't an address"))?;
+    done(node, chain::royalty_send(&node.chain, node.key()?, entry, to, units).await).await
+}
+
 /// What a check did: the paid fetch's line, and the claim that put it on chain (R6.27, R6.29).
 #[derive(Serialize)]
 pub(crate) struct Checked {
@@ -1359,8 +1391,9 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
-/// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`) and any withheld USDC still waiting to be staked (`chain::stake_held`). One claim that fails
+/// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), and what this wallet's royalty units earned
+/// (`chain::claim_royalties`), then the burn batch if this epoch's is due (`chain::burn_batch`) and any withheld USDC
+/// still waiting to be staked (`chain::stake_held`). One claim that fails
 /// doesn't hold up the others: each is tried, and the first failure is reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
@@ -1381,6 +1414,9 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     count(chain::claim_owed(&node.chain, node.key()?, when).await);
     // The lines this node holds as a watchtower for payers whose nodes are away, in the last stretch of their window.
     count(watchtower::claim_watched(node, when).await);
+    // Once an entry's royalty units exist, its share of each line is owed to its staked units rather than paid with the
+    // line's claim (spec §96): what this wallet's units earned is claimed here, under the same rule.
+    count(chain::claim_royalties(&node.chain, node.key()?, when).await);
     // The burn batch is no claim, so it isn't counted, but its failure is said like one.
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);

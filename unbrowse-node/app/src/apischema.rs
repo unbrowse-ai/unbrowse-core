@@ -284,6 +284,7 @@ pub fn types() -> Map<String, Value> {
         ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "last_check": int(), "lapse": int(), "cooling": num() }))),
         ("RouteStake", all(json!({ "staked": num(), "counts": yes(), "earned": num(), "last_check": int(), "lapse": int(), "checked": list(s()), "cooling": num(), "cool_until": int() }))),
         ("Checked", all(json!({ "route": s(), "entry": s(), "claim": s_null(), "stake": r("RouteStake") }))),
+        ("RoyaltyStatus", all(json!({ "entry": s(), "units": s_null(), "credit_final": yes(), "staked": num(), "unstaked": num(), "total_staked": num(), "earned": num() }))),
         ("ProofListing", all(json!({ "routeId": s(), "site": s(), "contentId": s(), "agentId": s(), "version": int(), "supersedes": s(), "terms": s() }))),
         ("ProofListings", all(json!({ "a": r("ProofListing"), "sig_a": s(), "b": r("ProofListing"), "sig_b": s() }))),
         ("FraudCommitted", all(json!({ "tx": s(), "pair": s() }))),

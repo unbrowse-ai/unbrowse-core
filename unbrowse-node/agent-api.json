@@ -3904,6 +3904,46 @@
       ],
       "additionalProperties": false
     },
+    "RoyaltyStatus": {
+      "title": "RoyaltyStatus",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "string"
+        },
+        "units": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credit_final": {
+          "type": "boolean"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "unstaked": {
+          "type": "number"
+        },
+        "total_staked": {
+          "type": "number"
+        },
+        "earned": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "entry",
+        "units",
+        "credit_final",
+        "staked",
+        "unstaked",
+        "total_staked",
+        "earned"
+      ],
+      "additionalProperties": false
+    },
     "Session": {
       "title": "Session",
       "type": "object",
@@ -7310,6 +7350,137 @@
       "sdk": {
         "ts": "routesOnChain",
         "py": "routes_on_chain"
+      }
+    },
+    {
+      "command": "royalty_claim",
+      "description": "Claims what the wallet's staked royalty units on one entry earned, answering the transaction: paid as a claim, half withheld and staked on the entry's route, half vesting. Refused, with nothing sent, when they earned nothing. The claim loop does this by itself once a claim is worth its gas.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "royaltyClaim",
+        "py": "royalty_claim"
+      }
+    },
+    {
+      "command": "royalty_send",
+      "description": "Sends some of the wallet's unstaked royalty units of one entry to another address, in whole units, answering the transaction: a plain token transfer, and whoever stakes them earns.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "units": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "to",
+          "units"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "asked",
+      "sdk": {
+        "ts": "royaltySend",
+        "py": "royalty_send"
+      }
+    },
+    {
+      "command": "royalty_stake",
+      "description": "Stakes some of the wallet's unstaked royalty units of one entry, in whole units, answering the transaction: they earn the entry's share of each line from the next one on.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "units": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "units"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "royaltyStake",
+        "py": "royalty_stake"
+      }
+    },
+    {
+      "command": "royalty_status",
+      "description": "Where the wallet stands on one entry's royalty units (an entry id, or a route this node lists): the units' token address, null until the entry's credit is final and a claimed line has minted them (1,000,000 units, staked for its credited contributor); whether its credit is final (7 epochs after a paying claim opened its window); the wallet's staked and unstaked units; every unit staked; and the USDC its staked units earned and haven't claimed.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/RoyaltyStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "royaltyStatus",
+        "py": "royalty_status"
+      }
+    },
+    {
+      "command": "royalty_unstake",
+      "description": "Unstakes some of the wallet's staked royalty units of one entry to the wallet, in whole units, answering the transaction: they earn nothing until staked again, and what they earned stays to claim. Units must be unstaked before they are sent.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "units": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "units"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "royaltyUnstake",
+        "py": "royalty_unstake"
       }
     },
     {
