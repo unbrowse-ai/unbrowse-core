@@ -98,8 +98,30 @@ impl CaptureLog {
         if !self.secrets.is_empty() {
             scrub(&mut line, &self.secrets);
         }
+        self.follow_a_rewrite();
         let _ = writeln!(self.file, "{line}");
     }
+
+    /// A rewrite puts a new file in the log's place, and another process can have the log open: the daemon and a walk
+    /// write the same one. What this handle wrote from then on went into the old file, which nobody can read.
+    #[cfg(unix)]
+    fn follow_a_rewrite(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let same = |a: &std::fs::Metadata, b: &std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+        let moved = matches!(
+            (self.file.metadata(), std::fs::metadata(&self.path)),
+            (Ok(ours), Ok(there)) if !same(&ours, &there)
+        );
+        if moved {
+            if let Ok(file) = OpenOptions::new().append(true).open(&self.path) {
+                self.file = file;
+            }
+        }
+    }
+
+    /// The file can't be replaced while it is open here, so no handle is left behind.
+    #[cfg(not(unix))]
+    fn follow_a_rewrite(&mut self) {}
 
     /// Keeps `value` out of the log from now on: it is written as `name`, or as
     /// the name it already has, or as `secret:<n>`. Returns the name. A value of
@@ -452,6 +474,21 @@ mod tests {
     }
 
     /// A short value found to be secret later is replaced, not only given a name that nothing in the log says.
+    /// A rewrite replaces the file, and the daemon and a walk can both have it open: a handle on the old one would write
+    /// on into a file nobody reads.
+    #[test]
+    fn a_line_written_after_a_rewrite_reaches_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rewriting = CaptureLog::open_in(dir.path(), "s").unwrap();
+        let mut other = CaptureLog::open_in(dir.path(), "s").unwrap();
+        rewriting.write(serde_json::json!({ "typed": "hunter22secret" }));
+        rewriting.forget("hunter22secret");
+        other.write(serde_json::json!({ "said": "after the rewrite" }));
+        let log = std::fs::read_to_string(dir.path().join("s.jsonl")).unwrap();
+        assert!(log.contains("after the rewrite"), "{log}");
+        assert!(!log.contains("hunter22secret"), "{log}");
+    }
+
     #[test]
     fn a_short_value_found_secret_later_leaves_the_log() {
         let (mut log, path) = log();
