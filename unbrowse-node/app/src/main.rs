@@ -3353,6 +3353,8 @@ async fn claim_loop(n: &Arc<Node>) {
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;
+        // Pages agents left open: closing one waits on the site's browser, so it stays off the runtime's threads.
+        let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
         autolist::tick(n).await;
         // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
         autobounty::pass(n).await;
