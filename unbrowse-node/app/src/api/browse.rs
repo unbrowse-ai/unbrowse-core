@@ -56,6 +56,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         // The flow being left (a tab closing, another page opening) is learned before the reply, so the reply names
         // what it learned: the agent judges it (`unbrowse_judge`) before a goal calls it.
+        let leaving = (learning && (closes || leaves)).then(|| learn::leaving(&on, &session, started));
         if learning && (closes || leaves) {
             if let Some((r, sent)) = learn::learn_auto(&on, &session, Some(started), &who2, &eye2) {
                 crate::browse::credit_learned(&on, &session, &r.id, sent);
@@ -82,6 +83,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
             (None, None) => crate::browse::act(&args, named, &who2, &session),
         };
+        if let Some(leaving) = leaving {
+            leaving.over(done.is_ok());
+        }
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
             // A vault login filled is an *agent's* sign-in, and a passkey one could make would be a credential

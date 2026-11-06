@@ -923,6 +923,11 @@ pub fn acting_at(site: &str, t: f64) -> Option<String> {
     ACTED.locked().iter().filter(|(s, _, at)| s == site && *at <= t).max_by(|a, b| a.2.total_cmp(&b.2)).map(|(_, w, _)| w.clone())
 }
 
+/// Whether a session other than `session` started a command on `site` after `since`.
+pub fn others_acted(site: &str, session: &str, since: f64) -> bool {
+    ACTED.locked().iter().any(|(s, w, at)| s == site && w != session && *at > since)
+}
+
 /// Notes a route learned on `site` from a call sent at `sent`, for the session whose step sent it; `asking`'s, the
 /// session whose command ran the learn, when no session had acted on the site by then.
 pub fn credit_learned(site: &str, asking: &str, id: &str, sent: f64) {
