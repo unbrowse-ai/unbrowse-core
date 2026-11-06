@@ -103,7 +103,7 @@ function launch(program: string, nodeEnv: NodeJS.ProcessEnv, output: "ignore" | 
     await gone;
     clearTimeout(late);
   };
-  return { said, exited: () => exited, started: { stop } };
+  return { said, exited: () => exited, started: { stop, exited: () => exited } };
 }
 
 /**
@@ -130,12 +130,19 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
     const l = launch(program, nodeEnv, opts.output ?? "ignore");
     started = l.started;
     while (!(await answers(baseUrl, f))) {
-      if (l.exited() || Date.now() > deadline) {
+      const gone = l.exited();
+      if (gone && (await answers(baseUrl, f))) break;
+      if (gone || Date.now() > deadline) {
         await l.started.stop();
         const why = l.said();
         throw errorFor(`the node at ${program} didn't come up at ${baseUrl}${why ? `:\n${why}` : ""}`, 0, "unreachable");
       }
       await sleep(250);
+    }
+    // Two starters: this one's node lost the port and exited, and what answers is the other's, not this one's to stop.
+    if (l.exited()) {
+      await l.started.stop();
+      started = null;
     }
   }
   // A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
@@ -159,6 +166,6 @@ export async function bring(opts: StartOptions = {}): Promise<{ baseUrl: string;
 export async function start(opts: StartOptions = {}): Promise<UnbrowseNode> {
   const found = await bring(opts);
   const node = new UnbrowseNode({ ...opts, baseUrl: found.baseUrl, token: found.token });
-  node.adopt(found.baseUrl, found.token, found.started);
+  node.adopt(found.baseUrl, found.token, found.started, opts);
   return node;
 }
