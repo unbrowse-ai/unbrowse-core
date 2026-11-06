@@ -19,8 +19,6 @@ use crate::trace::Exchange;
 pub enum ReplayError {
     #[error("step {step} ({url}) needs a browser: the page computes {loc}")]
     NeedsBrowser { step: usize, url: String, loc: Loc },
-    #[error("step {step} ({url}) has an unconfirmed value at {loc}; it needs a second sighting first")]
-    Unconfirmed { step: usize, url: String, loc: Loc },
     #[error("no value given for input `{0}`")]
     MissingInput(String),
     #[error("no browser-minted value for `{0}`; the node's session must supply it")]
