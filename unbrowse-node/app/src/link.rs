@@ -5,8 +5,10 @@
 //! sign-in: it registers its ERC-8004 identity from its own wallet as it joins (`peers::start_serving`), grants its
 //! agents' capped spending keys on the chain and keeps them renewed (`agents::keep_granted`), and lists the routes it
 //! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
-//! it learns and calls its owner's routes and nothing leaves the machine. A route learned while the node was local
-//! stays on the node for good (R2.8).
+//! it learns and calls its owner's routes and nothing leaves the machine, whenever it went off: having joined once
+//! is a date, not a standing, and what sends goes by `on_network` (on now), never `on_network_since`. It still claims
+//! what its agents already paid for (docs/NETWORK.md §10). A route learned while the node was local stays on the node
+//! for good (R2.8).
 //!
 //! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
 //! and a nonce only this node made, with Privy on the website (email or Google, an embedded wallet; the window's page
@@ -249,24 +251,38 @@ pub fn on_network_since(node: &str) -> Option<u64> {
     let joined = store::read_json_opt::<Joined>(&joined_path(), &unbrowse_files::JOINED)
         .filter(|j| j.node.eq_ignore_ascii_case(node))
         .map(|j| j.since);
-    if let Some(t) = [linked, joined].into_iter().flatten().min() {
-        return Some(t);
-    }
-    if !crate::network_on() {
+    let on = crate::network_on();
+    let since = [linked, joined].into_iter().flatten().min();
+    if !on && since.is_none() {
         return None;
     }
-    let now = store::now();
-    let _ = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since: now });
-    Some(now)
+    let since = since.unwrap_or_else(store::now);
+    // Kept, so a wallet unlinked later can't move the day a node that is on the network joined.
+    if on && joined != Some(since) {
+        let _ = store::write_json(&joined_path(), &unbrowse_files::JOINED, &Joined { node: node.to_string(), since });
+    }
+    Some(since)
 }
 
-/// `on_network_since` for this node.
+/// When a node that joined at `since` joined, while it is on the network now. Joining once is no standing: an owner
+/// who has since turned the peer network off, or not yet answered new terms, has a local node (R1.35), and a linked
+/// wallet doesn't change that.
+fn on_now(since: Option<u64>, network_on: bool) -> Option<u64> {
+    since.filter(|_| network_on)
+}
+
+/// When this node joined, while it is on the network now: what anything that sends or writes goes by.
 pub fn on_network(node: St) -> Option<u64> {
-    on_network_since(&crate::identity(node).ok()?.address)
+    on_now(on_network_since(&crate::identity(node).ok()?.address), crate::network_on())
 }
 
 /// `on_network`, for code with no node at hand: none before the node's key is read.
 pub fn on_network_now() -> Option<u64> {
+    on_now(joined_since(), crate::network_on())
+}
+
+/// `on_network_since` for this node, on or off now: for reading a route's record, whose `local` mark says the rest.
+pub fn joined_since() -> Option<u64> {
     let me = NODE.reading().clone()?;
     on_network_since(&me)
 }
@@ -494,13 +510,19 @@ pub fn unlink(node: St) -> Result<Value, String> {
     Ok(json!({}))
 }
 
+/// Whether a linked node may tell the site anything: with its telemetry on, and on the network now. An event names the
+/// owner's wallet, and off the network nothing leaves the machine, whatever the node did before (R1.35).
+fn may_tell(telemetry: bool, on_network: Option<u64>) -> bool {
+    telemetry && on_network.is_some()
+}
+
 /// Tells the site an event of a linked owner's node (`node_started`, `owner_linked`, `owner_unlinked`), signed by the
 /// node's key and carrying the owner's link, so the site counts only what a node really sent and reads whose it is.
 /// Only for a node whose owner linked it, since the owner told the site who they are by signing in, and only while
-/// the node's telemetry is on (`telemetry.rs`; its own events stay anonymous). Never a site, route or input. Sent in
+/// the node is on the network with its telemetry on (`may_tell`; `telemetry.rs`, whose own events stay anonymous). Never a site, route or input. Sent in
 /// the background: nothing waits on it and nothing fails because of it.
 pub fn tell(node: St, ev: &str) {
-    if !crate::telemetry::on() {
+    if !may_tell(crate::telemetry::on(), on_network(node)) {
         return;
     }
     let body = match signed(node, ev) {
@@ -833,6 +855,40 @@ mod tests {
         crate::testchain::sign_in(&node);
         assert!(signed_in(&node).expect("linked").linked >= since);
         assert_eq!(on_network(&node), Some(since), "linking doesn't move when it joined");
+    }
+
+    #[test]
+    fn a_node_turned_off_after_joining_is_off_though_it_keeps_the_day_it_joined() {
+        store::scratch_home("off-after-joining");
+        let node = PrivateKeySigner::random().address().to_string();
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        let since = on_network_since(&node);
+        assert!(since.is_some(), "on the network");
+        assert_eq!(on_now(since, crate::network_on()), since, "on while the owner keeps it on");
+        let mut s = store::load_settings();
+        s.peer_network = false;
+        store::save_settings(&s).unwrap();
+        assert_eq!(on_network_since(&node), since, "the day it joined stands");
+        assert_eq!(on_now(since, crate::network_on()), None, "and it counts as off");
+    }
+
+    #[test]
+    fn a_node_off_the_network_tells_the_site_nothing() {
+        assert!(may_tell(true, Some(1)));
+        assert!(!may_tell(false, Some(1)), "telemetry off");
+        assert!(!may_tell(true, None), "off the network, even linked");
+    }
+
+    #[test]
+    fn unlinking_never_moves_the_day_a_node_joined() {
+        store::scratch_home("unlink-keeps-the-day");
+        let (owner, node) = (PrivateKeySigner::random(), PrivateKeySigner::random().address().to_string());
+        let link = Link { owner: owner.address().to_string(), nonce: "ab12".into(), signature: signed(&owner, &node, "ab12"), linked: 1000, seal: None };
+        store::write_json(&path(), &unbrowse_files::LINK, &link).unwrap();
+        store::save_settings(&crate::terms::acknowledged(store::Settings::default(), false)).unwrap();
+        assert_eq!(on_network_since(&node), Some(1000), "joined when it linked");
+        forget().unwrap();
+        assert_eq!(on_network_since(&node), Some(1000));
     }
 
     #[test]

@@ -499,10 +499,12 @@ then it serves its agents and stays off the network, and its health says why. Ra
 off until its owner answers again; routes learned meanwhile stay on the node, as they do for a node kept off.
 The window has the same switch.
 
-Off the network the node:
+Off the network the node, whether or not it joined before (`link::on_network`):
 
 - writes no node ad, registers no identity, publishes nothing, provides nothing;
-- lists nothing by itself (`autolist::Blocked::NetworkOff`);
+- lists nothing, by itself or when asked (`autolist::Blocked::NetworkOff`, `list_route`);
+- grants no agent key on the chain, and sends no telemetry and no bug report (what it queued waits);
+- keeps what it learns on it for good, also after it joins again (R2.8);
 - can't fetch another node's body, so a network route fails with "the node isn't on the peer network";
 - still learns, calls its own routes, and claims what its agents paid for (`claim_loop` runs either way).
 
