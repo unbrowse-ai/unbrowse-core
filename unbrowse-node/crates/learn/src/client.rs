@@ -1493,6 +1493,7 @@ mod tests {
             body: None,
             response_shape: None,
             needs_browser: false,
+            reads_page: false,
             sets_cookie: false,
             on_load: false,
             foreign,
