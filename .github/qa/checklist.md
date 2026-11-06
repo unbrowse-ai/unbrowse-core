@@ -53,6 +53,9 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
     `qa-a`, `["open", "https://the-internet.herokuapp.com/windows"]`, `["find", "text", "Click Here", "click"]`, then
     `["get", "url"]` answers the new window's page (`/windows/new`), while `["get", "url"]` in `qa-b`'s session, once
     it opens a page again, answers its own.
+    Last, close the site's browser and open it again: `["close"]` in `qa-a`, then in `qa-b` (the last tab, so the
+    reply says the browser closed), then at once `["open", "https://the-internet.herokuapp.com/checkboxes"]` in `qa-a`
+    answers the page (no "Invalid response" or "no response came back"), and `["snapshot", "-i"]` shows its checkboxes.
 11. **a long script returns or times out clearly.** In session `qa-a`, `["eval", "--timeout", "45000",
     "new Promise(r => setTimeout(() => r('waited'), 35000))"]` answers `waited`. `["eval", "new Promise(r =>
     setTimeout(r, 40000))"]` answers an error saying the script didn't finish within 30 s, not "Resource temporarily
