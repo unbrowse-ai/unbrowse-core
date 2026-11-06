@@ -685,6 +685,51 @@ fn upsert_plugin_config(path: &Path, plugin: &PluginConfig) -> Result<(), String
     write_config_json(path, &value)
 }
 
+/// Takes a plugin out of a config file. Whether one was there comes back, so a mistyped name is said.
+fn remove_plugin_config(path: &Path, name: &str) -> Result<bool, String> {
+    let mut value = read_config_json(path)?;
+    let Some(plugins) = value.get_mut("plugins") else { return Ok(false) };
+    let plugins = plugins
+        .as_array_mut()
+        .ok_or_else(|| format!("Config {} field 'plugins' must be an array", path.display()))?;
+    let before = plugins.len();
+    plugins.retain(|entry| entry.get("name").and_then(|v| v.as_str()) != Some(name));
+    let removed = plugins.len() != before;
+    if removed {
+        write_config_json(path, &value)?;
+    }
+    Ok(removed)
+}
+
+fn parse_plugin_remove_args(args: &[String]) -> Result<(String, PluginConfigScope), String> {
+    let mut name = None;
+    let mut scope = PluginConfigScope::Project;
+    for arg in args.iter().skip(2) {
+        match arg.as_str() {
+            "--global" => scope = PluginConfigScope::Global,
+            "--project" => scope = PluginConfigScope::Project,
+            other if other.starts_with("--") => return Err(format!("unknown flag '{}' for plugin remove", other)),
+            value if name.is_none() => name = Some(value.to_string()),
+            value => return Err(format!("unexpected argument '{}' for plugin remove", value)),
+        }
+    }
+    Ok((name.ok_or_else(|| "plugin remove requires a plugin name".to_string())?, scope))
+}
+
+fn remove_plugin_command(args: &[String], json_output: bool) -> Result<(), String> {
+    let (name, scope) = parse_plugin_remove_args(args)?;
+    let path = config_path_for_scope(&scope)?;
+    if !remove_plugin_config(&path, &name)? {
+        return Err(format!("Plugin '{}' is not in {}", name, path.display()));
+    }
+    if json_output {
+        println!("{}", json!({ "success": true, "removed": name, "configPath": path.display().to_string() }));
+    } else {
+        println!("Removed plugin '{}' from {}", name, path.display());
+    }
+    Ok(())
+}
+
 fn build_plugin_config_from_add(
     source: &PluginSource,
     options: &PluginAddOptions,
@@ -784,6 +829,12 @@ pub fn run_plugin_command(args: &[String], plugins: &[PluginConfig], json_output
         "list" => print_plugin_list(plugins, json_output),
         "add" | "install" => {
             if let Err(e) = add_plugin_command(args, json_output) {
+                print_plugin_error(&e, json_output);
+                std::process::exit(1);
+            }
+        }
+        "remove" | "rm" | "uninstall" => {
+            if let Err(e) = remove_plugin_command(args, json_output) {
                 print_plugin_error(&e, json_output);
                 std::process::exit(1);
             }
@@ -1069,6 +1120,41 @@ mod tests {
             "github:vercel-labs/agent-browser-plugin-browserbox"
         );
         assert_eq!(derive_plugin_name(&github), "browserbox");
+    }
+
+    #[test]
+    fn a_plugin_added_can_be_removed_and_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-browser.json");
+        let plugin = |name: &str| PluginConfig {
+            name: name.to_string(),
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), name.to_string()],
+            capabilities: vec!["command.run".to_string()],
+            source: None,
+        };
+        fs::write(&path, r#"{"headed":true}"#).unwrap();
+        upsert_plugin_config(&path, &plugin("vault")).unwrap();
+        upsert_plugin_config(&path, &plugin("captcha")).unwrap();
+
+        assert_eq!(remove_plugin_config(&path, "vault"), Ok(true));
+        assert_eq!(remove_plugin_config(&path, "vault"), Ok(false), "a name not there is said");
+
+        let left = read_config_json(&path).unwrap();
+        assert_eq!(left["plugins"].as_array().unwrap().len(), 1);
+        assert_eq!(left["plugins"][0]["name"], "captcha");
+        assert_eq!(left["headed"], true, "the rest of the config stays");
+    }
+
+    #[test]
+    fn plugin_remove_reads_its_name_and_scope() {
+        let args = |rest: &[&str]| {
+            ["plugin", "remove"].iter().chain(rest).map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(parse_plugin_remove_args(&args(&["vault"])), Ok(("vault".to_string(), PluginConfigScope::Project)));
+        assert_eq!(parse_plugin_remove_args(&args(&["vault", "--global"])), Ok(("vault".to_string(), PluginConfigScope::Global)));
+        assert!(parse_plugin_remove_args(&args(&[])).is_err());
+        assert!(parse_plugin_remove_args(&args(&["a", "b"])).is_err());
     }
 
     #[test]
