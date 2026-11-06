@@ -1086,7 +1086,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
-    let (h, _, i, mut reasons) = held.into_iter().next().ok_or("loading the page sends no call that answers the goal: it needs clicks or typing")?;
+    let (h, _, i, mut reasons) = held.into_iter().next().ok_or(NEEDS_HANDS)?;
     reasons.insert(0, h.said());
     Ok((i, reasons))
 }
@@ -1328,6 +1328,7 @@ fn pass_over(view: &mut WalkView, trace: &Trace, rejected: &[unbrowse_learn::Ste
 
 fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink) -> Result<(Route, &'static str), String> {
     let mut view = walk_as(walks, url, id, who, eye)?;
+    by_loading(goal)?;
     let guard = walks.0.locked();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
     // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
@@ -1387,6 +1388,20 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     });
     Ok((route, by))
 }
+
+/// Whether loading a page can do `goal`. A walk only loads the page, and loading changes nothing, so a goal that opens
+/// by asking for a change (`goal::opens_with_a_change`: submit the order, register, log in) is done by a step taken on
+/// the page, never by a call it sent by itself: its form page, or a call it fetched as it loaded, is no answer, and
+/// keeping one would answer the change with a read from then on.
+fn by_loading(goal: &str) -> Result<(), String> {
+    match unbrowse_learn::goal::opens_with_a_change(goal) {
+        true => Err(NEEDS_HANDS.into()),
+        false => Ok(()),
+    }
+}
+
+/// Why a walk kept no route: the page has to be driven.
+const NEEDS_HANDS: &str = "loading the page sends no call that answers the goal: it needs clicks or typing";
 
 /// Learns as the agent browses, with nobody asking: run after every command in the node's browser. A call that
 /// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
@@ -2469,6 +2484,7 @@ mod tests {
 
     /// Like `picked`, but with the document fallback `pick_and_keep` applies when no call answers.
     fn picked_full(url: &str, goal: &str, exchanges: Vec<Exchange>) -> Result<String, String> {
+        by_loading(goal)?;
         let trace = Trace { exchanges, inputs: Vec::new() };
         let site = site_of(url::Url::parse(url).unwrap().host_str().unwrap());
         let view = view_of("t", url, &site, &trace, 0);
@@ -2496,6 +2512,19 @@ mod tests {
         // stays browse, not a route.
         let login = walked("GET", "https://the-internet.herokuapp.com/login", r#"<html><body><h2>Login Page</h2><form><input type="text"/><input type="password"/><button>Login</button></form><a href="/">home</a></body></html>"#, true);
         assert!(picked_full("https://the-internet.herokuapp.com/login", "sign in", vec![login]).is_err(), "a bare login form is not a document route");
+    }
+
+    /// A goal that asks for a change is never answered by loading the page: its form page, however much it shows, is
+    /// a read of the form. The walk that exposed it: a demo bank's sign-up page (a form, a menu, a footer of links),
+    /// kept as the route for "register a new customer account", so every later register only read the empty form.
+    #[test]
+    fn a_change_is_never_answered_by_loading_its_page() {
+        let links: String = (0..20).map(|i| format!("<li><a href='/bank/page{i}.htm'>Services and products page {i}</a></li>")).collect();
+        let form = format!("<html><head><title>Bank | Register for Free Online Account Access</title></head><body><h1>Signing up is easy!</h1><p>If you have an account with us you can sign-up for free instant online access. You will have to provide some personal information.</p><form><label>First Name:</label><input name='customer.firstName'/><label>Last Name:</label><input name='customer.lastName'/><label>Username:</label><input name='customer.username'/><label>Password:</label><input type='password' name='customer.password'/><button>Register</button></form><ul>{links}</ul></body></html>");
+        let page = walked("GET", "https://bank.example/bank/register.htm", &form, true);
+        assert!(picked_full("https://bank.example/bank/register.htm", "register a new customer account", vec![page.clone()]).is_err());
+        // The same page answers a goal that reads it.
+        assert!(picked_full("https://bank.example/bank/register.htm", "read the bank's services page", vec![page]).is_ok());
     }
 
     fn card(name: &str, price: &str) -> serde_json::Value {
