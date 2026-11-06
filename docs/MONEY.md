@@ -315,7 +315,8 @@ nothing. Delisting releases nothing: the one bond stands behind every entry.
 earnings`). Settlement vests each earner's take of a claim once, so the node splits it back out from the chain's own
 events: from your routes, the contributor share of each `Claimed` line on the wallet's entries, `amount × 55 / 100`
 less that line's `Pooled`, or a skill author's 90%; from serving, the rest of a claim's take; from verifying, each
-`PoolCollected` on a route. Each source's share of a
+`PoolCollected` on a route. A part a fraud proof forfeited while it vested (`Forfeited` with a reporter) shows as
+neither vesting nor withdrawable. Each source's share of a
 claim's `Vesting` and `BondWithheld` is split in proportion, and a tranche is withdrawable `VEST_EPOCHS` after it vested
 and withdrawn once a `VestedWithdrawn` came after that, so the sources add up to `vestingOf` and `vestedOf`. Still to
 collect is `stakeOf(...).earned`; held is `frozenOf(...).held`. `collect_earnings`
