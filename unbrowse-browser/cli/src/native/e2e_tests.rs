@@ -8158,6 +8158,81 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
 // Origin-scoped --headers tests
 // ---------------------------------------------------------------------------
 
+/// A page with a link to a file the browser saves.
+async fn start_download_site() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let wants_file = String::from_utf8_lossy(&buf[..n]).starts_with("GET /report.csv");
+                let (head, body) = if wants_file {
+                    ("Content-Type: text/csv\r\nContent-Disposition: attachment; filename=\"report.csv\"", "a,b\n")
+                } else {
+                    ("Content-Type: text/html", "<!doctype html><a id=\"file\" href=\"/report.csv\">report</a>")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// `download` names its own file, then leaves the browser saving as the launch set it: a later download lands in the
+/// launch's folder under its own name, not in `download`'s folder under a guid.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_download_leaves_later_downloads_as_they_were() {
+    let (site, server) = start_download_site().await;
+    let launch_folder = tempfile::tempdir().unwrap();
+    let command_folder = tempfile::tempdir().unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "downloadPath": launch_folder.path().to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("{site}/") }), &mut state).await);
+    let named = command_folder.path().join("mine.csv");
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "download", "selector": "#file", "path": named.to_string_lossy() }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(named.exists(), "`download` must save under the name it was given");
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "click", "selector": "#file" }), &mut state).await);
+
+    let later = launch_folder.path().join("report.csv");
+    for _ in 0..50 {
+        if later.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let left: Vec<_> = std::fs::read_dir(command_folder.path()).unwrap().flatten().map(|f| f.file_name()).collect();
+    assert!(later.exists(), "the later download must follow the launch; `download`'s folder holds {left:?}");
+
+    let _ = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// Headers passed via --headers on open persist for subsequent same-origin
 /// navigations (the core regression from the Rust rewrite).
 #[tokio::test]
