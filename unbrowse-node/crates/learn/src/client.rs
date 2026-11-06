@@ -5,9 +5,8 @@
 //! mechanisms are general:
 //!
 //! - every step is plain HTTP first;
-//! - a step the site walls (403) is re-run in the node's browser, whose answer
-//!   is then cached for the rest of the run, and whose cookies refresh the
-//!   session store;
+//! - a step the site walls (403) is re-run in the node's browser, whose cookies
+//!   refresh the session store;
 //! - browser-minted values (`Class::Minted`, cookies and session header tokens)
 //!   come from the store, so a minted session carries across calls;
 //! - the jar's cookies go where the browser that earned them sent them: to the
@@ -463,7 +462,7 @@ impl RouteClient {
             jar_domains: std::mem::take(&mut self.jar_domains),
             session_steps,
             walled: HashSet::new(),
-            cache: HashMap::new(),
+            refused_on_the_walk: graph.steps.iter().filter(|s| s.status == 403).map(|s| s.exchange).collect(),
             home: self.home(),
             not_cookies: minted_tokens(graph),
         };
@@ -520,8 +519,7 @@ impl RouteClient {
 }
 
 /// The run policy: plain HTTP first; a step the site walls (403) is re-run in
-/// the browser and its answer cached; minted values come from the jar, which the
-/// browser refreshes.
+/// the browser; minted values come from the jar, which the browser refreshes.
 /// The roots being re-walked right now, process-wide.
 static HEALING: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
 
@@ -554,8 +552,8 @@ struct Runner {
     session_steps: HashMap<usize, Vec<String>>,
     /// Exchanges the site answered with a wall, now browser-served.
     walled: HashSet<usize>,
-    /// Cached browser answers by exchange.
-    cache: HashMap<usize, Exchange>,
+    /// Exchanges the walk itself saw answered 403: the recorded answer, not a wall to run a browser at.
+    refused_on_the_walk: HashSet<usize>,
     /// The session's own place, scheme and host: the jar holds what the browser sends there.
     home: Option<(String, String)>,
     /// Jar entries that are not cookies: the header and body tokens the route mints.
@@ -672,9 +670,6 @@ impl Fetch for Runner {
     }
 
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        if let Some(ex) = self.cache.get(&req.exchange) {
-            return Ok(ex.clone());
-        }
         if let Some(names) = self.session_steps.get(&req.exchange) {
             // A session step: the values it issues are the store's, fresh from
             // the last mint, so no request is made at all.
@@ -699,7 +694,7 @@ impl Fetch for Runner {
         let req = &with_cookies;
         let plain = self.transport.fetch(req)?;
         self.keep_set_cookies(&plain);
-        if plain.status != 403 {
+        if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} ({} bytes sent)",
                     req.exchange, req.url.path(), plain.status,
@@ -707,12 +702,12 @@ impl Fetch for Runner {
             }
             return Ok(plain);
         }
-        // The site walls this step: the browser runs it, in the site's own
-        // origin, and its answer serves the rest of the run.
+        // The site walls this step: the browser runs it, in the site's own origin. Each request goes this way by itself:
+        // the chunks of an upload share an exchange, and each has its own bytes to send. A browser that failed may have
+        // sent the request first, so it fails as a request that may have left, never as one that couldn't be made.
         let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
-        let ex = mint.execute(req).map_err(|e| ReplayError::BadUrl(format!("browser step: {e}")))?;
+        let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
         self.walled.insert(req.exchange);
-        self.cache.insert(req.exchange, ex.clone());
         Ok(ex)
     }
 
@@ -1205,7 +1200,7 @@ mod tests {
             jar_domains: HashMap::new(),
             session_steps: HashMap::new(),
             walled: HashSet::new(),
-            cache: HashMap::new(),
+            refused_on_the_walk: HashSet::new(),
             home: url::Url::parse(home).ok().map(|u| (u.scheme().to_string(), u.host_str().unwrap().to_string())),
             not_cookies: HashSet::from(["x-csrf-token".to_string()]),
         }
@@ -1474,6 +1469,87 @@ mod tests {
         };
         assert_eq!(sent_to_sibling(true), None, "someone else's step on a sibling host");
         assert_eq!(sent_to_sibling(false).as_deref(), Some("sid=host-only-secret"), "the node's own walk of the site");
+    }
+
+    /// A stand-in for a site that walls every plain request, and a browser, as a script, whose page's fetch answers 200
+    /// or fails: it logs each request the browser was told to make.
+    #[cfg(unix)]
+    fn a_walled_site(answer: &str, name: &str) -> (Runner, std::path::PathBuf, std::sync::Arc<std::sync::Mutex<usize>>) {
+        use std::os::unix::fs::PermissionsExt;
+        struct Walls(std::sync::Arc<std::sync::Mutex<usize>>);
+        impl Fetch for Walls {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 403,
+                    response_headers: vec![],
+                    response_body: None,
+                    response_mime: String::new(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("walled-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, log) = (dir.join("program"), dir.join("said.log"));
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *\"get url\"*) echo https://shop.example/ ;; *) echo '{answer}' ;; esac\n", log.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let mut r = runner("https://shop.example/");
+        r.transport = Box::new(Walls(plain.clone()));
+        r.browser = Some(BrowserMint {
+            try_controls: false,
+            frames: None,
+            browser: program.to_string_lossy().into_owned(),
+            cdp_endpoint: None,
+            user_agent: None,
+            capture_dir: dir.join("capture"),
+            session: "walled".into(),
+            profile: None,
+            _host: "shop.example".into(),
+        });
+        (r, log, plain)
+    }
+
+    /// The walk saw this step refused, so a refusal is what it answers. No browser opens for it, on any call.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_the_walk_saw_opens_no_browser() {
+        let (mut r, log, _) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "recorded");
+        r.refused_on_the_walk.insert(0);
+        assert_eq!(r.fetch(&get("https://shop.example/api/probe")).unwrap().status, 403);
+        assert!(!log.exists(), "the browser was told nothing");
+        assert!(r.walled.is_empty());
+    }
+
+    /// Every chunk of an upload is its own request under one exchange: each goes out, and none is answered with what
+    /// the site said to the one before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_walled_step_sends_each_of_its_requests() {
+        let (mut r, log, plain) = a_walled_site("[200,\"application/json\",[],\"{}\"]", "chunks");
+        let chunk = |bytes: &str| Request { method: "POST".into(), url: "https://shop.example/up".parse().unwrap(), exchange: 0, headers: vec![], body: Some(bytes.as_bytes().to_vec()) };
+        r.fetch(&chunk("first")).unwrap();
+        r.fetch(&chunk("second")).unwrap();
+        assert_eq!(*plain.lock().unwrap(), 2, "the second chunk went out too");
+        let said = std::fs::read_to_string(log).unwrap();
+        assert!(said.contains("first") && said.contains("second"), "{said}");
+    }
+
+    /// A browser that failed may have sent the request, so the failure is one a write can't be retried from, and it
+    /// isn't an address that couldn't be made.
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_failed_says_so_as_a_request_that_may_have_left() {
+        let (mut r, _, _) = a_walled_site("not json", "fails");
+        let e = r.fetch(&get("https://shop.example/api/x")).unwrap_err();
+        assert!(matches!(e, ReplayError::Transport(_)), "{e}");
     }
 
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
