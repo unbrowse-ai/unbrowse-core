@@ -41,6 +41,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         h.end();
     }
     howRoutesArrive(a, c);
+    waitingToShare(a, c);
     const t = look.tableHead(c, "Routes", fmt.count(fa, @floatFromInt(list.len)), &cols);
     defer t.end();
     if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
@@ -125,8 +126,10 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     const btns = ui.div(c).row().gap(4);
     defer btns.end();
     if (look.secondary(c, "Try it", .{ .size = .xs })) openRun(a, r);
-    // A route learned from the owner's own browsing acts as them: it is theirs, never offered to other agents.
-    if (!r.yours and look.secondary(c, if (ch != null and ch.?.live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
+    // A route learned from the owner's own browsing acts as them: it isn't offered to list by hand. One the node listed
+    // by itself is still theirs to delist, here.
+    const live = ch != null and ch.?.live;
+    if ((!r.yours or live) and look.secondary(c, if (live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
         a.open(.list_route);
         a.target.set(r.id);
     }
@@ -155,7 +158,9 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
             return std.mem.eql(u8, x, y);
         }
     }.f;
-    const s: w = if (is(r.why, "listed")) .{ .status = .ok, .word = "Shared" } //
+    const s: w = if (is(r.why, "listed")) .{ .status = .ok, .word = "Shared", .note = "On the network until you delist it, under Manage" } //
+        else if (is(r.why, "preview")) .{ .status = .idle, .word = "Will be shared", .note = "Within a day, unless you keep it off" } //
+        else if (is(r.why, "local")) .{ .status = .idle, .word = "On this computer", .note = "Learned before this node joined the network, so it stays here" } //
         else if (is(r.why, "queued")) .{ .status = .running, .word = "Listing next" } //
         else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) } //
         else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
@@ -168,10 +173,29 @@ fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
         else .{ .status = .idle, .word = "Can't be shared", .note = if (r.reason == .string) r.reason.string else "" };
     look.status(c, s.status, s.word);
     if (s.note.len > 0) ui.text(c, s.note, .{ .size = 11.5, .color = look.x(c).text3, .wrap = true });
-    if (is(r.why, "not_shareable") or is(r.why, "excluded")) return;
-    const shared = is(r.why, "listed") or !(is(r.why, "off") or is(r.why, "opted_out"));
+    // A listed route stays listed whatever is said of it here (R2.16): the only way off is its signed delist, under
+    // Manage, so no button here promises one.
+    if (is(r.why, "not_shareable") or is(r.why, "excluded") or is(r.why, "local") or is(r.why, "listed")) return;
+    const shared = !(is(r.why, "off") or is(r.why, "opted_out"));
     const label = c.print("share-{s}", .{id});
     if (look.ghost(c, if (shared) "Keep off the network" else "Share it", .{})) a.store.actWith(.generic, label, "share_route", .{ .id = id, .on = !shared });
+}
+
+/// The routes waiting on the owner's look: they go by themselves within a day, or now if the owner says so. Opening
+/// this screen says nothing either way.
+fn waitingToShare(a: *App, c: *ui.Context) void {
+    const s = a.store.get(.share_status) orelse return;
+    var n: usize = 0;
+    for (s.routes) |r| n += @intFromBool(std.mem.eql(u8, r.why, "preview"));
+    if (n == 0) return;
+    const row_ = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer row_.end();
+    {
+        const w = ui.div(c).grow().minW(0);
+        defer w.end();
+        look.body(c, c.print("{d} route{s} will be shared within a day. Keep any of them off below, or share them now.", .{ n, if (n == 1) "" else "s" }));
+    }
+    if (look.secondary(c, "Share them now", .{ .loading = a.store.isBusy("share_approve") })) a.store.act(.generic, "share_approve", "share_approve", "{}");
 }
 
 pub fn openRun(a: *App, r: types.Route) void {

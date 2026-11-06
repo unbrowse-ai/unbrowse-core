@@ -79,6 +79,7 @@ pub const sent = [_][]const u8{
     "sessions",
     "set_pricing",
     "settings",
+    "share_approve",
     "share_route",
     "share_status",
     "sites",
