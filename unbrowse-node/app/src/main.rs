@@ -2179,16 +2179,23 @@ fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Resu
             }
             a
         }
-        None => new_agent_key(keys.as_ref(), &format!("agents (OS user {})", agent_user::NAME), agents::AUTO_CAP_USDC, 365)?.0,
+        None => {
+            let exposed: Vec<u32> = found.iter().map(|(_, a)| a.index).collect();
+            match agent_user::own_key(live.iter().map(|a| (a.index, a.name.as_str())), &exposed).and_then(|i| live.iter().find(|a| a.index == i)) {
+                Some(a) => a.clone(),
+                None => new_agent_key(keys.as_ref(), &agent_user::key_name(), agents::AUTO_CAP_USDC, 365)?.0,
+            }
+        }
     };
     let env = agent_user::env_file(store::api_port(), &agents::token_of(&root, &agent));
+    let there = agent_user_exists();
     let mac_id = if os == agent_user::Os::Mac {
         let list = |what: &[&str]| std::process::Command::new("dscl").args(what).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-        agent_user::free_mac_id(&list(&[".", "-list", "/Users", "UniqueID"]), &list(&[".", "-list", "/Groups", "PrimaryGroupID"]))
+        let existing = there.then(|| std::process::Command::new("id").args(["-u", agent_user::NAME]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default());
+        agent_user::mac_id(existing.as_deref(), &list(&[".", "-list", "/Users", "UniqueID"]), &list(&[".", "-list", "/Groups", "PrimaryGroupID"]))
     } else {
         None
     };
-    let there = agent_user_exists();
     let mut steps: Vec<agent_user::Step> = agent_user::install_steps(os, &owner, &env, mac_id)?.into_iter().filter(|s| !(there && s.make)).collect();
     if os == agent_user::Os::Windows && !there {
         let mut raw = [0u8; 24];
