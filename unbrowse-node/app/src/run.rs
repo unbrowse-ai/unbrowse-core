@@ -374,6 +374,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
         now.stats.calls += 1;
         if ok {
             now.stats.passed_at(store::now());
+            now.provisional &= !now.stats.sighted();
         }
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
@@ -795,6 +796,29 @@ mod tests {
         assert_eq!(ledger.retry(writes(&r)), unbrowse_learn::Retry::CheckFirst);
         ledger.answered(1, 201);
         assert_eq!(ledger.retry(writes(&r)), unbrowse_learn::Retry::Never);
+    }
+
+    /// `provisional` has a way out: the site taking the route on a second day. Passes in one sitting or a failed call
+    /// aren't it, and learning the call again doesn't put the mark back.
+    #[test]
+    fn a_route_stops_being_provisional_once_the_site_took_it_on_a_second_day() {
+        let _home = store::scratch_home("provisional");
+        let url = "https://example.com/rows";
+        let mut r = read_route("once", url);
+        r.provisional = true;
+        store::save_route(&r).unwrap();
+        let mark = |ok: bool| record(&r, None, ok, 1, None, None);
+        let provisional = || store::load_route("once").unwrap().provisional;
+        mark(true);
+        mark(true);
+        assert!(provisional(), "one sitting");
+        store::update_route("once", |r| r.stats.last_pass_day -= 1).unwrap();
+        mark(false);
+        assert!(provisional(), "a call that failed saw nothing");
+        mark(true);
+        assert!(!provisional(), "a second day");
+        let (again, kept) = store::keep_learned(r.clone()).unwrap();
+        assert!(kept && !again.provisional, "learned again, it is the same call");
     }
 
     /// A one-step read of `url` on the test site, saved.
