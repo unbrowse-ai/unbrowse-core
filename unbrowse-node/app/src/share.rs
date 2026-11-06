@@ -1611,7 +1611,7 @@ mod tests {
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
         }))
         .unwrap();
-        assert_eq!(store::changes_state(r.graph.steps.last().unwrap()), write);
+        assert_eq!(unbrowse_learn::ledger::writes(r.graph.steps.last().unwrap()), write);
         let body = recipe::canonical(&recipe::of_route(&r).unwrap());
         let content_id = recipe::save_body(&body).unwrap();
         // The shop is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
