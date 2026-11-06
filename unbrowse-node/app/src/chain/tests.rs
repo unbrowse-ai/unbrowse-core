@@ -783,12 +783,12 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     std::env::set_var("UNBROWSE_HOME", &scratch);
     let (port, other_port) = ("8594", "8595");
     let net = &arc::ARC_TESTNET;
-    let mut stand_in = Command::new(anvil_bin())
-        .args(["--host", "127.0.0.1", "--port", port, "--silent", "--chain-id", &net.chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
-        .args(["--slots-in-an-epoch", "0"])
-        .spawn()
-        .unwrap();
-    let mut other_chain = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", other_port, "--silent"]).spawn().unwrap();
+    let mut stand_in = Reaped::spawn(
+        Command::new(anvil_bin())
+            .args(["--host", "127.0.0.1", "--port", port, "--silent", "--chain-id", &net.chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+            .args(["--slots-in-an-epoch", "0"]),
+    );
+    let mut other_chain = Reaped::spawn(Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", other_port, "--silent"]));
     let rpc = format!("http://127.0.0.1:{port}");
     let probe = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
     answering(&probe).await;
@@ -1384,7 +1384,7 @@ async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
     let scratch = std::env::temp_dir().join(format!("unbrowse-devnet-mark-test-{}", std::process::id()));
     std::env::set_var("UNBROWSE_HOME", &scratch);
     std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
-    let mut other = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", "8597", "--silent"]).spawn().unwrap();
+    let mut other = Reaped::spawn(Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", "8597", "--silent"]));
     let probe = ProviderBuilder::new().connect_http(url());
     for _ in 0..100 {
         if probe.get_chain_id().await.is_ok() {
@@ -2006,4 +2006,36 @@ async fn claim_gas_is_a_call_plus_its_lines() {
     }
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A process a test started, stopped when the test ends however it ends. A test that panics before its own kill would
+/// otherwise leave it running, holding the output of whatever ran the tests open: a run piped through a filter then
+/// never finishes (2026-11-06: `cargo test -- --ignored | grep` waited 90 minutes on two Anvils). Its output goes
+/// nowhere, for the same reason.
+struct Reaped(std::process::Child);
+
+impl Reaped {
+    fn spawn(cmd: &mut Command) -> Reaped {
+        Reaped(cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("Anvil (~/.foundry/bin/anvil)"))
+    }
+}
+
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
