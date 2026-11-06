@@ -120,7 +120,7 @@ this and says nothing.
 | Command | What it does and prints |
 |---|---|
 | `network` | `off`, `on`, or `on, light`, with what each means |
-| `network on` | Joins the peer network as soon as the running node sees it |
+| `network on` | Joins the peer network as soon as the running node sees it, once the terms are acknowledged |
 | `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
 
@@ -230,8 +230,9 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 
 | Command | What it does and prints |
 |---|---|
-| `terms` | The terms version (`TERMS_VERSION`, 2026-10-29), whether it is acknowledged, and whether the node joins the peer network |
-| `terms accept` | Records the acknowledgement. Joining the network is `network`, not this |
+| `terms` | The terms version (`terms::TERMS_VERSION`), whether it is acknowledged, and whether the node joins the peer network |
+| `terms show` | Prints the terms and the privacy policy this node carries |
+| `terms accept` | Records the acknowledgement, which the node needs before it joins the network ([NETWORK.md §10](NETWORK.md#10-opting-out)). A running node sees it within a second |
 
 ### vault
 
@@ -276,7 +277,7 @@ password is the window's alone.
 | Command | What it does |
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
-| `unbrowse start` | `unbrowse-node`: runs the node without the window |
+| `unbrowse start` | `unbrowse-node`: runs the node without the window. It serves agents at once and stays off the peer network, saying so, until `unbrowse terms accept` |
 | `unbrowse agent`, `auto-stake`, `chain`, `bounty`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
