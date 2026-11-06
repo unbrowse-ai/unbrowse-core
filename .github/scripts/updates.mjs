@@ -35,6 +35,7 @@
 //   node updates.mjs root-new <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
 //                                                           the next root, unsigned (offline, the owner)
 //   node updates.mjs root-sign <file> <key.pem>             adds one key's signature to it (offline, each key holder)
+//   node updates.mjs root-check                             fails once the trusted root is within ROOT_WARN of expiring
 //
 // Options: --from <dir> reads the metadata now from a folder instead of npm (UNBROWSE_REGISTRY, else npmjs.org);
 // --roots <dir> and --release-key <hex> stand in for the repository's roots and update.rs's key (the tests' keys);
@@ -51,6 +52,8 @@ export const TIMESTAMP_LIFE = 7 * DAY;
 export const TARGETS_LIFE = 365 * DAY;
 export const PROMOTE_AFTER = 2 * DAY;
 export const DEFAULT_SHARE = 10;
+// Long enough to bring the root keys' holders together offline.
+export const ROOT_WARN = 30 * DAY;
 export const PACKAGE = "@unbrowse/updates";
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -128,6 +131,15 @@ export function trustedRoot(releaseKey, roots, now) {
   }
   if (root.expires !== undefined && root.expires <= now) throw new Error(`root ${root.version} has expired: the owner must sign root ${root.version + 1}`);
   return root;
+}
+
+/** What to tell the owner of a root near its end, else null. An expired root fails every node's check, and signing the
+ *  next takes the offline keys. The root built in has no expiry. */
+export function rootNotice(root, now) {
+  if (root.expires === undefined || root.expires - now >= ROOT_WARN) return null;
+  const next = `sign root ${root.version + 1} offline and commit it (docs/OPERATIONS.md §2)`;
+  if (root.expires <= now) return `root ${root.version} has expired, and every node refuses the update metadata: ${next}`;
+  return `root ${root.version} expires in ${Math.ceil((root.expires - now) / DAY)} days: ${next}`;
 }
 
 /** update.rs's RELEASE_KEY. */
@@ -292,6 +304,18 @@ export async function main(argv) {
     return;
   }
 
+  if (command === "root-check") {
+    // From 0, so a root already expired reaches the notice rather than trustedRoot's refusal.
+    const root = trustedRoot(releaseKey, roots, 0);
+    const notice = rootNotice(root, now);
+    if (notice) {
+      console.log(`::error::${notice}`);
+      throw new Error(notice);
+    }
+    console.log(`root ${root.version} ${root.expires === undefined ? "never expires" : `has ${Math.floor((root.expires - now) / DAY)} days left`}`);
+    return;
+  }
+
   if (!out) throw new Error("--out <dir> says where the package goes");
   const root = trustedRoot(releaseKey, roots, now);
   const was = await current(from);
@@ -352,7 +376,7 @@ export async function main(argv) {
       break;
     }
     default:
-      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-new|root-sign … (see the top of updates.mjs)");
+      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-new|root-sign|root-check … (see the top of updates.mjs)");
   }
   const done = write(out, root, roots, targets, tsVersion, now, keys);
   const c = done.targets.signed.channels;
