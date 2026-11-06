@@ -549,6 +549,7 @@ pub async fn take_snapshot(
             actual_nth,
             frame_id,
         );
+        ref_map.set_document(&ref_id, loader);
 
         tree_nodes[*idx].has_ref = true;
         tree_nodes[*idx].ref_id = Some(ref_id);
@@ -724,8 +725,8 @@ pub async fn take_snapshot(
     Ok(trimmed)
 }
 
-/// Resolve the child frame ID for an iframe element given its backendNodeId.
-fn frame_loader<'a>(tree: &'a Value, frame_id: Option<&str>) -> Option<&'a str> {
+/// The loader of the document in `frame_id`, or in the tree's own frame when none is named.
+pub(super) fn frame_loader<'a>(tree: &'a Value, frame_id: Option<&str>) -> Option<&'a str> {
     let frame = &tree["frame"];
     if frame_id.is_none() || frame["id"].as_str() == frame_id {
         return frame["loaderId"].as_str().filter(|id| !id.is_empty());
@@ -736,6 +737,7 @@ fn frame_loader<'a>(tree: &'a Value, frame_id: Option<&str>) -> Option<&'a str> 
         .find_map(|child| frame_loader(child, frame_id))
 }
 
+/// Resolve the child frame ID for an iframe element given its backendNodeId.
 async fn resolve_iframe_frame_id(
     client: &CdpClient,
     session_id: &str,
