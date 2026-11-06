@@ -126,6 +126,9 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     Ok(Box::new(keychain))
 }
 
+const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
+const HEADLESS_OFF: &str = "off: a walk a site refused may open a window, which passes doors a headless browser can't";
+
 /// This user's home as the system has it, not as `$HOME` says: anything can set `$HOME`, and a process that points it at a
 /// scratch folder is not the owner's node.
 #[cfg(unix)]
@@ -1547,6 +1550,7 @@ fn agent_token_cli(args: &[String]) -> i32 {
 ///   unbrowse-node browser remove [--chromium]        the browser program the node installed (and the Chrome for
 ///                                                    Testing it downloaded)
 ///   unbrowse-node browser fetch [on|off]             whether the node fetches the browser itself when something needs it
+///   unbrowse-node browser headless [on|off]          whether the node's browser stays headless whatever a site does
 fn browser_cli(args: &[String]) -> i32 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let said = |r: Result<Vec<String>, String>| match r {
@@ -1597,8 +1601,26 @@ fn browser_cli(args: &[String]) -> i32 {
                 }
             }
         }
+        ["headless"] => {
+            println!("{}", if browsers::headless_only() { HEADLESS_ON } else { HEADLESS_OFF });
+            0
+        }
+        ["headless", on @ ("on" | "off")] => {
+            let mut s = store::load_settings();
+            s.headless_only = *on == "on";
+            match store::save_settings(&s) {
+                Ok(()) => {
+                    println!("{}", if s.headless_only { HEADLESS_ON } else { HEADLESS_OFF });
+                    0
+                }
+                Err(e) => {
+                    eprintln!("saving the setting: {e}");
+                    1
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: unbrowse-node browser [status [--json] | install [--from <path>] | remove [--chromium] | fetch [on|off]]");
+            eprintln!("usage: unbrowse-node browser [status [--json] | install [--from <path>] | remove [--chromium] | fetch [on|off] | headless [on|off]]");
             2
         }
     }
