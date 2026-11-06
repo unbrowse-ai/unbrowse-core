@@ -257,8 +257,9 @@ fn keys(path: &str) -> Vec<&str> {
 /// `items[]`), or the answer itself.
 /// The rule `defaults` chooses by, as a number a route's saved defaults are stamped with: raise it whenever `defaults`
 /// would choose otherwise for the same answer, and every route's defaults are chosen again once. 2: a list of records
-/// beats counts as rich as it, and a name written as text names the record (2026-11-06).
-pub const DEFAULTS_RULE: u32 = 2;
+/// beats counts as rich as it, and a name written as text names the record (2026-11-06). 3: a record's name is the one at
+/// its top, never a part's deeper in (2026-11-07).
+pub const DEFAULTS_RULE: u32 = 3;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -275,6 +276,12 @@ fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
         *by_list.entry(records_of(&f.path)).or_default() += 1;
     }
     by_list.into_iter().filter(|(l, n)| !l.is_empty() && *n >= 3).max_by_key(|(l, n)| (*n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
+}
+
+/// How deep a field sits in its record: the keys between the record and it (`items[].title` is 1, `items[].price.label.title` 3).
+/// A record's own name sits at its top; a title deeper in is a part's (a price box's heading, the same on every record).
+fn depth_in(path: &str) -> usize {
+    keys(&path[records_of(path).len()..]).len()
 }
 
 fn records_of(path: &str) -> &str {
@@ -351,7 +358,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     // The records come back with their names, whatever else was kept.
     if let Some(list) = main_list {
         if !keep.is_empty() {
-            let named = NAMES.iter().filter_map(|n| usable.iter().find(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text"));
+            let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text").min_by_key(|f| depth_in(&f.path)));
             keep.extend(named.take(2).map(|f| f.path.as_str()));
         }
     }
@@ -368,12 +375,15 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
         }
         let main = by_list.iter().max_by_key(|(l, n)| (**n, !l.is_empty(), std::cmp::Reverse(l.len()))).map(|(l, _)| *l).unwrap_or("");
         lists = vec![main];
-        keep.extend(usable.iter().filter(|f| records_of(&f.path) == main && f.kind != "long text" && f.kind != "list").take(8).map(|f| f.path.as_str()));
+        // The record's own fields before its parts' (a price box's heading), each in the answer's order.
+        let mut first: Vec<&&Field> = usable.iter().filter(|f| records_of(&f.path) == main && f.kind != "long text" && f.kind != "list").collect();
+        first.sort_by_key(|f| depth_in(&f.path));
+        keep.extend(first.into_iter().take(8).map(|f| f.path.as_str()));
     }
     // Two names at most: a title and a code (`title`, `ticker`) tell records apart; more is the record again.
     for list in &lists {
         let named = NAMES.iter().filter_map(|n| {
-            usable.iter().find(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n) && f.kind != "long text")
+            usable.iter().filter(|f| records_of(&f.path) == *list && names_as(leaf(&f.path)).is_some_and(|w| w == *n) && f.kind != "long text").min_by_key(|f| depth_in(&f.path))
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
@@ -409,10 +419,12 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     };
     // Beside the answer's records, what sits outside them comes last: it fills what room is left.
     let aside = |f: &Field| main_list.is_some() && records_of(&f.path).is_empty();
-    let mut ranked: Vec<(bool, usize, usize, &str)> = fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (aside(f), rank(f), i, f.path.as_str())).collect();
+    // Of a rank, a record's own fields before its parts' (`title` before `priceBox.heading.title`).
+    let mut ranked: Vec<(bool, usize, usize, usize, &str)> =
+        fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (aside(f), rank(f), depth_in(&f.path), i, f.path.as_str())).collect();
     ranked.sort();
     let mut out: Vec<String> = Vec::new();
-    for (_, _, _, p) in ranked {
+    for (_, _, _, _, p) in ranked {
         if !out.iter().any(|o| o == p) {
             out.push(p.to_string());
         }
@@ -643,6 +655,17 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record is named by the name at its top: a title deeper in is a part's (a price box's heading, "Price details" on
+    /// every record), even where the part's key comes first.
+    #[test]
+    fn a_record_is_named_by_its_own_title_not_a_parts() {
+        let answer = serde_json::json!({ "results": (0..4).map(|i| serde_json::json!({
+            "avgRating": 4.5, "priceBox": { "heading": { "title": "Price details" } }, "title": format!("Flat {i} in Sumida-ku") })).collect::<Vec<_>>() });
+        let chosen = defaults(&paths(&answer), "search stays", &["Tokyo".into()]);
+        let at = |p: &str| chosen.iter().position(|c| c == p);
+        assert!(at("results[].title").is_some_and(|t| at("results[].priceBox.heading.title").is_none_or(|h| t < h)), "{chosen:?}");
+    }
     use serde_json::json;
 
     /// A page whose state is a scrap of config (a footer's columns of links) and whose text renders the results is
