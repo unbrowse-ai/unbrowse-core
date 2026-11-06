@@ -41,6 +41,9 @@ impl Exchange {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
         }
+        if let Some(v) = event_stream_json(body) {
+            return Some(v);
+        }
         let embedded = embedded_json_like(body, like)?;
         serde_json::from_str(&embedded).ok()
     }
@@ -183,6 +186,34 @@ pub fn embedded_json(body: &str) -> Option<String> {
 /// The page's JSON state blob shaped `like` (the answer a route recorded from this page): the blob that shares the
 /// most top-level keys with it, else the largest. The largest isn't always the state: a search with no results
 /// shrinks its state below a settings blob the page also carries, and that page is the route's answer all the same.
+/// An event stream's answer as JSON (`text/event-stream`, a search that sends its results as they come): the `data` of
+/// each of its events that is JSON, in order, as one list. Read from the body's own shape, whatever its type says:
+/// every line is a field of an event (`data:`, `event:`, `id:`, `retry:`) or a comment (`:`), and a blank line ends one.
+/// None for any other body, and for a stream none of whose events holds JSON.
+pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
+    let lines: Vec<&str> = body.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let field = |l: &str| ["data:", "event:", "id:", "retry:", ":"].iter().any(|f| l.starts_with(f)) || ["data", "event", "id", "retry"].contains(&l);
+    if !lines.iter().any(|l| l.starts_with("data")) || !lines.iter().all(|l| l.is_empty() || field(l)) {
+        return None;
+    }
+    let mut events = Vec::new();
+    let mut data: Vec<&str> = Vec::new();
+    for l in lines.iter().chain(std::iter::once(&"")) {
+        if l.is_empty() {
+            if !data.is_empty() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data.join("\n")) {
+                    events.push(v);
+                }
+                data.clear();
+            }
+        } else if let Some(d) = l.strip_prefix("data") {
+            let d = d.strip_prefix(':').unwrap_or(d);
+            data.push(d.strip_prefix(' ').unwrap_or(d));
+        }
+    }
+    (!events.is_empty()).then_some(serde_json::Value::Array(events))
+}
+
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
     let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
     if !keys.is_empty() {
@@ -495,7 +526,37 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like};
+    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json};
+
+    /// A search that streams its results as events of JSON (`text/event-stream`) answers with them as one list, in order;
+    /// a field split over lines is one event's data. Text that only looks like it (a sentence starting "data:") is not
+    /// a stream, and a stream with no JSON in it holds no data.
+    #[test]
+    fn an_event_stream_of_json_is_read_as_its_events() {
+        let stream = "event: first\r\ndata:{\"flights\":[{\"no\":\"SQ1\"}]}\r\n\r\n: keep-alive\n\nid: 2\ndata: {\"flights\":\ndata: [{\"no\":\"SQ2\"}]}\n\n";
+        let v = event_stream_json(stream).unwrap();
+        assert_eq!(v, serde_json::json!([{"flights":[{"no":"SQ1"}]}, {"flights":[{"no":"SQ2"}]}]));
+        let ex = super::Exchange { response_body: Some(stream.into()), response_mime: "text/event-stream".into(), ..exchange_stub() };
+        assert_eq!(ex.json_body(), Some(v));
+        assert!(event_stream_json("data: these are the prices\nand more text").is_none());
+        assert!(event_stream_json("event: ping\ndata: hello\n\n").is_none());
+        assert!(event_stream_json("{\"a\":1}").is_none());
+    }
+
+    fn exchange_stub() -> super::Exchange {
+        super::Exchange {
+            method: "POST".into(),
+            url: "https://air.example/api/search".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        }
+    }
 
     /// A search with no results shrinks its page's state below another JSON blob the page carries (its settings): the
     /// page is still read as its state, the blob shaped like the route's recorded answer, never the settings because
