@@ -34,6 +34,12 @@ transfer.
 | parabank.parasoft.com | Transfer funds | **pass, badly named**: $25, then a $10 replay, both landed. The inputs were learned as `@e129`, `@e130` and `input`: the snapshot's refs. | **pass**: inputs are `fromAccountId`, `toAccountId` and `amount`. A $3 replay and a $1 replay both landed. |
 | parabank.parasoft.com | List the account balances (signed in) | **fail**: always `browse`. The learner threw out the accounts call and kept the page, which answers 500 to a plain request. | **pass**: learns `GET …/customers/{id}/accounts`. Exact after every transfer: $400.50 / $115.00, then $396.50 / $119.00, then $397.50 / $118.00. The total stayed $515.50. |
 
+Round 3, end to end on routes alone, after the demo session expired:
+1. A call answered "User login required" and failed, not a wrong `ok`.
+2. The learned sign-in route logged in again, and its session now goes with the calls after it.
+3. The balances read, a $2 transfer, and a second read followed: 36210 went 397.50 → 395.50, 62295 went
+   100.00 → 102.00, and the total stayed $515.50.
+
 The money check, end to end with no browser after learning:
 1. Transfer $1 through the learned route.
 2. Read the balances through the learned route.
@@ -103,6 +109,8 @@ Each is a commit on `fix/lundy-bank-2026-11-06`, with a test named for the prope
    - A script's call goes out from the page it was learned on (Origin and Referer).
    - A browsing is picked by what its calls hold, and another method at one address is no repeat of a call.
    - The needs-Anvil tests stop the Anvils they start, however they end: a piped run used to hang for 90 minutes.
+   - A session an answer sets goes with the calls after it: a route's jar takes in its own host's Set-Cookie, the
+     redirects' too.
 
 ## Still open
 
@@ -110,5 +118,7 @@ Each is a commit on `fix/lundy-bank-2026-11-06`, with a test named for the prope
   first walk keeps the page instead. Judging the page wrong, or browsing it, learns the call.
 - **Default fields can be crowded out.** IMDb's titles lost to sixteen translation strings with "title" in their keys.
   Judging `right` with fields fixes the route.
+- **A later learn of the same call replaces its inputs.** httpbin's order route was learned again from a flow that
+  typed only a name and a note, so the phone and e-mail became fixed values.
 - **A route call shares the site's session.** Replaying "register" signed the browser in as the new customer. That's
   by design: a route runs under the owner's session for the site, as the browser would.
