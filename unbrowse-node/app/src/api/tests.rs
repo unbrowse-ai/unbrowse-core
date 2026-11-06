@@ -1351,3 +1351,45 @@ fn an_argument_written_as_json_text_means_what_it_says() {
     assert!(pages_unread(&json!({ "pages": "[1, 2]" })) && pages_unread(&json!({ "pages": 7 })));
     assert!(!pages_unread(&json!({ "goal": "x" })) && !pages_unread(&json!({ "pages": [] })) && !pages_unread(&args));
 }
+#[tokio::test]
+async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
+    static WALKS: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::sync::LazyLock::new(Default::default);
+    let walked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let page = || DoBody {
+        goal: "search books".into(),
+        url: "https://books.example/search?q=dune".into(),
+        inputs: HashMap::new(),
+        session: String::new(),
+        browser: String::new(),
+        fields: Vec::new(),
+        many: true,
+    };
+    let run = {
+        let walked = walked.clone();
+        move |(i, _): (usize, DoBody)| {
+            let walked = walked.clone();
+            async move {
+                walked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                (i, std::time::Duration::from_millis(300), Ok(json!({ "how": "browse", "why": "the site asks for a check" })))
+            }
+        }
+    };
+    let within = std::time::Duration::from_millis(50);
+    // The reply comes before the walk is over: the page is pending.
+    assert!(pages_run(vec![vec![(0, page())]], within, &WALKS, run.clone()).await.is_empty());
+    // Asked again while it is walked: still pending, and not walked twice.
+    assert!(pages_run(vec![vec![(0, page())]], within, &WALKS, run.clone()).await.is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // Asked once it is over: its answer, at once, from the one walk.
+    let done = pages_run(vec![vec![(0, page())]], within, &WALKS, run.clone()).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].1 .1.as_ref().unwrap()["how"], "browse");
+    assert_eq!(walked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A late answer is kept only so long.
+    let mut w = Walks::default();
+    let t = std::time::Instant::now();
+    w.ask("k", t);
+    w.over("k", Some((std::time::Duration::ZERO, Ok(json!({})))), t);
+    assert!(matches!(w.ask("k", t + LATE_KEPT), Ask::Walk));
+}
