@@ -5933,6 +5933,139 @@ async fn e2e_inspect() {
 // should fall back to role/name lookup instead of failing.
 // ---------------------------------------------------------------------------
 
+/// A page whose only control has the name the next page's has, and leads there. The next page says if it was pressed.
+/// Served, since a page's script may not navigate the top frame to a `data:` address.
+async fn serve_pages_with_a_control_of_the_same_name() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /next") {
+                    "<title>next</title><button onclick=\"document.title='pressed'\">Go</button>"
+                } else {
+                    "<title>first</title><button onclick=\"location.href='/next'\">Go</button>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// A ref names an element of the document a snapshot numbered it in. Clicking one that navigated must not press the
+/// same-named control on the page it led to and report success.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_ref_never_presses_the_same_named_control_on_the_next_page() {
+    let (page, server) = serve_pages_with_a_control_of_the_same_name().await;
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "snapshot" }),
+        json!({ "id": "4", "action": "click", "selector": "@e1" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    assert_evaluate(&mut state, "4b", "document.title", json!("next")).await;
+    let again = execute_command(&json!({ "id": "5", "action": "click", "selector": "@e1" }), &mut state).await;
+    assert_eq!(again["success"], false, "{again}");
+    assert!(again["error"].as_str().unwrap_or_default().contains("stale"), "{again}");
+    assert_evaluate(&mut state, "6", "document.title", json!("next")).await;
+
+    // A new snapshot names the page now showing.
+    let snapshot = execute_command(&json!({ "id": "8", "action": "snapshot" }), &mut state).await;
+    let press = get_data(&snapshot)["snapshot"].as_str().unwrap().split("ref=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    assert_success(&execute_command(&json!({ "id": "9", "action": "click", "selector": format!("@{press}") }), &mut state).await);
+    assert_evaluate(&mut state, "10", "document.title", json!("pressed")).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+/// `setcontent` replaces every node under the same loader, so the document's identity can't show it: it says so itself.
+#[tokio::test]
+#[ignore]
+async fn e2e_setcontent_takes_the_refs_of_what_it_replaced() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "setcontent", "html": "<button>Go</button>" }),
+        json!({ "id": "3", "action": "snapshot" }),
+        json!({ "id": "4", "action": "setcontent", "html": "<button onclick=\"document.title='pressed'\">Go</button>" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let press = execute_command(&json!({ "id": "5", "action": "click", "selector": "@e1" }), &mut state).await;
+    assert_eq!(press["success"], false, "{press}");
+    assert_evaluate(&mut state, "6", "document.title", json!("")).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// A frame selection is of a document. Once the page has moved on, by any command or by itself, a selector means the
+/// top of the page again, and a step back answers from the page it reached.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_frame_selection_goes_with_the_page_that_held_it() {
+    let mut state = DaemonState::new();
+    let framed = format!(
+        "data:text/html;base64,{}",
+        STANDARD.encode("<title>framed</title><iframe id=f srcdoc=\"<button id=inner>in</button>\"></iframe>")
+    );
+    let plain = format!("data:text/html;base64,{}", STANDARD.encode("<title>plain</title><button id=top>top</button>"));
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": plain }),
+        json!({ "id": "3", "action": "navigate", "url": framed }),
+        json!({ "id": "4", "action": "frame", "selector": "#f" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    assert!(state.active_frame_id.is_some());
+    let back = execute_command(&json!({ "id": "5", "action": "back" }), &mut state).await;
+    assert_success(&back);
+    assert!(get_data(&back)["url"].as_str().unwrap_or_default().contains(&plain[..40]), "{back}");
+    assert!(state.active_frame_id.is_none());
+    assert_success(&execute_command(&json!({ "id": "6", "action": "click", "selector": "#top" }), &mut state).await);
+
+    // The same when a page's own script moved it.
+    assert_success(&execute_command(&json!({ "id": "7", "action": "forward" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "8", "action": "frame", "selector": "#f" }), &mut state).await);
+    let script = "setTimeout(() => history.back(), 0); true";
+    assert_success(&execute_command(&json!({ "id": "9", "action": "evaluate", "script": script }), &mut state).await);
+    tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+    assert_success(&execute_command(&json!({ "id": "10", "action": "click", "selector": "#top" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// A navigation refused before it starts leaves the page where it was, so what was numbered on it still holds. (One the
+/// network fails is not this: Chrome commits an error page, and the ref then refuses itself as stale.)
+#[tokio::test]
+#[ignore]
+async fn e2e_a_navigation_that_failed_keeps_the_refs_of_the_page_still_showing() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": "data:text/html,<button onclick=\"document.title='pressed'\">Go</button>" }),
+        json!({ "id": "3", "action": "snapshot" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let failed = execute_command(&json!({ "id": "4", "action": "navigate", "url": "http://[invalid" }), &mut state).await;
+    assert_eq!(failed["success"], false, "{failed}");
+    assert_success(&execute_command(&json!({ "id": "5", "action": "click", "selector": "@e1" }), &mut state).await);
+    assert_evaluate(&mut state, "6", "document.title", json!("pressed")).await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_click_stale_ref_falls_back_to_role_name() {
