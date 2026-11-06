@@ -414,6 +414,24 @@ test "a route that may be listed can't be deleted on a stale or missing copy of 
     try std.testing.expect(mayDelete(Listing{ .live = false }, false, true));
 }
 
+test "an expired agent key says so on Money" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.money, "{\"balance\":\"5.00\",\"available_to_spend\":\"5.00\",\"needed_to_start\":\"0.00\",\"payments\":\"test\"}");
+    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Old key\",\"address\":\"0xa\",\"cap_usdc\":5,\"expires\":1,\"created\":1,\"revoked\":false}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2000 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.now = 1000;
+    t.settle(1);
+    try std.testing.expect(t.hasText("Old key"));
+    try std.testing.expect(t.containsText("Expired: this key is refused"));
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
