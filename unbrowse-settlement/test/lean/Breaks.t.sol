@@ -57,6 +57,19 @@ contract BreaksTest is BountiesBase {
         brk = _reportWith(stranger, _fail(stranger, ENTRY_A));
     }
 
+    /// A line a claim would refuse shows nothing (R4.34): the key that signed it had expired by its voucher's epoch.
+    function test_aLineOfAnExpiredKeyShowsNothing() public {
+        _back(stranger, EXIT);
+        _exit(stranger);
+        vm.prank(stranger);
+        s.authorizeAgent(vm.addr(_agentOf[stranger]), 1_000 ether, uint64(block.timestamp + 1));
+        _warp(2);
+        Paid memory x = _fail(stranger, ENTRY_A);
+        vm.prank(stranger);
+        vm.expectRevert(Breaks.NotAuthorized.selector);
+        k.reportBreak(x.v, x.sig, x.line, new bytes32[](0));
+    }
+
     function _void(uint256 brk, Paid memory x) internal {
         k.voidBreak(brk, x.v, x.sig, x.line, new bytes32[](0));
     }
