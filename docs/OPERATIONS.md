@@ -190,7 +190,9 @@ node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.jso
 
 Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
 next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
-root keys and their own, the same way. Before a root expires, sign the next.
+root keys and their own, the same way. Before a root expires, sign the next: an expired root fails every node's check
+until the next is published. From 30 days before, the `root` job of the daily Updates run goes red and says which to
+sign (`updates.mjs root-check`), without stopping the timestamps. The root built in never expires.
 
 ---
 
