@@ -361,7 +361,12 @@ fn routes() -> Vec<store::Route> {
     store::load_routes()
 }
 
+/// Deletes a route of the owner's. One live on the network goes through delisting first: its entry names this record,
+/// peers pay for it, and with the record gone nothing here could delist it, so the entry would stay on the chain for good.
 fn delete_route(id: String) -> Result<(), String> {
+    if store::load_route(&id).is_some_and(|r| r.listing.is_some_and(|l| l.live)) {
+        return Err("this route is live on the network: delist it first (Manage in My routes, the `delist_route` command, or `unbrowse-node share delist` for every route), then delete it".into());
+    }
     store::delete_route(&id)
 }
 
@@ -3730,6 +3735,28 @@ mod tests {
             let made = unbrowse_core::seed::key_of(&words).unwrap();
             assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
         }
+    }
+
+    /// A live route's record is what its entry names, so deleting it would strand the entry on the chain. It delists first.
+    #[test]
+    fn a_route_live_on_the_network_is_never_deleted_from_under_its_entry() {
+        let _home = store::scratch_home("delete-live");
+        let route = |id: &str, live: Option<bool>| -> store::Route {
+            let mut r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/items", "root": "https://shop.example/", "inputs": [],
+                "steps": 0, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+            }))
+            .unwrap();
+            r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live });
+            r
+        };
+        store::save_route(&route("live", Some(true))).unwrap();
+        store::save_route(&route("ended", Some(false))).unwrap();
+        store::save_route(&route("plain", None)).unwrap();
+        assert!(delete_route("live".into()).unwrap_err().contains("delist"));
+        assert!(store::load_route("live").is_some());
+        delete_route("ended".into()).unwrap();
+        delete_route("plain".into()).unwrap();
     }
 
     use super::*;
