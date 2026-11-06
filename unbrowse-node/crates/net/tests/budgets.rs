@@ -75,11 +75,15 @@ impl Listings for Held {
     }
 }
 
+/// A body the store panics making.
+const A_BUG: &str = "0xb0b";
+
 /// Serves the one body to a caller that pays.
 struct Store;
 
 impl Bodies for Store {
     async fn serve(&self, _: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
+        assert_ne!(content_id, A_BUG, "a bug in the store, as a panic");
         if content_id == BODY && payment == PAID {
             Ok(b"{\"method\":\"GET\"}".to_vec())
         } else {
@@ -197,6 +201,22 @@ async fn one_peer_flooding_listings_asks_cannot_stop_another_peers_answers() {
 
 /// Every slot is taken: two shared ones by one peer, the newcomer's by another that hasn't paid. A peer that hasn't
 /// paid asks, then one that has. When a shared slot frees, the payer is answered first.
+/// A store that panics making an answer gives its slot back, as a listings answer does: the asker is told, and asks after
+/// it are served, however many there were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panic_making_a_body_never_costs_a_slot() {
+    let reg = Arc::new(Reg::default());
+    let mut cfg = config("0xp");
+    cfg.slots = 3;
+    let p = node_with(&reg, "0xp", cfg, Arc::new(Held::default())).await;
+    let asker = node(&reg, "0xa").await;
+    met(&p, &[&asker]).await;
+    for _ in 0..4 {
+        assert!(asker.fetch_body(p.peer_id(), A_BUG, PAID).await.is_err());
+    }
+    assert_eq!(asker.fetch_body(p.peer_id(), BODY, PAID).await.map(|b| b.len()), Ok(16), "the slots came back");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paying_peer_is_served_ahead_of_a_non_paying_one_when_slots_are_full() {
     let reg = Arc::new(Reg::default());
