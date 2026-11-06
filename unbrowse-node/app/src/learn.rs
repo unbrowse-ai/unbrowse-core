@@ -219,7 +219,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let session = format!("learn_{id}");
     // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
     // its own, else waits for another walk launched in it to end before launching its own.
-    let profile = store::home().join("profiles").join(&host);
+    let profile = store::profile_dir(&host);
     let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
     let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
     if _profile.is_some() {
@@ -254,7 +254,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     if !jar.cookies.is_empty() {
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
-        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &held);
+        let _ = store::write_json(&store::jar_path(&host), &unbrowse_files::JAR, &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_of(&host);
@@ -500,11 +500,11 @@ fn said_back(segs: &[String], answering: &[&Exchange]) -> std::collections::BTre
 
 /// The pages of `url`'s site where `goal` was learned before, other than `url` itself.
 fn pages_learned_for(url: &str, goal: &str) -> Vec<String> {
-    let said = crate::api::goal_words(goal);
+    let said = unbrowse_learn::goal::words(goal);
     let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of));
     store::load_routes()
         .into_iter()
-        .filter(|r| !said.is_empty() && crate::api::goal_words(&r.what) == said && r.root != url)
+        .filter(|r| !said.is_empty() && unbrowse_learn::goal::words(&r.what) == said && r.root != url)
         .filter(|r| url::Url::parse(&r.root).ok().and_then(|u| u.host_str().map(site_of)) == site)
         .map(|r| r.root)
         .collect()
@@ -548,16 +548,6 @@ fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
 }
 
-/// A goal explicitly asking to inspect data. A candidate labelled as a
-/// state-changing call cannot satisfy one of these goals.
-pub fn read_goal(goal: &str) -> bool {
-    let mut words = goal.split_whitespace();
-    let first = words.next().unwrap_or_default().trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
-    let second = words.next().unwrap_or_default().to_ascii_lowercase();
-    (first == "check" && second != "out")
-        || matches!(first.as_str(), "read" | "list" | "search" | "find" | "show" | "view" | "look" | "get" | "fetch" | "inspect" | "browse")
-}
-
 /// Keeps candidate `index` of a walk as a route named `what`.
 #[cfg(test)]
 pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)]) -> Result<Route, String> {
@@ -571,7 +561,7 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     trace.inputs = walk_inputs(&w.url, extra);
     // A walk only loads the page: every call in it the page sent by itself.
     let route = route_of(&trace, index, what, &w.url, true)?;
-    if read_goal(what) && route.write {
+    if unbrowse_learn::goal::opens_with_a_read(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
     }
     drop(guard);
@@ -628,7 +618,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     let route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
     // No session is kept for a host the owner excluded; the route itself is refused when it is kept.
     if let Some(name) = jar.filter(|_| !held.is_empty() && store::excluded_host(&route, &store::load_settings().excluded).is_none()) {
-        let path = store::home().join("jars").join(format!("{name}.json"));
+        let path = store::jar_path(&name);
         let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
         jar.extend(held);
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
@@ -1261,10 +1251,10 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink)
 /// for a stated `goal`, of each route an agent renamed to say it does something other than that goal. A learner passes
 /// them over and keeps its next pick, so a page is never learned back into a call an agent said doesn't answer it.
 fn rejected_calls(page: &str, goal: Option<&str>) -> Vec<unbrowse_learn::Step> {
-    let said = goal.map(crate::api::goal_words);
+    let said = goal.map(unbrowse_learn::goal::words);
     store::load_routes()
         .into_iter()
-        .filter(|r| r.judged.wrong_for(page).is_some() || (r.judged.named && said.as_ref().is_some_and(|w| crate::api::goal_words(&r.what) != *w)))
+        .filter(|r| r.judged.wrong_for(page).is_some() || (r.judged.named && said.as_ref().is_some_and(|w| unbrowse_learn::goal::words(&r.what) != *w)))
         .filter_map(|r| r.graph.steps.last().cloned())
         .collect()
 }
@@ -1403,7 +1393,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
-        Ok(Outcome::Route { route, .. }) if goal.as_deref().is_some_and(read_goal) && route.write => {
+        Ok(Outcome::Route { route, .. }) if goal.as_deref().is_some_and(unbrowse_learn::goal::opens_with_a_read) && route.write => {
             if until.is_some() {
                 ended(&marks);
             }
@@ -1597,7 +1587,7 @@ fn refresh_jar(host: &str, site: &str) {
     if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
         return;
     }
-    let jar_path = store::home().join("jars").join(format!("{host}.json"));
+    let jar_path = store::jar_path(host);
     let tokens = store::load_routes()
         .into_iter()
         .filter(|r| r.site == host)
@@ -2537,14 +2527,6 @@ mod tests {
         assert_eq!(picked("https://news.example/", "list front page stories with title and link", vec![front]).as_deref(), Ok("GET /"));
         let signup = walked("GET", "https://shop.example/", "<html><body><p>Sign up for the newsletter: send us your email.</p></body></html>", true);
         assert!(picked("https://shop.example/", "sign up for the newsletter", vec![signup]).is_err());
-    }
-
-    #[test]
-    fn read_goals_do_not_authorize_background_writes() {
-        assert!(read_goal("list WordPress admin posts"));
-        assert!(read_goal("check guest access"));
-        assert!(!read_goal("send a message"));
-        assert!(!read_goal("check out"));
     }
 
     #[test]

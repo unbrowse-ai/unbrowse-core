@@ -33,7 +33,6 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
-| `design/` | Screen mockups |
 
 ## Build and run
 
@@ -231,13 +230,16 @@ allow <site>` undoes it. Neither deletes what a site already registered: see *De
 
 **What it does.**
 
-- *Enrol after a sign-in (automatic).* When the node fills a vault login on a site (`fill <target>
-  vault:<site>:<account>`, or a one-time code), it attaches a virtual authenticator to the site's pages in its own
-  browser for ten minutes. A passkey the site offers to make in that time, from its "add a passkey?" prompt after
-  sign-in (an agent clicks it like any button) or made on its own, is made on that authenticator and kept, marked
-  `auto`, with one activity line ("Enrolled a passkey the site offered after signing in", the site and when). The node
+- *Enrol after the owner signs in (automatic).* When the **owner** signs in on a page they took over (`ask_owner`,
+  gave back done), the node attaches a virtual authenticator to the site's pages in its own browser for ten minutes.
+  A passkey the site offers to make in that time, from its "add a passkey?" prompt after sign-in or made on its own,
+  is made on that authenticator and kept, marked `auto`, with one activity line ("Enrolled a passkey the site offered
+  after signing in", the site and when). The node
   never goes into a site's settings to make one; a site that doesn't offer one gets none. One sign-in keeps one
-  passkey.
+  passkey. **A vault login an agent fills arms nothing** (`passkey::SignIn::Agent`): a passkey signs in as the owner
+  with no password and no second factor, so one an agent could make would be a credential stronger than the agent's
+  own key, and every key on the node as strong as the weakest of them. An agent can click a site's "add a passkey"
+  button, but with nothing armed the credential is refused; the owner enrols one with `passkey enrol <site>`.
 - *Enrol by hand (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
   attaches a virtual authenticator to the site's pages (Chrome's WebAuthn domain over DevTools: CTAP2, internal
   transport, resident keys, user verification) and waits. The site's own "add a passkey" flow, done by the owner or

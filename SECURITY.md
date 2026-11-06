@@ -23,13 +23,13 @@ have a different shape here, and a few don't apply. Each rule below names what h
 |---|---|
 | **Credential surrogation.** Credentials go straight to `authd`, out of the agent's reach; the agent sees surrogates, and real values go in at the boundary. | Stored passwords live beside the root key (`vault::Keep`): in the system's keystore (the Keychain, Credential Manager, the Secret Service), or, on a node that keeps its root key in a file (a Linux machine with no desktop session, a dev build), sealed under that key in `vault.sealed.json` with XChaCha20-Poly1305, bound to their login (`app/src/vault.rs`). Derived passwords aren't stored at all (`crates/core/src/derive.rs`). Imports, from the window or a shell, report counts and references, never a value. Agents get `vault:<site>:<account>` references (`GET /v1/logins`, or the `unbrowse_logins` tool on MCP) and never a value. The node types the password itself (`browse::fill_from_vault`), and a route keeps the reference as its secret input, so later calls sign in from the vault (`vault::fill_inputs`). |
 | **Injected at the point of need, for the right destination.** | A login goes only into a field whose page **and own frame** are on its site. The browser reads the origin of the field's own document at the moment it types, so another site's frame inside the right page gets nothing (`interaction::fill`, `on_site`). A route sends a login only to its own site. |
-| **The agent never sees what it could be talked into handing over.** | Whatever the browser says back (a snapshot, a field's value, a script's answer) has every value the node typed replaced by its reference (`browse::unsaid`), as itself and as an address, markup, a JSON string or base64 carry it. The document a secret went into runs no agent script for as long as the agent is on it (`browse::holds_a_secret`), whatever the page does to its fields: a "show password" button turns the field into a text field with the value still in it. Only a new document lets scripts back. Walk records, routes and the activity log keep references only. |
+| **The agent never sees what it could be talked into handing over.** | Whatever the browser says back (a snapshot, a field's value, a script's answer) has every value the node typed replaced by its reference (`browse::unsaid`), as itself and as an address, markup, a JSON string or base64 carry it. The document a secret went into runs no agent script for as long as the agent is on it (`browse::holds_a_secret`), whatever the page does to its fields: a "show password" button turns the field into a text field with the value still in it. Only a new document at another address lets scripts back, and the hold fails closed (external security review round 3, 2026-11-04): the page is held before the browser is asked to type, so a fill that fails after typing still holds it; a page whose document the browser can't name is held on a site that holds a secret; a new document at a held page's address (going back in history) is held; the holds and the tabs scripts ran in are kept on disk (`secret-holds.json`, never a secret), so a node that restarts while its browsers run keeps them; and a scripted tab that closes leaves its site marked while a popup it opened stays open. A route's answer, its error and the activity log say a password the vault holds for the route's site, or one the node typed there, as its name too (`run::call_with`). Walk records, routes and the activity log keep references only. |
 | **When a person must act, the agent hands over and gets back a result, not the secret.** | A page only the owner can pass goes to them: the agent asks (`ask_owner`) and the window shows the page live; the owner clicks and types on its picture (`app/src/hands.rs`, owner commands only). What they type into a password or code field leaves the walk record before the form sends it and is said as `[typed by the owner]` to the agent (`browse::owner_typed`, `browse::unsaid`); the page runs no agent script while it may hold it. The learner's flow is cut at both ends of the owner's turn, so a sign-in by hand never becomes a route. |
 | **One-time passcodes, reset links and magic links are filtered from what the agent reads.** | Codes are filled by reference: `vault:code:<site>:<account>`. The vault keeps the key the site gave for two-step sign-in (`vault code`, or the TOTP column of an imported export), and the node makes the RFC 6238 code when it types it (`crates/core/src/code.rs`). The agent signs in with both steps and holds neither the key nor a code, and the page a code went into runs no agent script. Muse filters codes out of email with fixed rules and a classifier. We don't mask number-shaped text in pages: a price or an order number reads the same as a code, and a false positive costs more than a rare miss. |
 | **Sentinel: limits are capabilities, not chat.** | Each agent key has a spending cap and an expiry (`app/src/agents.rs`), enforced before signing and again by the contract. No call waits for the owner: the node pays another contributor's route fee itself, and never more for one fetch than the owner's maximum (`max_fetch_usdc`, `app/src/api/call.rs` `call_entry`), read from the chain at the moment it would pay. Nothing an agent says changes either limit. The owner can pause the node or revoke a key. |
-| **Purchases: the exact details are approved each time; cards are single-use.** | Cards are kept beside the root key, as passwords are (`vault::Keep`: the system's keystore, or sealed in `vault.sealed.json`); the index `cards.json` holds a card's label and last four digits only. Only the owner adds one (`unbrowse-node vault card add`, from stdin). Agents fill `vault:card:<label>:<field>` and the node types the value itself (`browse::fill_card`). **Every checkout asks the owner** in the window, showing the card and the site it goes to (`api/browse.rs` `approve_checkout`, `hands::Pay`): the window shows the page live, and the owner reads the amount there, since the node can't read what a checkout costs. One approval covers that card on that page's site for 10 minutes (`browse::CARD_GRANT_SECS`), held in memory only. A card goes only into a field whose page came over https and whose own frame is on the page's site, so a frame from another site inside the checkout gets nothing. A route may keep a card's reference as a secret input; **every call of it asks the owner**, showing the card, the site, what the route does and the values it sends (`api/call.rs` `approve_route_payment`), and the card goes only to the route's own site, encrypted (`vault::fill_inputs`). A route the owner runs from the window (`call_route`) never fills a card: only an agent's call, which waits for the owner, does. The number, the code and the expiry are said as their reference in anything the browser returns to an agent (the number in groups of four too), and the page runs no agent script while the agent is on it. **Open:** cards are the owner's real cards, not single-use ones; a month, a year or a name filled alone is written as itself in the walk record, since naming it would rename every match in the record. |
+| **Purchases: the exact details are approved each time; cards are single-use.** | Cards are kept beside the root key, as passwords are (`vault::Keep`: the system's keystore, or sealed in `vault.sealed.json`); the index `cards.json` holds a card's label and last four digits only. Only the owner adds one (`unbrowse-node vault card add`, from stdin). Agents fill `vault:card:<label>:<field>` and the node types the value itself (`browse::fill_card`). **Every checkout asks the owner** in the window, showing the card and the site it goes to (`api/browse.rs` `approve_checkout`, `hands::Pay`): the window shows the page live, and the owner reads the amount there, since the node can't read what a checkout costs. One approval covers that card on that page's site for 10 minutes (`browse::CARD_GRANT_SECS`), held in memory only. A card goes only into a field whose page came over https and whose own frame is on the page's site, so a frame from another site inside the checkout gets nothing, and only into a field made for a card: one the page marks `cc-…`, or one too short for anything else, never a plain text box. A route may keep a card's reference as a secret input; **every call of it asks the owner**, showing the card, the site, what the route does and the values it sends (`api/call.rs` `approve_route_payment`), and the card goes only to the route's own site, encrypted (`vault::fill_inputs`). A route the owner runs from the window (`call_route`) never fills a card: only an agent's call, which waits for the owner, does. The number, the code and the expiry are said as their reference in anything the browser returns to an agent (the number in groups of four too), and the page runs no agent script while the agent is on it. **Open:** cards are the owner's real cards, not single-use ones; a month, a year or a name filled alone is written as itself in the walk record, since naming it would rename every match in the record. |
 | **Least privilege: the model never sees API keys.** | Agent keys are derived from the root key and only their addresses leave `crates/core`. The owner's window has its own token, made fresh at each start and readable only by the owner's OS user (`api::owner_token`). Revealing a password is an owner command, never an agent's. Since another program running as the same user can read the token, the commands that hand out a secret the node can't take back (`wallet_phrase`, `vault_reveal`, `wallet_export`), replace the node's key (`wallet_restore`, `wallet_import`) or raise an agent key's cap (`agent_set_cap`) also wait on the owner's yes, which the node asks for itself (`app/src/owner_dialog.rs`; see "The owner's yes" below); nothing sent with the token answers it. The web window's bridge asks nothing of its own, so the owner answers once. A same-user program that can press buttons in other windows (any X11 client; on macOS one granted Accessibility), or that reads a file-kept `root.key` (Linux with no working keyring), is not stopped by that; running agents as their own OS user is: `unbrowse-node agent-user install` makes `unbrowse-agent`, which can read none of the owner's folder, keystore or session ([guides/agents-os-user.md](docs/guides/agents-os-user.md)). **Open:** the node's browser's DevTools port on `127.0.0.1` takes no token, so any local user can drive that browser (review item 7, not yet fixed). |
-| **Egress: SSRF guards; public hostnames that resolve to private infrastructure are blocked.** | The node's own calls (both replay transports, the judge, the network client) resolve names through one resolver (`crates/learn/src/egress.rs`). A name under a public suffix that answers with a loopback, private or link-local address is refused before anything is sent. The check is in the resolver, so the addresses checked are the ones connected to. A call addressed plainly to a private place (an IP literal, `localhost`) goes there. An intranet whose public names resolve privately needs the owner to turn on **Reach private networks** in Settings. **Open:** pages the node's browser loads resolve in the browser. The engine's fetch-interception mode would pin those too (`unbrowse-browser/core/src/intercept.rs`), but the node's walks don't turn it on yet. |
+| **Egress: SSRF guards; public hostnames that resolve to private infrastructure are blocked.** | The node's own calls (both replay transports, the judge, the network client) resolve names through one resolver (`crates/learn/src/egress.rs`). A name under a public suffix that answers with a loopback, private or link-local address is refused before anything is sent. The check is in the resolver, so the addresses checked are the ones connected to. A call addressed plainly to a private place (an IP literal, `localhost`) goes there. An intranet whose public names resolve privately needs the owner to turn on **Reach private networks** in Settings. **The browser's own loads go through the same rule**: every browser the node launches is given a SOCKS5 proxy on loopback that resolves each name itself through that resolver and refuses before connecting (`crates/learn/src/proxy.rs`), with Chrome's loopback bypass removed, so a page can't point a public name at the owner's loopback, intranet or the cloud metadata address either. The tunnel is opaque, so the site still reads the browser's own TLS handshake — the door is not weakened, which is why this is a proxy and not the engine's fetch-interception mode. If the proxy can't start, the node logs it and launches the browser unpinned. |
 | **Isolation: a runtime cell; classifiers and taint tracking run outside it.** | Not the node's shape: the agent is a separate program on the owner's machine that reaches the node only through its token-checked API on 127.0.0.1. The node runs no classifiers and no kernel taint tracking; its rules are fixed properties of each request, tested like the code. |
 
 ### The root key
@@ -50,18 +50,21 @@ stdin).
 ### Website passkeys
 
 **On by default**, off when the owner says (`unbrowse-node passkey off` or `UNBROWSE_PASSKEYS=0`), and never on a
-site the owner names (`passkey never <site>`). When the node fills a vault login on a site, it attaches a virtual
-authenticator to that site's pages for ten minutes, and a passkey the site offers to make then is kept
-(`app/src/passkey.rs`). The node never navigates to a site's settings to make one. So **any site the node signs in to
-may get a passkey registered on the owner's account**, and from then on whoever controls the node can sign in as the
-owner there without the password or a second factor. A Google (Gmail) account is the highest-value one: it resets
-most others. Every enrolment is an activity line (the site and when, no secret), and `passkey list` says whether each
-passkey was enrolled `auto` or `manual`. To undo one, `passkey remove <id>` on the node and delete it on the site's
+site the owner names (`passkey never <site>`). When the owner signs in on a page by hand (they take the page over with
+`ask_owner` and give it back), the node attaches a virtual authenticator to that site's pages for ten minutes, and a
+passkey the site offers to make then is kept (`app/src/passkey.rs`). The node never navigates to a site's settings to
+make one. A vault login an *agent* fills arms nothing (`passkey::SignIn::Agent`): a passkey signs in as the owner with
+no password and no second factor, so one an agent could make would be a credential stronger than the agent's own key —
+and every key on the node as strong as the weakest of them. So **a site gets a passkey registered on the owner's
+account only when the owner signed in there themselves, or ran `passkey enrol <site>`**; an agent can neither make one
+nor quietly cause one. The owner's Vault screen carries the same waiver: an enrolment is their act. Every enrolment is
+an activity line (the site and when, no secret), and `passkey list` says whether each passkey was enrolled `auto` or
+`manual`. To undo one, `passkey remove <id>` on the node and delete it on the site's
 own passkeys page; the site accepts it until then. A credential is sealed in `passkeys.json` with XChaCha20-Poly1305 under a
 key derived from the root key and bound to its entry (`crates/core/src/sealed.rs`); it is never written in the
 clear, logged, shown to an agent or sent to a peer. It goes only to the virtual authenticator the node attaches to
 the browser's pages, and Chrome signs only for a page on the passkey's own site. A credential a site makes when no
-enrolment is waiting (no sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
+enrolment is waiting (no owner sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
 activity line. No agent script runs on a site the vault holds a passkey for, or while the owner enrols one
 (`passkey::holds_scripts`): a script in the page could have the authenticator, which needs no one present, sign a
 challenge of its own and carry the assertion off the node. A passkey is used only when the site's own page asks for
@@ -70,37 +73,69 @@ after it is kept, and the authenticator never comes to a site's browser while a 
 A passkey the owner imports from a password manager's export (`passkey import`) is sealed the same
 way; the export holds its private key in the clear until the owner deletes it. Turning passkeys off, or saying never to a site, takes the authenticator off that site's pages at once.
 Automatic enrolment arms only the node's own browser; a browser it doesn't run (`--cdp`) gets passkeys only by the
-owner's command. **Open:** any agent with a key can sign the node in to a site with a vault login and so have it
-enrolled, then browse it, and the node signs in for it with no prompt to the owner: a passkey is as strong as the
-node's weakest agent key. The credential is wiped from the node's own structures after use, but the DevTools
+owner's command. **Open:** the credential is wiped from the node's own structures after use, but the DevTools
 messages that carry it to the browser are not.
 
 ### The owner's yes
 
 Some owner commands run only once the owner says yes on this machine, whoever sent them (`commands::asks_the_owner`):
-`wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, a wallet the
-sign-in page answers with (`link_start`), and `unbrowse-node wallet export` of a key the OS keystore keeps.
+`wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`
+(a new key with any cap), `save_settings` when it raises the most one paid call costs (`max_fetch_usdc`) or the check
+budget (`check_budget_usdc`), `link_wallet`, a wallet the sign-in page answers with (`link_start`), the first
+withdrawal to a linked wallet the node didn't seal (below), and, from a shell with the key in an OS keystore,
+`unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. Setting the first owner passphrase
+takes the owner's yes too (below).
 
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a
   MessageBox on Windows). The web window's bridge sends these commands on and asks nothing itself (`window/src/door.zig`).
+  - Whether there is a screen is read from the node's own session before anything starts: on macOS whether the
+    session has the window server (`SessionGetInfo`), on Windows whether its window station is the visible one, on
+    Linux whether the node was given `DISPLAY` or `WAYLAND_DISPLAY`.
+  - Each dialog program runs from the system's own folder (`/usr/bin/osascript`; zenity or kdialog in `/usr/bin`,
+    `/bin` or NixOS's system profile, owned by root and writable by no one else; Windows PowerShell from the folder
+    Windows names as its system folder), never one found on `PATH`, with an environment of its own rather than the
+    caller's, and PowerShell's modules from the system folder only.
+  - Once a dialog has started, how it ends is the owner's answer. A dialog that is killed, crashes or ends in a way
+    no answer ends it is a **no**, never a reason to fall back on the passphrase.
+  - The question is shown as plain text: control characters and invisible or right-to-left formatting in a site's or
+    an agent's words are dropped (`owner_dialog::plain`). Each question ends with its own request id, which
+    `unbrowse-node confirm` shows too, so two questions that read alike still look different.
 - **With no screen** (a server, an SSH session), the node waits two minutes on the **owner passphrase** instead:
-  - The owner sets it once on a terminal with `unbrowse-node passphrase`. It needs 10 characters or more.
+  - The owner sets it once on a terminal with `unbrowse-node passphrase`. It needs 10 characters or more. Setting the
+    first one takes the owner's yes: the dialog where there is a screen, or with none a code the terminal shows and
+    the owner types back. Changing it takes the one set now.
   - The node keeps only its scrypt hash (2^17, r 8) in `~/.unbrowse/owner.passphrase`, mode 0600, sealed with
     HMAC-SHA256 under a key derived from the root key (`unbrowse_core::owner_pass`). A record the node's key didn't
     seal is refused, so a program that can write the owner's files but can't read the root key can't put a passphrase
     of its own in place.
   - The owner answers with `unbrowse-node confirm` on a terminal. It reads the passphrase from `/dev/tty` (the
-    console on Windows) with echo off, never from stdin, and sends it over the owner door (`confirm`).
+    console on Windows) with echo off, never from stdin, and sends it over the owner door (`confirm`). It asks only
+    on the process's own controlling terminal with the process in its foreground, and throws away anything typed
+    ahead of the question (`tty::ours`; on Windows the console's input is flushed).
   - 3 wrong passphrases refuse a question. 5 wrong in a row lock every question for 15 minutes. The count is kept on
     disk (`owner.passphrase.tries`), so a restart doesn't reset it.
   - With no passphrase set, the node refuses and says how to set one.
 - **Why a passphrase, not a paired device.** The node has no channel to an owner device it can trust. The sign-in
   relay belongs to whoever serves the site, and a linked wallet is optional and confirmed through this same yes. A
   passphrase in the owner's head needs nothing paired.
-- **What it doesn't stop.** A same-user program that reads the owner's keystrokes on the terminal, or reads the root
-  key where its store lets this user read it (a file-kept `root.key`, a Linux Secret Service collection, Windows
-  Credential Manager). Such a program has the node's wallet already. A same-user program that reads the passphrase file
-  can guess offline against the slow hash: choose a long passphrase. Running agents as another OS user (`unbrowse-node agent-user`, [guides/agents-os-user.md](docs/guides/agents-os-user.md)) closes all three.
+- **What it doesn't stop.**
+  - A same-user program that reads the root key where its store lets this user read it (a file-kept `root.key`, a
+    Linux Secret Service collection, Windows Credential Manager). Such a program has the node's wallet already, so on
+    a default install on Linux and Windows the owner's yes guards against mistakes and simple programs, not against a
+    hostile program running as the owner. On macOS the Keychain keeps the key from other programs, and the yes holds.
+  - A same-user program that starts `unbrowse-node passphrase` or `confirm` inside a pseudo-terminal of its own, and
+    so reads the prompt and types the answer. No terminal check can tell such a terminal from the owner's. It still
+    needs the passphrase to answer a question, and, where there is a screen, the dialog to set the first one. On
+    Linux a shell's command takes its screen from its caller's environment, so a program that clears `DISPLAY` gets
+    the terminal instead.
+  - A same-user program that reads the owner's keystrokes on the terminal, or pushes keys into it while a prompt is
+    up (Linux kernels that still allow `TIOCSTI`).
+  - A same-user program that reads the passphrase file can guess offline against the slow hash: choose a long
+    passphrase.
+  - A same-user program that writes the node's files directly (`settings.json`, `agents.json`) rather than through
+    the owner's token. The node's limits there are files of this user's.
+  - Running agents as another OS user (`unbrowse-node agent-user`, [guides/agents-os-user.md](docs/guides/agents-os-user.md))
+    closes all of these. It is opt-in, so a default install carries them.
 
 ### Agents as their own OS user
 
@@ -111,6 +146,16 @@ as that user, that it can neither list the node's folder nor read any file in it
 remove for real on macOS, Linux and Windows. Every node start makes `~/.unbrowse`, and everything directly in it, the
 owner's alone (`agent_user::keep_folder_private`), so an install from before this closes at its next start.
 
+Since the external security review round 3, 2026-11-04: the agent user has no login shell (`/usr/sbin/nologin` on
+Linux, `/usr/bin/false` on macOS; `install` takes an older user's away too), and the sudoers rule gives what it runs a
+terminal of sudo's own (`Defaults>unbrowse-agent use_pty`), so it can't push keys into the owner's terminal. On Windows
+the agent's folder is never taken from an environment value that could mean something in the Administrator shell's
+script, and every path that script carries is quoted. **Open on Windows:** `run` starts the agent on the owner's
+desktop and console. A desktop of its own needs the node to start it with Win32 calls and relay its console, which CI
+(a service session) can't run, so it isn't built; until it is, a program run as the agent user on Windows can send
+input to the owner's windows. **The separate OS user is opt-in:** a default install runs agents as the owner, with the
+limits listed under "The owner's yes".
+
 ### Linking a wallet
 
 A wallet the sign-in page answers with (`link_start`) is where withdrawals go, so the node keeps it only once the
@@ -118,7 +163,13 @@ owner allows its full address in the node's own question, a dialog or, with no s
 (`link::keep_once_confirmed`). The signature
 alone can't say the wallet is the owner's: whoever serves the sign-in page (`UNBROWSE_SITE`, or a site that took the
 page over) reads its nonce and can sign with a wallet of its own. A wallet the owner names themselves
-(`link_message`, `link_wallet`) needs no dialog.
+(`link_message`, `link_wallet`) is asked about the same way when `link_wallet` arrives, since the owner's token can be
+sent by another program.
+
+Every link kept on the owner's yes is sealed with a key derived from the root key (`link::seal`). A withdrawal goes to
+the linked wallet only when the node sealed its link; a link file the node didn't seal (written by another program, with
+that program's wallet and that wallet's own valid signature, or kept before links were sealed) waits on the owner's yes,
+showing the address, before anything is withdrawn to it (`link::payout`). A no withdraws nothing.
 
 ### Certificates
 

@@ -111,7 +111,7 @@ fn installed() -> Vec<Found> {
 /// The apps in /Applications and ~/Applications.
 #[cfg(target_os = "macos")]
 fn programs() -> Vec<Found> {
-    [PathBuf::from("/Applications"), store::user_home().join("Applications")]
+    [PathBuf::from("/Applications"), unbrowse_files::private::user_home().join("Applications")]
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flat_map(|d| d.flatten().map(|e| e.path()))
@@ -123,7 +123,7 @@ fn programs() -> Vec<Found> {
 /// The desktop entries for the web's links, in the system's and the user's applications folders.
 #[cfg(target_os = "linux")]
 fn programs() -> Vec<Found> {
-    let mut dirs: Vec<PathBuf> = vec![store::user_home().join(".local/share/applications")];
+    let mut dirs: Vec<PathBuf> = vec![unbrowse_files::private::user_home().join(".local/share/applications")];
     let data = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     dirs.extend(data.split(':').map(|d| Path::new(d).join("applications")));
     dirs.iter()
@@ -693,11 +693,11 @@ pub fn profile_dir(exe: &str) -> Option<PathBuf> {
 /// home.
 fn base_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
-        Some(store::user_home().join("Library/Application Support"))
+        Some(unbrowse_files::private::user_home().join("Library/Application Support"))
     } else if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()).or_else(|| Some(store::user_home().join(".config")))
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()).or_else(|| Some(unbrowse_files::private::user_home().join(".config")))
     }
 }
 

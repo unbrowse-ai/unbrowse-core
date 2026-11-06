@@ -24,13 +24,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
     // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
     // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
-    let reworded = found.is_empty() && !url.is_empty() && read_only_goal(&goal);
+    let reworded = found.is_empty() && !url.is_empty() && unbrowse_learn::goal::only_reads(&goal);
     let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
     // Else a route learned on another page of the same collection (`/prices/bitcoin` for `/prices/ethereum`) that
     // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
     // does; bitcoin's own price doesn't).
     let subject = learn::subject_of(&url, &goal);
-    let sibling = found.is_empty() && !subject.is_empty() && read_only_goal(&goal);
+    let sibling = found.is_empty() && !subject.is_empty() && unbrowse_learn::goal::only_reads(&goal);
     let found = if sibling { sibling_routes(&routes, &goal, &url) } else { found };
     let reworded = reworded || sibling;
     // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
@@ -57,11 +57,11 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
     let tries: Vec<store::Route> = found
         .iter()
-        .filter(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write) && r.judged.wrong_for(&url).is_none())
+        .filter(|r| route_can_reuse_for_url(r, &url) && !(unbrowse_learn::goal::opens_with_a_read(&goal) && r.write) && r.judged.wrong_for(&url).is_none())
         .map(|r| (*r).clone())
         .collect();
     for (n, route) in tries.into_iter().enumerate() {
-        if n > 0 && (route.write || !read_only_goal(&goal)) {
+        if n > 0 && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
             break;
         }
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
@@ -159,7 +159,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
-        Ok((route, _)) if route.write && read_only_goal(&goal) => {
+        Ok((route, _)) if route.write && unbrowse_learn::goal::only_reads(&goal) => {
             let _ = store::delete_route(&route.id);
             Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
         }
@@ -170,7 +170,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             Err(format!("loading the page only finds the call an agent judged wrong for it ({why}): drive the page to what you want, and the call your steps send becomes the route"))
         }
         // Or a call an agent renamed to say it does something else: it isn't this goal's answer on any page.
-        Ok((route, _)) if route.judged.named && goal_words(&route.what) != goal_words(&goal) => {
+        Ok((route, _)) if route.judged.named && unbrowse_learn::goal::words(&route.what) != unbrowse_learn::goal::words(&goal) => {
             Err(format!("loading the page only finds a call an agent said does something else (\"{}\"): drive the page to what you want, and the call your steps send becomes the route", route.what))
         }
         other => other,
@@ -310,7 +310,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     if found.is_empty() {
         return Ok((None, Vec::new(), Skipped::default()));
     }
-    let said = goal_words(goal);
+    let said = unbrowse_learn::goal::words(goal);
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
     // The sites' own policies, read at most once an epoch (R4.17): a delisted site's entries and ones under its floor
     // are never called.
@@ -323,7 +323,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             && node.share.refused(&v.proven.listing.content_id).is_none()
     };
     let (candidates, others): (Vec<_>, Vec<_>) =
-        found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said);
+        found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && unbrowse_learn::goal::words(&v.proven.listing.terms.description) == said);
     let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate {
@@ -338,7 +338,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
         Err(_) => false,
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(writes_goal(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
@@ -353,7 +353,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             continue;
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
-        match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal), body.fields.clone()).await {
+        match call_entry(node, a, &entry, body.inputs.clone(), url, !unbrowse_learn::goal::asks_a_change(goal), body.fields.clone()).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
                 let reputation = reputation_json(&ranking, &entry);
                 let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
@@ -401,13 +401,13 @@ pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
 /// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
 pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
-    let said = goal_words(goal);
+    let said = unbrowse_learn::goal::words(goal);
     let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
     let on = site_of_url(url);
     routes
         .iter()
         // A route made from another contributor's body is said by its call; the goal finds it by its listing's words.
-        .filter(|r| !said.is_empty() && (goal_words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| goal_words(&f.listed_as) == said)))
+        .filter(|r| !said.is_empty() && (unbrowse_learn::goal::words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| unbrowse_learn::goal::words(&f.listed_as) == said)))
         .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
 }
@@ -489,31 +489,9 @@ pub(super) fn holds_goal(data: &Value, goal: &str) -> bool {
     unbrowse_learn::goal::holding(data, &fields, &[]).has_shapes()
 }
 
-pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
-}
-
-/// Whether `goal` only reads — it asks to see something, not to change it. A read goal must never auto-call or
-/// auto-learn a route that writes (#25): a background write call that merely sits on the page is not the answer to
-/// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
-pub(super) fn read_only_goal(goal: &str) -> bool {
-    const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
-    let words = goal_words(goal);
-    READS.iter().any(|w| words.contains(*w)) && !writes_goal(goal)
-}
-
-/// Whether `goal` asks for a change in its own words ("buy", "post", "cancel"). Another contributor's route that
-/// writes runs, paid for without the owner, only for a goal that asks for a change: a goal that names none, however
-/// it is worded, only reads.
-pub(super) fn writes_goal(goal: &str) -> bool {
-    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
-    let words = goal_words(goal);
-    WRITES.iter().any(|w| words.contains(*w))
-}
-
 /// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
 pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Route> {
-    if read_only_goal(goal) {
+    if unbrowse_learn::goal::only_reads(goal) {
         return found.into_iter().filter(|r| !r.write).collect();
     }
     found

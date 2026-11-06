@@ -48,8 +48,24 @@ pub fn home(os: Os) -> PathBuf {
         Os::Linux => PathBuf::from("/var/lib").join(NAME),
         Os::Mac => PathBuf::from("/Users").join(NAME),
         // Windows makes a profile only at a user's first logon, so the agent's settings live in a folder of their own.
-        Os::Windows => PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("Unbrowse").join("agent"),
+        Os::Windows => windows_home(std::env::var("ProgramData").ok().as_deref()),
     }
+}
+
+/// The agent's folder on Windows, under `program_data` (`ProgramData`) when that is a plain path on a drive, else under
+/// `C:\ProgramData`. The folder is written into the Administrator shell's script, so a value whose characters could
+/// mean something there (a quote, `$`, `;`) is never used, and the script quotes it besides.
+pub fn windows_home(program_data: Option<&str>) -> PathBuf {
+    let plain = |p: &&str| {
+        let b = p.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '\\' | ' ' | '.' | '_' | '-' | '(' | ')'))
+    };
+    PathBuf::from(program_data.filter(plain).unwrap_or(r"C:\ProgramData")).join("Unbrowse").join("agent")
+}
+
+/// `s` as a PowerShell string literal: in single quotes, each quote doubled, so nothing in it is read as script.
+pub fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// One step that needs the machine's admin: a program and its arguments, and what goes to its stdin (a secret never
@@ -68,6 +84,15 @@ fn step(what: &str, argv: &[&str]) -> Step {
     Step { what: what.into(), argv: argv.iter().map(|s| s.to_string()).collect(), stdin: None, make: true }
 }
 
+/// The agent user's login shell: none.
+pub const NO_SHELL_LINUX: &str = "/usr/sbin/nologin";
+pub const NO_SHELL_MAC: &str = "/usr/bin/false";
+
+/// The step that takes the agent user's login shell away, run on every install.
+fn no_shell(argv: &[&str]) -> Step {
+    Step { make: false, ..step(&format!("give {NAME} no login shell"), argv) }
+}
+
 /// A user name the sudoers rule and the commands can carry as it is: letters, digits, `.`, `_` and `-`, not starting
 /// with `-`. Anything else could change what a sudoers line or a command means.
 pub fn plain_name(name: &str) -> Result<&str, String> {
@@ -83,9 +108,14 @@ pub fn plain_name(name: &str) -> Result<&str, String> {
 }
 
 /// The sudoers rule: the owner may run any program as the agent user, with no password. Nothing else: the agent user
-/// gets no rights at all, and nobody but the owner gets any over it.
+/// gets no rights at all, and nobody but the owner gets any over it. A program run as the agent user gets a terminal
+/// of sudo's own (`use_pty`), never the owner's: on the owner's terminal it could push keys in (`TIOCSTI`) that the
+/// owner's shell runs after it exits.
 pub fn sudoers_rule(owner: &str) -> Result<String, String> {
-    Ok(format!("# Written by `unbrowse-node agent-user install`: {owner} runs agents as {NAME}.\n{} ALL=({NAME}) NOPASSWD: ALL\n", plain_name(owner)?))
+    Ok(format!(
+        "# Written by `unbrowse-node agent-user install`: {owner} runs agents as {NAME}, each in a terminal of its own.\nDefaults>{NAME} use_pty\n{} ALL=({NAME}) NOPASSWD: ALL\n",
+        plain_name(owner)?
+    ))
 }
 
 /// The settings the agent user's programs read: where the node is, and the agent key's token.
@@ -122,7 +152,9 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
     Ok(match os {
         Os::Linux => vec![
             // A system user: no password, so no one logs in as it; its own group; no other group, so no sudo or admin.
-            step(&format!("make the user {NAME}, with no password and no groups but its own"), &["sudo", "useradd", "--system", "--user-group", "--create-home", "--home-dir", &home_s, "--shell", "/bin/sh", "--comment", "Unbrowse agents", NAME]),
+            step(&format!("make the user {NAME}, with no password and no groups but its own"), &["sudo", "useradd", "--system", "--user-group", "--create-home", "--home-dir", &home_s, "--shell", NO_SHELL_LINUX, "--comment", "Unbrowse agents", NAME]),
+            // No login shell, on an older install's user too: `run` starts `sh -c` itself, and no one logs in as it.
+            no_shell(&["sudo", "usermod", "--shell", NO_SHELL_LINUX, NAME]),
             step(&format!("keep {home_s} to {NAME} alone"), &["sudo", "chmod", "0700", &home_s]),
             write_env(["sudo", "-u", NAME, "-H", "sh", "-c", "umask 077 && cat > \"$1\"", "sh", &env_path].iter().map(|s| s.to_string()).collect()),
             sudoers,
@@ -138,7 +170,8 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
                 step("with its own group", &["sudo", "dscl", ".", "-create", &user, "PrimaryGroupID", &id]),
                 step("and no password, so no one logs in as it", &["sudo", "dscl", ".", "-create", &user, "Password", "*"]),
                 step("hidden from the login window", &["sudo", "dscl", ".", "-create", &user, "IsHidden", "1"]),
-                step("with a shell to run agents in", &["sudo", "dscl", ".", "-create", &user, "UserShell", "/bin/zsh"]),
+                // No login shell, on an older install's user too: `run` starts `sh -c` itself, and no one logs in as it.
+                no_shell(&["sudo", "dscl", ".", "-create", &user, "UserShell", NO_SHELL_MAC]),
                 step("and its home", &["sudo", "dscl", ".", "-create", &user, "NFSHomeDirectory", &home_s]),
                 step(&format!("make {home_s}"), &["sudo", "mkdir", "-p", &home_s]),
                 step(&format!("give {home_s} to {NAME}"), &["sudo", "chown", &format!("{id}:{id}"), &home_s]),
@@ -166,11 +199,16 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
                 ),
                 ps(
                     &format!("make {home_s}, for {NAME} and {owner} alone"),
-                    &format!("New-Item -ItemType Directory -Force -Path '{home_s}' | Out-Null; icacls '{home_s}' /inheritance:r /grant:r '{NAME}:(OI)(CI)F' '{owner}:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' | Out-Null"),
+                    &format!(
+                        "New-Item -ItemType Directory -Force -Path {h} | Out-Null; icacls {h} /inheritance:r /grant:r {agent} {owner} 'SYSTEM:(OI)(CI)F' | Out-Null",
+                        h = ps_quote(&home_s),
+                        agent = ps_quote(&format!("{NAME}:(OI)(CI)F")),
+                        owner = ps_quote(&format!("{owner}:(OI)(CI)F")),
+                    ),
                     None,
                     true,
                 ),
-                ps(&format!("write the agent's settings to {env_path}"), &format!("[IO.File]::WriteAllText('{env_path}', [Console]::In.ReadToEnd())"), Some(env.to_string()), false),
+                ps(&format!("write the agent's settings to {env_path}"), &format!("[IO.File]::WriteAllText({}, [Console]::In.ReadToEnd())", ps_quote(&env_path)), Some(env.to_string()), false),
             ]
         }
     })
@@ -192,7 +230,7 @@ pub fn remove_steps(os: Os) -> Vec<Step> {
         ],
         Os::Windows => vec![Step {
             what: format!("remove the local user {NAME} and {home_s}"),
-            argv: ["powershell", "-NoProfile", "-NonInteractive", "-Command", &format!("Remove-LocalUser -Name '{NAME}'; Remove-Item -Recurse -Force -Path '{home_s}'")].iter().map(|s| s.to_string()).collect(),
+            argv: ["powershell", "-NoProfile", "-NonInteractive", "-Command", &format!("Remove-LocalUser -Name '{NAME}'; Remove-Item -Recurse -Force -Path {}", ps_quote(&home_s))].iter().map(|s| s.to_string()).collect(),
             stdin: None,
             make: true,
         }],
@@ -211,7 +249,7 @@ pub fn run_argv(program: &[String]) -> Vec<String> {
 /// started with another user's logon gets that user's environment, not this one's) and runs the program with its
 /// arguments as they are. The inner script goes as `-EncodedCommand`, so no argument is read as script again.
 pub fn run_windows_script(program: &[String]) -> String {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let quote = |s: &str| ps_quote(s);
     let env = home(Os::Windows).join(ENV_FILE).to_string_lossy().to_string();
     let call = program.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let inner = format!(
@@ -381,9 +419,42 @@ mod tests {
     fn the_sudoers_rule_names_the_owner_and_grants_only_the_agent_user() {
         let rule = sudoers_rule("lewis").unwrap();
         let lines: Vec<&str> = rule.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(lines, ["lewis ALL=(unbrowse-agent) NOPASSWD: ALL"]);
+        assert_eq!(lines, ["Defaults>unbrowse-agent use_pty", "lewis ALL=(unbrowse-agent) NOPASSWD: ALL"]);
         for bad in ["lewis ALL=(ALL)", "a,b", "-x", "", "x\nroot ALL=(ALL) ALL", "%admin"] {
             assert!(sudoers_rule(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// External security review round 3, 2026-11-04. The agent user has no login shell (an install from before this
+    /// takes it away too), and what it runs gets a terminal of sudo's own, never the owner's, where it could push keys
+    /// in that the owner's shell runs after it exits.
+    #[test]
+    fn the_agent_user_has_no_login_shell_and_no_terminal_of_the_owners() {
+        for (os, no_shell) in [(Os::Linux, NO_SHELL_LINUX), (Os::Mac, NO_SHELL_MAC)] {
+            let steps = install_steps(os, "lewis", "", Some(450)).unwrap();
+            let joined = steps.iter().map(|s| s.argv.join(" ")).collect::<Vec<_>>().join("\n");
+            assert!(!joined.contains("/bin/sh ") && !joined.contains("/bin/zsh"), "{os:?}: no login shell: {joined}");
+            assert!(steps.iter().any(|s| !s.make && s.argv.iter().any(|a| a == no_shell)), "{os:?}: taken away on every install, an older user's too");
+        }
+        let rule = sudoers_rule("lewis").unwrap();
+        assert!(rule.lines().any(|l| l == "Defaults>unbrowse-agent use_pty"), "{rule}");
+    }
+
+    /// External security review round 3, 2026-11-04. The Windows folder is never a value of the environment that could
+    /// mean something in the Administrator shell's script, and every path the script carries is quoted.
+    #[test]
+    fn no_environment_value_is_read_as_script_in_the_admin_shell() {
+        let sly = r"C:\ProgramData'; Remove-Item -Recurse -Force C:\Users; '";
+        let default = windows_home(None);
+        assert!(default.starts_with(r"C:\ProgramData"));
+        assert_eq!(windows_home(Some(sly)), default, "a value with a quote and a ; is never used");
+        assert_eq!(windows_home(Some("$(evil)")), default);
+        assert!(windows_home(Some(r"D:\Data")).starts_with(r"D:\Data"), "a plain path is");
+        assert_eq!(ps_quote("it's"), "'it''s'");
+        let scripts: Vec<String> = install_steps(Os::Windows, "lewis", "", None).unwrap().into_iter().chain(remove_steps(Os::Windows)).map(|s| s.argv.join(" ")).collect();
+        let home = home(Os::Windows).to_string_lossy().to_string();
+        for s in scripts.iter().filter(|s| s.contains(&home)) {
+            assert!(s.match_indices(&home).all(|(i, _)| s[..i].ends_with('\'')), "the folder only ever starts a quoted string: {s}");
         }
     }
 

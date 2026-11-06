@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use common::flow::{browse, checkout_request, Run};
 use common::shop;
 use unbrowse_learn::provenance::At;
-use unbrowse_learn::{build, replay_http, Class, Loc, ReplayError};
+use unbrowse_learn::replay::{replay, HttpFetch};
+use unbrowse_learn::{build, Class, Loc, ReplayError};
 
 fn inputs(user: &str, query: &str, note: &str) -> HashMap<String, String> {
     HashMap::from([
@@ -31,7 +32,7 @@ fn http_replay_adds_to_cart_for_a_new_user_and_query() {
 
     // A different user, a different search: every token, cookie and ID must come from the new
     // responses, or the shop refuses the request.
-    let run = replay_http(&g, &inputs("erin", "purple socks", "-")).unwrap();
+    let run = replay(&g, &inputs("erin", "purple socks", "-"), &mut HttpFetch::new().unwrap()).unwrap();
     let paths: Vec<String> = run.steps.iter().map(|(u, _)| u.split_once("//").unwrap().1.split_once('/').unwrap().1.to_string()).collect();
     assert_eq!(paths, ["", "api/guest", "api/login", "api/search?q=purple+socks", "api/cart"]);
     let body: serde_json::Value = serde_json::from_str(run.target.response_body.as_deref().unwrap()).unwrap();
@@ -51,7 +52,7 @@ fn http_replay_fails_when_a_source_is_wrong() {
     let Class::Derived { origin } = &mut csrf.class else { panic!() };
     origin.at = At::Text { before: "<title>".into(), after: "<".into(), nth: 0 };
 
-    match replay_http(&g, &inputs("erin", "purple socks", "-")) {
+    match replay(&g, &inputs("erin", "purple socks", "-"), &mut HttpFetch::new().unwrap()) {
         Err(ReplayError::Failed { status: 403, body, .. }) => assert!(body.contains("bad csrf"), "{body}"),
         other => panic!("expected the shop to refuse, got {other:?}"),
     }
@@ -68,7 +69,7 @@ fn http_replay_never_passes_off_a_value_the_page_computes() {
     assert!(g.provisional);
     let checkout = g.steps.last().unwrap();
     assert!(checkout.fields.iter().any(|f| f.loc == Loc::Header("x-sig".into()) && matches!(f.class, Class::Unconfirmed { .. })));
-    match replay_http(&g, &inputs("erin", "purple socks", "door")) {
+    match replay(&g, &inputs("erin", "purple socks", "door"), &mut HttpFetch::new().unwrap()) {
         Err(ReplayError::Failed { step: 6, status: 403, body, .. }) => assert!(body.contains("bad signature"), "{body}"),
         other => panic!("expected the checkout to fail on its signature, got {other:?}"),
     }

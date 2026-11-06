@@ -81,7 +81,7 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
             req.headers_mut().insert(k, v);
         }
     }
-    let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR);
+    let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_path(&host), &unbrowse_files::JAR);
     if let Some(cookie) = jar_cookie(&s.url, &jar) {
         if let Ok(v) = HeaderValue::from_str(&cookie) {
             req.headers_mut().insert("cookie", v);

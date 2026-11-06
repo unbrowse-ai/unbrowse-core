@@ -5,13 +5,14 @@
 //! - **from serving**: the serving share of lines that named this node as a server (R4.3);
 //! - **from verifying**: what its stake earned from route pools (R6.26), collected and still to collect.
 //!
-//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the bond is short)
-//! covers every role a claim paid it in. A claim's take is split between roles by what each role was owed in that
-//! transaction, read from its own `Claimed` and `Pooled` events with the contract's arithmetic, and a pool collection is
-//! all verifying. A vesting tranche is withdrawable
-//! once `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes
-//! everything vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the
-//! wallet's `vestingOf` and `vestedOf`.
+//! Settlement vests each earner's take of a claim once, so one `Vesting` (and one `BondWithheld` while the wallet lists,
+//! whether the withheld half was swapped then or waits as USDC) covers every role a claim paid it in. A claim's take is
+//! split between roles by what each role was owed in that transaction, read from its own `Claimed` and `Pooled` events
+//! with the contract's arithmetic, and a pool collection is all verifying. A vesting tranche is withdrawable once
+//! `VEST_EPOCHS` have passed, and withdrawn once a `VestedWithdrawn` came after that, since a withdrawal takes everything
+//! vested: so each role's vesting, withdrawable and withdrawn sums are exact, and the roles add up to the wallet's
+//! `vestingOf` and `vestedOf`. Withheld USDC that waited is staked later by `stakeHeld`, whose `HeldStaked` is no new
+//! earning, so it isn't read here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,7 +35,8 @@ pub struct Line {
     pub withdrawable: f64,
     /// Already withdrawn to the wallet.
     pub withdrawn: f64,
-    /// Withheld into the bond as UNB while the bond was short (R6.8): not USDC to withdraw.
+    /// Withheld into the bond (R6.8, R6.9): staked as UNB, or USDC waiting to be when the claim couldn't swap it. Not
+    /// USDC to withdraw.
     pub to_bond: f64,
     /// Earned on the chain and not yet collected (a route pool's): collecting it vests it.
     pub uncollected: f64,
@@ -76,6 +78,62 @@ pub fn line_take(amount: U256, skill: bool, pooled: U256) -> U256 {
     }
 }
 
+/// One claimed line, as the contributor of its entry was paid for it: the line's transaction, the entry's contributor,
+/// and its take ([`line_take`]: a skill's author share, or the contributor share less what the route's pool took in
+/// that transaction since the line before it).
+pub struct Take {
+    pub tx: FixedBytes<32>,
+    pub contributor: Address,
+    pub take: U256,
+}
+
+/// Every claimed line of `d` since it was deployed, as its contributor was paid: the one reading of "what a
+/// contributor earned" the Wallet screen, the leaderboard and Earnings all show.
+pub async fn takes(p: &impl Provider, d: &chain::Deployment) -> Result<Vec<Take>, String> {
+    let s = LeanSettlement::new(d.settlement, p);
+    let stakes = chain::stakes_of(p, d).await?;
+    let e = |x: alloy::contract::Error| x.to_string();
+    let sf = |sig: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(sig);
+    let mut by_tx: HashMap<FixedBytes<32>, Vec<alloy::rpc::types::Log>> = HashMap::new();
+    for l in chain::logs(p, sf(LeanSettlement::Claimed::SIGNATURE_HASH), d.block, None).await? {
+        if let Some(t) = l.transaction_hash {
+            by_tx.entry(t).or_default().push(l);
+        }
+    }
+    let mut pooled_by_tx: HashMap<FixedBytes<32>, Vec<(u64, FixedBytes<32>, U256)>> = HashMap::new();
+    let pf = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Pooled::SIGNATURE_HASH);
+    for l in chain::logs(p, pf, d.block, None).await? {
+        let (Some(t), Some(i)) = (l.transaction_hash, l.log_index) else { continue };
+        if let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) {
+            pooled_by_tx.entry(t).or_default().push((i, ev.route, ev.amount));
+        }
+    }
+    let mut entries: HashMap<FixedBytes<32>, (Address, bool, FixedBytes<32>)> = HashMap::new();
+    let mut out = Vec::new();
+    for (tx, lines) in by_tx.iter_mut() {
+        lines.sort_by_key(|l| l.log_index);
+        let mut prev = None;
+        for l in lines.iter() {
+            let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
+            let idx = l.log_index.unwrap_or(0);
+            #[allow(clippy::map_entry)] // the value is read from the chain between the check and the insert
+            if !entries.contains_key(&ev.entryId) {
+                let en = s.entry(ev.entryId).call().await.map_err(e)?;
+                let route = s.entryRoute(ev.entryId).call().await.map_err(e)?;
+                entries.insert(ev.entryId, (en.contributor, en.domainHash.is_zero(), route));
+            }
+            let (contributor, skill, route) = entries[&ev.entryId];
+            let took = pooled_by_tx
+                .get(tx)
+                .map(|ps| ps.iter().filter(|(i, r, _)| *r == route && *i < idx && prev.is_none_or(|p| *i > p)).fold(U256::ZERO, |t, (_, _, a)| t + *a))
+                .unwrap_or_default();
+            out.push(Take { tx: *tx, contributor, take: line_take(ev.amount, skill, took) });
+            prev = Some(idx);
+        }
+    }
+    Ok(out)
+}
+
 /// A tranche's state at epoch `now`, with withdrawals made at epochs `outs` (sorted): vesting, withdrawable or
 /// withdrawn.
 pub fn tranche(e: u64, vest: u64, now: u64, outs: &[u64]) -> u8 {
@@ -102,45 +160,10 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     let sf = |sig: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(sig);
     let mine = |sig: FixedBytes<32>| sf(sig).topic1(me.into_word());
 
-    // What each transaction owed this wallet as a contributor, from its Claimed lines and the Pooled logs before each.
-    let mut by_tx: HashMap<FixedBytes<32>, Vec<alloy::rpc::types::Log>> = HashMap::new();
-    for l in chain::logs(&p, sf(LeanSettlement::Claimed::SIGNATURE_HASH), from, None).await? {
-        if let Some(t) = l.transaction_hash {
-            by_tx.entry(t).or_default().push(l);
-        }
-    }
-    let mut pooled_by_tx: HashMap<FixedBytes<32>, Vec<(u64, FixedBytes<32>, U256)>> = HashMap::new();
-    let pf = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Pooled::SIGNATURE_HASH);
-    for l in chain::logs(&p, pf, from, None).await? {
-        let (Some(t), Some(i)) = (l.transaction_hash, l.log_index) else { continue };
-        if let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) {
-            pooled_by_tx.entry(t).or_default().push((i, ev.route, ev.amount));
-        }
-    }
-    let mut entries: HashMap<FixedBytes<32>, (Address, bool, FixedBytes<32>)> = HashMap::new();
+    // What each transaction owed this wallet as a contributor.
     let mut owed: HashMap<FixedBytes<32>, Owed> = HashMap::new();
-    for (tx, lines) in by_tx.iter_mut() {
-        lines.sort_by_key(|l| l.log_index);
-        let mut prev = None;
-        for l in lines.iter() {
-            let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
-            let idx = l.log_index.unwrap_or(0);
-            #[allow(clippy::map_entry)] // the value is read from the chain between the check and the insert
-            if !entries.contains_key(&ev.entryId) {
-                let en = s.entry(ev.entryId).call().await.map_err(e)?;
-                let route = s.entryRoute(ev.entryId).call().await.map_err(e)?;
-                entries.insert(ev.entryId, (en.contributor, en.domainHash.is_zero(), route));
-            }
-            let (contributor, skill, route) = entries[&ev.entryId];
-            if contributor == me {
-                let took = pooled_by_tx
-                    .get(tx)
-                    .map(|ps| ps.iter().filter(|(i, r, _)| *r == route && *i < idx && prev.is_none_or(|p| *i > p)).fold(U256::ZERO, |t, (_, _, a)| t + *a))
-                    .unwrap_or_default();
-                owed.entry(*tx).or_default().routes += line_take(ev.amount, skill, took);
-            }
-            prev = Some(idx);
-        }
+    for t in takes(&p, &d).await?.into_iter().filter(|t| t.contributor == me) {
+        owed.entry(t.tx).or_default().routes += t.take;
     }
 
     // Pool collections: verifying.

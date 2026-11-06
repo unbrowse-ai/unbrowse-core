@@ -1,12 +1,11 @@
 import { Browser, type BrowserOptions } from "./browser.js";
-import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
+import { CALL_WAIT_MS, primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { StartOptions } from "./start.js";
-import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { LinkPreview, BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoPagesOptions, DoResult, JudgeResult, Judgment, Json, PageAsk, PagesResult, LearnedRoute, Login, NetworkOffers, NetworkSkipped, PaymentRefused, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
-const DEFAULT_TIMEOUT_MS = 330_000;
 
 export type UnbrowseNodeOptions = {
   /** The agent token from the setup the Unbrowse app shows when it makes the key. Defaults to `UNBROWSE_AGENT_TOKEN`. */
@@ -62,6 +61,7 @@ function toRoute(r: W.Route): Route {
       contributor: r.contributor,
       fee: r.fee,
       ...(typeof r.over_max === "string" && { overMax: r.over_max }),
+      ...(r.link && { link: r.link }),
       ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
   }
@@ -158,7 +158,7 @@ export class UnbrowseNode {
     this.line = {
       baseUrl: this.baseUrl,
       token: opts.token ?? env("UNBROWSE_AGENT_TOKEN"),
-      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     };
     // The address goes to the start only when it was named: else the start finds it from the home and port it's given.
@@ -357,6 +357,21 @@ export class UnbrowseNode {
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
     return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs), ...(opts.fields?.length && { fields: opts.fields }) }, opts.signal));
+  }
+
+  /**
+   * What an `unbrowse://` link names: a site's routes, or one route, as the network lists them and the chain proves
+   * them. Nothing is called or paid; `call` a route by its id afterwards. A link that isn't one is refused.
+   */
+  async open(link: string): Promise<LinkPreview> {
+    const r = await this.primitive("unbrowse_open", { link });
+    return {
+      link: r.link,
+      site: r.site,
+      ...(r.entry && { entry: r.entry }),
+      routes: (r.routes ?? []).map(toRoute),
+      ...(r.unavailable && { unavailable: r.unavailable }),
+    };
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */

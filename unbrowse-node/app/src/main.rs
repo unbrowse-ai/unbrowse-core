@@ -38,6 +38,7 @@ mod rank;
 mod recipe;
 mod report;
 mod reserve;
+mod routelink;
 mod rpc;
 mod run;
 mod share;
@@ -118,7 +119,7 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &store::user_home()).then_some(keychain);
+        let migrate = takes_keychain_key(&store::home(), &unbrowse_files::private::user_home()).then_some(keychain);
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
     Ok(Box::new(keychain))
@@ -212,7 +213,7 @@ struct SiteView {
 }
 
 fn sites() -> Vec<SiteView> {
-    let Ok(dir) = std::fs::read_dir(store::home().join("profiles")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(store::profiles_dir()) else { return Vec::new() };
     let mut out: Vec<SiteView> = dir
         .flatten()
         .filter_map(|e| {
@@ -234,7 +235,7 @@ struct SessionView {
 }
 
 fn sessions() -> Vec<SessionView> {
-    let Ok(dir) = std::fs::read_dir(store::home().join("jars")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(store::jars_dir()) else { return Vec::new() };
     let mut out: Vec<SessionView> = dir
         .flatten()
         .filter_map(|e| {
@@ -256,7 +257,7 @@ fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
-    std::fs::remove_file(store::home().join("jars").join(format!("{host}.json"))).map_err(|e| e.to_string())
+    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())
 }
 
 // ---- settings ----
@@ -296,16 +297,26 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
+    let kept = route.clone();
     let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()])).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
         Err(_) => started.failed(),
     });
+    // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
+    // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
+    if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
+        if let Some(why) = &res.refused {
+            node.share.set_aside(&f.content_id, why);
+            share::drop_cached(node, &kept).await;
+        }
+    }
     node.events.emit("activity", ());
     r
 }
@@ -402,9 +413,12 @@ fn node_vault(node: St) -> Result<vault::Keep, String> {
 /// The window's import. A login saved in an app asks the web which site it belongs to, off the node's async threads.
 async fn vault_import(node: St<'_>, text: String) -> Result<vault::Imported, String> {
     let keep = node_vault(node)?;
+    let n = node.clone();
+    let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut apps = applinks::AppSites::new();
-        vault::import(&keep, &text, "You", &mut |a| apps.site(a))
+        // The owner confirms which site each app's logins go to, in the node's own question.
+        vault::import_confirming_apps(&keep, &text, "You", &mut |a| apps.site(a), &mut |q| rt.block_on(owner_dialog::ask(n.key().ok(), q)))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -574,7 +588,7 @@ fn wallet_cli(args: &[String]) -> i32 {
         eprintln!("couldn't read the words from stdin: {e}");
         return 1;
     }
-    match root_store().and_then(|keys| restore_root(keys.as_ref(), &words)) {
+    match root_store().and_then(|keys| restore_from_shell(keys.as_ref(), root_in_file(), &words)) {
         Ok(RestoreView { address, previous: Some(p) }) => {
             println!("restored {address}; the key for {p} is kept in the Keychain");
             0
@@ -595,10 +609,30 @@ fn wallet_cli(args: &[String]) -> i32 {
 /// out only on the owner's yes in the node's own dialog, like `wallet_export`. A key kept in a file (`root_in_file`)
 /// is open to this user's programs already, and the dialog would guard nothing.
 fn shell_export_allowed(keys: &dyn KeyStore, key_in_file: bool) -> Result<(), String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+}
+
+/// The owner's yes for something a shell's command does with the node's key from its store, with no node and no token
+/// (a backup written, the key replaced, a new agent key made): asked when the OS keystore keeps the key from other
+/// programs, as the node asks for the same commands sent with its token. A key kept in a file (`key_in_file`) is open
+/// to this user's programs already, and asking would guard nothing.
+fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Result<(), String> {
     if key_in_file {
         return Ok(());
     }
-    owner_dialog::ask_blocking(keys, "Something on this computer is asking Unbrowse to write a backup of this node's key, which opens its wallet, to a file. Allow it only if you ran `unbrowse-node wallet export` yourself just now.")
+    owner_dialog::ask_blocking(keys, question)
+}
+
+/// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
+fn restore_from_shell(keys: &dyn KeyStore, key_in_file: bool, words: &str) -> Result<RestoreView, String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet restore` yourself just now.")?;
+    restore_root(keys, words)
+}
+
+/// `wallet import <file>`, from a shell: the key in a backup, in the node's key's place, on the owner's yes.
+fn import_from_shell(keys: &dyn KeyStore, key_in_file: bool, backup: &str, passphrase: &str) -> Result<RestoreView, String> {
+    shell_owner_yes(keys, key_in_file, "Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. Allow it only if you ran `unbrowse-node wallet import` yourself just now.")?;
+    import_root(keys, backup, passphrase)
 }
 
 /// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
@@ -626,12 +660,12 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             }
             let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| e.to_string())?;
             let v = export_root(&root, pass)?;
-            write_private(path, v.backup.as_bytes())?;
+            unbrowse_files::private::create_new(path, v.backup.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
             let backup = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
-            Ok(match import_root(keys.as_ref(), &backup, pass)? {
+            Ok(match import_from_shell(keys.as_ref(), root_in_file(), &backup, pass)? {
                 RestoreView { address, previous: Some(p) } => format!("restored {address}; the key for {p} is kept beside it. Sign in again: a sign-in names the key it was made for"),
                 RestoreView { address, previous: None } => format!("restored {address}"),
             })
@@ -647,17 +681,6 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             1
         }
     }
-}
-
-/// Writes a new file only its owner can read; one already there is never written over.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| e.to_string())
 }
 
 /// The address of the root key in `keys`, if it has one: read, never made, so a look at the address never creates a
@@ -832,17 +855,15 @@ async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
     done(node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
 }
 
-/// The owner's linked wallet, where withdrawals go: earnings never wait at the node's own address.
-fn payout_wallet(node: St) -> Option<alloy::primitives::Address> {
-    link::signed_in(node).and_then(|l| l.owner.parse().ok())
-}
-
 async fn withdraw(node: St<'_>) -> Result<String, String> {
-    done(node, chain::withdraw_to(&node.chain, node.key()?, payout_wallet(node)).await).await
+    // The owner's linked wallet, once confirmed, is where withdrawals go: earnings never wait at the node's own address.
+    let to = link::payout(node).await?;
+    done(node, chain::withdraw_to(&node.chain, node.key()?, to).await).await
 }
 
 async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
-    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, payout_wallet(node)).await?;
+    let to = link::payout(node).await?;
+    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, to).await?;
     node.events.emit("activity", ());
     Ok(tx.unwrap_or_default())
 }
@@ -885,7 +906,7 @@ async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
 
 async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
     let key = chain::route_key(id)?;
-    run_check_through_with(node, id, check_through(node, &autostake::load(), key), inputs).await
+    run_check_through_with(node, id, check_through(node, &autostake::load()?, key), inputs).await
 }
 
 /// The entry route `key` is checked through: the one the agent picked, else a body listed for the route whose signed
@@ -958,7 +979,7 @@ async fn verify_pass(node: &Arc<Node>) {
         let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
-        let mut book = autostake::load();
+        let Ok(mut book) = autostake::load() else { return };
         // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
         let through = check_through(node, &book, key);
         // A check pays the fee, never under the listed price (R6.29).
@@ -1339,8 +1360,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
-/// reported after.
+/// (`chain::burn_batch`) and any withheld USDC still waiting to be staked (`chain::stake_held`). One claim that fails
+/// doesn't hold up the others: each is tried, and the first failure is reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
@@ -1362,6 +1383,10 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     count(watchtower::claim_watched(node, when).await);
     // The burn batch is no claim, so it isn't counted, but its failure is said like one.
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
+        failed.get_or_insert(e);
+    }
+    // Withheld USDC a claim couldn't swap waits until this wallet swaps it into stake (R6.9).
+    if let Err(e) = chain::stake_held(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -1420,6 +1445,14 @@ fn agent_new(args: &[String]) -> i32 {
 
 /// A new agent key from a shell, authorised on the chain when the node is on the network, with its one-time setup.
 fn new_agent_key(keys: &(dyn KeyStore + Send + Sync), name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
+    new_agent_key_in(keys, root_in_file(), name, cap, days)
+}
+
+/// `new_agent_key`, with `key_in_file` saying whether the root key is in a file this user's programs read already: when
+/// it isn't, a new key that can spend waits on the owner's yes, as `agent_create` does.
+fn new_agent_key_in(keys: &(dyn KeyStore + Send + Sync), key_in_file: bool, name: &str, cap: f64, days: u64) -> Result<(agents::Agent, String), String> {
+    let shown = name.chars().take(60).collect::<String>();
+    shell_owner_yes(keys, key_in_file, &format!("Something on this computer is asking Unbrowse to make a new agent key, \"{shown}\", that may spend up to {cap} USDC an epoch for {days} days, and to hand back its token. Allow it only if you ran `unbrowse-node` to make it yourself just now."))?;
     let _ = open_identity(keys);
     let (mut agent, setup) = agents::create(keys, name, cap, days, store::api_port())?;
     // A local node writes nothing to the chain (R1.35), as `agent_create` doesn't: joining grants the key
@@ -1876,11 +1909,21 @@ fn set_passphrase(keys: &dyn KeyStore) -> Result<String, String> {
     }
     let root = unbrowse_core::RootKey::load(keys).map_err(|e| e.to_string())?;
     let had = owner_dialog::passphrase(keys);
-    if let Ok(Some(record)) = &had {
-        let now = tty::read_secret("The owner passphrase set now: ")?;
-        if !owner_dialog::check(record, &now)? {
-            return Err("that isn't the owner passphrase set now: nothing was changed".into());
+    match &had {
+        // Changing it takes the one set now, typed on this terminal.
+        Ok(Some(record)) => {
+            let now = tty::read_secret("The owner passphrase set now: ")?;
+            if !owner_dialog::check(record, &now)? {
+                return Err("that isn't the owner passphrase set now: nothing was changed".into());
+            }
         }
+        // Setting the first one (or one in place of a record the node refuses) is the owner's to do as well: a program
+        // running as this user that set one would answer every question the node asks on a terminal. It takes the
+        // owner's yes in the dialog, or with no screen a code shown on this terminal and typed back.
+        _ => owner_dialog::ask_present(
+            "Something on this computer is asking to set the owner passphrase of this Unbrowse node, which answers for you whenever the node can't show a dialog. Allow it only if you ran `unbrowse-node passphrase` yourself just now.",
+        )
+        .map_err(|e| format!("{e}: no passphrase was set"))?,
     }
     let min = unbrowse_core::owner_pass::MIN_CHARS;
     let new = tty::read_secret(&format!("A new owner passphrase ({min} characters or more; keep it in your head, never in a file an agent reads): "))?;
@@ -2081,7 +2124,7 @@ fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Resu
     // Agents set up as the owner's user hold their tokens in the owner's files, where any program of that user reads them.
     let found: Vec<(std::path::PathBuf, agents::Agent)> = {
         let tokens: Vec<String> = live.iter().map(|a| agents::token_of(&root, a)).collect();
-        agent_user::token_copies(&store::user_home(), &data, &tokens, 3)
+        agent_user::token_copies(&unbrowse_files::private::user_home(), &data, &tokens, 3)
             .into_iter()
             .filter_map(|p| {
                 let text = std::fs::read_to_string(&p).ok()?;
@@ -2824,7 +2867,8 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
     let passkeys = if json { passkey::count_in(text) } else { 0 };
     let keep = cli_vault_keep()?;
     let mut apps = applinks::AppSites::new();
-    let logins = match vault::import(&keep, text, "You", &mut |a| apps.site(a)) {
+    let keys = root_store()?;
+    let logins = match vault::import_confirming_apps(&keep, text, "You", &mut |a| apps.site(a), &mut |q| owner_dialog::ask_blocking(keys.as_ref(), &q)) {
         Ok(done) => done,
         // A file of passkeys alone: the passkeys below are all it holds.
         Err(_) if passkeys > 0 => vault::Imported::default(),
@@ -3070,8 +3114,13 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
     match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
         Some(c) => {
             // A secret the node can't take back goes out only on the owner's yes in the node's own dialog: the token
-            // that reached here proves only that the caller runs as this user.
-            if let Some(question) = commands::asks_the_owner(cmd, &a).filter(|_| c.has_its_arguments(&a)) {
+            // that reached here proves only that the caller runs as this user. A call missing an argument such a
+            // command needs is refused by name, with no dialog and without running.
+            let a = commands::under_current_names(cmd, a);
+            if let Some(question) = commands::asks_the_owner(cmd, &a) {
+                if !c.has_its_arguments(&a) {
+                    return Err(OwnerError::Failed(format!("{cmd} is missing an argument it needs: nothing was done")));
+                }
                 owner_dialog::ask(node.key().ok(), question).await.map_err(OwnerError::Failed)?;
             }
             c.run(node, &a).await
@@ -3413,6 +3462,8 @@ fn main() {
     }
     passkey::announce();
     autolist::announce();
+    // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
+    browse::restore_holds();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -3598,6 +3649,64 @@ mod tests {
         assert_eq!(owner_dialog::asked_in_test().len(), 3, "and nothing is asked");
     }
 
+    /// External security review round 3, 2026-11-04. A program running as the owner could set the owner passphrase
+    /// itself while none was set (the default), then answer every question the node asks on a terminal. Setting the
+    /// first one takes the owner's yes too: the dialog, or with no screen a code shown on the terminal and typed back.
+    /// A no, a wrong code, or nothing typed, and no passphrase is set.
+    #[test]
+    fn setting_the_first_owner_passphrase_takes_the_owners_yes() {
+        let home = store::scratch_home("passphrase-first");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        let words = "an agent's own words";
+        owner_dialog::answer_in_test(Some(false));
+        tty::test::type_in(&[words, words]);
+        assert!(set_passphrase(&keys).is_err(), "the owner said no in the dialog");
+        assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "and none is set");
+        owner_dialog::answer_in_test(None);
+        tty::test::type_in(&["a guess", words, words]);
+        assert!(set_passphrase(&keys).is_err(), "no screen, and not the code the terminal showed");
+        tty::test::type_in(&[]);
+        assert!(set_passphrase(&keys).is_err(), "no screen and no terminal");
+        assert!(owner_dialog::passphrase(&keys).unwrap().is_none(), "still none set");
+        assert!(owner_dialog::asked_in_test().iter().all(|q| q.contains("set the owner passphrase")), "{:?}", owner_dialog::asked_in_test());
+        owner_dialog::answer_in_test(Some(true));
+        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        assert!(set_passphrase(&keys).unwrap().starts_with("set"), "the owner's yes in the dialog");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// External security review round 3, 2026-11-04. `wallet restore`, `wallet import` and `agent new` change what the
+    /// node's key does with no node and no token; with the key in a keystore that keeps it from other programs, each
+    /// waits on the owner's yes, as the same commands sent with the owner's token do. No dialog, or a no, and the key is
+    /// the one it was and no agent key is made.
+    #[test]
+    fn the_shell_replaces_the_key_or_makes_an_agent_key_only_on_the_owners_yes() {
+        let _home = store::scratch_home("shell-replace");
+        let keys = unbrowse_core::MemoryStore::default();
+        load_or_create(&keys).unwrap();
+        let before = root_address(&keys).unwrap();
+        let words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let other = unbrowse_core::MemoryStore::default();
+        load_or_create(&other).unwrap();
+        let pass = "a long passphrase here";
+        let backup = export_root(&unbrowse_core::RootKey::load(&other).unwrap(), pass).unwrap().backup;
+        for answer in [None, Some(false)] {
+            owner_dialog::answer_in_test(answer);
+            assert!(restore_from_shell(&keys, false, words).is_err(), "restore with {answer:?}");
+            assert!(import_from_shell(&keys, false, &backup, pass).is_err(), "import with {answer:?}");
+            assert!(new_agent_key_in(&keys, false, "sly", 900.0, 30).is_err(), "agent new with {answer:?}");
+        }
+        assert_eq!(root_address(&keys).unwrap(), before, "the key is the one it was");
+        assert!(agents::list().is_empty(), "no agent key was made");
+        let asked = owner_dialog::asked_in_test();
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert!(asked.iter().any(|q| q.contains("\"sly\"") && q.contains("900")), "the question names the key and its cap: {asked:?}");
+        owner_dialog::answer_in_test(Some(true));
+        assert!(import_from_shell(&keys, false, &backup, pass).is_ok(), "the owner's yes");
+        assert_ne!(root_address(&keys).unwrap(), before);
+    }
+
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A shell
     /// with no screen takes the owner passphrase, typed on its own terminal, as the owner's yes for a backup of a
     /// keystore key; a wrong one or none writes nothing, and with no terminal it is refused.
@@ -3629,11 +3738,12 @@ mod tests {
         let home = store::scratch_home("shell-passphrase");
         let keys = unbrowse_core::MemoryStore::default();
         load_or_create(&keys).unwrap();
-        tty::test::type_in(&["the owner's own words", "the owner's own wordz"]);
+        // Setting the first one takes the owner's yes: with no screen, the code the terminal shows, typed back.
+        tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own wordz"]);
         assert!(set_passphrase(&keys).unwrap_err().contains("didn't match"));
-        tty::test::type_in(&["short", "short"]);
+        tty::test::type_in(&["TESTCODE", "short", "short"]);
         assert!(set_passphrase(&keys).is_err(), "too short");
-        tty::test::type_in(&["the owner's own words", "the owner's own words"]);
+        tty::test::type_in(&["TESTCODE", "the owner's own words", "the owner's own words"]);
         assert!(set_passphrase(&keys).unwrap().starts_with("set"));
         let record = owner_dialog::passphrase(&keys).unwrap().expect("kept");
         assert_eq!(record.log_n, unbrowse_core::owner_pass::LOG_N, "at the real cost");
@@ -3671,8 +3781,8 @@ mod tests {
         let v = export_root(&root, &pass).unwrap();
         assert_eq!(v.address, root.address().to_checksum());
         let file = old_home.join("node.backup.json");
-        write_private(&file, v.backup.as_bytes()).unwrap();
-        assert!(write_private(&file, b"{}").is_err(), "an export never writes over a file");
+        unbrowse_files::private::create_new(&file, v.backup.as_bytes()).unwrap();
+        assert!(unbrowse_files::private::create_new(&file, b"{}").is_err(), "an export never writes over a file");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
 

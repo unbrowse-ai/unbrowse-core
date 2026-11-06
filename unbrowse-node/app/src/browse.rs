@@ -271,7 +271,7 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
 /// encoding at any of the three places it can start. These cover the ways a page or a script says a value back as
 /// text: they are a second line, behind the rule that no script runs where a secret may sit
 /// ([`no_script_near_a_login`]), since a script can always say it some other way.
-fn said_forms(value: &str) -> Vec<String> {
+pub(crate) fn said_forms(value: &str) -> Vec<String> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
     let mut forms = vec![value.to_string()];
@@ -335,8 +335,9 @@ static KNOWN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 /// A vault value shorter than this is too common a string to hide everywhere a page says it.
 const KNOWN_SHORTEST: usize = 4;
 
-/// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled.
-pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) {
+/// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled. Fails closed:
+/// a login whose password can't be read can't be hidden, so the caller shows nothing of the site.
+pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), String> {
     let logins: Vec<_> = crate::vault::list()
         .into_iter()
         .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
@@ -344,18 +345,19 @@ pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) {
         .filter(|r| !KNOWN.locked().iter().any(|(s, _, name)| s == site && *name == r.name()))
         .collect();
     if logins.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(keep) = crate::vault_keep(Ok(keys)) else { return };
+    let unread = |e: String| format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be");
+    let keep = crate::vault_keep(Ok(keys)).map_err(unread)?;
     for r in logins {
-        if let Ok(password) = crate::vault::secret_for(&keep, keys, &r) {
-            know(site, &password, &r.name());
-        }
+        let password = crate::vault::secret_for(&keep, keys, &r).map_err(unread)?;
+        know(site, &password, &r.name());
     }
+    Ok(())
 }
 
 /// Notes that `secret` is `site`'s vault login `name`, for [`unsaid`] to hide.
-fn know(site: &str, secret: &str, name: &str) {
+pub(crate) fn know(site: &str, secret: &str, name: &str) {
     if secret.chars().count() < KNOWN_SHORTEST {
         return;
     }
@@ -386,20 +388,90 @@ fn document_of(site: &str, tab: &str) -> Option<String> {
 
 /// The tabs of each site's browser an agent's script ran in, (site, tab), since they opened: a script can leave a
 /// listener behind that hears whatever the node types next (the page sees a field's value change), so no vault
-/// secret goes into such a tab until it is closed. Kept in memory only; a restarted node's browser starts afresh.
+/// secret goes into such a tab until it is closed. Kept on disk with the holds (`restore_holds`), since a node's browsers
+/// keep running while it restarts.
 static SCRIPTED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// Notes that an agent's script runs in `tab` on `site`, before it runs.
-pub(crate) fn mark_scripted(site: &str, tab: &str) {
+pub(crate) fn mark_scripted(site: &str, tab: &str) -> bool {
     let mut s = SCRIPTED.locked();
     if !s.iter().any(|(a, b)| a == site && b == tab) {
         s.push((site.to_string(), tab.to_string()));
+        drop(s);
+        save_holds();
+        return true;
+    }
+    false
+}
+
+/// Takes back a mark `mark_scripted` just made for a script that was then refused, so it never ran.
+fn unmark_scripted(site: &str, tab: &str) {
+    SCRIPTED.locked().retain(|(a, b)| !(a == site && b == tab));
+    save_holds();
+}
+
+/// The mark a closed scripted tab leaves on its site while pages it may have opened (popups, which no session's tab
+/// names) stay open: what its scripts left there went with them, not with the tab.
+const OPENED_BY_A_SCRIPT: &str = "pages a scripted tab opened";
+
+/// The sites with a tab open that an agent's script ran in, or a page such a tab opened. A site's mark for pages a
+/// closed tab opened goes once its browser has no page that no session's tab names.
+pub(crate) fn scripted_sites() -> Vec<String> {
+    let orphans: Vec<String> = SCRIPTED.locked().iter().filter(|(_, t)| t == OPENED_BY_A_SCRIPT).map(|(s, _)| s.clone()).collect();
+    for site in orphans {
+        if unnamed_pages(&site) == Some(0) {
+            SCRIPTED.locked().retain(|(s, t)| !(s == &site && t == OPENED_BY_A_SCRIPT));
+            save_holds();
+        }
+    }
+    SCRIPTED.locked().iter().map(|(site, _)| site.clone()).collect()
+}
+
+/// What a caller asks whether an agent's script may have run in.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    /// A session's tab: where the node fills a secret, or which it hands to the owner.
+    Tab(&'a str),
+    /// The page the owner's window is attached to (`target`, the browser's id for it): the window types into the page
+    /// it attached to, whichever tab is in front now.
+    Page(&'a str),
+}
+
+/// Whether an agent's script may have run where `scope` names on `site`, as far as the node can say. Fails closed:
+/// holds the last run left that couldn't be read (`restore_holds`) count as a script everywhere, and so does a page a
+/// scripted tab opened (a popup, which no tab names). Otherwise a tab counts when a script ran in it since it opened,
+/// and a page when a scripted tab of the site is that page, or is one whose page the node can't name.
+pub(crate) fn script_may_have_run(site: &str, scope: Scope) -> bool {
+    let marks: Vec<String> = SCRIPTED.locked().iter().filter(|(a, _)| a == site).map(|(_, t)| t.clone()).collect();
+    may_have_run(UNSURE.load(std::sync::atomic::Ordering::Relaxed), &marks, scope, |tab| target_of(site, tab))
+}
+
+/// [`script_may_have_run`] on any site `covers` takes (a passkey's site and the hosts under it), anywhere on it.
+pub(crate) fn script_may_have_run_on_any(covers: impl Fn(&str) -> bool) -> bool {
+    UNSURE.load(std::sync::atomic::Ordering::Relaxed) || scripted_sites().iter().any(|s| covers(s))
+}
+
+/// The rule [`script_may_have_run`] reads, over the marks of one site and what each marked tab's page is.
+fn may_have_run(unsure: bool, marks: &[String], scope: Scope, page_of: impl Fn(&str) -> Option<String>) -> bool {
+    if unsure || marks.iter().any(|t| t == OPENED_BY_A_SCRIPT) {
+        return true;
+    }
+    match scope {
+        Scope::Tab(tab) => marks.iter().any(|t| t == tab),
+        Scope::Page(target) => marks.iter().any(|tab| page_of(tab).is_none_or(|t| t == target)),
     }
 }
 
-/// The sites with a tab open that an agent's script ran in.
-pub(crate) fn scripted_sites() -> Vec<String> {
-    SCRIPTED.locked().iter().map(|(site, _)| site.clone()).collect()
+/// What the owner and the asking agent are told when a page an agent's script ran in would be handed to the owner.
+pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab since it opened, and what it left on the page could read what the owner types there: the node hands no such page to the owner. Close this tab (close), open the page again, and ask the owner before running any script";
+
+/// How many pages `site`'s browser has open that no session's tab names (popups a tab opened): `None` when it can't
+/// say, or isn't running.
+fn unnamed_pages(site: &str) -> Option<usize> {
+    if !door(site).exists() {
+        return Some(0);
+    }
+    Some(tabs(site)?.iter().filter(|t| t["label"].as_str().is_none_or(str::is_empty)).count())
 }
 
 /// Refuses an agent's script where a passkey is in reach (`passkey::holds_scripts`): it could have the node's
@@ -412,13 +484,38 @@ pub(crate) fn no_script_near_a_passkey(site: &str, args: &[String]) -> Result<()
 }
 
 /// Forgets the scripts of `tab` on `site` (every tab, for `None`): the tab closed, and what they left went with it.
+/// A tab's popups outlive it, though: while its browser has a page no session's tab names, the site keeps a mark
+/// ([`OPENED_BY_A_SCRIPT`]). The whole browser closing forgets every mark and every hold of the site.
 fn scripts_closed(site: &str, tab: Option<&str>) {
-    SCRIPTED.locked().retain(|(a, b)| !(a == site && tab.is_none_or(|t| t == b)));
+    scripts_closed_with(site, tab, || unnamed_pages(site));
+}
+
+fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> Option<usize>) {
+    let mut s = SCRIPTED.locked();
+    match tab {
+        None => {
+            s.retain(|(a, _)| a != site);
+            drop(s);
+            PLACES.locked().retain(|p| p.site != site);
+        }
+        Some(t) => {
+            let was = s.iter().any(|(a, b)| a == site && b == t);
+            s.retain(|(a, b)| !(a == site && b == t));
+            drop(s);
+            if was && unnamed() != Some(0) {
+                let mut s = SCRIPTED.locked();
+                if !s.iter().any(|(a, b)| a == site && b == OPENED_BY_A_SCRIPT) {
+                    s.push((site.to_string(), OPENED_BY_A_SCRIPT.to_string()));
+                }
+            }
+        }
+    }
+    save_holds();
 }
 
 /// Refuses a vault secret in a tab an agent's script ran in since it opened.
 fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
-    if SCRIPTED.locked().iter().any(|(a, b)| a == site && b == tab) {
+    if script_may_have_run(site, Scope::Tab(tab)) {
         return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script".into());
     }
     Ok(())
@@ -433,7 +530,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     if !held_near_a_secret(args) {
         return Ok(());
     }
-    if !FILLED.locked().iter().any(|(s, ..)| s == site) {
+    if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !UNSURE.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
     let ask = |what: &[&str]| run(site, Some(tab), what).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -441,7 +538,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     // the owner typed by hand, and a fill a browser couldn't name the document of, to the page's address.
     let document = document_of(site, tab);
     let now = ask(&["get", "url"]).unwrap_or_default();
-    let holds = document.as_deref().is_some_and(|d| holds_a_secret(site, d)) || holds_a_secret(site, &now);
+    let holds = holds_at(site, document.as_deref(), &now);
     if holds {
         return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
     }
@@ -460,6 +557,164 @@ fn held_near_a_secret(args: &[String]) -> bool {
 /// says of its fields can let scripts back. An unknown place holds whatever was typed on the site.
 fn holds_a_secret(site: &str, now: &str) -> bool {
     FILLED.locked().iter().filter(|(s, ..)| s == site).any(|(.., page)| now.is_empty() || place_of(page) == place_of(now))
+        || PLACES.locked().iter().filter(|p| p.site == site).any(|p| now.is_empty() || place_of(&p.page) == place_of(now))
+}
+
+/// Whether the page `tab` shows (the browser's name for its document, `None` when it couldn't say, and its address
+/// `now`) may hold a secret typed on `site`. Fails closed: a site with a secret held anywhere holds every page whose
+/// document the browser can't name; and a page at the address a held document was at holds too, though it is another
+/// document (going back in history may give the fields what was typed back, with or without the old document).
+fn holds_at(site: &str, document: Option<&str>, now: &str) -> bool {
+    let any = FILLED.locked().iter().any(|(s, ..)| s == site) || PLACES.locked().iter().any(|p| p.site == site) || UNSURE.load(std::sync::atomic::Ordering::Relaxed);
+    if !any {
+        return false;
+    }
+    let Some(d) = document.filter(|_| !UNSURE.load(std::sync::atomic::Ordering::Relaxed)) else {
+        return true;
+    };
+    holds_a_secret(site, d) || holds_a_secret(site, now) || PLACES.locked().iter().filter(|p| p.site == site).any(|p| !now.is_empty() && place_of(&p.at) == place_of(now))
+}
+
+/// Where a secret was typed on a site, without the secret: the page it is held to (the browser's name for the
+/// document, or an address) and the address that page was at. Kept on disk (`secret-holds.json`, the owner's alone)
+/// with the tabs scripts ran in, so a node that restarts while its browsers keep running holds them still.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Place {
+    site: String,
+    name: String,
+    page: String,
+    at: String,
+}
+
+static PLACES: Mutex<Vec<Place>> = Mutex::new(Vec::new());
+
+/// Holds `secret`, the vault's `name`, on `site`'s page `page` (a document's name or an address) at address `at`:
+/// what comes back from the browser says the name instead, and no agent script runs there while it may hold it.
+fn hold_secret(site: &str, secret: &str, name: &str, page: &str, at: &str) {
+    {
+        let mut filled = FILLED.locked();
+        filled.retain(|(s, p, ..)| !(s == site && p == secret));
+        filled.push((site.to_string(), secret.to_string(), name.to_string(), page.to_string()));
+        keep_filled(&mut filled);
+    }
+    keep_place(site, name, page, at);
+}
+
+/// Holds `secret` on its page (`hold_secret`), then has the browser type it (`type_it`): whatever the browser answers, even
+/// an error after it typed, the page is held already.
+fn held_then_typed<T>(site: &str, tab: &str, secret: &str, name: &str, page: &str, at: &str, type_it: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    hold_secret(site, secret, name, page, at);
+    // Read again now that the page is held: a script sent at once with this fill may have marked the tab after the
+    // first check, and from here on any script sees the hold.
+    no_secret_after_a_script(site, tab)?;
+    type_it()
+}
+
+fn keep_place(site: &str, name: &str, page: &str, at: &str) {
+    let mut places = PLACES.locked();
+    let p = Place { site: site.into(), name: name.into(), page: page.into(), at: place_of(at) };
+    if !places.contains(&p) {
+        places.push(p);
+    }
+    // The newest few of each (site, name), as with the secrets.
+    let mut seen: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut keep: Vec<bool> = places.iter().rev().map(|p| {
+        let n = seen.entry((p.site.clone(), p.name.clone())).or_default();
+        *n += 1;
+        *n <= FILLED_PER_NAME
+    }).collect();
+    keep.reverse();
+    let mut i = 0;
+    places.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+    drop(places);
+    save_holds();
+}
+
+/// What is kept on disk of the holds: where secrets were typed and the tabs scripts ran in, never a secret.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Holds {
+    places: Vec<Place>,
+    scripted: Vec<(String, String)>,
+}
+
+fn holds_file() -> std::path::PathBuf {
+    store::home().join("secret-holds.json")
+}
+
+fn save_holds() {
+    #[cfg(test)]
+    if !store::has_scratch_home() {
+        return;
+    }
+    // One save at a time, each writing what is held as it writes: two at once could rename an older copy over a newer
+    // one, or interleave into a file that doesn't read.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.locked();
+    let h = Holds { places: PLACES.locked().clone(), scripted: SCRIPTED.locked().clone() };
+    let path = holds_file();
+    let Ok(text) = serde_json::to_string(&h) else { return };
+    let part = path.with_extension("json.part");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let written = o.open(&part).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    if written.is_ok() && std::fs::rename(&part, &path).is_ok() {
+        let _ = unbrowse_core::keystore::keep_private(&path);
+    } else {
+        eprintln!("couldn't keep the browser's secret holds in {}", path.display());
+    }
+}
+
+/// Set when the holds the last run kept couldn't be read: every page then holds, as though a secret were in it.
+static UNSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// At the node's start: the holds the last run kept, for the sites whose browser kept running. A file that is there
+/// but can't be read holds every page, as though each had a secret in it, until the node restarts with a good one.
+pub fn restore_holds() {
+    let path = holds_file();
+    let h: Holds = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("{} can't be read ({e}): every page of the node's browsers is held as holding a secret until it restarts", path.display());
+            UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        Ok(t) => match serde_json::from_str(&t) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("{} isn't readable ({e}): every page of the node's browsers is held as holding a secret until it restarts", path.display());
+                UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        },
+    };
+    let mut places = PLACES.locked();
+    for p in h.places.into_iter().filter(|p| door(&p.site).exists()) {
+        if !places.contains(&p) {
+            places.push(p);
+        }
+    }
+    drop(places);
+    let mut scripted = SCRIPTED.locked();
+    for m in h.scripted.into_iter().filter(|(site, _)| door(site).exists()) {
+        if !scripted.contains(&m) {
+            scripted.push(m);
+        }
+    }
+    drop(scripted);
+    save_holds();
+}
+
+/// The secrets the node typed, or the vault holds, for `site`, each with its name: what a route's answer on that site
+/// says as the name instead (`run::call_with`), as a browse reply does.
+pub(crate) fn secrets_of(site: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = FILLED.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name, _)| (secret.clone(), name.clone())).collect();
+    out.extend(KNOWN.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name)| (secret.clone(), name.clone())));
+    out
 }
 
 /// Something the owner typed by hand into a secret field of `site`'s page (`hands`): said as `[typed by the owner]`
@@ -476,6 +731,8 @@ pub fn owner_typed(site: &str, secret: &str, page: &str) {
     filled.retain(|(s, p, ..)| !(s == site && p == secret));
     filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
     keep_filled(&mut filled);
+    drop(filled);
+    keep_place(site, crate::hands::BY_OWNER, page, page);
 }
 
 /// What the agent read on `site`, with when.
@@ -676,9 +933,13 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
     let name = crate::browsers::program_file();
     let named = std::env::var_os("UNBROWSE_BROWSER").map(PathBuf::from);
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&name)));
+    // The CLI built beside the engine is a developer's: its path is the build machine's, which on an installed node
+    // may be a folder another user of this computer can make and put a program in. Only a debug build looks there.
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../unbrowse-browser/cli/target");
-    [named, beside, Some(crate::browsers::addon_program()), Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
+    let built = cfg!(debug_assertions).then(|| [engine.join("release").join(&name), engine.join("debug").join(&name)]).into_iter().flatten().map(Some);
+    [named, beside, Some(crate::browsers::addon_program())]
         .into_iter()
+        .chain(built)
         .flatten()
         .find(|p| p.is_file())
         .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
@@ -790,13 +1051,18 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     }
     excluded(&settings, &site)?;
     let tab = tab_of(session);
-    no_script_near_a_login(&site, &tab, args)?;
-    no_script_near_a_passkey(&site, args)?;
-    if runs_script(args) {
-        mark_scripted(&site, &tab);
+    // The script's mark goes on before the holds are read, and a fill holds the page before it reads the marks
+    // (`held_then_typed`), so of a script and a fill sent at once one always sees the other: never a script that ran
+    // beside a secret typed after its check (external security review round 4, on #223).
+    let marked = runs_script(args) && mark_scripted(&site, &tab);
+    if let Err(e) = no_script_near_a_login(&site, &tab, args).and_then(|_| no_script_near_a_passkey(&site, args)) {
+        if marked {
+            unmark_scripted(&site, &tab);
+        }
+        return Err(e);
     }
     if let Some(u) = &opened {
-        runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
+        runs_in(&sockets(), &site, &store::profile_dir(u.host_str().unwrap_or_default()));
         // The page it is on, for the learner: its log grows with every answer the page loads, and the part of it a
         // later learn reads may start after the page was opened (`learn::learn_with`).
         let _ = std::fs::write(page_file(&site), u.as_str());
@@ -1009,8 +1275,13 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // A password goes only into a password field, a code only into a field made for one: the browser checks the
     // field it writes into, so a comment box on the right site never takes the login and posts it.
     let field = if r.code { "code" } else { "password" };
-    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
-        .and_then(|said| checked_field(&said));
+    // Held before it is typed, whatever the browser answers: a browser that types it and then fails (one too old to
+    // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
+    let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
+    let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
+        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
+            .and_then(|said| checked_field(&said))
+    });
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -1025,14 +1296,6 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     });
     sent?;
     crate::vault::keep_new(&keep, &r, who)?;
-    {
-        // Held to the document it went into, which the address alone can't tell (a fragment, pushState).
-        let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-        let mut filled = FILLED.locked();
-        filled.retain(|(s, p, ..)| !(s == &site && p == &password));
-        filled.push((site.clone(), password, r.name(), held));
-        keep_filled(&mut filled);
-    }
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
@@ -1131,6 +1394,17 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         cmd["field"] = serde_json::json!("card");
     }
     let checks = r.field.is_secret();
+    if r.field.is_secret() {
+        // Held before it is typed, as a vault login is; the number also as the page may show it back, in fours.
+        let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
+        hold_secret(&site, &value, &r.name(), &held, &page);
+        if r.field == unbrowse_core::CardField::Number {
+            let grouped = value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
+            hold_secret(&site, &grouped, &r.name(), &held, &page);
+        }
+        // As for a login (`held_then_typed`): read the marks again now the page is held.
+        no_secret_after_a_script(&site, &tab)?;
+    }
     let sent = send(&site, cmd).and_then(|said| if checks { checked_field(&said) } else { Ok(said) });
     store::log_activity(&Activity {
         at: store::now(),
@@ -1145,20 +1419,6 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
-    if r.field.is_secret() {
-        // The number as the page may show it back too: in groups of four.
-        let mut said = vec![value.to_string()];
-        if r.field == unbrowse_core::CardField::Number {
-            said.push(value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "));
-        }
-        let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
-        let mut filled = FILLED.locked();
-        for v in said {
-            filled.retain(|(s, p, ..)| !(s == &site && p == &v));
-            filled.push((site.clone(), v, r.name(), held.clone()));
-        }
-        keep_filled(&mut filled);
-    }
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing: the reference for a named field, the value itself for the others.
@@ -1284,28 +1544,17 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
         Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
         _ => profiles.join(site).to_string_lossy().into_owned(),
     };
-    vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()]
-}
-
-/// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
-/// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
-/// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
-/// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
-/// folder of the node's.
-fn on_its_own(cmd: &mut Command, home: &Path) -> Result<(), String> {
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-            cmd.env_remove(&key);
-        }
+    let mut switches: Vec<String> = vec!["--disable-blink-features=AutomationControlled".into()];
+    // The browser's own page loads resolve through the node's egress rule too (`unbrowse_learn::proxy`), so a page an
+    // agent opens can't point a public name at the owner's loopback, intranet or the metadata address. The tunnel
+    // carries the browser's own TLS, so a site still reads the browser's handshake.
+    match unbrowse_learn::proxy::flags() {
+        Some(flags) => switches.extend(flags),
+        None => eprintln!("browser: the egress proxy didn't start: pages resolve in the browser"),
     }
-    let _ = std::fs::create_dir_all(home);
-    let config = home.join("browser-config.json");
-    if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
-        let fresh = home.join(format!("browser-config.json.{}", std::process::id()));
-        std::fs::write(&fresh, "{}").and_then(|_| std::fs::rename(&fresh, &config)).map_err(|e| format!("the node's browser has no settings: {e}"))?;
-    }
-    cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
-    Ok(())
+    // The CLI takes one value after `--args`, its switches separated by commas: a second argument after it is read as
+    // the command, and every command fails ("Unknown command: --proxy-server=…", 13.16.0).
+    vec!["--profile".into(), profile, "--args".into(), switches.join(",")]
 }
 
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
@@ -1320,10 +1569,10 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     // Named whole: the CLI runs in the node's folder, where a relative name would be another file.
     let binary = binary()?;
     let mut cmd = Command::new(std::path::absolute(&binary).unwrap_or(binary));
-    on_its_own(&mut cmd, &store::home())?;
+    unbrowse_learn::mint::on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
-    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::home().join("profiles"), site));
+    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site));
     Ok(cmd)
 }
 
@@ -1386,7 +1635,7 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
 
 /// The profile `site`'s browser runs in, or starts in.
 fn launch_profile(site: &str) -> PathBuf {
-    PathBuf::from(&launch(&sockets(), &store::home().join("profiles"), site)[1])
+    PathBuf::from(&launch(&sockets(), &store::profiles_dir(), site)[1])
 }
 
 /// The profiles held now by a browser launched in them (`hold_profile`).
@@ -1592,6 +1841,23 @@ pub fn last_site(session: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// External security review (round 4 follow-up, untangle 2026-11-06): every check of where a script ran fails
+    /// closed the same way. A holds file that couldn't be read, or a page a scripted tab opened, counts for a tab the
+    /// node fills a secret into, a tab it hands the owner, and the page the owner's window types into alike.
+    #[test]
+    fn every_scope_fails_closed_on_unreadable_holds_and_a_scripted_tabs_popup() {
+        let page = |t: &str| (t == "t-1").then(|| "T-1".to_string());
+        let none: [String; 0] = [];
+        for scope in [Scope::Tab("t-2"), Scope::Page("T-2")] {
+            assert!(!may_have_run(false, &none, scope, page), "nothing ran");
+            assert!(may_have_run(true, &none, scope, page), "the holds couldn't be read");
+            assert!(may_have_run(false, &[OPENED_BY_A_SCRIPT.to_string()], scope, page), "a popup a scripted tab opened is open");
+            assert!(!may_have_run(false, &["t-1".to_string()], scope, page), "another tab, on another page");
+        }
+        assert!(may_have_run(false, &["t-2".to_string()], Scope::Tab("t-2"), page), "this tab");
+        assert!(may_have_run(false, &["t-3".to_string()], Scope::Page("T-2"), page), "a scripted tab whose page can't be named");
+    }
+
     /// A walled step (a call the site answers 403) runs in the browser by shelling out to the node's browser program:
     /// it is named by a file that exists, never by the in-process engine's placeholder, which no machine can run.
     #[test]
@@ -1949,6 +2215,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sockets);
     }
 
+    /// 13.16.0 passed the egress proxy's switches as arguments of their own after `--args`, and the browser CLI read the
+    /// first of them as the command: every browse answered "Unknown command: --proxy-server=…". The launch is flag and
+    /// value pairs only, and every switch, the proxy's among them, rides in the one comma-separated `--args` value.
+    #[test]
+    fn the_browsers_switches_ride_in_one_args_value() {
+        let sockets = std::env::temp_dir().join(format!("unbrowse-launch-args-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sockets);
+        let l = launch(&sockets, Path::new("/p"), "shop.example");
+        assert_eq!(l.len(), 4, "flag and value pairs only, nothing the CLI would read as a command: {l:?}");
+        assert_eq!((l[0].as_str(), l[2].as_str()), ("--profile", "--args"), "{l:?}");
+        let switches: Vec<&str> = l[3].split(',').collect();
+        assert!(switches.iter().all(|s| s.starts_with("--")), "every switch whole, none split by a comma: {switches:?}");
+        assert!(switches.contains(&"--disable-blink-features=AutomationControlled"), "{switches:?}");
+        if let Some(proxy) = unbrowse_learn::proxy::flags() {
+            for f in &proxy {
+                assert!(switches.contains(&f.as_str()), "the egress proxy's {f} goes in --args: {switches:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&sockets);
+    }
+
     /// A command before any page of the site has opened, or after its browser closed, still runs in the site's own
     /// profile: a browser launched with none would be the one every profile-less browser on this machine shares.
     #[test]
@@ -1992,7 +2279,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::env::set_var("AGENT_BROWSER_CDP_PROBE_FOR_TEST", "9222");
         let mut cmd = Command::new("agent-browser");
-        on_its_own(&mut cmd, &home).unwrap();
+        unbrowse_learn::mint::on_its_own(&mut cmd, &home).unwrap();
         let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned()))).collect();
         assert!(envs.contains(&("AGENT_BROWSER_CDP_PROBE_FOR_TEST".into(), None)), "an inherited agent-browser variable is dropped");
         assert!(envs.iter().any(|(k, v)| k == "AGENT_BROWSER_RUNTIME_DIR" && v.as_deref() == Some(home.join("browser-runtime").as_os_str())));
@@ -2162,6 +2449,87 @@ mod tests {
         assert!(crate::hands::busy("closed.example").is_none());
     }
 
+    /// External security review round 3, 2026-11-04 (an older browser types the secret, then the node errors before
+    /// it holds the page). The page is held before the browser is asked to type: a fill that fails after it typed,
+    /// or one whose answer never comes, leaves the page held, never open to scripts.
+    #[test]
+    fn a_fill_that_fails_after_typing_still_holds_its_page() {
+        let failed: Result<(), String> = held_then_typed("late.example", "t-late", "Late-Pass-51", "vault:late.example:me", "document:L1", "https://late.example/login", || Err("the browser didn't say it checked the field".into()));
+        assert!(failed.is_err());
+        assert!(holds_a_secret("late.example", "document:L1"), "held though the fill failed");
+        assert_eq!(unsaid("late.example", "value=Late-Pass-51".into()), "value=vault:late.example:me", "and said as its name");
+    }
+
+    /// A script marked on the tab between a fill's first check and its hold (the two sent at once) stops the fill
+    /// before anything is typed: the fill reads the marks again once the page is held.
+    #[test]
+    fn a_script_sent_with_a_fill_stops_it_before_anything_is_typed() {
+        mark_scripted("race.example", "t-race");
+        let mut typed = false;
+        let r: Result<(), String> = held_then_typed("race.example", "t-race", "Race-Pass-71", "vault:race.example:me", "document:R1", "https://race.example/login", || {
+            typed = true;
+            Ok(())
+        });
+        assert!(r.is_err() && !typed, "nothing typed into a tab a script ran in");
+        assert!(held_then_typed("race.example", "t-other", "Race-Pass-71", "vault:race.example:me", "document:R2", "https://race.example/login", || Ok(())).is_ok(), "another tab");
+        scripts_closed("race.example", None);
+    }
+
+    /// External security review round 3, 2026-11-04 (the hold is tied to the document only). It fails closed: when
+    /// the browser can't name the page's document, a site with a secret held anywhere holds the page; and a page at
+    /// the address a held document was at holds too, though it is another document (going back in history can give
+    /// its fields back what was typed). Another site, or another address, is not held.
+    #[test]
+    fn a_hold_survives_a_lost_document_name_and_going_back() {
+        hold_secret("back.example", "Back-Pass-61", "vault:back.example:me", "document:K1", "https://back.example/login#step2");
+        assert!(holds_at("back.example", None, "https://back.example/feed"), "the browser couldn't name the document");
+        assert!(holds_at("back.example", Some("document:K1"), "https://back.example/elsewhere"), "the same document, moved by pushState");
+        assert!(holds_at("back.example", Some("document:K9"), "https://back.example/login"), "another document at the held address: back in history");
+        assert!(!holds_at("back.example", Some("document:K9"), "https://back.example/feed"), "another page");
+        assert!(!holds_at("elsewhere.example", None, "https://elsewhere.example/"), "a site with nothing held");
+    }
+
+    /// External security review round 3, 2026-11-04 (a restart forgets every hold while browsers keep running). The
+    /// holds and the scripted tabs are kept on disk, never the secrets, and a node that starts again with the site's
+    /// browser still running holds its pages as before.
+    #[test]
+    fn holds_and_scripted_tabs_outlive_a_restart_of_the_node() {
+        let home = store::scratch_home("holds-restart");
+        std::fs::create_dir_all(sockets()).unwrap();
+        std::fs::write(door("restart.example"), "").unwrap();
+        hold_secret("restart.example", "Restart-Pass-71", "vault:restart.example:me", "document:R1", "https://restart.example/login");
+        mark_scripted("restart.example", "t-71");
+        let kept = std::fs::read_to_string(home.join("secret-holds.json")).unwrap();
+        assert!(!kept.contains("Restart-Pass-71"), "no secret on disk");
+        // The node restarts: what it held in memory is gone.
+        FILLED.locked().retain(|(s, ..)| s != "restart.example");
+        PLACES.locked().retain(|p| p.site != "restart.example");
+        SCRIPTED.locked().retain(|(s, _)| s != "restart.example");
+        assert!(!holds_a_secret("restart.example", "document:R1"));
+        restore_holds();
+        assert!(holds_a_secret("restart.example", "document:R1"), "held again");
+        assert!(no_secret_after_a_script("restart.example", "t-71").is_err(), "the scripted tab is still marked");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// External security review round 3, 2026-11-04 (closing a scripted tab clears its mark while popups it opened stay
+    /// open). A scripted tab that closes while its browser still has a page no session's tab names (a popup it opened)
+    /// leaves its site marked, so the passkey never comes back to that browser while the popup is open.
+    #[test]
+    fn a_scripted_tabs_popups_keep_its_mark_after_it_closes() {
+        mark_scripted("popup.example", "t-81");
+        scripts_closed_with("popup.example", Some("t-81"), || Some(1));
+        assert!(SCRIPTED.locked().iter().any(|(s, t)| s == "popup.example" && t == OPENED_BY_A_SCRIPT), "a popup is still open");
+        mark_scripted("nopopup.example", "t-82");
+        scripts_closed_with("nopopup.example", Some("t-82"), || Some(0));
+        assert!(!SCRIPTED.locked().iter().any(|(s, _)| s == "nopopup.example"), "nothing it opened is left");
+        mark_scripted("unsure.example", "t-83");
+        scripts_closed_with("unsure.example", Some("t-83"), || None);
+        assert!(SCRIPTED.locked().iter().any(|(s, _)| s == "unsure.example"), "a browser that can't say keeps the mark");
+        scripts_closed_with("popup.example", None, || Some(1));
+        assert!(!SCRIPTED.locked().iter().any(|(s, _)| s == "popup.example"), "the whole browser closed");
+    }
+
     /// A secret is held by the document it went into, not by the address the page shows: a fragment a link or the
     /// page adds is the same document, with the same field still holding it.
     #[test]
@@ -2230,6 +2598,23 @@ mod tests {
         mark_scripted("scripted.example", &tab);
         scripts_closed("scripted.example", None);
         assert!(no_secret_after_a_script("scripted.example", &tab).is_ok(), "the site's browser closed");
+    }
+
+    /// Nor is a page an agent's script ran in handed to the owner: the window types into the page it attached to, so
+    /// that page counts as scripted when a scripted tab is it, when the node can't name a scripted tab's page (no
+    /// browser answers here, as when it has closed or can't say), or when a scripted tab left pages it opened.
+    #[test]
+    fn the_owner_is_never_shown_a_page_a_script_ran_in() {
+        let site = "owner-scripted.example";
+        assert!(!script_may_have_run(site, Scope::Page("T-front")), "no script ran on the site");
+        mark_scripted(site, &tab_of("2:a"));
+        assert!(script_may_have_run(site, Scope::Page("T-front")), "the scripted tab's page can't be named, so any page of the site counts");
+        assert!(!script_may_have_run("other-site.example", Scope::Page("T-front")));
+        scripts_closed(site, None);
+        SCRIPTED.locked().push((site.to_string(), OPENED_BY_A_SCRIPT.to_string()));
+        assert!(script_may_have_run(site, Scope::Page("T-front")), "a page a scripted tab opened");
+        SCRIPTED.locked().retain(|(a, _)| a != site);
+        assert!(!script_may_have_run(site, Scope::Page("T-front")));
     }
 
     /// A fill the browser was asked to check counts only when the browser says it checked the field.

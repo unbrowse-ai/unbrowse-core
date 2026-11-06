@@ -71,7 +71,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Ok(keys) = n.key() {
             crate::passkey::on_browse(&on, keys);
             // A page may show a vault password before any is filled: the reply hides it all the same.
-            crate::browse::know_vault(&on, keys);
+            crate::browse::know_vault(&on, keys)?;
         }
         // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
         let tab = crate::browse::tab_of(&session);
@@ -84,9 +84,11 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
-            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            // A vault login filled is an *agent's* sign-in, and a passkey one could make would be a credential
+            // stronger than the agent's own key: this arms nothing (`passkey::SignIn`). The owner's own sign-in
+            // (`ask_owner`) is what enrols one, and `passkey enrol <site>` arms it by hand.
             if crate::browse::vault_fill(&args).is_some() {
-                crate::passkey::signed_in(&on, keys);
+                crate::passkey::signed_in(crate::passkey::SignIn::Agent, &on, keys);
             }
         }
         if learning && acts && done.is_ok() {
@@ -294,6 +296,10 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
         crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
+        // A script the agent ran there could hear what the owner types: such a page never goes to the owner.
+        if crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&crate::browse::tab_of(&session2))) {
+            return Err(crate::browse::SCRIPTED_FOR_THE_OWNER.to_string());
+        }
         // The owner's window shows the page of the session asking, not whichever tab acted last.
         crate::browse::to_front(&on, &session2);
         Ok(on)
@@ -332,6 +338,15 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     .await;
     let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
     let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
+    // The owner just signed in by hand, on the page itself: a passkey the site offers to make next is theirs to keep.
+    // This is the one place an enrolment arms itself, because it is the one sign-in that is the owner's own act. A
+    // vault login an *agent* filled arms nothing (`passkey::signed_in`): a passkey signs in as the owner with no
+    // password and no second factor, so an agent that could make one would hold a credential stronger than its key.
+    if answer == crate::hands::Answer::Done {
+        if let Ok(keys) = node.key() {
+            crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
+        }
+    }
     let (output, note) = match answer {
         crate::hands::Answer::Done => (
             "The owner did it on the page and gave it back.",

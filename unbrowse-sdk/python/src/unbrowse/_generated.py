@@ -10,6 +10,33 @@ import urllib.parse
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, TypedDict, Union
 
 
+# ---- the node's contract ----
+
+#: The port a node listens on until its owner names another.
+DEFAULT_PORT = 7788
+#: How long a client waits for one call, in seconds: ``do`` may walk a page, and a call may heal by walking it again.
+CALL_WAIT_SECS = 330
+#: A bounty stake is a whole number of this many UNB.
+BOUNTY_UNIT = 1000
+
+#: What a failed call means: (code, status, the class the SDK raises, or '' for a plain ``UnbrowseError``, what it
+#: says). The code comes from the answer's status, or the code its body names; status 0 is the client's own.
+ERRORS: Tuple[Tuple[str, int, str, str], ...] = (
+    ("bad_request", 400, "BadRequestError", "a call the node couldn't run with these inputs; an owner command that failed"),
+    ("unauthorized", 401, "AuthenticationError", "no token, or a key that is unknown, revoked or expired"),
+    ("payment_required", 402, "PaymentRequiredError", "a paid route this key isn't authorised for, past its cap, or costing more to fetch than the owner's per-fetch maximum (the message names both)"),
+    ("forbidden", 403, "PermissionDeniedError", "the owner declined (or didn't answer in time), turned learning off, or excluded the site"),
+    ("not_found", 404, "NotFoundError", "no such route, owner command or walk picture; or nothing does the goal yet and no url was given"),
+    ("conflict", 409, "ConflictError", "routes on more than one site do the goal: give url to say which"),
+    ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
+    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
+    ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
+    ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
+)
+
+
 # ---- the node's records ----
 
 
@@ -661,7 +688,7 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     intent: str
     """A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."""
     bounty: int
-    """Your owner's bounty, from result.bounties.release or owed, with report: verdict right says the reported route's answer does its intent, and the node releases it; wrong declines the report."""
+    """Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."""
     report: int
     """The report on that bounty, with bounty."""
 
@@ -748,6 +775,19 @@ class LinkMessage(TypedDict):
     message: str
     nonce: str
     owner: str
+
+
+class _LinkPreviewRequired(TypedDict):
+    link: str
+    site: str
+    routes: List[Route]
+    next: str
+
+
+class LinkPreview(_LinkPreviewRequired, total=False):
+    entry: str
+    checked: bool
+    unavailable: str
 
 
 class LinkStart(TypedDict):
@@ -847,6 +887,11 @@ class NodeInfo(TypedDict):
     version: str
     api_port: int
     dev: bool
+
+
+class OpenArgs(TypedDict):
+    link: str
+    """unbrowse://<site>, or unbrowse://<site>/<entry id>"""
 
 
 class OwnerCallResult(TypedDict):
@@ -1046,7 +1091,7 @@ class Restored(TypedDict):
     previous: Optional[str]
 
 
-class Route1(TypedDict):
+class _Route1Required(TypedDict):
     id: str
     site: str
     what: str
@@ -1056,6 +1101,10 @@ class Route1(TypedDict):
     listed: bool
     yours: bool
     inputs: List[RouteInput]
+
+
+class Route1(_Route1Required, total=False):
+    link: str
 
 
 class _Route2Required(TypedDict):
@@ -1070,6 +1119,7 @@ class _Route2Required(TypedDict):
 
 class Route2(_Route2Required, total=False):
     over_max: str
+    link: str
 
 
 class Route2ListedAs(TypedDict):
@@ -1486,6 +1536,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
+    "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
@@ -1523,7 +1574,7 @@ OWNER_WEB: Dict[str, str] = {
     "activity": "sent",
     "add_funds": "sent",
     "advance_day": "sent",
-    "agent_create": "sent",
+    "agent_create": "asked",
     "agent_revoke": "sent",
     "agent_set_cap": "asked",
     "agents_list": "sent",
@@ -1531,12 +1582,12 @@ OWNER_WEB: Dict[str, str] = {
     "backing": "sent",
     "board": "sent",
     "bounty_auto": "sent",
-    "bounty_decline": "sent",
+    "bounty_decline": "asked",
     "bounty_list": "sent",
     "bounty_post": "sent",
     "bounty_report": "sent",
     "bounty_show": "sent",
-    "bounty_verify": "sent",
+    "bounty_verify": "asked",
     "bounty_withdraw": "sent",
     "browsers": "sent",
     "call_route": "sent",
@@ -1576,11 +1627,12 @@ OWNER_WEB: Dict[str, str] = {
     "link_message": "sent",
     "link_start": "sent",
     "link_status": "sent",
-    "link_wallet": "sent",
+    "link_wallet": "asked",
     "list_route": "sent",
     "mark_broken": "sent",
     "money": "sent",
     "node_info": "sent",
+    "open_link": "sent",
     "owner_nodes": "sent",
     "passkey_enrol": "never",
     "passkey_never": "never",
@@ -1593,7 +1645,7 @@ OWNER_WEB: Dict[str, str] = {
     "restart": "sent",
     "routes": "sent",
     "routes_on_chain": "sent",
-    "save_settings": "sent",
+    "save_settings": "asked",
     "sessions": "sent",
     "set_pricing": "sent",
     "settings": "sent",
@@ -1682,7 +1734,7 @@ class OwnerCommands:
         return self.command("board")
 
     def bounty_auto(self, on: Optional[bool] = None) -> BountyAuto:
-        """Whether the node takes the bounty steps for the owner (spec §88), on unless turned off: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route and says it does, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
+        """Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way."""
         return self.command("bounty_auto", _args({}, on=on))
 
     def bounty_decline(self, id: int, report: Optional[int] = None) -> BountyDone:
@@ -1884,6 +1936,10 @@ class OwnerCommands:
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
         return self.command("node_info")
+
+    def open_link(self, link: str) -> LinkPreview:
+        """What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing."""
+        return self.command("open_link", {"link": link})
 
     def owner_nodes(self) -> OwnerNodes:
         """The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked."""

@@ -14,6 +14,7 @@ const api = @import("api.zig");
 const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
+const links = @import("links.zig");
 const door = @import("door.zig");
 const mac = builtin.os.tag == .macos;
 const web = if (mac) @import("web.zig") else struct {
@@ -163,5 +164,8 @@ pub fn main(init: std.process.Init) !void {
     }
     try state.store.listen();
     state.refresh();
+    links.listen(app, &state);
+    // Linux and Windows hand a link to a new process as an argument; a Mac sends it to the running app.
+    for (args) |arg| if (links.isLink(arg)) state.openLink(arg);
     try app.run();
 }
