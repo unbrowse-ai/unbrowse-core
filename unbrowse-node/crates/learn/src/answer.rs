@@ -115,6 +115,12 @@ fn about_the_request(k: &str, v: &Value) -> bool {
 /// happens to have an error field among its own, is still an answer. Returns what the site said.
 pub fn said_failure(body: &Value) -> Option<String> {
     let o = body.as_object()?;
+    // A GraphQL answer says how it went in its own shape: errors and no data is a request that failed, whatever its
+    // extensions say about how long it took.
+    let graphql = o.keys().all(|k| matches!(k.as_str(), "errors" | "data" | "extensions"));
+    if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(Value::is_null) {
+        return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)));
+    }
     let failed: Vec<(&String, &Value)> = o.iter().filter(|(k, v)| says_failed(k, v)).collect();
     if failed.is_empty() {
         return None;
@@ -265,6 +271,16 @@ fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A GraphQL answer with errors and no data failed, however much its extensions say; one with data answered, errors
+    /// beside it or not.
+    #[test]
+    fn a_graphql_answer_with_errors_and_no_data_failed() {
+        let failed = json!({ "errors": [{ "message": "Internal Server Error", "extensions": { "code": "VALIDATION_INVALID_TYPE_VARIABLE" } }], "extensions": { "latency": { "ms": 5 } } });
+        assert!(said_failure(&failed).is_some_and(|m| m.contains("Internal Server Error")));
+        let partly = json!({ "errors": [{ "message": "one field failed" }], "data": { "search": { "results": [{ "name": "Riverside" }] } } });
+        assert!(said_failure(&partly).is_none());
+    }
 
     fn ex(method: &str, url: &str, status: u16, body: &str) -> Exchange {
         Exchange {
