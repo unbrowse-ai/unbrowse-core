@@ -1176,8 +1176,8 @@ pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
     }
 }
 
-/// Reads the chain for a held route's entry: one delisted is released and no longer held, one still live takes the fee
-/// the chain shows. A chain that can't be read leaves it as it is.
+/// Reads the chain for a held route's entry: one delisted or withdrawn is released and no longer held, one still live
+/// takes the fee the chain shows. A chain that can't be read leaves it as it is, and so does one no claim has credited.
 async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
     let _one = peers::HOLDS.lock().await;
     let held = store::load_held();
@@ -1193,6 +1193,9 @@ async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
                 x.fee = e.fee;
             }
         }
+        // No claim has credited it, so nothing on the chain can have delisted it (R2.18): it is withdrawn, if at all,
+        // between nodes. Released here, the next tick would pay to hold it again.
+        None if !node.share.withdrawn(entry) => return,
         _ => {
             let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
             held.retain(|x| x.entry_id != h.entry_id);
@@ -2189,6 +2192,30 @@ mod tests {
 
         assert!(store::load_route(&r.id).is_none(), "both withdrew");
         assert!(n.share.withdrawn(entry));
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The chain shows no entry until a claim credits it (R2.18), and that isn't a delist: a notice about an entry nobody
+    /// has claimed yet leaves its hold where it is, or the next tick pays to hold it again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_hold_on_an_entry_no_claim_credited_outlasts_a_notice() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("held-uncredited");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("held-uncredited");
+        n.chain.start().await.expect("the devnet");
+        let me = chain::owner_address(n.keys.as_ref()).unwrap();
+        let entry = FixedBytes::<32>::repeat_byte(5);
+        let id = format!("{entry:#x}");
+        chain::hold_entry(&n.chain, n.keys.as_ref(), &id, true).await.unwrap();
+        store::save_held(&[store::HeldRoute { entry_id: id.clone(), site: "shop.example".into(), contributor: String::new(), description: String::new(), fee: 0.01, held_at: 1 }]).unwrap();
+
+        recheck_held(&n, entry).await;
+
+        assert_eq!(store::load_held().len(), 1, "still held");
+        assert!(chain::is_holding(&n.chain, me, &id).await.unwrap());
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
