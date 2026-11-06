@@ -20,6 +20,7 @@ TOOL_NAMES = (
     "unbrowse_do",
     "unbrowse_browse",
     "unbrowse_logins",
+    "unbrowse_open",
     "unbrowse_call",
     "unbrowse_judge",
     "unbrowse_verify_candidates",
