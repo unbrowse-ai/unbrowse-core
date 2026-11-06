@@ -868,22 +868,28 @@ def command_report(args):
 
 
 def compare_to_baseline(baseline, entries):
-    """How a run stands against the sites that passed: a site that answered wrong has regressed, one the run couldn't
-    reach says nothing either way. A wall or a site down is no fault of a build, and no proof of one either."""
+    """How a run stands against the checks each site passed: `baseline` is {site: [steps]}. A check that passed and now
+    answers wrong has regressed. A wall or a site down is no fault of a build and no proof of one, so it says nothing.
+    Check by check, since a site's own verdict in a run that was read may be a person's, and this run has only the rule."""
     latest = {e["site"]: e for e in entries}
     cant_tell = ("blocked", "requires_account", "not_applicable", "not_tested")
     out = {"passed": [], "regressed": [], "cant_tell": []}
-    for site in baseline:
-        entry = latest.get(site)
-        outcome = judge_site(entry["checks"], entry.get("retried_timeout", False)) if entry else "not_tested"
-        kind = "passed" if outcome in PASSES else "cant_tell" if outcome in cant_tell else "regressed"
-        out[kind].append({"site": site, "outcome": outcome})
+    for site, steps in baseline.items():
+        final = {c["step"]: c.get("outcome", "not_tested") for c in (latest.get(site) or {}).get("checks", [])}
+        now = {step: final.get(step, "not_tested") for step in steps}
+        wrong = {step: o for step, o in now.items() if o != "pass" and o not in cant_tell}
+        if wrong:
+            out["regressed"].append({"site": site, "outcome": ", ".join(f"{step}: {o}" for step, o in wrong.items())})
+        elif all(o == "pass" for o in now.values()):
+            out["passed"].append({"site": site, "outcome": "pass"})
+        else:
+            out["cant_tell"].append({"site": site, "outcome": next(o for o in now.values() if o != "pass")})
     return out
 
 
 def comparison_text(result):
     total = sum(len(v) for v in result.values())
-    lines = [f"**Read regression: {len(result['passed'])} of {total} still pass, {len(result['regressed'])} regressed, {len(result['cant_tell'])} couldn't be told.**", ""]
+    lines = [f"**Read regression: {len(result['passed'])} of {total} sites still pass their checks, {len(result['regressed'])} regressed, {len(result['cant_tell'])} couldn't be told.**", ""]
     lines += [f"- regressed: {r['site']} ({r['outcome']})" for r in result["regressed"]]
     lines += [f"- couldn't tell: {r['site']} ({r['outcome']})" for r in result["cant_tell"]]
     return "\n".join(lines) + "\n"
