@@ -41,7 +41,9 @@ with Unbrowse.start() as node:  # starts unbrowse-node with no window, waits, re
 `Unbrowse.start(home=, port=, program=, token=, ready_timeout=, env=, output=)` finds the `unbrowse-node` the wheel
 brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
 how to install one when there's none. `close()` (or leaving the `with`) stops a node it started and leaves one that was
-running. `Unbrowse(auto_start=True)` does the same on the first request.
+running. `Unbrowse(auto_start=True)` does the same on the first request. Either client brings the node back when it
+goes: one it started and that died, before the next request; one another client stopped, after the request that found
+it gone fails.
 
 The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
 The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
