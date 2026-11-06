@@ -1,0 +1,141 @@
+# Nightly regression on Lundy's bank, on a scratch node built from main. Live sites go down and change on their own, so it
+# never gates a pull request: it fails here, where someone reads why.
+#
+# Reads: the sites in regression.json, through the agent API (run_bank.py), against the run they passed on. A site that
+# answers wrong has regressed; a wall or an outage says nothing either way. Writes: Claude works through
+# .github/qa/writes.md on sites built to be written to.
+#
+# The agent reads pages anyone can write, so its job holds what QA's does: a read-only token kept off the disk, no shell,
+# no web of its own, and a report scrubbed before it leaves.
+name: Bank
+
+on:
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/bank.yml
+      - .github/qa/writes.md
+      - test-banks/popular-sites/run_bank.py
+      - test-banks/popular-sites/regression.json
+      - test-banks/popular-sites/scratch-node.sh
+
+concurrency:
+  group: bank-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  bank:
+    name: Lundy bank
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # Restored, never saved: the tree this job ends with has been in reach of the agent's Write.
+      - uses: actions/cache/restore@v6
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: bank
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      - name: Build the node and its browser
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node
+
+      - name: Start a scratch node
+        run: |
+          dir="$RUNNER_TEMP/b"
+          echo "SCRATCH=$dir" >> "$GITHUB_ENV"
+          sh test-banks/popular-sites/scratch-node.sh "$dir"
+          token=$(cat "$dir/token")
+          echo "::add-mask::$token"
+          if printf 'SuperSecretPassword!\n' | env -i HOME="$dir/home" UNBROWSE_HOME="$dir/home/node" PATH=/usr/bin:/bin \
+            unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored; then
+            echo "Demo login in the vault"
+          fi
+          jq -n --arg auth "Bearer $token" \
+            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17810/mcp", headers: {Authorization: $auth}}}}' \
+            > "$RUNNER_TEMP/mcp.json"
+
+      # Five sites a batch, as the bank's limits say. A batch that stops short leaves its sites untested, which the
+      # comparison says.
+      - name: Reads
+        run: |
+          cd test-banks/popular-sites
+          jq -r '.sites[]' regression.json | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
+            python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$SCRATCH/token" --cases search-cases.json \
+              --sites "$batch" --seed "$(date -u +%F)" --out "$RUNNER_TEMP/reads.json" --node-home "$SCRATCH/home/node" \
+              --node-log "$SCRATCH/node.log" --guard-log "$SCRATCH/guard.log" || echo "::warning::a batch stopped short: $batch"
+          done
+
+      - name: Compare with the sites that passed
+        id: reads
+        continue-on-error: true
+        run: |
+          status=0
+          python3 test-banks/popular-sites/run_bank.py compare --out "$RUNNER_TEMP/reads.json" --summary "$RUNNER_TEMP/reads.md" || status=$?
+          cat "$RUNNER_TEMP/reads.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Writes
+        id: writes
+        continue-on-error: true
+        uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Read .github/qa/writes.md and do what it says. RUN: ${{ github.run_id }}.
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_judge,mcp__unbrowse__unbrowse_report,Read,Write"
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**)"
+            --max-turns 80
+
+      - name: Scrub the report
+        if: always()
+        run: |
+          [ -f writes-report.md ] || echo "No writes report: see the Writes step's log." > writes-report.md
+          perl -pi -e '
+            s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
+            s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
+            s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
+          ' writes-report.md
+          cat writes-report.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bank
+          path: |
+            writes-report.md
+            ${{ runner.temp }}/reads.json
+            ${{ runner.temp }}/reads.md
+            ${{ runner.temp }}/b/guard.log
+          if-no-files-found: ignore
+
+      - name: Verdict
+        if: always()
+        env:
+          READS: ${{ steps.reads.outcome }}
+        run: |
+          [ "$READS" = success ] || { echo "::error::A site that passed now answers wrong: see the summary"; failed=1; }
+          jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
+          exit "${failed:-0}"
