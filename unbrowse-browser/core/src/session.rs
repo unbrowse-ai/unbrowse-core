@@ -1005,9 +1005,12 @@ async fn walk_tab(
                     tap,
                 ),
             )),
+            // Asked for, interception is what checks each request resolves to a public address: a walk without it
+            // would open the page over the browser's own connections, the ones the caller asked to have checked.
             Err(e) => {
-                eprintln!("[intercept] Fetch.enable failed: {e}");
-                None
+                return Err(format!(
+                    "interception was asked for and the browser refused it (Fetch.enable: {e}); the page wasn't opened"
+                ))
             }
         }
     } else {
