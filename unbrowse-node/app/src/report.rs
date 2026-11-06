@@ -1198,9 +1198,18 @@ fn enqueue(report: &Value, now: u64) {
     q.push(Queued { at: now, report: report.clone() });
     if q.len() > QUEUE_MAX {
         let drop = q.len() - QUEUE_MAX;
-        q.drain(..drop);
+        let lost: Vec<String> = q.drain(..drop).map(|e| fingerprint(&e.report)).collect();
+        unsent(&lost, now);
     }
     let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
+}
+
+/// Takes `lost`, reports that never reached the relay, out of what was sent: the same problem later today goes, and
+/// isn't answered "already sent". Called with `FILES` held.
+fn unsent(lost: &[String], now: u64) {
+    let mut s = load_state(now);
+    s.sent.retain(|fp, _| !lost.contains(fp));
+    let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
 }
 
 // ---- sending ----
@@ -1231,6 +1240,12 @@ pub enum Outcome {
     Refused(String),
 }
 
+/// Whether the relay's `status` refuses a report for good: every 4xx but those that mean "not now" (the relay's own
+/// limits answer 429). A report that waits is sent again for a week, so one the relay won't ever take must not.
+fn refused_for_good(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 425 | 429)
+}
+
 /// Sends one report to the relay.
 pub async fn send(cfg: &Config, report: &Value) -> Outcome {
     let Ok(client) = reqwest::Client::builder().timeout(cfg.timeout).connect_timeout(cfg.timeout).build() else {
@@ -1249,7 +1264,7 @@ pub async fn send(cfg: &Config, report: &Value) -> Outcome {
             new: body.get("new").and_then(Value::as_bool).unwrap_or(false),
             reports: body.get("reports").and_then(Value::as_u64),
         },
-        400 | 413 | 415 => Outcome::Refused(if why.is_empty() { format!("the relay answered {status}") } else { why }),
+        s if refused_for_good(s) => Outcome::Refused(if why.is_empty() { format!("the relay answered {status}") } else { why }),
         _ => Outcome::Later(if why.is_empty() { format!("the relay answered {status}") } else { why }),
     }
 }
@@ -1280,7 +1295,11 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
                 let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
                 done.push(fp);
             }
-            Outcome::Refused(_) => done.push(fp),
+            Outcome::Refused(_) => {
+                let _g = FILES.locked();
+                unsent(std::slice::from_ref(&fp), now);
+                done.push(fp);
+            }
             Outcome::Later(_) => {}
         }
     }
@@ -1383,9 +1402,11 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
     let mut c = Counts::new();
     let asked = Asked { kind: kind.into(), summary: summary.into(), error: error.into(), tool: tool.unwrap_or_default().into(), ..Asked::default() };
-    let cx = Context { source: "node", version: &g.cfg.version, install_id: &g.cfg.install_id, known: &g.known, last: None, now: store::now() };
+    // Read now, not at the start: a login added since is the owner's word as much as one that was there.
+    let known = Known::here(&g.name);
+    let cx = Context { source: "node", version: &g.cfg.version, install_id: &g.cfg.install_id, known: &known, last: None, now: store::now() };
     let (mut report, _) = build(&asked, &cx);
-    if let Some(shape) = route.and_then(|r| shape(r, &g.known, &mut c)) {
+    if let Some(shape) = route.and_then(|r| shape(r, &known, &mut c)) {
         report["route"] = shape;
     }
     if check(&report).is_err() {
@@ -1508,7 +1529,8 @@ pub async fn from_agent(node: &Arc<Node>, agent: &str, args: &Value) -> Result<V
 
 struct Global {
     cfg: Config,
-    known: Known,
+    /// The name the node goes by, which a report masks (`Known::here`).
+    name: String,
 }
 
 static GLOBAL: OnceLock<Global> = OnceLock::new();
@@ -1525,7 +1547,7 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
         version: version.into(),
         install_id: if on { telemetry::install_id() } else { String::new() },
     };
-    let _ = GLOBAL.set(Global { cfg: cfg.clone(), known: Known::here(node_name) });
+    let _ = GLOBAL.set(Global { cfg: cfg.clone(), name: node_name.into() });
     if !on {
         eprintln!("bug reports: off");
         return;
@@ -1907,6 +1929,62 @@ mod tests {
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("tool is not an allowed value")));
         typed(&reply);
         assert!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).is_empty());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A relay that answers it has no such place, or won't take this, will say the same for a week: the report goes, as
+    /// a 400 does, and only what means "not now" waits.
+    #[test]
+    fn only_an_answer_that_means_not_now_keeps_a_report_waiting() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (r, _) = wrong_data();
+        for status in [401, 403, 404, 405, 410, 422] {
+            let (url, _) = relay(status, json!({}));
+            assert!(matches!(rt.block_on(send(&cfg(&url), &r)), Outcome::Refused(_)), "{status}");
+        }
+        for status in [408, 425, 429, 500, 503] {
+            let (url, _) = relay(status, json!({}));
+            assert!(matches!(rt.block_on(send(&cfg(&url), &r)), Outcome::Later(_)), "{status}");
+        }
+    }
+
+    /// A problem the relay refused was never reported, so nothing may say it was: the same problem later today is sent,
+    /// not answered "already sent".
+    #[test]
+    fn a_queued_report_the_relay_refuses_isnt_left_as_sent() {
+        let home = store::scratch_home("report-refused-queued");
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (r, c) = wrong_data();
+        let fp = fingerprint(&r);
+        let mut s = load_state(1_000_000);
+        s.sent.insert(fp.clone(), Sent { day: day_of(1_000_000), issue: None });
+        store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s).unwrap();
+        enqueue(&r, 1_000_000);
+        let (no, _) = relay(400, json!({ "error": "tool is not an allowed value" }));
+        rt.block_on(flush(&cfg(&no), 1_000_060));
+        assert!(!load_state(1_000_060).sent.contains_key(&fp));
+        let (yes, _) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "new": true }));
+        assert_eq!(rt.block_on(file(&cfg(&yes), r, c, "agent", 1_000_120))["report"], "sent");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A report the queue had no room for was never sent either.
+    #[test]
+    fn a_report_pushed_out_of_the_queue_isnt_left_as_sent() {
+        let home = store::scratch_home("report-overflow");
+        let report = |n: usize| json!({ "kind": "failed", "tool": format!("tool-{n}") });
+        let mut s = load_state(1_000_000);
+        for n in 0..=QUEUE_MAX {
+            s.sent.insert(fingerprint(&report(n)), Sent { day: day_of(1_000_000), issue: None });
+        }
+        store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s).unwrap();
+        for n in 0..=QUEUE_MAX {
+            enqueue(&report(n), 1_000_000);
+        }
+        let s = load_state(1_000_000);
+        assert!(!s.sent.contains_key(&fingerprint(&report(0))), "the first went unsent");
+        assert!(s.sent.contains_key(&fingerprint(&report(QUEUE_MAX))));
         let _ = std::fs::remove_dir_all(home);
     }
 
