@@ -213,6 +213,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(&host, e)) {
         return Err(format!("{host} is excluded from mapping in Settings"));
     }
+    crate::browsers::apply();
     let id = id.to_string();
     let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
     let _ = std::fs::create_dir_all(&capture_dir);
@@ -251,7 +252,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         done.store(true, Ordering::Relaxed);
         jar
     })
-    .map_err(|e| format!("the walk failed: {e:?}"))?;
+    .map_err(|e| format!("the walk failed: {e}"))?;
     if !jar.cookies.is_empty() {
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
@@ -1597,6 +1598,7 @@ fn try_the_page(id: &str) {
     let settings = store::load_settings();
     let Some(route) = store::load_route(id).filter(|r| !settings.paused && store::excluded_host(r, &settings.excluded).is_none()) else { return };
     let Some(host) = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)) else { return };
+    crate::browsers::apply();
     let dir = std::env::temp_dir().join("unbrowse-node-tries").join(id);
     let _ = std::fs::remove_dir_all(&dir);
     let session = format!("try_{id}");

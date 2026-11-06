@@ -1,7 +1,7 @@
 #!/bin/sh
 # Starts a scratch node the way MCP_TEST_PLAN.md says one must run, for CI and for a person alike: its own home and
-# temp folder, nothing of the caller's shell, and guards that refuse a headed browser and the click that would pass a
-# challenge, each refusal logged. It never touches the owner's node.
+# temp folder, nothing of the caller's shell, the node's own headless_only setting on, and guards behind it that refuse a
+# headed browser and the click that would pass a challenge, each refusal logged. It never touches the owner's node.
 #
 #   sh test-banks/popular-sites/scratch-node.sh <folder>
 #
@@ -12,8 +12,8 @@ set -eu
 dir=${1:?usage: scratch-node.sh <folder>}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-node=${NODE:-$root/unbrowse-node/target/debug/unbrowse-node}
-program=${BROWSER_PROGRAM:-$root/unbrowse-browser/cli/target/debug/agent-browser}
+node=${NODE:-${CARGO_TARGET_DIR:-$root/unbrowse-node/target}/debug/unbrowse-node}
+program=${BROWSER_PROGRAM:-${CARGO_TARGET_DIR:-$root/unbrowse-browser/cli/target}/debug/agent-browser}
 port=${PORT:-17810}
 
 mkdir -p "$dir"
@@ -34,7 +34,7 @@ settings() {
   cat > "$home/settings.json" <<JSON
 {"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":$port,"storage_gb":1.0,
  "excluded":[],"share_routes":"off","share_notice_seen":true,"private_network":false,"terms_accepted":"2026-10-29",
- "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
+ "peer_network":false,"light":true,"auto_update":false,"fetch_browser":$1,"headless_only":true,"passkeys":false,"passkeys_never":[],"max_fetch_usdc":0}
 JSON
 }
 

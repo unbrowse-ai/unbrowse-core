@@ -4059,6 +4059,9 @@
         "fetch_browser": {
           "type": "boolean"
         },
+        "headless_only": {
+          "type": "boolean"
+        },
         "update_channel": {
           "type": [
             "string",
@@ -4125,6 +4128,7 @@
         "light",
         "auto_update",
         "fetch_browser",
+        "headless_only",
         "update_channel",
         "passkeys",
         "passkeys_never",
@@ -7518,6 +7522,9 @@
                 "type": "boolean"
               },
               "fetch_browser": {
+                "type": "boolean"
+              },
+              "headless_only": {
                 "type": "boolean"
               },
               "update_channel": {
