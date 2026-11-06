@@ -5971,7 +5971,9 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         }
     }
 
-    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    if state.browser.is_none() {
+        return Err("Browser not launched".to_string());
+    }
 
     let wait_until = cmd
         .get("waitUntil")
@@ -5979,9 +5981,9 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .map(WaitUntil::from_str)
         .unwrap_or(WaitUntil::Load);
 
-    // If --headers was passed, store them keyed by origin and enable Fetch
-    // interception. The background fetch_handler_task (started on launch)
-    // injects them into matching requests in real-time.
+    // If --headers was passed, store them keyed by origin. The background
+    // fetch_handler_task (started on launch) injects them into matching
+    // requests in real-time.
     let scoped_headers = cmd
         .get("headers")
         .and_then(|v| v.as_object())
@@ -5997,28 +5999,19 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                 .collect();
 
-            let first_origin_header = {
-                let mut map = state.per_browser.origin_headers.write().await;
-                let first = map.is_empty();
-                map.insert(origin, headers);
-                first
-            };
-
-            // Enable Fetch interception the first time --headers is used.
-            // Fetch.enable is idempotent — safe even if domain filter or
-            // routes already enabled it. Wildcard ensures we see all requests.
-            if first_origin_header {
-                let session_id = mgr.active_session_id()?.to_string();
-                let has_proxy_creds = state.per_browser.proxy_credentials.read().await.is_some();
-                let mut params = json!({ "patterns": [{ "urlPattern": "*" }] });
-                if has_proxy_creds {
-                    params["handleAuthRequests"] = json!(true);
-                }
-                mgr.client
-                    .send_command("Fetch.enable", Some(params), Some(&session_id))
-                    .await?;
-            }
+            state.per_browser.origin_headers.write().await.insert(origin, headers);
         }
+    }
+
+    // Interception is per tab, and a tab made after the first --headers is the only kind that gets it by itself, so this
+    // tab may not have it yet. Fetch.enable is idempotent: safe when the domain filter or routes already enabled it.
+    if !state.per_browser.origin_headers.read().await.is_empty() {
+        let patterns = build_fetch_patterns(state).await;
+        let params = build_fetch_enable_params(state, patterns).await;
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.client
+            .send_command("Fetch.enable", Some(params), Some(mgr.active_session_id()?))
+            .await?;
     }
 
     navigate_active_page(state, url, wait_until).await
