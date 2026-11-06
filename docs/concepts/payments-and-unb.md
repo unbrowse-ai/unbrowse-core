@@ -49,7 +49,8 @@ nothing (R6.1).
   unstaking (R6.8, R6.9, R6.24).
 - **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond to any route
   (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
-  pro rata (R6.25, R6.26). Stake counts once the wallet verifies the route, and keeps counting until it is taken off (spec §91): its entry served a claimed
+  pro rata to its weight (R6.25, R6.26): stake weighs its UNB, and stake earned while the route is new (a claim's withheld
+  half, a builder's bounty part) weighs up to 12 times as much, fading with the route's paid use (spec §93, R6.38). Stake counts once the wallet verifies the route, and keeps counting until it is taken off (spec §91): its entry served a claimed
   line another identity paid, or it paid another identity's entry there at its price and the line was claimed (a check),
   from the epoch close after the first (R6.27, R6.29). Stake taken off cools for 30 epochs before it is free. Unassigned
   bond earns nothing.

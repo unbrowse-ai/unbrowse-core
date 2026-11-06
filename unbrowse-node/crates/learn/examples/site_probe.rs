@@ -43,6 +43,7 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned());
 
     let mut mint = BrowserMint {
+        try_controls: false,
         frames: None,
         browser: "in-process".into(),
         cdp_endpoint: None,

@@ -314,6 +314,10 @@ pub struct MintOptions {
     /// few times. A page that arrives server-rendered calls its own data API only when the reader asks for more,
     /// so a walk that only waits never sees that call.
     pub browse: bool,
+    /// After browsing, try what the page offers for narrowing or ordering what it shows, one control at a time, so the
+    /// walk records the call each one sends. Clicking on a page may change what an account holds, so a caller asks for
+    /// this only in a profile with no account in it.
+    pub try_controls: bool,
     /// Route every request through Rust (`intercept`), which checks the target
     /// resolves public and pins the address. Off by default: the browser's own
     /// connection is part of the identity it presents — its TLS handshake and
@@ -335,6 +339,61 @@ const NUDGE: &str = r#"(() => {
   if (el) { el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + (el.innerText || '').trim().slice(0, 40); }
   return 'scrolled';
 })()"#;
+
+/// The most controls a walk tries, and how long each gets to send its call.
+const MOST_TRIES: usize = 10;
+const TRY_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// One try of the page's controls: picks the next it hasn't tried, or puts back the one it just tried, and says what it
+/// did. Nothing here knows a site or a word: a control says what it is by its element and role. What a page's chrome
+/// holds, a form that posts, a sign-in form and a switch (which changes a setting, not a list) are left alone. Each
+/// group gets a turn before any gets a second, and a control that opens a menu or a panel goes last, so what it reveals
+/// is tried in its own turn. `__TRIED__`, `__UNDO__` and `__HOME__` are filled in from what earlier tries said.
+const TRY_CONTROL: &str = r#"(() => {
+  const tried = new Set(__TRIED__), undo = __UNDO__, home = __HOME__;
+  if (home !== null && location.pathname !== home) { history.back(); return JSON.stringify({ left: true }); }
+  const words = (e) => (e.getAttribute('aria-label') || e.innerText || (e.labels && e.labels[0] && e.labels[0].innerText) || '').trim().slice(0, 60);
+  const key = (e) => [e.tagName, e.getAttribute('role') || '', e.name || '', e.value || '', words(e)].join('|');
+  const group = (e) => e.name || e.getAttribute('aria-labelledby') || [e.tagName, e.getAttribute('role') || ''].join('|');
+  const shown = (e) => ((e.labels && e.labels[0]) || e).getClientRects().length > 0;
+  const chrome = 'header, footer, [role=banner], [role=contentinfo], dialog, [role=dialog], [role=alertdialog], [aria-modal=true]';
+  const free = (e) => {
+    if (e.disabled || e.getAttribute('aria-disabled') === 'true' || e.getAttribute('role') === 'switch' || e.closest(chrome) || !shown(e)) return false;
+    const form = e.closest('form');
+    return !form || ((form.getAttribute('method') || 'get').toLowerCase() === 'get' && !form.querySelector('input[type=password]'));
+  };
+  const opens = (e) => e.hasAttribute('aria-haspopup') || e.getAttribute('aria-expanded') === 'false';
+  const toggles = (e) => e.type === 'checkbox' || e.hasAttribute('aria-pressed') || /checkbox/.test(e.getAttribute('role') || '');
+  const all = [...document.querySelectorAll('select, input[type=checkbox], input[type=radio], [role=checkbox], [role=radio], [role=menuitemradio], [role=menuitemcheckbox], [role=option], [aria-pressed], [aria-haspopup=listbox], [aria-haspopup=menu], [aria-expanded=false]')].filter(free);
+  if (undo !== null) {
+    const was = all.find((e) => key(e) === undo);
+    if (was) was.click();
+    return JSON.stringify({ home: location.pathname, undone: true });
+  }
+  const turns = {};
+  for (const k of tried) { const g = k.split(' ')[0]; turns[g] = (turns[g] || 0) + 1; }
+  const left = all.filter((e) => !tried.has(group(e) + ' ' + key(e)));
+  left.sort((a, b) => (opens(a) - opens(b)) || ((turns[group(a)] || 0) - (turns[group(b)] || 0)));
+  const next = left[0];
+  if (!next) return JSON.stringify({ done: true });
+  if (next.tagName === 'SELECT') {
+    const option = [...next.options].find((o) => !o.selected && o.value && !o.disabled);
+    if (option) {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(next, option.value);
+      next.dispatchEvent(new Event('input', { bubbles: true }));
+      next.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  } else {
+    next.click();
+  }
+  return JSON.stringify({ home: location.pathname, tried: group(next) + ' ' + key(next), undo: toggles(next) ? key(next) : null });
+})()"#;
+
+/// `TRY_CONTROL` with what earlier tries said filled in.
+fn try_control(tried: &[String], undo: Option<&str>, home: Option<&str>) -> String {
+    let json = |v: serde_json::Value| v.to_string();
+    TRY_CONTROL.replace("__TRIED__", &json(serde_json::json!(tried))).replace("__UNDO__", &json(serde_json::json!(undo))).replace("__HOME__", &json(serde_json::json!(home)))
+}
 
 // Inspect rendered page state, not cookie presence or URL substrings: a
 // Cloudflare interstitial keeps the protected URL and can issue cookies while
@@ -736,6 +795,10 @@ async fn walk_tab(
     let nudge_every = std::time::Duration::from_millis(1_500);
     let mut next_nudge = tokio::time::Instant::now() + nudge_every;
     let mut nudges = 0;
+    // Trying the page's controls, once browsing is done: what has been tried, the one to put back, and the page's path.
+    let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
+    let (mut tries, mut trying) = (0, opts.try_controls);
+    let mut next_try = tokio::time::Instant::now();
     // The page's own data calls still on their way: the walk waits for them past its settle time, up to
     // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
     let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -758,7 +821,28 @@ async fn walk_tab(
             deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
             continue;
         }
-        let wait_until = if opts.browse && nudges < 4 { deadline.min(next_nudge) } else { deadline };
+        let browsing = opts.browse && nudges < 4;
+        if trying && !browsing && now >= next_try {
+            let said = client
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": try_control(&tried, undo.as_deref(), home.as_deref()), "returnByValue": true })), Some(&session_id))
+                .await
+                .ok()
+                .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()))
+                .unwrap_or_else(|| serde_json::json!({ "done": true }));
+            tries += 1;
+            undo = said["undo"].as_str().map(String::from);
+            home = home.or_else(|| said["home"].as_str().map(String::from));
+            tried.extend(said["tried"].as_str().map(String::from));
+            trying = tries < MOST_TRIES && said["done"].is_null() && said["left"].is_null();
+            next_try = now + TRY_EVERY;
+            deadline = deadline.max(now + TRY_EVERY * 2);
+            continue;
+        }
+        let wait_until = match (browsing, trying) {
+            (true, _) => deadline.min(next_nudge),
+            (false, true) => deadline.min(next_try),
+            _ => deadline,
+        };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Ok(msg)) => {
                 if msg.text.contains("\"Network.") {

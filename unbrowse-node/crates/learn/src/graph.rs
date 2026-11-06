@@ -36,8 +36,15 @@ use crate::trace::{Exchange, Trace};
 pub enum Class {
     /// Typed by the agent. A secret becomes a vault parameter and is never published.
     /// The sighting's own value rides along as the default, so a retry runs
-    /// unchanged and a caller can always override.
-    Input { name: String, secret: bool, default: Option<String> },
+    /// unchanged and a caller can always override. An `optional` one the caller didn't give isn't sent at all: a filter
+    /// or a next page the first call never asked for.
+    Input {
+        name: String,
+        secret: bool,
+        default: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
+    },
     /// The same for everyone. `origin` says where it was seen, so it can be refreshed.
     Constant { value: String, origin: Option<Origin> },
     /// Taken from an earlier response at call time.
@@ -510,7 +517,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
             // route's address (#23).
             if let Some(inp) = chosen {
                 return Field {
-                    class: Class::Input { name: input_name(&inp.name, &slot.loc), secret: inp.secret, default: Some(inp.value.clone()) },
+                    class: Class::Input { name: input_name(&inp.name, &slot.loc), secret: inp.secret, default: Some(inp.value.clone()), optional: false },
                     loc: slot.loc,
                 };
             }
@@ -620,7 +627,7 @@ fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Op
 fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, host: Option<&str>) -> Class {
     // A flag that reached here is under another input's name (`input_at`): the call's own setting.
     if let Some(input) = a.inputs.iter().find(|inp| inp.value == value && !crate::slots::is_flag(value)) {
-        return Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) };
+        return Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()), optional: false };
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);

@@ -243,6 +243,7 @@ impl Site {
 
         // 1. the walk
         let mut mint = BrowserMint {
+            try_controls: false,
             frames: None,
             browser: "in-process".into(),
             session: session.clone(),

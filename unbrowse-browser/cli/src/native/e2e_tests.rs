@@ -13561,3 +13561,41 @@ async fn e2e_site_bound_fill_reads_the_origin_the_page_cannot_rewrite() {
 
     let _ = execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await;
 }
+
+/// A step is kept by a selector that finds its element on a later visit: what a person wrote about the element, passing
+/// over an id a framework made, and its place on the page when nothing else tells it from its neighbours.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_step_is_found_again_by_what_lasts() {
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "setcontent", "html": r#"<form><input id="email" name="email">
+                <input id="react-88213" name="pw" type="password"><button id="ember1234" type="submit">Go</button></form>
+                <a href="/help?a=1">Help</a><div class="a"><button>One</button></div><div class="b"><button>One</button></div>
+                <div id="named"><span></span><span><a href="/same">Same</a></span></div><p><a href="/same">Same</a></p>
+                <p><a class="country us" href="/c">United States</a></p><p><a class="country ca" href="/c">Canada</a></p>"# }),
+            &mut state,
+        )
+        .await,
+    );
+    let found = |s: &'static str| s;
+    for (element, expected) in [
+        (found("#email"), Some("#email")),
+        (found("input[type=password]"), Some(r#"input[name="pw"]"#)),
+        (found("form button"), Some(r#"button[type="submit"]"#)),
+        (found("a[href*=help]"), Some(r#"a[href="/help?a=1"]"#)),
+        (found(".b button"), Some("body > div:nth-of-type(2) > button")),
+        (found("#named a"), Some("#named > span:nth-of-type(2) > a")),
+        (found("a.us"), Some("a.country.us")),
+    ] {
+        let got = super::capture::element_locator(&state, element).await;
+        assert_eq!(got.as_deref(), expected, "{element}");
+        if let Some(locator) = got {
+            let resp = execute_command(&json!({ "id": "3", "action": "count", "selector": locator }), &mut state).await;
+            assert_eq!(get_data(&resp)["count"], 1, "{element} is found again by its locator alone");
+        }
+    }
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}

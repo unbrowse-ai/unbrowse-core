@@ -32,6 +32,10 @@ does not infer the visitor's location or the site's legal domicile.
   checks across Wikipedia, GOV.UK, Booking.com, and NYTimes.com.
 - `mcp-smoke-results.json`: four public MCP calls on Wikipedia and GOV.UK;
   the Wikipedia replay was a false semantic pass because its route had no input.
+- `run_bank.py`, `test_run_bank.py`, `search-cases.json`: the public route test as a
+  repeatable batch runner against a scratch node, its offline tests, and the sites it
+  has a search URL and values for. It draws samples by seed, reads answers against
+  each other, checks `unbrowse://` links, and refuses the owner's port.
 - `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
   separate fresh, replay, and site-specific authenticated route tests. The
   [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records
@@ -47,7 +51,10 @@ does not infer the visitor's location or the site's legal domicile.
   per site, and judge wrong answers with `unbrowse_judge`. The
   [reads and writes of 2026-11-06](mcp-runs/2026-11-06-reads-and-writes.md) add
   write tasks on sites built to be written to (an order form, a demo login, a
-  demo bank checked to the cent) and rerun on a node with the fixes they found.
+  demo bank checked to the cent) and rerun on a node with the fixes they found. The
+  [50-site batch of 2026-11-06](mcp-runs/2026-11-06-popular-sites-expanded.md) ran on a
+  scratch node: 13 pass, 3 pass after judging, 13 ok_but_wrong, 1 false failure, 3 fail,
+  12 blocked, 1 not applicable, 4 not tested.
 - `mcp-auth.example.json`: an MCP auth fixture outline using a Vault reference,
   with no password or session material.
 - `mcp-runs/2026-10-28-newlife-wp-auth.md`: a separate, site-specific WordPress
@@ -81,7 +88,7 @@ telemetry hosts, and other non-browsable domains.
 | Homepage | 400 | 400 HTTP reads; 4 local Chrome checks |
 | Navigation | 400 | 218 observed-link HTTP GETs; 2 local Chrome checks |
 | Redirects, errors, challenge recognition | 400 each | 321 HTTP homepage redirects observed; 48 challenge/denial statuses; no dedicated error-route check |
-| Search | 352 | 4 local Chrome checks; 4 initial Unbrowse MCP calls on 2 sites, with one false semantic replay; 5-site MCP batch with 2 goal-route passes, 1 fail on re-review, 1 blocked goal, and 1 not tested; 15-site batch with answer evidence (2026-11-02) |
+| Search | 352 | 4 local Chrome checks; 4 initial Unbrowse MCP calls on 2 sites, with one false semantic replay; 5-site MCP batch with 2 goal-route passes, 1 fail on re-review, 1 blocked goal, and 1 not tested; 15-site batch with answer evidence (2026-11-02); 50-site batch with answers compared across values (2026-11-06) |
 | Pagination | 241 | 1 local Chrome check |
 | Login, protected guest route, expiry, MFA, logout | 350 each | 0 live auth checks |
 | Opt-in form submit | 64 | 0 |
