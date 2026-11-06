@@ -48,7 +48,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.secondary(c, "Import passwords", .{ .size = .md })) a.open(.import_logins);
         if (look.primary(c, "Add login", .{ .size = .md })) a.open(.add_login);
     }
-    if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
     const logins = a.store.list(.vault_list);
     {
         const t = look.tableHead(c, "Logins", fmt.count(fa, @floatFromInt(logins.len)), &login_cols);
@@ -393,6 +392,7 @@ fn importLogins(a: *App, c: *ui.Context) void {
         look.label(c, src[0]);
         look.body(c, src[1]);
     }
+    if (done == null) look.body(c, "If you export a file and stop here, delete it: it holds every password in plain text.");
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = footer(c);
