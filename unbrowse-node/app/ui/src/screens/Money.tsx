@@ -16,6 +16,7 @@ import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
 import { Advanced } from "../parts/Advanced";
 import { amount, count, date, duration, short, usd } from "../lib/money";
+import { askable, askAgainNote, leaving, withdrawReady as ready } from "../lib/withdraw";
 import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
 
 type Move = "faucet" | "deposit" | "withdraw" | null;
@@ -389,18 +390,21 @@ function WithdrawPanel({ wallet: d, onDone }: { wallet: WalletData | null; onDon
   const node = useNode();
   const act = useAction();
   const [move, setMove] = useState<Move>(null);
-  const withdrawReady = d && d.pending_withdrawal > 0 && d.epoch >= d.withdraw_epoch;
+  const withdrawReady = d && ready(d);
   return (
     <Panel>
       <PanelHeader>
         <PanelTitle>Withdraw from the deposit</PanelTitle>
-        {d?.pending_withdrawal ? <PanelMeta>{`${amount(d.pending_withdrawal)} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
+        {d?.pending_withdrawal ? <PanelMeta>{`${amount(leaving(d))} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}`}</PanelMeta> : null}
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
-        <p className="type-body text-text-2">A withdrawal completes two days after you ask.</p>
+        <p className="type-body text-text-2">A withdrawal completes two days after you ask. It goes to your linked wallet; with none linked, it stays at this node's own address.</p>
+        {d && leaving(d) < d.pending_withdrawal && (
+          <Status status="warn">{`Agents' payments used part of the deposit since you asked: ${amount(leaving(d))} USDC is what's left to go, not the ${amount(d.pending_withdrawal)} you asked for.`}</Status>
+        )}
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="secondary" onClick={() => setMove("deposit")} disabled={!d?.held}>Move to the deposit</Button>
-          <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d?.deposit}>Ask to withdraw</Button>
+          <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d || askable(d) <= 0}>Ask to withdraw</Button>
           {withdrawReady && <Button size="sm" pending={act.busy === "withdraw"} onClick={() => act.run("withdraw", "withdraw").then(onDone)}>Complete withdrawal</Button>}
           {node.info.dev && <Button size="sm" variant="ghost" pending={act.busy === "day"} onClick={() => act.run("day", "advance_day").then(onDone)}>Advance a day (devnet)</Button>}
         </div>
@@ -497,7 +501,7 @@ function maxOf(move: Exclude<Move, null>, w: WalletData | null): number | undefi
     case "deposit":
       return w.held;
     case "withdraw":
-      return w.deposit;
+      return askable(w);
     case "faucet":
       return undefined;
   }
@@ -527,6 +531,7 @@ function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wall
     >
       <Field label="Amount" suffix={move === "faucet" ? "of each" : m.unit === "UNB" ? "UNB points" : m.unit} inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} ${m.unit} available` : undefined} />
       {tooMuch && <p className="type-body text-fail-text">That's more than you have.</p>}
+      {move === "withdraw" && wallet && askAgainNote(wallet, amount) && <Status status="warn">{askAgainNote(wallet, amount)}</Status>}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
   );
