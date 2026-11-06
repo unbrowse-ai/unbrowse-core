@@ -1347,7 +1347,28 @@ fn checked_field(said: &serde_json::Value) -> Result<serde_json::Value, String> 
 
 /// The card field a command fills, if it is `fill <target> vault:card:…`.
 pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
-    (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
+    let stated = args.len() == 5 && args[3] == "--amount";
+    ((args.len() == 3 || stated) && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
+}
+
+/// What a card fill says the checkout costs: `fill <target> vault:card:… --amount 12.50`.
+pub fn card_amount(args: &[String]) -> Option<f64> {
+    (args.len() == 5 && args[3] == "--amount").then(|| args[4].trim().parse().ok()).flatten()
+}
+
+/// Whether `text` shows `amount` as a number of its own, however it is written (`12.50`, `12,50`, `1,234.50`). The node
+/// can't tell a total from any other number on the page, so this only stops an agent stating an amount the page never
+/// shows: what a limit trusts past that is the agent's word and the site's the owner named.
+pub fn shows_amount(text: &str, amount: f64) -> bool {
+    let same = |t: &str| t.parse::<f64>().is_ok_and(|n| (n - amount).abs() < 0.005);
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).map(|t| t.trim_matches(|c| c == '.' || c == ',')).any(|t| {
+        !t.is_empty() && (same(&t.replace(',', "")) || (t.matches(',').count() == 1 && !t.contains('.') && same(&t.replace(',', "."))))
+    })
+}
+
+/// Whether this session's checkout page shows `amount`.
+pub fn checkout_shows(site: &str, session: &str, amount: f64) -> bool {
+    run(site, Some(&tab_of(session)), &["get", "text", "body"]).ok().filter(|o| o.status.success()).is_some_and(|o| shows_amount(&String::from_utf8_lossy(&o.stdout), amount))
 }
 
 /// How long the owner's approval of one checkout lasts: long enough to fill the number, expiry, code and name and
@@ -2481,6 +2502,28 @@ mod tests {
     }
 
     /// A card reference goes in only as `fill <target> <ref>`: anywhere else its name would go to the page as text.
+    /// A stated amount must be on the page, however the page writes it; a number inside another number doesn't count.
+    #[test]
+    fn a_stated_amount_has_to_be_on_the_page() {
+        for page in ["Total: $12.50", "Total 12.5 SGD", "Summe 12,50 €", "Pay S$12.50.", "(12.50)"] {
+            assert!(shows_amount(page, 12.5), "{page}");
+        }
+        assert!(shows_amount("Total $1,234.50", 1234.5));
+        for page in ["Total: $112.50", "Total: $12.51", "Order 1250", "", "no numbers here"] {
+            assert!(!shows_amount(page, 12.5), "{page}");
+        }
+    }
+
+    #[test]
+    fn a_card_fill_may_state_what_it_costs() {
+        let a = args(&["fill", "@e4", "vault:card:visa:number", "--amount", "12.50"]);
+        assert!(card_fill(&a).is_some());
+        assert_eq!(card_amount(&a), Some(12.5));
+        assert_eq!(card_amount(&args(&["fill", "@e4", "vault:card:visa:number"])), None);
+        assert_eq!(card_amount(&args(&["fill", "@e4", "vault:card:visa:number", "--amount", "lots"])), None);
+        assert!(card_fill(&args(&["fill", "@e4", "vault:card:visa:number", "--other", "1"])).is_none());
+    }
+
     #[test]
     fn a_card_reference_goes_in_only_by_fill() {
         assert_eq!(card_fill(&args(&["fill", "@e4", "vault:card:visa:number"])).map(|r| r.name()), Some("vault:card:visa:number".into()));

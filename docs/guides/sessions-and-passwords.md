@@ -93,6 +93,9 @@ owner with no password and no second factor, so one an agent could make would be
 key. Read the risk before you rely on it, and turn it off for a site with
 `unbrowse passkey never <site>` or everywhere with `passkey off`
 ([README](../../README.md#website-passkeys-on-by-default)). Cards are filled by reference
-(`vault:card:<label>:<field>`), and every checkout asks the owner first.
+(`vault:card:<label>:<field>`). Cards are the one payment the node asks about. With no limit set, every checkout asks. Set a
+limit with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only what costs more than that asks.
+The node can't see what a checkout really charges: it goes by the amount the agent states, which on a page must also be on
+the page, so give a limit only to agents and sites you trust. Every payment that goes without asking is in Activity.
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [CLI.md §2](../CLI.md#vault).

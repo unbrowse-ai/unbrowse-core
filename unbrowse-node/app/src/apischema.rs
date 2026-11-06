@@ -80,6 +80,7 @@ pub fn types() -> Map<String, Value> {
                     &["id", "remote", "contributor", "fee", "listed_as", "unverified", "reputation"]),
             ] }),
         ),
+        ("CardLimit", all(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num(), "day": int(), "spent": num() }))),
         (
             "LinkPreview",
             obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
