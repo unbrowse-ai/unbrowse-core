@@ -13,7 +13,19 @@
 // name for its role fails the command, so a release never publishes metadata its nodes would refuse. Node's own crypto
 // and the system's tar only: nothing else runs beside the keys.
 //
-//   node updates.mjs release <version> <dist> --out <dir>   a release: canary runs it, stable keeps what it ran
+// The rollout: canary runs one release at a time. Once it has run PROMOTE_AFTER unhalted, the daily refresh gives it to
+// stable, and the newest release made meanwhile (`waiting`, the only one kept) takes canary and starts a clock of its
+// own. So stable moves every two or three days however often main releases, and what reaches it really ran on canary.
+// The clock can't restart at each release: main releases about every 1.5 hours, and replaying its first 52 tags that
+// way promotes nothing. Nor can canary keep moving while older releases age into stable: a node checks every six hours,
+// so a release that held canary for an hour may have run on no node at all. The price is that a fix waits its turn, which
+// a halt ends: nodes fetch nothing while halted, so the newest release takes canary at once, and the release halted
+// never reaches stable once one has replaced it. A halt stops the clock and its resume doesn't count the time.
+//
+// `min_version` is one rule for every node but stable is what most run, so a minimum above stable would hold them off
+// the network with no release to go to. A release's minimum (`min_wanted` until then) applies once stable reaches it.
+//
+//   node updates.mjs release <version> <dist> --out <dir>   a release: canary runs it, or it waits for canary's soak
 //   node updates.mjs promote <version> --out <dir>          stable runs <version>, which canary ran
 //   node updates.mjs share <percent> --out <dir>            the share of nodes that pick no channel which run canary
 //   node updates.mjs halt <reason> --out <dir>              stops every rollout, on both channels
@@ -158,18 +170,50 @@ function newer(a, b) {
   return false;
 }
 
+/** How long canary's release has run unhalted. `canary_since` is when it would have started had it never been halted. */
+export function soaked(t, now) {
+  if (!t.channels.canary || t.canary_since == null) return 0;
+  return (t.halt ? (t.halted_at ?? now) : now) - t.canary_since;
+}
+
+/** Whether the daily refresh gives canary's release to stable. */
+export const promotionDue = (t, now) => !t.halt && soaked(t, now) >= PROMOTE_AFTER;
+
+/** What every change to the targets answers to: the rollout at the top of this file. `halted` is whether they were. */
+function settle(t, halted, now) {
+  if (t.halt && !halted) t.halted_at = now;
+  if (!t.halt && halted) {
+    if (t.canary_since != null) t.canary_since += now - (t.halted_at ?? now);
+    delete t.halted_at;
+  }
+  if (t.channels.canary && !newer(t.channels.canary, t.channels.stable)) t.channels.canary = null;
+  if (!t.channels.canary) t.canary_since = null;
+  if (t.waiting && (t.halt || !t.channels.canary)) {
+    t.channels.canary = t.waiting;
+    t.canary_since = now;
+    if (t.halt) t.halted_at = now;
+    delete t.waiting;
+  }
+  if (t.min_wanted && !newer(t.min_wanted, t.channels.stable)) {
+    t.min_version = t.min_wanted;
+    delete t.min_wanted;
+  }
+  if (newer(t.min_version, t.channels.stable)) t.min_version = t.channels.stable;
+}
+
 /** Targets changed by `change`, from those published now (checked under the trusted root). */
 export function nextTargets(now, was, change) {
   const t = structuredClone(was?.signed ?? { _type: "targets", version: 0, releases: {}, channels: { stable: null, canary: null }, canary_share: DEFAULT_SHARE, halt: null });
+  const halted = Boolean(t.halt);
   change(t);
   t.version += 1;
   t.expires = now + TARGETS_LIFE;
   if (!t.channels.stable) throw new Error("there's no release for stable yet");
-  if (t.channels.canary && !newer(t.channels.canary, t.channels.stable)) t.channels.canary = null;
-  if (!t.channels.canary) t.canary_since = null;
-  // Only the releases a channel names: a node never needs another.
-  t.releases = Object.fromEntries(Object.entries(t.releases).filter(([v]) => v === t.channels.stable || v === t.channels.canary));
-  for (const v of [t.channels.stable, t.channels.canary].filter(Boolean)) if (!t.releases[v]) throw new Error(`there's no release ${v} to run`);
+  settle(t, halted, now);
+  // Only the releases a channel names or will: a node never needs another.
+  const kept = [t.channels.stable, t.channels.canary, t.waiting].filter(Boolean);
+  t.releases = Object.fromEntries(Object.entries(t.releases).filter(([v]) => kept.includes(v)));
+  for (const v of kept) if (!t.releases[v]) throw new Error(`there's no release ${v} to run`);
   return t;
 }
 
@@ -265,14 +309,13 @@ export async function main(argv) {
       const m = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
       if (m.version !== version) throw new Error(`${dist}/manifest.json is for ${m.version}, not ${version}`);
       targets = nextTargets(now, was?.targets, (t) => {
-        t.min_version = m.min_version;
+        t.min_version ??= m.min_version;
+        t.min_wanted = m.min_version;
         // The browser add-on's packages, apart from the node's since the browser became optional; an older release has none.
         t.releases[version] = { platforms: m.platforms, ...(m.browsers && Object.keys(m.browsers).length && { browsers: m.browsers }) };
         if (!t.channels.stable) t.channels.stable = version;
-        else {
-          t.channels.canary = version;
-          t.canary_since = now;
-        }
+        // Signing a release again (a rerun) leaves it where it is, its clock running.
+        else if (newer(version, t.waiting ?? t.channels.canary ?? t.channels.stable)) t.waiting = version;
       });
       break;
     }
@@ -302,7 +345,7 @@ export async function main(argv) {
     case "refresh": {
       if (!was) throw new Error(`${PACKAGE} isn't published yet: a release publishes it first`);
       const t = was.targets.signed;
-      const due = t.channels.canary && !t.halt && t.canary_since != null && now - t.canary_since >= PROMOTE_AFTER;
+      const due = promotionDue(t, now);
       targets = due ? nextTargets(now, was.targets, (n) => void (n.channels.stable = n.channels.canary)) : t;
       // Targets close to expiring are signed again with the next timestamp.
       if (!due && t.expires - now < 30 * DAY) targets = nextTargets(now, was.targets, () => {});
@@ -314,7 +357,7 @@ export async function main(argv) {
   const done = write(out, root, roots, targets, tsVersion, now, keys);
   const c = done.targets.signed.channels;
   console.log(
-    `${PACKAGE} 1.0.${tsVersion}: stable ${c.stable}, canary ${c.canary ?? "none"} (${done.targets.signed.canary_share}%)${done.targets.signed.halt ? `, halted: ${done.targets.signed.halt}` : ""}`,
+    `${PACKAGE} 1.0.${tsVersion}: stable ${c.stable}, canary ${c.canary ?? "none"} (${done.targets.signed.canary_share}%)${done.targets.signed.waiting ? `, ${done.targets.signed.waiting} waiting` : ""}${done.targets.signed.halt ? `, halted: ${done.targets.signed.halt}` : ""}`,
   );
 }
 
