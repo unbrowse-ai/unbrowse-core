@@ -635,10 +635,10 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         }
         route.local = Some(route.local == Some(true) || old.local_since(since));
         route.stats = old.stats;
-        // Learning the call again says nothing of whether the site lets an empty profile see the page.
-        route.page_tries = old.page_tries;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
+        // Learning the call again says nothing of whether the site lets an empty profile see the page.
+        route.page_tries = old.page_tries;
         // What agents judged of the call stands through a learn of it: the pages it doesn't do, and an agent's name
         // and fields over the learn's goal and the node's own choice.
         if old.judged.named {
