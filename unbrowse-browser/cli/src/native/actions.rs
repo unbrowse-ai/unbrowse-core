@@ -614,6 +614,9 @@ pub struct PerBrowser {
     /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
     /// page found by event no longer becomes the active one by itself.
     tabs_by_session: bool,
+    /// Unbrowse fork: the page sessions whose renderer crashed and has not loaded anything since.
+    /// The session and its tab stay listed, so nothing else says the page will never answer.
+    crashed_pages: HashSet<String>,
 }
 
 pub struct DaemonState {
@@ -2181,6 +2184,16 @@ impl DaemonState {
                         "WebMCP.toolResponded" => {
                             self.webmcp.apply_response(event.params.clone());
                         }
+                        "Inspector.targetCrashed" => {
+                            if let Some(session_id) = event.session_id.as_deref() {
+                                self.per_browser.crashed_pages.insert(session_id.to_string());
+                            }
+                        }
+                        "Inspector.targetReloadedAfterCrash" => {
+                            if let Some(session_id) = event.session_id.as_deref() {
+                                self.per_browser.crashed_pages.remove(session_id);
+                            }
+                        }
                         "Page.frameNavigated" => {
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
@@ -2199,6 +2212,9 @@ impl DaemonState {
                                 ) {
                                     self.webmcp
                                         .update_frame_origin(session_id, frame_id, &origin);
+                                }
+                                if frame.get("parentId").is_none() {
+                                    self.per_browser.crashed_pages.remove(session_id);
                                 }
                             }
                         }
@@ -3444,6 +3460,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    if let Some(error) = crashed_page_refusal(state, action) {
+        return error_response(&id, &error);
+    }
+
     // WebDriver backend: reject unsupported CDP-only actions
     if matches!(state.backend_type, BackendType::WebDriver)
         && WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&action)
@@ -3922,6 +3942,22 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
         }
     }
     Ok(established)
+}
+
+/// Put a browser this daemon just launched under the session's tab rules. They ran only on attach, so `--pin-tab` on a
+/// launched browser was recorded and never enforced: the bound tab closing moved the session to its neighbour. A fresh
+/// Chrome holds only the blank page it started with, and that page is the session's. A surviving runtime Chrome can hold
+/// other sessions' tabs, so reattaching to one is any other attach.
+async fn bind_launched_browser(state: &mut DaemonState) -> Result<(), String> {
+    if state.browser.as_ref().is_some_and(BrowserManager::is_cdp_connection) {
+        apply_tab_binding_on_attach_or_rollback(state).await?;
+        return Ok(());
+    }
+    let pin = state.pin_tab;
+    if let Some(ref mut mgr) = state.browser {
+        mgr.set_pin_tab(pin);
+    }
+    Ok(())
 }
 
 /// Run `apply_tab_binding_on_attach`, but tear the connection down on failure.
@@ -4826,6 +4862,7 @@ async fn auto_launch_inner(
     state.subscribe_to_browser_events();
     state.start_fetch_handler();
     state.start_dialog_handler();
+    bind_launched_browser(state).await?;
     state.update_stream_client().await;
     install_network_controls_or_close(state, has_proxy_auth).await?;
 
@@ -5838,6 +5875,7 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
     state.subscribe_to_browser_events();
     state.start_fetch_handler();
     state.start_dialog_handler();
+    bind_launched_browser(state).await?;
     state.update_stream_client().await;
 
     // Install containment before loading state or running user init scripts.
@@ -14544,6 +14582,33 @@ fn inject_lifecycle(
     );
 }
 
+/// Unbrowse fork: what still works on a page whose renderer crashed: loading it again, leaving it, and whatever touches no
+/// page. Anything else waits out its whole timeout on a renderer that will never answer.
+fn works_on_a_crashed_page(action: &str) -> bool {
+    skip_launch_action(action)
+        || matches!(
+            action,
+            "navigate" | "reload" | "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new"
+        )
+}
+
+/// The answer to a command that needs a page that crashed, said at once instead of after a timeout.
+fn crashed_page_refusal(state: &DaemonState, action: &str) -> Option<String> {
+    if works_on_a_crashed_page(action) {
+        return None;
+    }
+    let session = state.browser.as_ref()?.active_session_id().ok()?;
+    state.per_browser.crashed_pages.contains(session).then(|| {
+        format!(
+            "{} the renderer of the active tab crashed. `reload` or `open <url>` loads it again; `tab new` or `tab <ref>` leaves it",
+            TAB_CRASHED_PREFIX
+        )
+    })
+}
+
+/// Prefix of the refusal above, and its machine-readable code.
+const TAB_CRASHED_PREFIX: &str = "tab_crashed:";
+
 fn error_response(id: &str, error: &str) -> Value {
     let mut resp = json!({
         "id": id,
@@ -14554,6 +14619,8 @@ fn error_response(id: &str, error: &str) -> Value {
     // using --json can match on it instead of parsing the message.
     if error.starts_with(super::browser::TAB_GONE_PREFIX) {
         resp["code"] = json!("tab_gone");
+    } else if error.starts_with(TAB_CRASHED_PREFIX) {
+        resp["code"] = json!("tab_crashed");
     } else if let Some((code, _)) = error.split_once(": ") {
         if code.starts_with("webmcp_") {
             resp["code"] = json!(code);
@@ -14583,6 +14650,20 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    /// A crashed renderer answers nothing, so a command that needs one is refused; loading the page again and leaving it
+    /// are how an agent gets out.
+    #[test]
+    fn a_crashed_page_leaves_a_way_out_and_nothing_else() {
+        for way_out in ["reload", "navigate", "tab_new", "tab_switch", "tab_close", "tab_list", "close"] {
+            assert!(super::works_on_a_crashed_page(way_out), "{way_out} must work on a crashed page");
+        }
+        for needs_renderer in ["snapshot", "click", "evaluate", "fill", "url", "title", "screenshot"] {
+            assert!(!super::works_on_a_crashed_page(needs_renderer), "{needs_renderer} would wait on a dead renderer");
+        }
+        let resp = super::error_response("1", &format!("{} x", super::TAB_CRASHED_PREFIX));
+        assert_eq!(resp["code"], "tab_crashed");
+    }
+
     /// Unbrowse fork: a command that acts on a page runs in the tab it names; managing tabs, the
     /// browser's own lifecycle and commands that touch no page run where they always did.
     #[test]
