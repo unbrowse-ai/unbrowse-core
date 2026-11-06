@@ -304,6 +304,7 @@ mod tests {
             sets_cookie,
             on_load: false,
             foreign: false,
+            held: Vec::new(),
         }
     }
 

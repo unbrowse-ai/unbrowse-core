@@ -165,6 +165,28 @@ pub fn a_check_not_the_page(page: &Value, asked: &[&str]) -> Option<String> {
     Some(format!("the site answered with a page that links nowhere and says nothing of what was asked ({} characters: {}): a check or a wall, not the page", said.chars().count(), said.trim().chars().take(80).collect::<String>().replace('\n', " ")))
 }
 
+/// The value a page's `<option>` showing `label` sends, when it has one.
+pub fn option_value(body: &str, label: &str) -> Option<String> {
+    let option = Selector::parse("option[value]").expect("static selector");
+    let doc = Html::parse_document(body);
+    let found = doc.select(&option).find(|o| o.text().collect::<String>().trim().eq_ignore_ascii_case(label.trim()));
+    found.and_then(|o| o.value().attr("value")).filter(|v| !v.is_empty()).map(String::from)
+}
+
+/// Whether a page read says any of `asked`, whole or by a word of it, in its title, its text or what it links to (a list
+/// of results links to its own next page with the search in the address). Values under three characters say nothing
+/// either way, so a page asked only those passes.
+pub fn says_any(page: &Value, asked: &[&str]) -> bool {
+    let asked: Vec<String> = asked.iter().map(|v| v.trim().to_lowercase()).filter(|v| v.chars().count() >= 3).collect();
+    if asked.is_empty() {
+        return true;
+    }
+    let links = page["links"].as_array().map(|l| l.iter().map(Value::to_string).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(&links).decode_utf8_lossy().into_owned();
+    let said = format!("{}\n{}\n{decoded}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default()).to_lowercase();
+    asked.iter().any(|v| said.contains(v.as_str()) || v.split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() >= 3 && said.contains(w)))
+}
+
 /// The fewest bytes a value must take to count as state a page handed its scripts, rather than a small setting.
 const SMALLEST_STATE: usize = 64;
 
@@ -387,6 +409,16 @@ mod tests {
     /// A replayed search that comes back as a check (a short page, no links, none of what was asked) is no answer;
     /// a page of results, and a page saying the value found nothing, are answers. The pages that exposed it: a
     /// journal's search answered its third value with "Client Challenge" and a line about a part that couldn't load.
+    #[test]
+    fn a_page_says_what_it_was_asked_in_its_text_or_where_it_links() {
+        let page = json!({ "title": "Search", "text": "Menu\nFooter", "links": [{ "text": "Next", "url": "https://shop.example/s?q=tiny%20house&page=2" }] });
+        assert!(says_any(&page, &["tiny house"]));
+        assert!(says_any(&json!({ "title": "Lamps", "text": "12 lamps" }), &["lamp"]));
+        assert!(!says_any(&json!({ "title": "Search", "text": "Menu\nFooter", "links": [] }), &["creeper"]));
+        assert!(says_any(&json!({ "title": "Search", "text": "" }), &["ab"]), "too short to say either way");
+        assert!(says_any(&json!({ "title": "Search", "text": "" }), &[]), "nothing asked");
+    }
+
     #[test]
     fn a_short_page_that_says_nothing_asked_is_a_check() {
         let base = url::Url::parse("https://journal.example/search?q=coral").unwrap();
