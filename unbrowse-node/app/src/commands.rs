@@ -129,6 +129,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "vault_reveal" => Some(format!("Something on this computer is asking Unbrowse to show the saved password for {} on {}. {only}", said("account"), said("site"))),
         "wallet_restore" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one some recovery words make: the node would then earn and pay as that key. {only}")),
         "wallet_import" => Some(format!("Something on this computer is asking Unbrowse to replace this node's key with the one in a backup: the node would then earn and pay as that key. {only}")),
+        // Taking a limit away only makes the node ask more.
+        "card_limit" if a.get("per_payment").and_then(Value::as_f64) == Some(0.0) => None,
+        "card_limit" => Some(format!(
+            "Something on this computer is asking Unbrowse to let agents pay up to {} a payment and {} a day with the card {} on {} without asking you. The node can't see what a checkout really charges, so it goes by what the agent says. {only}",
+            number("per_payment"), number("per_day"), said("card"), said("site"))),
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
         "agent_create" => Some(format!(
             "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
@@ -486,6 +491,32 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "revokeAgent",
         sdk_py: "agent_revoke",
         run: |node, a| Box::pin(async move { out(agent_revoke(node, arg(a, "index")?).await?) }),
+    },
+    OwnerCommand {
+        name: "card_limit",
+        description: "Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again.",
+        input: || args(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num() }), &["card", "site", "per_payment", "per_day"]),
+        returns: || apischema::or_null(r("CardLimit")),
+        web: Web::Asked,
+        sdk_ts: "setCardLimit",
+        sdk_py: "card_limit",
+        run: |node, a| Box::pin(async move {
+            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            out(crate::vault::set_card_limit(&keep, &arg::<String>(a, "card")?, &arg::<String>(a, "site")?, arg(a, "per_payment")?, arg(a, "per_day")?, "You")?)
+        }),
+    },
+    OwnerCommand {
+        name: "card_limits",
+        description: "What agents may pay with each card on each site without asking, and what went out today.",
+        input: none,
+        returns: || list(r("CardLimit")),
+        web: Web::Sent,
+        sdk_ts: "cardLimits",
+        sdk_py: "card_limits",
+        run: |node, _| Box::pin(async move {
+            let keep = crate::vault_keep(node.key().map(|k| k as &dyn unbrowse_core::KeyStore))?;
+            out(crate::vault::card_limits(&keep))
+        }),
     },
     OwnerCommand {
         name: "agent_set_cap",
@@ -1535,6 +1566,7 @@ mod tests {
     #[test]
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
+            ("card_limit", "needs a card in the vault; vault.rs tests it"),
             ("link_start", "opens the owner's browser and waits on the website"),
             ("confirm", "answers a question the node waits on: a_node_with_no_screen_takes_the_owner_passphrase_typed_on_a_terminal"),
             ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
@@ -1664,6 +1696,7 @@ mod tests {
             ("vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2" })),
             ("vault_add", json!({ "site": "b.example", "account": "me", "kind": "derived", "password": null })),
             ("vault_list", json!({})),
+            ("card_limits", json!({})),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
