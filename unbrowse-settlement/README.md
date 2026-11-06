@@ -218,7 +218,7 @@ A voucher is `Voucher { payer, agent, epoch, cumulative, lines, passedLines, rec
 totals every line's amount, failed ones included, and `lines` and `passedLines` count every line so far and the passed
 ones, the counts the free-failure cap is judged by. A line is `Line { index, entryId, amount, passed, holders, bounty }`; `bounty` is zero, or names a bounty stake and a report on it when the line is the poster's named call (§2b, R3.14). There
 is no single-line `claim`: a second entry point carried its own copy of the claim's code, and the contract has to stay
-inside EIP-170's 24,576 bytes (it is 24,472, and its creation code 48,629 of EIP-3860's 49,152).
+inside EIP-170's 24,576 bytes (the sizes are at the end of §2a).
 
 `holders` is the payer's array and the leaf covers all of it, so naming more than `MAX_SERVERS` (16) entries is legal;
 the split considers only the first 16 and the serving share they don't take burns, as it does when a line names nobody.
@@ -525,10 +525,12 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 22,650 / 39,287 (1,926 bytes of room under EIP-170); `Domains` 22,339 / 36,432; `Listings` 11,436 /
-11,692 (inside Settlement's creation code); `RouteStakes` 24,558 / 48,978 (18 bytes of room under EIP-170, and 174 under
-EIP-3860: its creation code carries `FraudCourt`'s); `FraudCourt` 23,581 / 23,979; `Bounties` 9,128 / 9,700 (4 November
-2026, the named-call release).
+`LeanSettlement` 22,512 / 39,481 (2,064 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
+12,038 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
+creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
+The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
+needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
+1,335 bytes of Settlement's room, with nothing it does changed.
 
 ---
 
