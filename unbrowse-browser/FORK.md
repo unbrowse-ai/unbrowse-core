@@ -165,3 +165,5 @@ agent-browser is Apache-2.0. Lightpanda is AGPL-3.0: ship its unmodified binary 
 
 Upstream's raw broadcast keeps 4096 messages and drops the oldest, and never closes while the client lives. A walk reads
 through `CdpClient::relay()`, which keeps what the browser said until it is read and ends when the line closes.
+
+An anti-forgery token a page sends is kept for the session whether the walk keeps a log or not (`note_header_tokens`).

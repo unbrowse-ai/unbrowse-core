@@ -1106,6 +1106,12 @@ async fn walk_tab(
                         continue;
                     }
                 }
+                // Before the log: these tokens are part of the session the walk hands back, log or no log.
+                if msg.text.contains("\"Network.requestWillBeSent\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        note_header_tokens(&v, &mut header_tokens);
+                    }
+                }
                 if let Some(log) = log.as_mut() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         // Responses too: the route DAG is built from the whole
@@ -1145,20 +1151,6 @@ async fn walk_tab(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let to_host = req
-                                .get("url")
-                                .and_then(|u| u.as_str())
-                                .and_then(|u| url::Url::parse(u).ok())
-                                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                                .unwrap_or_default();
-                            for (k, v) in &headers {
-                                let name = k.to_ascii_lowercase();
-                                if name.contains("csrf") || name.contains("xsrf") {
-                                    if let Some(v) = v.as_str() {
-                                        header_tokens.push((name, v.to_string(), to_host.clone()));
-                                    }
-                                }
-                            }
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
@@ -1379,6 +1371,26 @@ async fn walk_tab(
         }
     }
     Ok(session)
+}
+
+/// Keeps the anti-forgery tokens a request carries, with the host it went to, in the order sent.
+fn note_header_tokens(event: &serde_json::Value, tokens: &mut Vec<(String, String, String)>) {
+    let Some(request) = event.pointer("/params/request") else { return };
+    let Some(headers) = request.get("headers").and_then(|h| h.as_object()) else { return };
+    let to_host = request
+        .get("url")
+        .and_then(|u| u.as_str())
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        if name.contains("csrf") || name.contains("xsrf") {
+            if let Some(value) = value.as_str() {
+                tokens.push((name, value.to_string(), to_host.clone()));
+            }
+        }
+    }
 }
 
 /// The header tokens that are the walked host's: those its calls sent to the walked host itself, or to a host a
