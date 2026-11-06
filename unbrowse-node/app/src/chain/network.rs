@@ -31,7 +31,8 @@ pub struct NetworkFile {
 
 /// The network's own USDC, UNB and UNB/USDC pool, when they exist: `chain deploy` builds Settlement on them instead of
 /// deploying the test ones. Each left `null` is deployed as the stand-in. A pool fixes the pair it trades, so a token
-/// left out is read from a named pool, and one named must be the pool's.
+/// left out is read from a named pool, and one named must be the pool's. `platform` is who Settlement pays the platform
+/// share (`platform_of`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Existing {
     #[serde(default)]
@@ -40,6 +41,9 @@ pub struct Existing {
     pub unb: Option<Address>,
     #[serde(default)]
     pub pool: Option<Address>,
+    /// A shipped file leaves it out, and only a deploy reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Address>,
 }
 
 /// The owner's own copy of a network's file, read over the one the build ships.
@@ -59,10 +63,10 @@ pub fn existing_var(net: &arc::Network, what: &str) -> String {
     format!("UNBROWSE_{}_{}", net.name.to_uppercase().replace('-', "_"), what.to_uppercase())
 }
 
-/// `f` with its `existing` USDC, UNB and pool taken from the owner's variables where they are set (`existing_var`).
+/// `f` with its `existing` USDC, UNB, pool and platform taken from the owner's variables where they are set (`existing_var`).
 /// A value that isn't an address is refused, so a typo never deploys a test token in its place.
 pub(super) fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Option<String>) -> Result<NetworkFile, String> {
-    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool)] {
+    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool), ("platform", &mut f.existing.platform)] {
         let name = existing_var(net, what);
         if let Some(v) = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             *slot = Some(v.parse::<Address>().map_err(|_| format!("{name} is set to {v:?}, which isn't an address"))?);
