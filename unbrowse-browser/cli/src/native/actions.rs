@@ -1352,6 +1352,8 @@ impl DaemonState {
             *guard = self.browser.as_ref().map(|m| Arc::clone(&m.client));
         }
         if let Some(ref server) = self.stream_server {
+            // Whoever just changed the browser has reset what holds the cast, or turned the stream on over one running.
+            server.hold_screencast(self.screencasting);
             // Update the CDP page session ID so screencast commands target the right page
             let session_id = self
                 .browser
@@ -2652,7 +2654,11 @@ impl DaemonState {
                         // Frame broadcasting and acks are handled in real-time by the
                         // stream server's background CDP event loop. Here we just
                         // collect acks as a fallback for non-streaming mode.
-                        "Page.screencastFrame" if self.stream_server.is_none() => {
+                        // A cast a command holds keeps running with no viewer, and then the stream's loop isn't there
+                        // to ack it. Unacked, Chrome stops sending.
+                        "Page.screencastFrame"
+                            if self.stream_server.as_ref().is_none_or(|server| !server.has_viewers()) =>
+                        {
                             if let Some(sid) =
                                 event.params.get("sessionId").and_then(|v| v.as_i64())
                             {
@@ -10559,18 +10565,27 @@ async fn handle_screencast_start(cmd: &Value, state: &mut DaemonState) -> Result
         .and_then(|v| v.as_i64())
         .unwrap_or(default_h as i64) as i32;
 
-    stream::start_screencast(
-        &mgr.client,
-        &session_id,
-        format,
-        quality,
-        max_width,
-        max_height,
-    )
-    .await?;
+    // Viewers already have the page's cast running and Chrome refuses a second one ("Screencast is already active"), so
+    // this command joins it, with the format they're getting.
+    let joining = match state.stream_server.as_ref() {
+        Some(server) => server.has_viewers() && server.is_screencasting().await,
+        None => false,
+    };
+    if !joining {
+        stream::start_screencast(
+            &mgr.client,
+            &session_id,
+            format,
+            quality,
+            max_width,
+            max_height,
+        )
+        .await?;
+    }
     state.screencasting = true;
 
     if let Some(ref server) = state.stream_server {
+        server.hold_screencast(true);
         server.set_screencasting(true).await;
         server
             .broadcast_status(
@@ -10594,15 +10609,22 @@ async fn handle_screencast_stop(state: &mut DaemonState) -> Result<Value, String
         return Err("No screencast active".to_string());
     }
 
-    stream::stop_screencast(&mgr.client, session_id).await?;
+    // The cast is shared. Viewers still watching keep it: this command only lets go of it.
+    let watched = state.stream_server.as_ref().is_some_and(|server| server.has_viewers());
+    if !watched {
+        stream::stop_screencast(&mgr.client, session_id).await?;
+    }
     state.screencasting = false;
 
     if let Some(ref server) = state.stream_server {
-        server.set_screencasting(false).await;
-        let (vw, vh) = server.viewport().await;
-        server
-            .broadcast_status(true, false, vw, vh, &state.engine)
-            .await;
+        server.hold_screencast(false);
+        if !watched {
+            server.set_screencasting(false).await;
+            let (vw, vh) = server.viewport().await;
+            server
+                .broadcast_status(true, false, vw, vh, &state.engine)
+                .await;
+        }
     }
 
     Ok(json!({ "stopped": true }))
