@@ -244,7 +244,9 @@ root, so an agent that signs a high `passedLines` makes its failures free (open,
 stream and saturate rather than revert, so no count makes a passed line unclaimable. A charged failure pays as a passed
 one but is never a check (R6.27): it goes to the route stakes as the contributor's own line.
 
-An entry is live while it is listed and its contributor hasn't left since (`_isLive`). After its contributor leaves,
+An entry is live while it is listed and its contributor hasn't left since (`_isLive`), and `entry` reads it live only
+when no leak proof took its contributor's entries on the route down: a relisted entry whose claims would all revert is
+not live to a client (R6.36). After its contributor leaves,
 only that contributor may list it again.
 
 **The bond**
@@ -427,6 +429,7 @@ pays out only through `payEscrow`.
 | `Listings.Credited(entryId, contributor, root, rootBlock, leaf, previous)` | a claim or `show` credited an entry to a listing: the chain's registry of entries |
 | `FeeSet(contributor, fee)` | `setFee` |
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always 0 |
+| `EntryRelisted(entryId, contributor)` | `relistEntry`: the entry is back in the live set, which readers of the record follow as they follow a delisting |
 | `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId, releaseAt)` | the hold calls; `releaseAt` is always 0 |
 | `Claimed(payer, agent, entryId, amount, index, passed)` | each line claimed; `passed` false for a failed line claimed past its payer's free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2) |
 | `Vesting(who, epoch, amount)`, `VestedWithdrawn(who, amount)` | a share starts vesting; `withdrawVested` |
@@ -527,7 +530,7 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 22,811 / 39,780 (1,765 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
+`LeanSettlement` 23,091 / 40,067 (1,485 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
 12,038 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
 creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it

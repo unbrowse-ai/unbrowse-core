@@ -17,8 +17,9 @@ pub(super) struct UseRecord {
     /// Each entry's latest listing: contributor, domain, description, (block, log index).
     listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
     /// Each entry's delistings, and each wallet's leavings, by block.
-    delisted: std::collections::HashMap<FixedBytes<32>, Vec<u64>>,
-    left: std::collections::HashMap<Address, Vec<u64>>,
+    delisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
+    relisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
+    left: std::collections::HashMap<Address, Vec<Mark>>,
     fees: std::collections::HashMap<Address, U256>,
     uses: Vec<crate::rank::reputation::Use>,
     /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
@@ -31,6 +32,18 @@ pub(super) struct UseRecord {
     /// Each domain's escrow claimant now, by its hash: the wallet its latest DNSSEC proof (`claimEscrow`, R4.14) or
     /// HTTP binding (R4.15) names, gone once that binding is undone. What decides where reputation travels (R5.5).
     claims: std::collections::HashMap<FixedBytes<32>, Address>,
+}
+
+/// Where a log stands in the chain: its block and its index there. A wallet can leave and list again in one block, so
+/// blocks alone don't order what ended an entry and what brought it back.
+type Mark = (u64, u64);
+
+/// Where an entry listed at `listed` stopped being live and stayed out: the first of `ends` after the last time it came
+/// back, or after the listing when it never did. `None` while it is live. `ends` are its delistings and its contributor's
+/// leavings and convictions, `backs` its relistings.
+fn ended_at(listed: Mark, ends: impl Iterator<Item = Mark>, backs: &[Mark]) -> Option<Mark> {
+    let from = backs.iter().copied().filter(|b| *b >= listed).max().unwrap_or(listed);
+    ends.filter(|e| *e >= from).min()
 }
 
 /// One `Domains` event into the record's escrow claims (R4.14, R4.15, R5.5): a proof or a binding makes its wallet the
@@ -111,7 +124,9 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         }
         let wanted = vec![
             LeanSettlement::EntryDelisted::SIGNATURE_HASH,
+            LeanSettlement::EntryRelisted::SIGNATURE_HASH,
             LeanSettlement::Left::SIGNATURE_HASH,
+            LeanSettlement::Forfeited::SIGNATURE_HASH,
             LeanSettlement::FeeSet::SIGNATURE_HASH,
             LeanSettlement::Claimed::SIGNATURE_HASH,
             LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
@@ -120,10 +135,19 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         found.sort_by_key(|l| (l.block_number, l.log_index));
         for l in found {
             let block = l.block_number.unwrap_or(from);
+            let mark = (block, l.log_index.unwrap_or(0));
             if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
-                r.delisted.entry(ev.entryId).or_default().push(block);
+                r.delisted.entry(ev.entryId).or_default().push(mark);
+            } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
+                r.relisted.entry(ev.entryId).or_default().push(mark);
             } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
-                r.left.entry(ev.identity).or_default().push(block);
+                r.left.entry(ev.identity).or_default().push(mark);
+            } else if let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) {
+                // A fraud proof ends the wallet's entries as leaving does (R6.16, R3.36). A backer's forfeit has no
+                // reporter and ends nothing.
+                if !ev.reporter.is_zero() {
+                    r.left.entry(ev.who).or_default().push(mark);
+                }
             } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
                 r.fees.insert(ev.contributor, ev.fee);
             } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
@@ -180,8 +204,8 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     ids.sort();
     for id in ids {
         let (contributor, domain, description, at) = r.listed[&id].clone();
-        // It stopped being live at its first delisting or leaving after this listing.
-        let ended = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied().filter(|b| *b >= at.0).min();
+        let ends = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied();
+        let ended = ended_at(at, ends, r.relisted.get(&id).map(|b| b.as_slice()).unwrap_or(&[])).map(|m| m.0);
         let listed_epoch = epoch_of_block(&p, r, at.0, None).await?;
         let ended_epoch = match ended {
             Some(b) => Some(epoch_of_block(&p, r, b, None).await?),
@@ -225,6 +249,19 @@ pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry ended by a delisting, a leaving or a conviction reads as ended, and reads as live again once it was
+    /// relisted: without the relisting's own event every node held it ended for good.
+    #[test]
+    fn a_relisted_entry_reads_live_and_its_next_end_counts() {
+        let listed = (10, 0);
+        assert_eq!(ended_at(listed, [].into_iter(), &[]), None);
+        assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[]), Some((20, 1)));
+        assert_eq!(ended_at(listed, [(5, 0)].into_iter(), &[]), None, "before this listing");
+        assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[(30, 0)]), None, "back in the live set");
+        assert_eq!(ended_at(listed, [(20, 1), (40, 0), (50, 0)].into_iter(), &[(30, 0)]), Some((40, 0)), "ended again");
+        assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[(20, 3)]), None, "left and listed again in one block");
+    }
 
     /// A failed line claimed past the cap pays like a passed one, but the ranking reads it as a failure of the entry,
     /// never as a pass.
