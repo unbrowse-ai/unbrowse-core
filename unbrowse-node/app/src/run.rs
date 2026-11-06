@@ -252,6 +252,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
                 let d = unbrowse_learn::fields::defaults(&all, &route.what, &asked);
+                let d = unbrowse_learn::fields::page_defaults(&v, d, &asked);
                 if !d.is_empty() && v.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
                     learned_fields = Some(d.clone());
                 }
