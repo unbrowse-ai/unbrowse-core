@@ -382,7 +382,6 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         }
         E::Failed { step, status, .. } => format!("step {step} of {steps} answered {status}"),
         E::NeedsBrowser { step, .. } => format!("step {step} of {steps} needs a browser: the page computes a value it sends"),
-        E::Unconfirmed { step, .. } => format!("step {step} of {steps} has a value seen only once; it needs a second sighting first"),
         E::MissingInput(name) => format!("no value given for input `{name}`"),
         E::MissingMinted(name) => format!("the node's session holds no `{name}`; the site's page must be walked again"),
         E::SourceMissing { step, .. } => format!("step {step} of {steps} takes a value from an earlier answer, and it wasn't there"),
@@ -407,7 +406,6 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
         E::Failed { step, status, .. } => format!("Failed: step {step} of {steps} answered {status}"),
         E::NotAnAnswer { status, .. } => format!("NotAnAnswer: the target answered {status}, not with an answer"),
         E::NeedsBrowser { step, .. } => format!("NeedsBrowser: step {step} of {steps}"),
-        E::Unconfirmed { step, .. } => format!("Unconfirmed: step {step} of {steps}"),
         E::SourceMissing { step, .. } => format!("SourceMissing: step {step} of {steps}"),
         E::UnsupportedBody { step, .. } => format!("UnsupportedBody: step {step} of {steps}"),
         E::BreaksBody { step, .. } => format!("BreaksBody: step {step} of {steps}"),
