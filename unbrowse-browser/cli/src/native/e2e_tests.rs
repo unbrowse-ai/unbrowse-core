@@ -56,6 +56,48 @@ async fn assert_evaluate(state: &mut DaemonState, id: &str, script: &str, expect
     assert_eq!(get_data(&resp)["result"], expected);
 }
 
+/// A control whose state follows its click by a moment, as a framework's does after a round of its own. Read too soon it
+/// looks unclicked, and clicking it again left it wrong.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_control_that_answers_late_is_clicked_once() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<div id=c role=checkbox aria-checked=false tabindex=0 style='width:80px;height:40px'>c</div><script>\
+        window.clicks = 0; const c = document.getElementById('c');\
+        c.addEventListener('click', () => { clicks++; setTimeout(() => \
+        c.setAttribute('aria-checked', c.getAttribute('aria-checked') === 'true' ? 'false' : 'true'), 150); });</script>";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "check", "selector": "#c" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_evaluate(&mut state, "4", "[clicks, c.getAttribute('aria-checked')].join()", json!("1,true")).await;
+
+    assert_success(&execute_command(&json!({ "id": "5", "action": "uncheck", "selector": "#c" }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_evaluate(&mut state, "6", "[clicks, c.getAttribute('aria-checked')].join()", json!("2,false")).await;
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+}
+
+/// A box that takes the page elsewhere when ticked has done what it was asked: there is just nothing left to read.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_check_that_leaves_the_page_succeeded() {
+    let mut state = DaemonState::new();
+    let page = "data:text/html,<input id=c type=checkbox onclick=\"document.body.innerHTML='gone'\">";
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": page }),
+        json!({ "id": "3", "action": "check", "selector": "#c" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    assert_success(&execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await);
+}
+
 fn assert_error_code(resp: &Value, code: &str) {
     assert_eq!(
         resp.get("success").and_then(Value::as_bool),
