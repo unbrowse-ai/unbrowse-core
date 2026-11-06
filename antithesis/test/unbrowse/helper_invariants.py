@@ -1,6 +1,6 @@
 """The settlement invariants, read from the chain (and, for what a line was, from the payers' own receipt files):
 
-  settlement-unb-covers-every-bond              UNB held >= every wallet's filled bond + unbonding
+  settlement-unb-covers-every-bond              UNB held >= every wallet's own UNB here (its stake and what cooled out of the bond)
   settlement-usdc-equals-its-liabilities        USDC held == deposits + escrow + vesting + burn buffer
   each-line-is-paid-at-most-once                no line claimed more often than it was signed; claimed <= cap, <= signed
   serving-share-pays-the-node-that-served       a claimed line's serving share reaches the server it names, and a
@@ -29,8 +29,12 @@ def check():
     """Runs every settlement invariant once. Returns False when the chain couldn't be read (a fault): nothing judged."""
     try:
         return _check()
-    except (C.ChainError, OSError, ValueError) as e:
+    except (C.ChainError, OSError) as e:  # a partition, a restart: the chain wasn't read, so nothing is judged
         print(f"settlement check skipped this round: {e}", flush=True)
+        return False
+    except (AttributeError, KeyError, ValueError, TypeError) as e:
+        # The chain answered, in a shape these checks don't read: a harness that no longer matches the contracts.
+        unreachable("the settlement invariants read the contracts in the shape they have", {"error": str(e)[:300]})
         return False
 
 
@@ -54,14 +58,14 @@ def _check():
     # settlement-unb-covers-every-bond
     bonded = 0
     for w in wallets:
-        filled, _base, _target, _joined, unbonding, _at, _left = s.call("bondOf", w, block=at)
-        bonded += filled + unbonding
+        # `filled` is the wallet's own UNB held here: its stake and what cooled out of the bond (Invariants.t.sol bonded()).
+        bonded += s.call("bondOf", w, block=at).filled
     held_unb = unb.call("balanceOf", s.address, block=at)[0]
     always_greater_than_or_equal_to(held_unb, bonded, "Settlement's UNB covers every bond and everything unbonding", {"block": at})
 
     # settlement-usdc-equals-its-liabilities
     deposits = sum(s.call("account", w, block=at)[0] for w in wallets)
-    domains = {v[1] for v in known.values() if int(v[1], 16)}
+    domains = {v.domainHash for v in known.values() if int(v.domainHash, 16)}
     escrow = sum(s.call("escrow", d, block=at)[0] for d in domains)
     vesting = {w: s.call("vestingOf", w, block=at)[0] + s.call("vestedOf", w, block=at)[0] for w in wallets}
     burn_buffer = s.call("burnBuffer", block=at)[0]
@@ -112,7 +116,7 @@ def _check():
             always_less_than_or_equal_to(got, cap, "the claims of an epoch never pass its agent key's cap", {"agent": agent, "epoch": epoch})
 
     # serving-share-pays-the-node-that-served
-    contributor_of = {e: v[0].lower() for e, v in known.items()}
+    contributor_of = {e: v.contributor.lower() for e, v in known.items()}
     for tx in sorted({ev["tx"] for ev in claimed}):
         r = C.receipt(tx)
         if not r:
@@ -147,7 +151,7 @@ def _check():
     # from each of its claims exactly ⌊s·c⌋ is withheld and the rest paid (R6.9), with s = bond.withheld_share. The
     # claim `c` of a wallet in one claim transaction is what it was paid (Vesting) plus what was withheld; one unit of
     # rounding per line the transaction claimed is allowed, since the spec floors per claim and a batch holds several.
-    listers = {v[0].lower() for v in known.values() if int(v[0], 16)}
+    listers = {v.contributor.lower() for v in known.values() if int(v.contributor, 16)}
     vest_ev, withheld_ev = s.events["Vesting"], s.events["BondWithheld"]
     for tx in sorted({ev["tx"] for ev in claimed}):
         r = C.receipt(tx)
@@ -190,6 +194,7 @@ def _check():
             always_or_unreachable(nothing in str(e) or "NothingVested" in str(e), "withdrawing vested earnings never fails for an earner who has some", {"wallet": w, "error": str(e)[:300]})
             continue
         always_less_than_or_equal_to(gas, limit, "withdrawing vested earnings fits in a block", {"wallet": w})
+    sometimes(True, "the settlement invariants were all checked on the chain", {"block": at})
     return True
 
 
