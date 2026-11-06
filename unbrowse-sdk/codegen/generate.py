@@ -11,7 +11,11 @@ what is written here can't drift from what the node runs:
   owner about first;
 - `unbrowse-sdk/typescript/src/adapters/tools.ts` and `unbrowse-sdk/python/src/unbrowse/adapters/_tools.py`: each agent
   primitive as a framework tool (LangChain, the Vercel AI SDK, Mastra, OpenAI Agents), with the MCP server's name,
-  description and input schema, so the framework adapters offer exactly the tools the MCP server lists.
+  description and input schema, so the framework adapters offer exactly the tools the MCP server lists;
+- the agent plugins' lists of the node's tools: `integrations/openclaw/openclaw.plugin.json` (`contracts.tools`, and
+  `toolMetadata`: a primitive served by GET is replay-safe, any other side-effecting), and the Hermes plugin's
+  `provides_tools` (`plugin.yaml`) and `TOOL_NAMES` (`tools.py`). Only those parts of the files are written;
+- the copies of `skills/unbrowse` the plugins carry (`integrations/sync-skills.py` says how each is made).
 
 The hand-written clients sit on top. Run it after the manifest changes; `--check` writes nothing and fails, naming
 each file, when one is stale (CI runs it). Python 3.9+, the standard library only, and the same output every run.
@@ -37,6 +41,9 @@ TS_TOOLS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "adapters" / "tool
 PY_TOOLS_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "adapters" / "_tools.py"
 
 REGENERATE = "python3 unbrowse-sdk/codegen/generate.py"
+OPENCLAW = ROOT / "integrations" / "openclaw" / "openclaw.plugin.json"
+HERMES_YAML = ROOT / "integrations" / "hermes" / "plugin.yaml"
+HERMES_TOOLS = ROOT / "integrations" / "hermes" / "tools.py"
 
 
 def header(prefix: str, run: str, rest: str) -> List[str]:
@@ -799,6 +806,49 @@ def py_tools_file(api: Schema) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------- the agent plugins
+
+def served(api: Schema) -> List[Schema]:
+    return list(api["primitives"])
+
+
+def openclaw_file(api: Schema) -> str:
+    """The OpenClaw manifest with its tool lists as the node serves them; everything else in it is the plugin's own."""
+    plugin = json.loads(OPENCLAW.read_text(encoding="utf-8"))
+    plugin.setdefault("contracts", {})["tools"] = [p["tool"] for p in served(api)]
+    plugin["toolMetadata"] = {p["tool"]: ({"replaySafe": True} if p["method"] == "GET" else {"sideEffecting": True}) for p in served(api)}
+    return json.dumps(plugin, indent=2, ensure_ascii=False) + "\n"
+
+
+def hermes_yaml_file(api: Schema) -> str:
+    text = HERMES_YAML.read_text(encoding="utf-8")
+    listed = "provides_tools:\n" + "".join(f"  - {p['tool']}\n" for p in served(api))
+    out, n = re.subn(r"(?m)^provides_tools:\n(?:  - .+\n|\n(?=  - ))*", lambda _m: listed, text)
+    if n != 1:
+        raise SystemExit(f"{HERMES_YAML.relative_to(ROOT)} has no provides_tools list to write")
+    return out
+
+
+def hermes_tools_file(api: Schema) -> str:
+    text = HERMES_TOOLS.read_text(encoding="utf-8")
+    listed = "TOOL_NAMES = (\n" + "".join(f'    "{p["tool"]}",\n' for p in served(api)) + ")\n"
+    out, n = re.subn(r"(?m)^TOOL_NAMES = \((?:\n    \"[a-z_]+\",)*\n\)\n", lambda _m: listed, text)
+    if n != 1:
+        raise SystemExit(f"{HERMES_TOOLS.relative_to(ROOT)} has no TOOL_NAMES tuple to write")
+    return out
+
+
+def skill_copies() -> List[Tuple[Path, Callable[[Schema], str]]]:
+    """The copies `integrations/sync-skills.py` makes of `skills/unbrowse`, as outputs of this generator."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sync_skills", ROOT / "integrations" / "sync-skills.py")
+    sync = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync)
+    source = sync.SOURCE.read_text(encoding="utf-8")
+    return [(path, lambda _api, m=meta, c=connect, d=drop: sync.copy_for(source, m, c, d)) for path, meta, connect, drop in sync.TARGETS]
+
+
 # ---------------------------------------------------------------- main
 
 OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
@@ -807,6 +857,10 @@ OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
     (ZIG_OUT, zig_file),
     (TS_TOOLS_OUT, ts_tools_file),
     (PY_TOOLS_OUT, py_tools_file),
+    (OPENCLAW, openclaw_file),
+    (HERMES_YAML, hermes_yaml_file),
+    (HERMES_TOOLS, hermes_tools_file),
+    *skill_copies(),
 ]
 
 
