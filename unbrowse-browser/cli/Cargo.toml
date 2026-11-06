@@ -51,10 +51,6 @@ windows-sys = { version = "0.52", features = ["Win32_System_Threading", "Win32_F
 agent-browser-core = { path = "../core", features = ["test-utils"] }
 tempfile = "3"
 
-[build-dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
 [profile.release]
 opt-level = 3
 lto = true

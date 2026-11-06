@@ -198,8 +198,6 @@ forge test --match-path test/lean/DomainsInvariants.t.sol
 | `test/lean/Bounties.t.sol:BountiesTest` | 47 |
 | `test/lean/BountiesAttacks.t.sol:BountiesAttacksTest` | 10 |
 | `test/lean/Bounties.t.sol:BountiesInvariants` | 2 invariants |
-| `test/Settlement.t.sol:SettlementTest` (the Phase 1 contract) | 47 |
-| `test/EpochGate.t.sol:EpochGateTest` (the Phase 1 contract) | 2 |
 
 All 540 tests forge ran passed on 2 November 2026 on branch `domain-proof`, and the 2 v4 fork tests skipped with no Arc RPC named (forge 1.8.5, 1,537 s; `--list` counts
 inherited tests again, so its rows add up to more). The invariant suites are most of that: 512

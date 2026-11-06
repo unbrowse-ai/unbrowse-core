@@ -1,7 +1,7 @@
 //! The clean re-run (Phase 1 spec §4): run a learned route again in a fresh session with new
 //! inputs, before it is published.
 //!
-//! [`replay_http`] runs the graph with plain HTTP: every derived value is taken from the new
+//! [`replay`] with [`HttpFetch`] runs the graph with plain HTTP: every derived value is taken from the new
 //! responses, never from the recording, and the target must answer with the recorded shape.
 //! A graph with an unconfirmed or page-computed value is refused; it is settled by a second
 //! passive sighting instead.
@@ -229,11 +229,6 @@ pub struct HttpReplay {
     pub target: Exchange,
     /// What the run did to the site: the commit marks it read from the route, and how far each got.
     pub ledger: crate::ledger::Ledger,
-}
-
-/// Runs `graph` with plain HTTP; browser-minted session values come from the runner.
-pub fn replay_http(graph: &Graph, inputs: &HashMap<String, String>) -> Result<HttpReplay, ReplayError> {
-    replay(graph, inputs, &mut HttpFetch::new()?)
 }
 
 /// Runs `graph` browserless, and when the answers say the session or the site has
