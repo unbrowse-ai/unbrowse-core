@@ -64,7 +64,8 @@ export const character: Character = {
 };
 ```
 
-Without a token the plugin loads, logs a warning, and keeps its actions off.
+Without a token the plugin loads, logs a warning, and keeps its actions off until one is set: settings are read each
+time they are needed, so a token that changes takes effect without a restart.
 
 ## What it adds
 
