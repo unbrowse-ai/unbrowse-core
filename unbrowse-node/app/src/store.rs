@@ -582,7 +582,8 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned while the node was off the network, it stays on the node for good (R2.8); learned again after, it still does.
+    // Learned while the node was off the network, it stays on the node for good (R2.8), whether or not it had joined
+    // before the owner turned it off; learned again after, it still does.
     let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
@@ -1514,6 +1515,19 @@ mod route_record_tests {
         fresh.what = "list all items".into();
         let (now, kept) = keep_learned(fresh).unwrap();
         assert!(kept && now.what == "list all items" && now.stats.calls == 4);
+    }
+
+    #[test]
+    fn a_route_learned_after_the_owner_turned_the_network_off_stays_on_the_node() {
+        scratch_home("off-after-joining-learns");
+        let me = "0x00000000000000000000000000000000000000a1";
+        crate::link::set_node(me);
+        save_settings(&crate::terms::acknowledged(Settings::default(), false)).unwrap();
+        assert!(crate::link::on_network_since(me).is_some(), "it joined");
+        let mut s = load_settings();
+        s.peer_network = false;
+        save_settings(&s).unwrap();
+        assert_eq!(keep_learned(route("off1")).unwrap().0.local, Some(true));
     }
 
     #[test]

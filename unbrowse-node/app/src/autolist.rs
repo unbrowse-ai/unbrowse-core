@@ -344,9 +344,10 @@ pub struct RouteView {
     pub standing: Waiting,
 }
 
-/// When this node went on the network, if it has (`link::on_network_since`).
+/// When this node went on the network, if it has (`link::on_network_since`): off it now, a route it learned while on
+/// still reads as one it could share, and `blocked` keeps it from listing.
 fn signed_in_since() -> Option<u64> {
-    crate::link::on_network_now()
+    crate::link::joined_since()
 }
 
 /// Tells the owner once, in the activity log and the node's output, which routes it will share, when some are waiting
