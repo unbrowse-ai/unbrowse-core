@@ -6,7 +6,7 @@ import json
 import os
 import urllib.parse
 import warnings
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 from . import _generated as wire
 from ._generated import OwnerCommands
@@ -36,18 +36,23 @@ class UnbrowseOwner(OwnerCommands):
     named as the node names the command (``agents_list``, ``agent_create``); this class adds the live events, a walk's
     picture, and a few helpers.
 
-    ``token`` defaults to ``UNBROWSE_OWNER_TOKEN``: the node writes a fresh one to ``~/.unbrowse/owner.token`` every
-    start, which ``unbrowse.local.owner_token()`` reads. With none, requests go unsigned, for a proxy in front of the
-    node that signs them. ``base_url`` defaults to ``UNBROWSE_NODE``, then http://127.0.0.1:7788; ``timeout``
-    (seconds) to 330.
+    ``token`` is the owner's token, or how to read it, and defaults to ``UNBROWSE_OWNER_TOKEN``. The node writes a fresh
+    one to ``~/.unbrowse/owner.token`` every start, so a token held as text is refused from its next start: pass
+    ``unbrowse.local.owner_token`` itself, not what it answers, and each request reads the file. With none, requests go
+    unsigned, for a proxy in front of the node that signs them. ``base_url`` defaults to ``UNBROWSE_NODE``, then
+    http://127.0.0.1:7788; ``timeout`` (seconds) to 330.
 
     The owner's token can do anything on the node, the vault included. Keep it on this machine.
     """
 
-    def __init__(self, token: Optional[str] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(self, token: Union[str, Callable[[], Optional[str]], None] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
         self.base_url = (base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE).rstrip("/")
-        self._token = token or os.environ.get("UNBROWSE_OWNER_TOKEN")
+        self._given = token or os.environ.get("UNBROWSE_OWNER_TOKEN")
         self.timeout = timeout
+
+    @property
+    def _token(self) -> Optional[str]:
+        return self._given() if callable(self._given) else self._given
 
     def __repr__(self) -> str:
         # Never the token.
@@ -108,8 +113,9 @@ class UnbrowseOwner(OwnerCommands):
         """The node's live events over ``GET /owner/events``, as ``(name, payload)`` pairs, the payload parsed as JSON.
 
         One connection: ``("open", None)`` comes first, and the pairs end when the node closes it (a restart). Call it
-        again then, and refetch what you show, since events sent while the line was down are gone. Close the
-        generator to hang up."""
+        again then, and refetch what you show, since events sent while the line was down are gone. The restarted node
+        has a fresh token, so that takes a client that reads its token (``token=owner_token``): with one held as text
+        the call raises ``AuthenticationError``. Close the generator to hang up."""
         # No timeout: the line stays open for as long as the node sends.
         res = _send(self.base_url, self._token, "GET", "/owner/events", None, None, raw=True)
         with res:
