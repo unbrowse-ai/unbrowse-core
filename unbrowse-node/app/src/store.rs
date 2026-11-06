@@ -1225,6 +1225,14 @@ impl Pricing {
     }
 }
 
+/// Whether moving the fee on the chain from `fee` to `next` changes what a use of any listing costs. A use pays the fee
+/// or the listing's own price, whichever is more (`listing::price`, R6.29), so a fee moving wholly under every listed
+/// price changes nothing, and the write would be gas spent each epoch for that. `listed` holds each live listing's
+/// price, 0 for one that lists none.
+pub fn moves_a_price(fee: f64, next: f64, listed: &[f64]) -> bool {
+    listed.iter().any(|p| (p.max(fee) - p.max(next)).abs() > 1e-9)
+}
+
 /// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
 pub fn load_stakes() -> Vec<String> {
     read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
@@ -1428,7 +1436,17 @@ mod max_fetch_tests {
 
 #[cfg(test)]
 mod pricing_tests {
-    use super::Pricing;
+    use super::{moves_a_price, Pricing};
+
+    /// A fee under every listed price is no price at all: only a move that reaches one is worth a write.
+    #[test]
+    fn a_fee_moving_under_every_listed_price_moves_nothing() {
+        assert!(!moves_a_price(0.05, 0.04, &[0.1, 0.2]), "both under both prices");
+        assert!(moves_a_price(0.15, 0.12, &[0.1, 0.2]), "above the cheaper listing");
+        assert!(moves_a_price(0.05, 0.15, &[0.1]), "rising past a price");
+        assert!(moves_a_price(0.05, 0.04, &[0.0]), "a listing that lists no price follows the fee");
+        assert!(!moves_a_price(0.05, 0.04, &[]), "no live listing");
+    }
 
     fn after(lines_before: u64) -> Pricing {
         Pricing { auto: true, floor: 0.05, ceiling: 0.2, lines: lines_before, ..Pricing::default() }

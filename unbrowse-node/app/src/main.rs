@@ -1407,6 +1407,14 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
     Ok(p)
 }
 
+/// The price each of this node's live routes lists, in whole USDC: 0 for one with no listing kept or no price in it.
+fn live_prices(node: &Node) -> Result<Vec<f64>, String> {
+    let d = node.chain.deployed()?;
+    let book = listing::load_book(&node.chain);
+    let price = |id: &str| book.latest(id).and_then(|k| k.listing.terms.price.units()).map(|u| d.usdc_f(u)).unwrap_or(0.0);
+    Ok(store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| price(&r.id)).collect())
+}
+
 /// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look. The
 /// epoch is recorded before the fee is sent: a `setFee` that lands but answers an error, or a restart before the record,
 /// then never moves the fee a second time in the epoch from the fee it already moved (one step at most an epoch). A
@@ -1427,7 +1435,8 @@ async fn reprice(node: &Node) -> Result<(), String> {
     let before = p.lines;
     let send = p.look(epoch, block, lines, fee, market, listed);
     store::save_pricing(&p)?;
-    if let Some(next) = send {
+    let prices = live_prices(node)?;
+    if let Some(next) = send.filter(|next| store::moves_a_price(fee, *next, &prices)) {
         let others = market.map(|m| format!("; others charge {m} USDC for the same sites")).unwrap_or_default();
         let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
