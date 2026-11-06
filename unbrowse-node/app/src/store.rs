@@ -52,6 +52,20 @@ pub fn jar_scope_path(name: &str) -> PathBuf {
     unbrowse_learn::client::scope_path(&jars_dir(), name)
 }
 
+/// The jar's cookies no browser of the node's holds, beside the jar: an import that couldn't reach a profile. What a
+/// walk can't speak for, since its browser never had them. Its suffix keeps it out of the jar's own name.
+pub fn jar_only_path(name: &str) -> PathBuf {
+    jars_dir().join(format!("{name}.json.only"))
+}
+
+/// A cookie only the jar holds (`jar_only_path`), for as long as it was given to last.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JarOnly {
+    pub value: String,
+    /// Seconds since the epoch.
+    pub until: f64,
+}
+
 /// The folder of the node's browser profiles, one per host.
 pub fn profiles_dir() -> PathBuf {
     home().join("profiles")
