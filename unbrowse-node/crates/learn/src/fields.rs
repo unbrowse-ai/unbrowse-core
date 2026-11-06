@@ -173,6 +173,14 @@ fn keys(path: &str) -> Vec<&str> {
 
 /// The list of records a path sits in: everything up to its last `[]` or `{}` (`items[].price.amount` is in
 /// `items[]`), or the answer itself.
+/// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
+/// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
+/// choice is the same when the answer is one thing that happens to hold a list.
+pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
+    let has_records = all.iter().any(|f| !records_of(&f.path).is_empty() && f.kind != "empty" && f.kind != "object");
+    has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
+}
+
 fn records_of(path: &str) -> &str {
     match path.rfind("[]").into_iter().chain(path.rfind("{}")).max() {
         Some(at) => &path[..at + 2],
@@ -241,12 +249,13 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     lists.sort();
     lists.dedup();
     if keep.is_empty() {
-        // Nothing named: the answer's main list (the one with most fields), else the answer itself.
+        // Nothing named: the answer's main list (the one with most fields), else the answer itself. A list of records
+        // as rich as the answer's top (a search's results beside its counts) is what it answers with.
         let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for f in &usable {
             *by_list.entry(records_of(&f.path)).or_default() += 1;
         }
-        let main = by_list.iter().max_by_key(|(l, n)| (**n, std::cmp::Reverse(l.len()))).map(|(l, _)| *l).unwrap_or("");
+        let main = by_list.iter().max_by_key(|(l, n)| (**n, !l.is_empty(), std::cmp::Reverse(l.len()))).map(|(l, _)| *l).unwrap_or("");
         lists = vec![main];
         keep.extend(usable.iter().filter(|f| records_of(&f.path) == main && f.kind != "long text" && f.kind != "list").take(8).map(|f| f.path.as_str()));
     }
@@ -297,6 +306,23 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     }
     out.truncate(MOST_DEFAULTS);
     out
+}
+
+/// The defaults for a page read (`page::read`: title, state, text, links): `defaults` when they say back what the
+/// caller asked, else, when the page's rendered text says it back, the page as it renders (title, text, links). A
+/// page whose state is a scrap of config (a footer's links, a script's settings) renders its results in its text,
+/// and a default cut from that scrap answers every search the same.
+pub fn page_defaults(answer: &Value, defaults: Vec<String>, asked: &[String]) -> Vec<String> {
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
+    let Some(text) = answer.get("text").and_then(Value::as_str).filter(|_| answer.get("title").is_some()) else { return defaults };
+    if asked.is_empty() || defaults.is_empty() || answer.get("state").is_none_or(Value::is_null) {
+        return defaults;
+    }
+    let says = |t: &str| asked.iter().any(|a| t.contains(a.as_str()));
+    if says(&project(answer, &defaults).to_string().to_lowercase()) || !says(&text.to_lowercase()) {
+        return defaults;
+    }
+    ["title", "text", "links"].map(String::from).to_vec()
 }
 
 /// A path read as keys and records: `items[].price` is `items`, each, `price`.
@@ -496,6 +522,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A page whose state is a scrap of config (a footer's columns of links) and whose text renders the results is
+    /// answered by what it renders: its default fields say back what was searched. A state that holds the results
+    /// keeps its own fields.
+    #[test]
+    fn a_page_whose_state_never_says_the_search_answers_with_what_it_renders() {
+        let footer: Vec<Value> = (0..6).map(|i| json!({"textContent": format!("Help {i}"), "href": format!("/help/{i}"), "qa": format!("footer:link-{i}")})).collect();
+        let page = json!({
+            "title": "Search Results | Films",
+            "state": {"company": {"name": "Media Co", "href": "https://media.example/"}, "desktopColumn1": footer},
+            "text": format!("Search results for alien\nAlien (1979)\nAliens (1986)\nAlien: Romulus (2024)\n{}", "Help\nAbout\n".repeat(LONG_TEXT)),
+            "links": [{"text": "Help", "url": "https://films.example/help"}, {"text": "Alien", "url": "https://films.example/m/alien"}],
+        });
+        let asked = vec!["alien".to_string()];
+        let d = defaults(&paths(&page), "search titles", &asked);
+        assert!(!project(&page, &d).to_string().to_lowercase().contains("alien"), "the state defaults miss the search: {d:?}");
+        assert_eq!(page_defaults(&page, d, &asked), ["title", "text", "links"]);
+        // A state that says the search back keeps its fields.
+        let held = json!({
+            "title": "alien | Search results",
+            "state": {"results": [{"name": "Alien", "year": 1979}, {"name": "Aliens", "year": 1986}]},
+            "text": "Search results for alien\nAlien (1979)",
+            "links": [],
+        });
+        let d = defaults(&paths(&held), "search titles", &asked);
+        assert_eq!(page_defaults(&held, d.clone(), &asked), d);
+        // Nothing asked, or a text that doesn't say it either: the defaults stay.
+        let d = defaults(&paths(&page), "search titles", &[]);
+        assert_eq!(page_defaults(&page, d.clone(), &[]), d);
+    }
+
     fn markets() -> Value {
         let m = |t: &str, ask: &str, rules: &str| {
             json!({"ticker": t, "title": format!("Fed above {t}?"), "yes_ask_dollars": ask, "no_ask_dollars": "0.99", "volume_fp": "356.00",
@@ -576,6 +632,34 @@ mod tests {
         let names: Vec<&str> = got["result"]["data"].as_array().unwrap().iter().map(|r| r["symbol"].as_str().unwrap()).collect();
         assert_eq!(names, ["BTC", "WBTC"], "{got}");
         assert_eq!(about(&all, &["solana".into()]), all, "none named: left whole");
+    }
+
+    /// A search's answer whose results have no field the goal names, beside as many counts at its top, hands back the
+    /// results, not the counts. The answer that exposed it: a news search's `result[]` (headline, url, body …) next
+    /// to a `meta` of eight numbers, answered with the numbers alone.
+    #[test]
+    fn a_list_of_records_beats_counts_as_rich_as_it() {
+        let answer = serde_json::json!({
+            "message": "success",
+            "meta": { "start": 1, "end": 10, "of": 1959, "total": 10, "maxScore": 0, "duration": 0, "excludedContent": 0 },
+            "result": (0..10).map(|i| serde_json::json!({ "path": format!("https://news.example/{i}"), "type": "NewsArticle", "headline": format!("Story {i} on the weather"), "thumbnail": format!("https://img.example/{i}.jpg"), "stellarID": format!("id{i}"), "url": format!("https://news.example/{i}"), "lastModifiedDate": "2026-11-03T15:52:49.829Z", "body": "A long body of text ".repeat(20) })).collect::<Vec<_>>(),
+        });
+        let d = defaults(&paths(&answer), "search the site's news stories", &["climate".into()]);
+        assert!(d.iter().any(|p| p.starts_with("result[]")), "{d:?}");
+        assert!(!d.iter().any(|p| p.starts_with("meta.")), "{d:?}");
+    }
+
+    /// Defaults chosen before the rule told a search's results from its counts (`meta.*`) are chosen again: they miss
+    /// the answer's records. Defaults that hold a list's fields, or an answer with no list, stand.
+    #[test]
+    fn defaults_that_miss_the_records_are_chosen_again() {
+        let answer = serde_json::json!({ "meta": { "of": 1959, "total": 10 }, "result": [{ "headline": "a", "url": "https://n.example/a" }, { "headline": "b", "url": "https://n.example/b" }] });
+        let all = paths(&answer);
+        assert!(misses_the_records(&["meta.of".into(), "meta.total".into()], &all));
+        assert!(!misses_the_records(&["result[].headline".into()], &all));
+        assert!(!misses_the_records(&[], &all));
+        let one = paths(&serde_json::json!({ "price": 3, "name": "coin" }));
+        assert!(!misses_the_records(&["price".into()], &one));
     }
 
     #[test]

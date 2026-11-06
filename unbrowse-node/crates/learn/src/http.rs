@@ -170,12 +170,16 @@ impl ChromeFetch {
     fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
         let began = req.url.host_str().unwrap_or_default().to_string();
         let mut at = req.clone();
+        // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
+        let mut kept: Vec<HopCookie> = Vec::new();
         for _ in 0..=crate::egress::MAX_REDIRECTS {
             let (status, headers, body) = self.send_once(&at)?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
+                    keep_hop_cookies(&mut kept, &at.url, &headers);
                     at = next_hop(self.egress, &began, &at, status, &location)?;
+                    send_hop_cookies(&mut at, &kept);
                 }
                 _ => {
                     return Ok(Exchange {
@@ -258,6 +262,100 @@ impl ChromeFetch {
             None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
         };
         Ok((status, response_headers, response_body))
+    }
+}
+
+/// A cookie a site set on a redirect, kept for the hops after it the way a browser keeps it: by the host (or the
+/// domain it names), the path and whether it needs HTTPS. A cookie set to expire is a deletion.
+#[derive(Clone, Debug, PartialEq)]
+struct HopCookie {
+    name: String,
+    value: Option<String>,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+}
+
+impl HopCookie {
+    fn goes_to(&self, url: &url::Url) -> bool {
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host_ok = if self.host_only { host == self.domain } else { host == self.domain || host.ends_with(&format!(".{}", self.domain)) };
+        let path = url.path();
+        let path_ok = path == self.path || (path.starts_with(&self.path) && (self.path.ends_with('/') || path[self.path.len()..].starts_with('/')));
+        host_ok && path_ok && (!self.secure || url.scheme() == "https")
+    }
+}
+
+/// Whether a Set-Cookie date (`Thu, 01 Jan 1970 00:00:00 GMT`) is in a year already over: a site deleting a cookie
+/// dates it in the past.
+fn expired(date: &str) -> bool {
+    let this_year = 1970 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 31_556_952;
+    date.split(|c: char| !c.is_ascii_digit()).filter(|t| t.len() == 4).filter_map(|t| t.parse::<u64>().ok()).next().is_some_and(|year| year < this_year)
+}
+
+/// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
+/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it.
+fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(String, String)]) {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    for (_, line) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
+        let mut parts = line.split(';');
+        let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { continue };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let dir = url.path().rsplit_once('/').map(|(d, _)| d).filter(|d| !d.is_empty()).unwrap_or("/");
+        let mut c = HopCookie { name, value: Some(value.trim().to_string()), domain: host.clone(), host_only: true, path: dir.to_string(), secure: false };
+        let mut refused = false;
+        for attr in parts {
+            let (k, v) = attr.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((attr.trim(), ""));
+            match k.to_ascii_lowercase().as_str() {
+                "domain" if !v.is_empty() => {
+                    let d = v.trim_start_matches('.').to_ascii_lowercase();
+                    if host == d || host.ends_with(&format!(".{d}")) {
+                        (c.domain, c.host_only) = (d, false);
+                    } else {
+                        refused = true;
+                    }
+                }
+                "path" if v.starts_with('/') => c.path = v.to_string(),
+                "secure" => c.secure = true,
+                "max-age" if v.parse::<i64>().is_ok_and(|s| s <= 0) => c.value = None,
+                "expires" if expired(v) => c.value = None,
+                _ => {}
+            }
+        }
+        if refused {
+            continue;
+        }
+        kept.retain(|o| !(o.name == c.name && o.domain == c.domain && o.path == c.path));
+        kept.push(c);
+    }
+}
+
+/// Puts the kept cookies that go to `req`'s address on its Cookie header, in place of the ones of the same name it
+/// carries, and takes off the ones the site deleted.
+fn send_hop_cookies(req: &mut Request, kept: &[HopCookie]) {
+    let going: Vec<&HopCookie> = kept.iter().filter(|c| c.goes_to(&req.url)).collect();
+    if going.is_empty() {
+        return;
+    }
+    let had = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
+    let mut pairs: Vec<(String, String)> = had
+        .split(';')
+        .filter_map(|p| p.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    for c in going {
+        pairs.retain(|(k, _)| *k != c.name);
+        if let Some(v) = &c.value {
+            pairs.push((c.name.clone(), v.clone()));
+        }
+    }
+    req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    if !pairs.is_empty() {
+        req.headers.push(("cookie".into(), pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
     }
 }
 
@@ -375,6 +473,58 @@ mod tests {
         for name in ["x-session-token", "authorization", "cookie"] {
             assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
         }
+    }
+
+    /// Over the wire: a site that sets a cookie on a redirect back to the same page, and answers the page only to a
+    /// request that carries it, is answered the way a browser is, not redirected until the hops run out.
+    #[test]
+    fn a_cookie_set_on_a_redirect_goes_with_the_next_hop() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in site.incoming().take(4) {
+                let Ok(mut s) = s else { continue };
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if asked.contains("passed=1") && asked.contains("sid=dummy") {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{{\"ok\":true}}");
+                } else {
+                    let _ = write!(s, "HTTP/1.1 302 Found\r\nlocation: /search?q=dune\r\nset-cookie: passed=1; Path=/; HttpOnly\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                }
+            }
+        });
+        let mut chrome = ChromeFetch::new().unwrap();
+        let r = req("GET", &format!("http://{at}/search?q=dune"), None);
+        let ex = Fetch::fetch(&mut chrome, &r).unwrap();
+        assert_eq!((ex.status, ex.response_body.as_deref()), (200, Some(r#"{"ok":true}"#)), "the cookie the redirect set went with the next hop, beside the route's own");
+    }
+
+    /// What a hop keeps: a cookie for its host or a domain it is in, never one for a domain it isn't; one dated in
+    /// the past, or with no age left, takes the cookie off the next hop.
+    #[test]
+    fn a_hop_keeps_the_cookies_a_browser_would() {
+        let at = url::Url::parse("https://www.shop.example.com/a/b").unwrap();
+        let mut kept = Vec::new();
+        keep_hop_cookies(
+            &mut kept,
+            &at,
+            &[
+                ("Set-Cookie".into(), "wide=1; Domain=.shop.example.com; Path=/".into()),
+                ("set-cookie".into(), "here=2".into()),
+                ("set-cookie".into(), "foreign=3; Domain=elsewhere.example.org; Path=/".into()),
+                ("set-cookie".into(), "sid=; Domain=shop.example.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT".into()),
+                ("set-cookie".into(), "gone=; Domain=shop.example.com; Path=/; Max-Age=0".into()),
+            ],
+        );
+        assert!(!kept.iter().any(|c| c.name == "foreign"), "a domain the host isn't in is refused");
+        let mut next = req("GET", "https://shop.example.com/a/c", None);
+        next.headers.retain(|(k, _)| k != "cookie");
+        next.headers.push(("cookie".into(), "sid=dummy; gone=x; other=y".into()));
+        send_hop_cookies(&mut next, &kept);
+        let cookie = next.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).unwrap();
+        assert_eq!(cookie, "other=y; wide=1", "the domain cookie goes; the host-only one stays on its host; the deleted ones are taken off");
     }
 
     /// A route this node didn't learn itself follows no redirect off HTTPS or off the public internet, and the hop
