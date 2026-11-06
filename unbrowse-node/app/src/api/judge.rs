@@ -79,7 +79,8 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         }
         if let Some(w) = writes {
             r.judged.writes = w;
-            r.write = r.graph.steps.last().is_some_and(store::changes_state) || w;
+            // The label the route is read back with (`store::relabel`), so a fetched route keeps every step's word.
+            r.write = store::route_writes(r) || w;
         }
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
