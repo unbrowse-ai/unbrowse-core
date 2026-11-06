@@ -84,6 +84,9 @@ reach is stopped after 10 s (`settle_held_session`). The `.lock` file stays behi
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said. On Windows a session is ready only at the port its daemon wrote.
 
+`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
+never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords

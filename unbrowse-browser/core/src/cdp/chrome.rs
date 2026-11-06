@@ -67,8 +67,11 @@ impl ChromeProcess {
         // processes (GPU, renderer, utility, crashpad) are also terminated.
         // This prevents orphaned Chrome processes from blocking the user's
         // normal Chrome (issue #1113).
+        //
+        // Once: `wait` below reaps the leader, and after that the number is free for another process's group. A second
+        // kill (the one `Drop` always makes) must not reach it.
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
+        if let Some(pgid) = self.pgid.take() {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
@@ -2121,6 +2124,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// The first kill reaps the group's leader, and the number is free from then on.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_group_is_signalled_once() {
+        let child = std::os::unix::process::CommandExt::process_group(&mut std::process::Command::new("sleep"), 0).arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut process = ChromeProcess {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            pgid: Some(pid),
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        };
+        process.kill();
+        assert_eq!(process.pgid, None);
+    }
     use crate::test_utils::EnvGuard;
 
     #[test]
