@@ -48,10 +48,10 @@ pub fn royalty_f(x: U256) -> f64 {
 /// About the gas one royalty claim takes: `Royalties.claim` settling the holder's running sum, then Settlement paying
 /// it as a claim of one earner (half withheld, swapped and staked on the entry's route, half vested). Measured on local
 /// Anvil in `royalty_units_take_the_entry_share_once_the_credit_is_final`, which fails if a claim takes more or the model
-/// drifts far above it: 228,663 gas for a holder that already joined (6 November 2026). A holder's very first claim
+/// drifts far above it: 241,066 gas for a holder that already joined (6 November 2026, with spec §93). A holder's very first claim
 /// joins it and writes its storage fresh, and costs more, once; the model leaves that out, and the write's own estimate
 /// is checked as it is sent.
-pub const ROYALTY_CLAIM_GAS: u64 = 240_000;
+pub const ROYALTY_CLAIM_GAS: u64 = 260_000;
 
 /// Whether what a wallet's staked units on one entry `earned` (whole USDC) is claimed now, at a gas price of `price`
 /// (wei of the chain's native coin, which on Arc is USDC): any of it when the owner asks (`ClaimWhen::Now`), and in
@@ -318,12 +318,12 @@ mod tests {
     fn royalties_are_claimed_once_worth_their_gas() {
         assert!(!royalty_claim_due(0.0, 0, ClaimWhen::Now), "nothing owed");
         assert!(royalty_claim_due(1e-12, 0, ClaimWhen::Now), "the owner asked");
-        // At 50 gwei a claim costs 240,000 × 50e9 wei = 0.012 of the native coin.
+        // At 50 gwei a claim costs 260,000 × 50e9 wei = 0.013 of the native coin.
         let price = 50_000_000_000u128;
         let gas = gas_f(U256::from(price) * U256::from(ROYALTY_CLAIM_GAS));
-        assert!((gas - 0.012).abs() < 1e-12, "{gas}");
-        assert!(!royalty_claim_due(0.1, price, ClaimWhen::Worth(0.10)), "0.012 of gas is more than 10% of 0.1");
-        assert!(royalty_claim_due(0.12, price, ClaimWhen::Worth(0.10)), "exactly 10%");
+        assert!((gas - 0.013).abs() < 1e-12, "{gas}");
+        assert!(!royalty_claim_due(0.1, price, ClaimWhen::Worth(0.10)), "0.013 of gas is more than 10% of 0.1");
+        assert!(royalty_claim_due(0.13, price, ClaimWhen::Worth(0.10)), "exactly 10%");
         assert!(royalty_claim_due(5.0, price, ClaimWhen::Worth(0.10)));
         assert!(!royalty_claim_due(0.0, price, ClaimWhen::Worth(1.0)), "nothing owed, however cheap");
     }

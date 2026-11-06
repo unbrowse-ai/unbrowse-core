@@ -2047,18 +2047,23 @@ async fn royalty_units_take_the_entry_share_once_the_credit_is_final() {
     faucet(&chain, &keys, 10_000.0).await.unwrap();
     deposit(&chain, &keys, 1_000.0).await.unwrap();
     set_fee(&chain, &keys, fee, None).await.unwrap();
-    // Kept, not shown: the first claim shows it, as the node's own listings are.
-    keep_listing(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
-    authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+    // Shown with no claim paying it (`show`): its credit window opens at the first use another payer makes of it
+    // (`Listings.finalOrOpen`), so a lister paying its own entry never starts the clock.
+    list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+    let payer = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&payer).unwrap();
+    faucet(&chain, &payer, 10_000.0).await.unwrap();
+    deposit(&chain, &payer, 1_000.0).await.unwrap();
+    authorize(&chain, &payer, 0, 100.0, 0).await.unwrap();
     let entry = test_entry("route-a");
     let p = ProviderBuilder::new().connect_http(url());
     let r = Royalties::new(royalties_of(&p, &d).await.unwrap(), &p);
-    // One passed line on the entry, paid by this wallet, claimed now; the entry share it should owe, the contributor's
-    // 55% less what the route's pool took this epoch.
+    // One passed line on the entry, paid by another wallet at the fee, claimed now; the entry share it should owe, the
+    // contributor's 55% less what the route's pool took this epoch.
     let line = || async {
         let epoch = current_epoch(&chain).await.unwrap();
-        add_receipt(0, epoch, "route-a", fee, true, 0.0, 100.0, 1_000.0).unwrap();
-        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line is claimed");
+        add_network_receipt(0, epoch, entry, None, fee, true, 0.0, 100.0, 1_000.0).unwrap();
+        claim(&chain, &payer, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line is claimed");
         let route = entry_route(&chain, entry).await.unwrap();
         fee * 0.55 - pool_inflow(&chain, route, epoch).await.unwrap()
     };
