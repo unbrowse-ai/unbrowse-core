@@ -832,10 +832,11 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
     match find_origin_on(a, i, value, host) {
+        Some(origin) if same && one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         // A value from an API response is re-fetched at call time even if it didn't change.
         Some(origin) if !same || !matches!(origin.at, At::Text { .. }) => Class::Derived { origin },
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
-        None if same || value.len() < MIN_TRACEABLE => {
+        None if same || value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => {
             Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
         }
         None => minted_or_computed(a, i, value),
@@ -858,13 +859,29 @@ fn minted_or_computed(a: &Trace, i: usize, value: &str) -> Class {
     }
 }
 
+/// Whether `value` was found only as one item of a list of words an earlier answer names (`"eligibleSources":
+/// ["TRIP_SR", "SEARCH_RESULTS_MAP"]`): a word (letters, `_` or `-`, no digit) beside other words. The list offers
+/// choices, and its order is the answer's to change; the call sends that word by the page's own code, so it is the
+/// call's setting, kept with where it was seen. An id handed over (a token, a cursor) has digits, and is still traced.
+fn one_of_a_list(a: &Trace, origin: &Origin, value: &str) -> bool {
+    let At::Json { pointer } = &origin.at else { return false };
+    let word = !value.is_empty() && value.chars().all(|c| c.is_alphabetic() || c == '_' || c == '-');
+    let Some((parent, last)) = pointer.rsplit_once('/') else { return false };
+    if !word || last.parse::<usize>().is_err() {
+        return false;
+    }
+    let Some(answer) = a.exchanges.get(origin.exchange).and_then(|e| e.json_body()) else { return false };
+    answer.pointer(parent).and_then(Value::as_array).is_some_and(|items| items.iter().any(|item| item.as_str().is_some_and(|s| s != value)))
+}
+
 /// From one sighting: a value found in the page or an API response is re-fetched each time;
 /// found only in static JS or CSS it is constant; found nowhere, a cookie is minted by an
 /// earlier visit and anything else is unconfirmed.
 fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Class {
     match find_origin_on(a, i, value, host) {
+        Some(origin) if one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         Some(origin) => Class::Derived { origin },
-        None if value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
+        None if value.len() < MIN_TRACEABLE || crate::provenance::a_plain_word(value) => Class::Constant { value: value.into(), origin: None },
         None => {
             if let Some(origin) = find_in_static(a, i, value) {
                 return Class::Constant { value: value.into(), origin: Some(origin) };
@@ -1663,6 +1680,36 @@ mod held_tests {
         (frame.resource_type, frame.response_mime) = (Some("Document".into()), "text/html".into());
         assert!(answer_shape(&frame, &[]).is_none(), "asked nothing, the frame's text reads as the page");
         assert!(answer_shape(&frame, &[crate::trace::Input::new("s", "Bangkok")]).is_some(), "the state says back what was asked, the frame never does");
+    }
+
+    /// A word the page's code sends (`"source": "SEARCH_RESULTS_MAP"`) that an earlier answer happens to list among its
+    /// options (`"eligibleSources": ["TRIP_SR", "SEARCH_RESULTS_MAP"]`) is the call's setting: the list's order is the
+    /// answer's, and the next page lists them otherwise. An id the answer hands over in a list is still taken from it.
+    #[test]
+    fn a_word_an_answer_lists_among_others_is_the_calls_own() {
+        let config = exchange("GET", "https://www.stay.example/config", None, vec![], r#"{"eligibleSources":["TRIP_SR","SEARCH_RESULTS_MAP"],"ids":["a1b2c3d4e5","f6g7h8i9j0"]}"#);
+        let search = exchange("POST", "https://www.stay.example/graphql", Some(r#"{"source":"SEARCH_RESULTS_MAP","pick":"f6g7h8i9j0"}"#), vec![("content-type", "application/json")], r#"{"data":{"results":[{"name":"x"}]}}"#);
+        let trace = Trace { exchanges: vec![config, search], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/graphql").unwrap();
+        let class = |p: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Json(p.into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class("/source"), Class::Constant { value, origin: Some(_) } if value == "SEARCH_RESULTS_MAP"), "{:?}", class("/source"));
+        assert!(matches!(class("/pick"), Class::Derived { .. }), "{:?}", class("/pick"));
+    }
+
+    /// A plain word a call sends (`"value": "Flight"`) that a config answer happens to say too (`"productLine":
+    /// "Flight"`) is the call's own setting: tracing it would make the route ask the config first, a call a plain
+    /// client may not be let make. A token in the same answer is still taken from it.
+    #[test]
+    fn a_plain_word_an_answer_also_says_is_the_calls_own() {
+        assert!(crate::provenance::a_plain_word("Flight") && crate::provenance::a_plain_word("ONLINE") && crate::provenance::a_plain_word("homes"));
+        assert!(!crate::provenance::a_plain_word("aBcDeFgH") && !crate::provenance::a_plain_word("tok3n9") && !crate::provenance::a_plain_word("red-runner"));
+        let config = exchange("POST", "https://www.air.example/getConfiguration", None, vec![], r#"{"baseInfo":{"productLine":"Flight","token":"Zx81kQ0pL2"}}"#);
+        let search = exchange("POST", "https://www.air.example/FlightListSearch", Some(r#"{"ext":[{"name":"entrance","value":"Flight"},{"name":"t","value":"Zx81kQ0pL2"}]}"#), vec![("content-type", "application/json")], r#"{"flights":[{"no":"SQ1"}]}"#);
+        let trace = Trace { exchanges: vec![config, search], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/FlightListSearch").unwrap();
+        let class = |p: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Json(p.into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class("/ext/0/value"), Class::Constant { value, .. } if value == "Flight"), "{:?}", class("/ext/0/value"));
+        assert!(matches!(class("/ext/1/value"), Class::Derived { .. }), "{:?}", class("/ext/1/value"));
     }
 
     /// A value too short to say where it sits (a guest count, `adults=2`) is the caller's only under its own key: the
