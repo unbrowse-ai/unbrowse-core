@@ -134,6 +134,40 @@ fn a_mainnet_deploy_never_assumes_the_deployer_takes_the_platform_share() {
     assert!(serde_json::to_string(&Existing::default()).is_ok_and(|j| !j.contains("platform")), "a file that names none stays as it was");
 }
 
+/// A rerun of a deploy that stopped partway keeps the books it made (the route stakes, the domain proofs, the bounties)
+/// only while the key still makes the Settlement they name once the rest are made. A write from the key since (another
+/// writer) has moved its nonce past it: the books name a Settlement the key can never make, and all are made again.
+#[test]
+fn books_are_kept_only_while_the_key_still_makes_the_settlement_they_name() {
+    let me = Address::repeat_byte(0x11);
+    let (stakes, domains, bounties) = (Some(Address::repeat_byte(1)), Some(Address::repeat_byte(2)), Some(Address::repeat_byte(3)));
+    assert_eq!(books_kept([None; 3], None, me, 10), ([None; 3], me.create(13)), "a first run names the contract after the three");
+    // Two books made at nonces 10 and 11, naming 13: at 12 the key makes the last book, and Settlement after it.
+    let named = me.create(13);
+    assert_eq!(books_kept([stakes, domains, None], Some(named), me, 12), ([stakes, domains, None], named));
+    assert_eq!(books_kept([stakes, domains, bounties], Some(named), me, 13), ([stakes, domains, bounties], named));
+    // Another write took nonce 12.
+    assert_eq!(books_kept([stakes, domains, None], Some(named), me, 13), ([None; 3], me.create(16)));
+    assert_eq!(books_kept([stakes, domains, bounties], Some(named), me, 14), ([None; 3], me.create(17)));
+    // Books recorded but gone from the chain (the caller passes only those still there) are made again.
+    assert_eq!(books_kept([None; 3], Some(named), me, 10), ([None; 3], me.create(13)));
+}
+
+/// A deploy starts only on a key with no write pending, and sends Settlement only at the address its books name: a
+/// write from another writer between them would leave Settlement refused by its own constructor, its gas spent.
+#[test]
+fn settlement_is_sent_only_where_its_books_expect_it() {
+    let me = Address::repeat_byte(0x11);
+    let next = me.create(13);
+    assert!(settlement_lands(me, 13, next).is_ok());
+    let e = settlement_lands(me, 14, next).unwrap_err();
+    assert!(e.contains("another write") && e.contains(&format!("{next:#x}")), "{e}");
+    assert!(key_is_quiet(me, 9, 9).is_ok());
+    let e = key_is_quiet(me, 9, 10).unwrap_err();
+    assert!(e.contains("1 write still pending"), "{e}");
+    assert!(key_is_quiet(me, 9, 12).unwrap_err().contains("3 writes still pending"));
+}
+
 /// A deployed Settlement pays the platform share to the address its network names, not the key that deployed it, and
 /// with none named to that key. `cargo test -p unbrowse-node-app platform_share_goes -- --ignored` (needs Anvil).
 #[tokio::test]
