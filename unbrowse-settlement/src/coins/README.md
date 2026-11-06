@@ -63,7 +63,8 @@ forge test --match-path 'test/coins/*'
 ```
 
 `lib/v4-core/UPSTREAM` records the vendored v4-core files and their licences: the interfaces, types and libraries are
-MIT, and PoolManager is BUSL-1.1, compiled here only for tests and the devnet, never deployed on a live network.
+MIT, and PoolManager is BUSL-1.1, compiled here only for tests and the devnet, never deployed on a live network. Lewis accepted this
+on 6 November 2026.
 
 ## Open
 

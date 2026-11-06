@@ -6,6 +6,7 @@ Repository: https://github.com/Uniswap/v4-core
 Commit:     bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6 (2026-10-23)
 Licence:    MIT for the interfaces, types and libraries (licenses/MIT_LICENSE); BUSL-1.1 for PoolManager.sol
             (licenses/BUSL_LICENSE), used here only off any live network.
+            Accepted by Lewis, 6 November 2026.
 
 Files, each byte for byte as at that commit (sha256):
   cd5241d8e1afe7098fa0f21059f7153348fdd25dbae5a8383a5f1dd2eb590321  licenses/BUSL_LICENSE
