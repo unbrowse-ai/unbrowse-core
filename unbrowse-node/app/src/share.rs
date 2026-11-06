@@ -354,6 +354,24 @@ impl Bodies for Served {
     }
 }
 
+/// Whether this node serves its own listing of `route_id`: only while the route is listed. A delisted route is withdrawn
+/// between nodes by no longer being served or spread (R2.16), whatever its listing's book entry or the chain still say.
+fn serves_own(route_id: &str, routes: &[store::Route]) -> bool {
+    routes.iter().any(|r| r.id == route_id && r.listing.as_ref().is_some_and(|l| l.live))
+}
+
+/// Stops announcing the bodies of `route_id`'s listings, once the route is delisted, unless the node still serves one
+/// under another entry: a provider record would send callers to a node that refuses them.
+pub async fn stop_serving_own(node: &Node, route_id: &str) {
+    let Some(net) = node.net.get() else { return };
+    let bodies: std::collections::BTreeSet<String> = listing::load_book(&node.chain).listings.into_iter().filter(|k| k.listing.route_id == route_id).map(|k| k.listing.content_id).collect();
+    for content_id in bodies {
+        if held(&node.chain, &content_id).is_empty() {
+            let _ = net.stop_providing_body(&content_id).await;
+        }
+    }
+}
+
 /// The entries this node serves the body `content_id` under, each with its site and whose it is: every version of a
 /// route it lists that names the body (a version never changes, R2.6, so an older one is still that entry's body), and,
 /// unless the owner keeps the node in light mode, every entry whose body it fetched and paid for and keeps (R7.18).
@@ -361,7 +379,8 @@ impl Bodies for Served {
 /// by its content id, and each entry is paid for as itself.
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
     let mut out: Vec<(FixedBytes<32>, String, Whose)> = Vec::new();
-    for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id) {
+    let routes = store::load_routes();
+    for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id && serves_own(&k.listing.route_id, &routes)) {
         let entry = k.listing.entry();
         if !out.iter().any(|(e, _, _)| *e == entry) {
             out.push((entry, k.listing.site, Whose::Own));
@@ -1115,6 +1134,25 @@ fn carries_the_callers(class: &Class) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delisted_routes_body_is_not_served_as_this_nodes_own() {
+        let route = |id: &str, live: Option<bool>| {
+            let mut r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
+                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+                "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+            }))
+            .unwrap();
+            r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live });
+            r
+        };
+        let routes = [route("listed", Some(true)), route("delisted", Some(false)), route("never", None)];
+        assert!(serves_own("listed", &routes));
+        assert!(!serves_own("delisted", &routes), "withdrawn by no longer being served (R2.16)");
+        assert!(!serves_own("never", &routes));
+        assert!(!serves_own("deleted", &routes), "no record says it is listed");
+    }
     use crate::sync::Shared;
 
     /// Two listings of one body are one entry (R2.4) and both stand (R2.16): a node keeps each, so a goal finds the one
@@ -1725,6 +1763,13 @@ mod tests {
         assert_ne!(other_cid, cid);
         let (entry, other_entry) = (chain::content_entry_id(&cid), chain::content_entry_id(&other_cid));
         assert_eq!((a.listing.entry(), b.listing.entry()), (entry, entry), "and one entry");
+        // Listed as `list_route` lists them: a route's record is what says it is listed (`serves_own`).
+        for (id, e) in [("route-items", entry), ("route-lookup", entry), ("route-other", other_entry)] {
+            let mut r = search_route(1);
+            r.id = id.into();
+            r.listing = Some(store::Listing { entry_id: format!("{e:#x}"), tx: String::new(), listed_at: 1, live: true });
+            store::save_route(&r).unwrap();
+        }
 
         let d = n.chain.deployed().unwrap();
         let epoch = chain::current_epoch(&n.chain).await.unwrap();
@@ -1804,6 +1849,8 @@ mod tests {
             let home = scratch.join(name);
             std::fs::create_dir_all(&home).unwrap();
             let rt = Peer::runtime(&home);
+            // These nodes' owners have answered for the terms, as `testchain::home`'s have: each node has a home of its own.
+            rt.block_on(rt.spawn(async { store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).unwrap() })).unwrap();
             let node = Peer::node(unbrowse_core::MemoryStore::default(), name, api_port);
             Peer { node, rt: Some(rt), home, retired: vec![] }
         }
