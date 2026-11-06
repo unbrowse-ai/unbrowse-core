@@ -132,6 +132,10 @@ was not retried", and the daemon's exit then removes the socket and pid file a n
 the graceful shutdown before a restart, now wait up to 5 s until the socket refuses, the `.pid` file is gone and the
 process has exited.
 
+## The chat's right to a session ends with that session's daemon (`native/stream/chat.rs` `chat_grant`)
+
+A session the chat started stays the chat's only while it is that same daemon: a grant holds the daemon's pid, so the owner's later daemon under the same name is out of reach. A call the chat's timeout gives up on is killed, and an answer the gateway cut off is said to be, with any half-written tool call dropped.
+
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
 A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
