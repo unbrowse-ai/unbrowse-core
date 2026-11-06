@@ -174,6 +174,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A refused profile that can't be moved aside (here a file stands where the `refused` folder goes) is never
+    /// deleted to make room: it may hold a sign-in its owner wants back. The clean browser stays beside it.
+    #[test]
+    fn a_profile_that_cant_be_set_aside_is_kept() {
+        let dir = std::env::temp_dir().join(format!("core-keep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let remembered = dir.join("site.example");
+        let accepted = fresh_beside(&remembered.to_string_lossy());
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(dir.join("refused"), "a file, not a folder").unwrap();
+
+        replace_profile(&remembered.to_string_lossy(), &accepted);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old", "the old profile is kept");
+        assert!(std::path::Path::new(&accepted).exists(), "the clean browser is left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn capture_lines_parse_and_bad_lines_skip() {
         let dir = std::env::temp_dir().join(format!("core-session-test-{}", std::process::id()));
@@ -440,14 +459,19 @@ fn replace_profile(remembered: &str, accepted: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let aside = parent.join("refused").join(format!("{name}.{stamp}"));
-    if std::fs::create_dir_all(aside.parent().unwrap_or(parent)).is_err()
-        || std::fs::rename(remembered, &aside).is_err()
-    {
-        // Nothing to set aside (a first walk, or the profile already gone): the
-        // accepted browser simply takes the name.
-        let _ = std::fs::remove_dir_all(remembered);
+    // Nothing to set aside (a first walk, or the profile already gone): the accepted browser simply takes the name. A
+    // profile that is there and can't be moved aside is kept as it is, with the clean browser left beside it: it may
+    // hold a sign-in its owner wants back, so it is never deleted to make room.
+    if path.exists() {
+        if let Err(e) = std::fs::create_dir_all(aside.parent().unwrap_or(parent)).and_then(|()| std::fs::rename(remembered, &aside)) {
+            eprintln!("   [mint] the site refused this browser's memory, but {remembered} couldn't be set aside ({e}): it is kept, and the clean browser stays at {accepted}");
+            return;
+        }
     }
-    let _ = std::fs::rename(accepted, remembered);
+    if let Err(e) = std::fs::rename(accepted, remembered) {
+        eprintln!("   [mint] the clean browser at {accepted} couldn't take {remembered}'s place ({e})");
+        return;
+    }
     eprintln!(
         "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
         aside.display()
@@ -606,6 +630,7 @@ async fn walk_tab(
     // Subscribe before navigating: the walk's first exchange is the page
     // itself, and a subscription made after the navigation misses it.
     let mut events = client.subscribe_raw();
+    let mut missed: u64 = 0;
     client
         .send_command(
             "Page.enable",
@@ -830,10 +855,19 @@ async fn walk_tab(
                     }
                 }
             }
+            // Events came faster than the walk read them: those are missed, and the walk goes on with the rest. Only
+            // the line closing ends it.
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                missed += n;
+                continue;
+            }
             Ok(Err(_)) => break,
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
+    }
+    if missed > 0 {
+        eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
     }
 
     // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
