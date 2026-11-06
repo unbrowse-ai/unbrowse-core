@@ -368,7 +368,8 @@ pub fn replay_ledgered(
         // The recorded status is the expected one: a route learned through a
         // guest probe that answers 401 does the same on every call.
         let expected = (200..400).contains(&ex.status) || ex.status == step.status;
-        if !expected {
+        let found_nothing = n == graph.steps.len() && crate::answer::found_nothing(step, inputs, &ex);
+        if !expected && !found_nothing {
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
         steps.push((req.url.to_string(), ex.status));
@@ -379,12 +380,15 @@ pub fn replay_ledgered(
     let target = responses.remove(&last.exchange).expect("the target ran");
     // A read's target that came back with no answer (a refusal, an error in the site's words, a challenge, nothing,
     // a detour) fails the call, saying what the site said, before its shape is weighed.
-    if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()) {
+    // A search the site answers with a page saying it found nothing (a 404 that says back what was asked) is answered:
+    // nothing is what there is (`answer::found_nothing`).
+    let found_nothing = crate::answer::found_nothing(last, inputs, &target);
+    if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()).filter(|_| !found_nothing) {
         if let Some(why) = crate::answer::replayed_not_an_answer(last, &asked, &target) {
             return Err(ReplayError::NotAnAnswer { status: target.status, why });
         }
     }
-    if let Some(expected) = &last.response_shape {
+    if let Some(expected) = last.response_shape.as_ref().filter(|_| !found_nothing) {
         // Read as the recording was: a page's answer is the data embedded in its HTML.
         let got = target.json_body_like(Some(expected)).map(|v| shape(&v));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
