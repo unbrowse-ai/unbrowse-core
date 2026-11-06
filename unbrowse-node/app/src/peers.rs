@@ -1014,7 +1014,7 @@ mod tests {
         assert!(listing::verify(&b.chain, &unposted).await.unwrap_err().contains("no posted root"));
         // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder and
         // it earns the serving share. b engages example.com (a walked profile), which seeds what it holds.
-        std::fs::create_dir_all(store::home().join("profiles").join("example.com")).unwrap();
+        std::fs::create_dir_all(store::profiles_dir().join("example.com")).unwrap();
         let mut set = store::load_settings();
         set.hold_routes = true;
         store::save_settings(&set).unwrap();
