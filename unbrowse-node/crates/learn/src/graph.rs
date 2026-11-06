@@ -12,7 +12,9 @@
 //! | Computed | no                 | no: made by page code, so the step needs a browser |
 //!
 //! From a single trace, a value with no source can't yet be told apart as constant or
-//! computed: it is `Unconfirmed`, and the graph is provisional until a second sighting.
+//! computed: it is `Unconfirmed`, and the graph is provisional: built from two traces, it settles. The node walks a
+//! page once, so its routes settle the mark another way: the site taking the value on a second day
+//! (`store::RouteStats::sighted`), which says the route works and leaves the value's class as it is.
 //!
 //! Two kinds of value are read from the walk as a whole rather than one slot at a time. An id the
 //! page's own code made up for the call (an upload's id read off the clock) is `Fresh`: made anew on
@@ -93,7 +95,8 @@ pub struct Step {
     /// reproduce.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_shape: Option<Value>,
-    /// Some value is computed by page code, so this step runs in a browser tab.
+    /// Some value is computed by page code, so no plain call can make it: the step fails with
+    /// `ReplayError::NeedsBrowser`, and a heal's fresh walk is what supplies a value that works for that call.
     pub needs_browser: bool,
     /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
     /// the write was a sign-in rather than the route's own state change.

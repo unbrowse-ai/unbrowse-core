@@ -185,13 +185,13 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                 label="Serve agents"
                 hint={`127.0.0.1:${node.info.api_port}`}
                 checked={!(s?.paused ?? false)}
-                onChange={(v) => s && node.saveSettings({ ...s, paused: !v })}
+                onChange={(v) => s && node.saveSettings({ paused: !v })}
               />
               <Toggle
                 label="Map while browsing"
                 checked={s?.map_while_browsing ?? true}
                 onChange={(v) =>
-                  s && node.saveSettings({ ...s, map_while_browsing: v })
+                  s && node.saveSettings({ map_while_browsing: v })
                 }
               />
             </ItemGroup>
