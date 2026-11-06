@@ -41,6 +41,7 @@ mod reserve;
 mod routelink;
 mod rpc;
 mod run;
+mod setups;
 mod share;
 mod socket;
 mod store;
@@ -303,7 +304,8 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
     let kept = route.clone();
-    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()])).await.map_err(|e| e.to_string());
+    let opener = node.clone();
+    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()], Some(opener))).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
