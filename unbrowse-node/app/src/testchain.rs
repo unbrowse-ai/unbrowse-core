@@ -39,6 +39,8 @@ pub fn home(name: &str) -> PathBuf {
     let dir = store::scratch_home(name);
     std::env::set_var("UNBROWSE_HOME", &dir);
     std::env::set_var("UNBROWSE_NETWORK_DIR", dir.join("network"));
+    // These tests' owner has answered for the terms: what they test starts from a node that may join.
+    store::save_settings(&crate::terms::acknowledged(store::load_settings(), false)).expect("a scratch home's settings");
     dir
 }
 

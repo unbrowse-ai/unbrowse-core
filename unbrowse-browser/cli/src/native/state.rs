@@ -390,36 +390,30 @@ pub async fn save_auto_state_transactional(
         return Err(err);
     }
 
-    let previous_path = PathBuf::from(format!("{}.previous", final_path.to_string_lossy()));
-    if final_path.exists() {
-        let _ = fs::remove_file(&previous_path);
-        fs::rename(&final_path, &previous_path).map_err(|e| {
-            format!(
-                "Failed to rotate previous state {} to {}: {}",
-                final_path.display(),
-                previous_path.display(),
-                e
-            )
-        })?;
-    }
+    promote_state(std::path::Path::new(&candidate_path), &final_path)?;
 
-    let candidate = PathBuf::from(&candidate_path);
-    if let Err(err) = fs::rename(&candidate, &final_path) {
-        if previous_path.exists() && !final_path.exists() {
-            let _ = fs::rename(&previous_path, &final_path);
-        }
-        return Err(format!(
+    Ok(final_path.to_string_lossy().to_string())
+}
+
+/// Puts a checked candidate in place of the saved state. The rename replaces the old file in one step, so a crash leaves
+/// the old state or the new one, never neither. A plain copy from before a key was set goes once the encrypted one is in
+/// place: the owner asked for those cookies to stop being readable.
+fn promote_state(candidate: &std::path::Path, final_path: &std::path::Path) -> Result<(), String> {
+    fs::rename(candidate, final_path).map_err(|err| {
+        format!(
             "Failed to promote state {} to {}: {}",
             candidate.display(),
             final_path.display(),
             err
-        ));
+        )
+    })?;
+    let saved = final_path.to_string_lossy();
+    let _ = fs::remove_file(format!("{saved}.previous"));
+    if let Some(plain) = saved.strip_suffix(".enc") {
+        let _ = fs::remove_file(plain);
+        let _ = fs::remove_file(format!("{plain}.previous"));
     }
-    if previous_path.exists() {
-        let _ = fs::remove_file(&previous_path);
-    }
-
-    Ok(final_path.to_string_lossy().to_string())
+    Ok(())
 }
 
 fn read_state_json(path: &str) -> Result<String, String> {
@@ -750,41 +744,25 @@ fn decrypt_data(data: &[u8], key_str: &str) -> Result<Vec<u8>, String> {
     Ok(plaintext)
 }
 
-pub fn find_auto_state_file(session_name: &str) -> Option<String> {
-    if !is_valid_session_name(session_name) {
+/// The state saved under exactly this restore key and session id, the most recent form of it. Names may hold `-`, so a
+/// file can't be read back into its key and session: only the whole name says whose it is. Matching by prefix handed the
+/// key `shop` the cookies saved under `shop-eu`, and the next save wrote them under `shop`. A `.previous` left by an
+/// older save that crashed between its two renames is that session's last good state, used when nothing newer is there.
+pub fn find_auto_state_file(session_name: &str, session_id: &str) -> Option<String> {
+    if !is_valid_session_name(session_name) || !is_valid_session_name(session_id) {
         return None;
     }
 
     let dir = get_sessions_dir();
-    if !dir.exists() {
-        return None;
-    }
-    let prefix = format!("{}-", session_name);
-    let mut best_path: Option<(String, std::time::SystemTime)> = None;
-
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let fname = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let is_match = fname.starts_with(&prefix)
-                && (fname.ends_with(".json") || fname.ends_with(".json.enc"));
-            if !is_match {
-                continue;
-            }
-            let modified = fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            if best_path.as_ref().is_none_or(|(_, t)| modified > *t) {
-                best_path = Some((path.to_string_lossy().to_string(), modified));
-            }
-        }
-    }
-    best_path.map(|(p, _)| p)
+    let newest = |endings: [&str; 2]| {
+        endings
+            .iter()
+            .map(|ending| dir.join(format!("{session_name}-{session_id}{ending}")))
+            .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().unwrap_or(std::time::UNIX_EPOCH), path)))
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, path)| path.to_string_lossy().to_string())
+    };
+    newest([".json", ".json.enc"]).or_else(|| newest([".json.previous", ".json.enc.previous"]))
 }
 
 /// Dispatch a state management command from its JSON payload.
@@ -939,6 +917,64 @@ mod tests {
         assert!(!sessions.join("auth-test.json").exists());
         assert!(!sessions.join("auth-test.json.previous").exists());
         assert!(!sessions.join("auth-test.json.enc.previous").exists());
+    }
+
+    fn sessions_in_a_new_home() -> (crate::test_utils::EnvGuard<'static>, tempfile::TempDir, PathBuf) {
+        let guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("HOME", dir.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        let sessions = get_sessions_dir();
+        fs::create_dir_all(&sessions).unwrap();
+        (guard, dir, sessions)
+    }
+
+    /// One identity's cookies are never another's: `shop` and `shop-eu` start with the same letters, and that's all.
+    #[test]
+    fn a_key_finds_only_the_state_saved_under_it() {
+        let (_guard, _dir, sessions) = sessions_in_a_new_home();
+        fs::write(sessions.join("shop-eu-default.json"), "{}").unwrap();
+        assert_eq!(find_auto_state_file("shop", "default"), None);
+
+        fs::write(sessions.join("shop-default.json"), "{}").unwrap();
+        let found = find_auto_state_file("shop", "default").unwrap();
+        assert!(found.ends_with("/shop-default.json"), "{found}");
+        assert_eq!(find_auto_state_file("../shop", "default"), None);
+    }
+
+    /// A crash that left only the rotated copy still leaves the session its last good state.
+    #[test]
+    fn a_state_left_as_previous_is_found_when_nothing_newer_is_there() {
+        let (_guard, _dir, sessions) = sessions_in_a_new_home();
+        fs::write(sessions.join("shop-default.json.previous"), "{}").unwrap();
+        assert!(find_auto_state_file("shop", "default").unwrap().ends_with(".json.previous"));
+        fs::write(sessions.join("shop-default.json"), "{}").unwrap();
+        assert!(find_auto_state_file("shop", "default").unwrap().ends_with("/shop-default.json"));
+    }
+
+    /// A save takes the old state's place in one rename, and leaves nothing beside it to be read instead.
+    #[test]
+    fn a_save_replaces_the_state_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (candidate, saved) = (dir.path().join("candidate.json"), dir.path().join("k-s.json"));
+        fs::write(&candidate, "new").unwrap();
+        fs::write(&saved, "old").unwrap();
+        fs::write(dir.path().join("k-s.json.previous"), "older").unwrap();
+        promote_state(&candidate, &saved).unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Setting a key means the plain copy of those cookies should stop existing, once the encrypted one is in place.
+    #[test]
+    fn an_encrypted_save_leaves_no_plain_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (candidate, plain) = (dir.path().join("candidate.json.enc"), dir.path().join("k-s.json"));
+        let sealed = dir.path().join("k-s.json.enc");
+        fs::write(&candidate, "sealed").unwrap();
+        fs::write(&plain, "cookies").unwrap();
+        promote_state(&candidate, &sealed).unwrap();
+        assert!(sealed.exists() && !plain.exists());
     }
 
     #[test]

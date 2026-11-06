@@ -794,12 +794,13 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
-    /// The version of TERMS.md and PRIVACY.md the owner was shown and acknowledged (`crate::TERMS_VERSION`), so the
-    /// window shows a new version once. It no longer decides whether the node joins the network: `peer_network` does.
+    /// The version of TERMS.md and PRIVACY.md the owner was shown and acknowledged (`terms::TERMS_VERSION`). The node
+    /// joins the network only with the current one here (`terms::standing`).
     #[serde(default)]
     pub terms_accepted: Option<String>,
-    /// Whether the node advertises itself and joins the peer network. On unless the owner turns it off (in the window,
-    /// or `unbrowse-node network off`); a settings file from before this setting reads as on.
+    /// Whether the owner lets the node advertise itself and join the peer network, once the terms are acknowledged. On
+    /// unless they turn it off (in the window, or `unbrowse-node network off`); a settings file from before this setting
+    /// reads as on.
     #[serde(default = "on")]
     pub peer_network: bool,
     /// Light mode (R7.18, R7.23): on the peer network the node only asks. It answers no lookups, and it seeds no body
