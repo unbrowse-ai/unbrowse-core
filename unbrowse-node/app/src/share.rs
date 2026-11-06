@@ -41,6 +41,8 @@ pub struct Share {
     providers: Mutex<Providers>,
     /// The entries that served nothing, on R7.12's.
     dark: Mutex<Dark>,
+    /// The bodies refused for what this network did, not for what they say (`rest`).
+    resting: Mutex<HashMap<String, (String, Instant)>>,
     /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
     /// Listings of one body are one entry (R2.4) and only accumulate (R2.16), so an entry keeps each contributor's
     /// listing of each route, the newest version of it, and the last one read last.
@@ -66,6 +68,9 @@ pub const DARK_FILE: &str = "dark-entries.json";
 /// The file local demotions are kept in, under the node's home.
 pub const DEMOTED_FILE: &str = "demoted.json";
 
+/// How long a body refused for what this network did rests (`Share::rest`).
+const RESTS_FOR: Duration = Duration::from_secs(600);
+
 impl Share {
     /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
     /// they were last saved under `home`, and saved there again on every change. A file that doesn't read is empty.
@@ -74,6 +79,7 @@ impl Share {
             providers: Mutex::new(Providers::open(home.join(SET_ASIDE_FILE))),
             dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
             demoted: Mutex::new(crate::rank::reputation::Demoted::open(home.join(DEMOTED_FILE))),
+            resting: Mutex::default(),
             ..Share::default()
         }
     }
@@ -188,6 +194,18 @@ impl Share {
     /// Sets aside the body `content_id` names: it goes where a route this node didn't learn itself may not.
     pub fn set_aside(&self, content_id: &str, why: &str) {
         self.refused.locked().insert(content_id.to_string(), why.to_string());
+    }
+
+    /// Leaves the body `content_id` names alone for a while: it was refused for where this network sent it just now, so
+    /// its entry isn't fetched and refused over and over, and it is looked at again once a VPN or a captive portal may
+    /// have gone.
+    pub fn rest(&self, content_id: &str, why: &str) {
+        self.resting.locked().insert(content_id.to_string(), (why.to_string(), Instant::now()));
+    }
+
+    /// Why the body `content_id` names rests, while it does.
+    pub fn resting(&self, content_id: &str) -> Option<String> {
+        self.resting.locked().get(content_id).filter(|(_, at)| at.elapsed() < RESTS_FOR).map(|(why, _)| why.clone())
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {
@@ -675,6 +693,18 @@ pub fn may_run_kept(node: &Node, route: &store::Route) -> Result<(), String> {
         return Err(format!("{} delisted its routes (its site policy, R4.17)", route.site));
     }
     recheck_kept(f)
+}
+
+/// Whether a refusal of `route`'s call is the body's own doing: what its steps say breaks the rule by itself (plain HTTP,
+/// an address inside, a host made at call time), so it would be refused anywhere. A body whose steps all pass was refused
+/// for where a name resolved or a site redirected on this network just now: a VPN or a captive portal does that to every
+/// body it touches, and that is nothing to delete a paid-for copy over.
+pub fn refused_for_what_it_says(route: &store::Route) -> bool {
+    route.graph.steps.iter().any(|s| {
+        let authority = s.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).unwrap_or_default();
+        let url = (!authority.contains(['{', '}'])).then(|| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).flatten();
+        url.is_none_or(|u| unbrowse_learn::egress::Egress::Foreign.request(&u).is_err())
+    })
 }
 
 /// A fetched route that failed is let go: a version is reused only while it works (R3.12), and the next call fetches
@@ -1614,6 +1644,29 @@ mod tests {
         let book = std::fs::read_dir(store::home()).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("listings-")).unwrap().path();
         std::fs::rename(&book, store::home().join("listings-999-0xabc.json")).unwrap();
         assert!(body_store(now).iter().any(|s| s.content_id == own && s.pinned), "kept for the chain it is listed on");
+    }
+
+    /// Whether a refusal says anything about the body is read from the body: what it writes down would be refused on any
+    /// network, and what resolves badly on this one says nothing of it.
+    #[test]
+    fn a_refusal_is_the_bodys_only_for_what_the_body_says() {
+        let at = |url: &str| fetched_route(serde_json::json!([step(url, serde_json::json!([]))]));
+        assert!(!refused_for_what_it_says(&at("https://shop.com/api/items?q={q}")), "a public name: where it resolved is this network's doing");
+        assert!(refused_for_what_it_says(&at("http://shop.com/api/items")));
+        assert!(refused_for_what_it_says(&at("https://10.0.0.8/api/items")));
+        assert!(refused_for_what_it_says(&at("https://intranet/api/items")));
+        assert!(refused_for_what_it_says(&at("https://{host}/api/items")));
+    }
+
+    /// A body refused for what this network did rests a while and comes back: it is neither set aside until a restart nor
+    /// fetched and refused on every ask.
+    #[test]
+    fn a_body_refused_by_this_network_rests_then_comes_back() {
+        let share = Share::default();
+        share.rest("sha256:aa", "shop.example isn't a public internet address");
+        assert!(share.resting("sha256:aa").is_some() && share.refused("sha256:aa").is_none());
+        share.resting.locked().get_mut("sha256:aa").unwrap().1 = Instant::now().checked_sub(RESTS_FOR).unwrap();
+        assert!(share.resting("sha256:aa").is_none());
     }
 
     /// Filling the store past `storage_gb` lets go of the least recently used unpinned bodies, just enough of them,

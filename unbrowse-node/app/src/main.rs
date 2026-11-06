@@ -446,9 +446,13 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
     // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
     if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
-        if let Some(why) = &res.refused {
-            node.share.set_aside(&f.content_id, why);
-            share::drop_cached(node, &kept).await;
+        match &res.refused {
+            Some(why) if share::refused_for_what_it_says(&kept) => {
+                node.share.set_aside(&f.content_id, why);
+                share::drop_cached(node, &kept).await;
+            }
+            Some(why) => node.share.rest(&f.content_id, why),
+            None => {}
         }
     }
     node.events.emit("activity", ());

@@ -146,7 +146,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let contributor = listed.contributor;
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
-    if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
+    if let Some(why) = node.share.refused(&listed.proven.listing.content_id).or_else(|| node.share.resting(&listed.proven.listing.content_id)) {
         return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
     }
     // The last word before paying: the fee as the chain has it now, the one the voucher would be signed for, is never
@@ -355,6 +355,12 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
     // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
     if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {
+        // Refused for where this network sent it, the kept copy stays, paid for and sound.
+        if !share::refused_for_what_it_says(&route) {
+            node.share.rest(&f.content_id, why);
+            node.events.tell("call", &started.end(&r, None));
+            return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's, and the call wasn't made: {why}. This network sent it somewhere the node won't send one, so it rests a while: use another route for the site, or learn one with unbrowse_do")));
+        }
         node.share.set_aside(&f.content_id, why);
         if paying.is_none() {
             share::drop_cached(node, &route).await;
