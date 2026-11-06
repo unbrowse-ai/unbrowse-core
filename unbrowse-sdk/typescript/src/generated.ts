@@ -865,7 +865,7 @@ export const PRIMITIVES = {
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
-  unbrowse_open: { tool: "unbrowse_open", method: "POST", path: "/v1/open", renamed: [], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
+  unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_verify_candidates: { tool: "unbrowse_verify_candidates", method: "GET", path: "/v1/verify", renamed: [], args: [], required: [], sdk: ["candidates"], cli: "verify-candidates" },
