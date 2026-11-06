@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use alloy::primitives::FixedBytes;
+use alloy::primitives::{Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::SignedListing;
@@ -52,6 +52,21 @@ pub struct Leaks {
     pub findings: Vec<Finding>,
     pub taken_down: BTreeSet<String>,
     pub read_to: u64,
+    /// The Settlement `read_to` counts blocks of. This file serves every network and deployment the home runs on, and a
+    /// block number means nothing on another; none in a file from before it was kept.
+    #[serde(default)]
+    pub read_of: Address,
+}
+
+/// Where to read proofs from on the deployment at `settlement`: past the last block read if that was this deployment's,
+/// or from its start. A body proven to leak is taken down on every node (R6.36), so reading again is safe and a proof
+/// skipped isn't: `take_down` of a body already down changes nothing.
+fn read_from(l: &Leaks, settlement: Address) -> u64 {
+    if l.read_of == settlement {
+        l.read_to + 1
+    } else {
+        0
+    }
 }
 
 fn dir() -> PathBuf {
@@ -354,12 +369,16 @@ async fn reveal(node: &Node, keys: &(dyn unbrowse_core::KeyStore + Send + Sync),
 /// Acts on every leak the chain proved since the last pass (R6.36, R7.20): the body is taken down here, whoever proved
 /// it and whoever listed it.
 async fn takedowns(node: &Node) {
-    let from = load().read_to;
-    let Ok((events, to)) = chain::leaks_since(&node.chain, from + 1).await else { return };
+    let Ok(d) = node.chain.deployed() else { return };
+    let from = read_from(&load(), d.settlement);
+    let Ok((events, to)) = chain::leaks_since(&node.chain, from).await else { return };
     for ev in &events {
         take_down(node, &format!("{}{}", recipe::HASH_PREFIX, alloy::hex::encode(ev.digest)), ev).await;
     }
-    edit(|l| l.read_to = to);
+    edit(|l| {
+        l.read_to = to;
+        l.read_of = d.settlement;
+    });
 }
 
 /// Takes the body `content_id` down: never fetched, run, served, seeded or paid for again. Its kept copy is dropped,
@@ -596,6 +615,15 @@ mod measure {
 
 #[cfg(test)]
 mod tests {
+    /// A block read on one deployment says nothing of another's: the whole of it is read for proofs.
+    #[test]
+    fn a_read_of_one_deployment_is_no_read_of_another() {
+        let (old, new) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let l = Leaks { read_to: 9_000, read_of: old, ..Leaks::default() };
+        assert_eq!(read_from(&l, old), 9_001, "this deployment goes on from the last block read");
+        assert_eq!(read_from(&l, new), 0, "another starts over");
+    }
+
     use super::*;
     use serde_json::{json, Value};
     use unbrowse_detector::synth;
