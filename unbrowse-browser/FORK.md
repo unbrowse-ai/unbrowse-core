@@ -70,6 +70,10 @@ leaves the walk record before any later line is written; `tab_list` and `cdp_url
 last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
 refused instead of launching a browser, which would have none of the site's launch settings.
 
+## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
+
+Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
+
 ## Long scripts, and a client that outlasts the daemon's own timeout
 
 - `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s
