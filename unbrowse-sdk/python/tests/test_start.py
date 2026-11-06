@@ -8,6 +8,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -40,6 +41,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/v1/node/proof"):
             return self.send(200, {{"address": "0x1", "signature": "0x2", "agents": []}})
+        if self.path == "/die":
+            os._exit(1)  # the node crashing
         if self.headers.get("authorization") != "Bearer " + os.environ["STUB_TOKEN"]:
             return self.send(401, {{"error": "unknown, revoked or expired agent key"}})
         if self.path == "/v1/whoami":
@@ -61,6 +64,20 @@ signal.signal(signal.SIGTERM, stop)
 server = HTTPServer(("127.0.0.1", int(os.environ["UNBROWSE_PORT"])), H)
 threading.Timer(0.3, lambda: open(os.path.join(home, "key-made"), "w").write("1")).start()
 server.serve_forever()
+"""
+
+
+# What a node that lost the port leaves behind, every time: another's node answering, and its own process gone. Two real
+# starters can't show this, since which of them loses is a coin toss.
+LOSER = f"""#!{sys.executable}
+import os, socket, subprocess, sys, time
+subprocess.Popen([os.environ["STUB_PROGRAM"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+while True:
+    try:
+        socket.create_connection(("127.0.0.1", int(os.environ["UNBROWSE_PORT"])), 1).close()
+        sys.exit(1)
+    except OSError:
+        time.sleep(0.02)
 """
 
 
@@ -128,6 +145,87 @@ class StartTest(unittest.TestCase):
         self.assertEqual(node.whoami().agent, "agent")
         node.close()
         self.assertFalse(answers(port))
+
+    def auto(self, h: Path, port: int) -> Unbrowse:
+        return Unbrowse(auto_start={"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}})
+
+    def crash(self, port: int) -> None:
+        """Crashes the stub on ``port`` and waits until it's gone."""
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/die", timeout=1)
+        except OSError:
+            pass
+        while answers(port):
+            time.sleep(0.02)
+
+    def test_after_close_the_next_request_starts_the_node_again_and_close_stops_that_one_too(self):
+        port, h = free_port(), self.home("reopened")
+        node = self.auto(h, port)
+        node.whoami()
+        node.close()
+        self.assertFalse(answers(port))
+        self.assertEqual(node.whoami().node, "stub")
+        self.assertEqual((h / "stub.log").read_text().count("started"), 2)
+        node.close()
+        self.assertFalse(answers(port))
+
+    def test_a_node_this_client_started_that_dies_is_started_again_before_the_next_request_goes(self):
+        port, h = free_port(), self.home("crashed")
+        node = self.auto(h, port)
+        node.whoami()
+        self.crash(port)
+        node._started._proc.wait()
+        self.assertEqual(node.whoami().node, "stub", "the request itself never sees the dead node")
+        self.assertEqual((h / "stub.log").read_text().count("started"), 2)
+        node.close()
+        self.assertFalse(answers(port))
+
+    def test_a_client_whose_node_another_client_stopped_says_so_once_then_brings_its_own(self):
+        port, h = free_port(), self.home("shared")
+        opts = {"program": self.program, "home": h, "port": port, "env": {"STUB_TOKEN": TOKEN}}
+        first, second = Unbrowse.start(**opts), Unbrowse.start(**opts)
+        first.close()
+        self.assertFalse(answers(port))
+        with self.assertRaises(NodeConnectionError):  # answered as it failed, never sent twice
+            second.whoami()
+        self.assertEqual(second.whoami().node, "stub")
+        second.close()
+        self.assertFalse(answers(port), "the node it brought back is its own to stop")
+
+    def test_a_client_whose_node_lost_the_port_uses_the_winners_and_brings_one_when_that_goes(self):
+        port = free_port()
+        loser = self.dir / "losing-node"
+        loser.write_text(LOSER)
+        loser.chmod(loser.stat().st_mode | stat.S_IXUSR)
+        node = Unbrowse(auto_start={"program": loser, "home": self.home("race"), "port": port, "token": TOKEN, "env": {"STUB_TOKEN": TOKEN, "STUB_PROGRAM": str(self.program)}})
+        self.assertEqual(node.whoami().node, "stub")
+        self.crash(port)
+        # A dead process counted as this client's node would hold it here for good.
+        try:
+            who = node.whoami()
+        except NodeConnectionError:
+            who = node.whoami()
+        self.assertEqual(who.node, "stub")
+        self.crash(port)
+
+    def test_a_request_made_during_a_start_waits_for_it(self):
+        port = free_port()
+        node = self.auto(self.home("waits"), port)
+        got = []
+
+        def ask() -> None:
+            try:
+                got.append(node.whoami().node)
+            except Exception as e:  # noqa: BLE001 the assertion below shows it
+                got.append(e)
+
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(got, ["stub", "stub"])
+        node.close()
 
     def test_with_no_node_running_and_no_node_program_start_says_how_to_get_one(self):
         was = os.environ.get("UNBROWSE_BIN")

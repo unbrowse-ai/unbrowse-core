@@ -197,6 +197,23 @@ impl Site {
         }
     }
 
+    /// How far each of a mint's cookies goes, kept beside the jar: the `Domain` the site set it for, so the route
+    /// calls that share this folder send this walk's clearance to every host of the site it reaches — the harness
+    /// mints into the same jar folder the route client keeps, so it keeps their files their way. It is rewritten
+    /// whole whenever the jar is, reach or no reach, so the last walk's domains never outlive the cookies they
+    /// described.
+    fn write_scope(&self, host: &str, domains: &HashMap<String, String>) {
+        let path = crate::client::scope_path(&self.jar_root, host);
+        let _ = std::fs::create_dir_all(&self.jar_root);
+        // A scope a newer node saved is never written over.
+        if unbrowse_files::JAR.writable(&path).is_err() {
+            return;
+        }
+        if let Ok(s) = unbrowse_files::JAR.to_vec(domains) {
+            let _ = unbrowse_files::private::write(&path, &s);
+        }
+    }
+
     /// Call the URL with the stored session, no browser: the fast path.
     fn cached_call(&self, url: &str) -> Option<Page> {
         let parsed: url::Url = url.parse().ok()?;
@@ -256,6 +273,7 @@ impl Site {
         let jar = mint.mint(&parsed).map_err(|e| format!("mint: {e:?}"))?;
         if !jar.cookies.is_empty() {
             self.write_jar(&host, &jar.cookies);
+            self.write_scope(&host, &jar.domains);
         }
 
         // What the walk saw: the gates on the way, the hosts of its door.
@@ -414,6 +432,27 @@ mod tests {
         site.write_jar("shop.example", &HashMap::from([("sid".to_string(), "dummy".to_string())]));
         let mode = std::fs::metadata(dir.join("shop.example.json")).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A walk this fetcher makes keeps how far each cookie goes beside the jar: the same folder the route client
+    /// keeps, so its steps on another host of the site send this walk's clearance without opening a browser.
+    #[test]
+    fn the_site_fetcher_keeps_how_far_each_cookie_goes_beside_the_jar() {
+        let dir = std::env::temp_dir().join(format!("site-jar-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = Site { jar_root: dir.clone(), ..Site::new() };
+        site.write_jar("www.shop.example", &HashMap::from([("cf_clearance".to_string(), "site-wide-pass".to_string())]));
+        site.write_scope("www.shop.example", &HashMap::from([("cf_clearance".to_string(), ".shop.example".to_string())]));
+        let path = crate::client::scope_path(&dir, "www.shop.example");
+        let read: HashMap<String, String> = unbrowse_files::JAR.read_at(&path).unwrap().unwrap();
+        assert_eq!(read.get("cf_clearance").map(String::as_str), Some(".shop.example"));
+        // Rewritten whole as the jar is: a walk that recorded no reach says so beside the jar, rather than leaving
+        // the last walk's domains standing over cookies that aren't there.
+        site.write_jar("plain.example", &HashMap::from([("sid".to_string(), "dummy".to_string())]));
+        site.write_scope("plain.example", &HashMap::new());
+        let read: HashMap<String, String> = unbrowse_files::JAR.read_at(&crate::client::scope_path(&dir, "plain.example")).unwrap().unwrap();
+        assert!(read.is_empty(), "no reach recorded, no reach kept: {read:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

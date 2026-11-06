@@ -226,7 +226,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // What the owner's browsing did on this site, when the route is the node's own to run in the browser.
         let site = unbrowse_learn::identity::site_of(&root_host);
         let own = egress == unbrowse_learn::egress::Egress::Own;
-        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone()) } else { None });
+        // Whether the call went through a sign-in or a choice: its own answer is what says that took.
+        let signed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut chose = false;
+        let mut client = client.with_sign_in(if own { crate::setups::signing_in(site.clone(), root_host.clone(), who.to_string(), node.clone(), signed.clone()) } else { None });
         // A choice the route's calls depend on that the jar has lost is made again first: a store picked on the page asks
         // nothing back, so nothing later would show it had gone. A write's own steps are left as they were learned.
         if own && !route.write {
@@ -235,6 +238,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             if let Some(choice) = crate::setups::load(&site).into_iter().find(|s| s.lost_from(&sends, &|c| jar.contains_key(c))) {
                 if let Some(earned) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                     client.absorb(earned);
+                    chose = true;
                 }
             }
         }
@@ -243,8 +247,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))) {
             if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
                 client.absorb(jar);
+                chose = true;
                 (answer, ledger) = client.call_with_ledger(&values);
             }
+        }
+        if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
+            let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
+            crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         if let Err(unbrowse_learn::ReplayError::Refused(why)) = &answer {
