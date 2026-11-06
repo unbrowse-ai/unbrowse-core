@@ -62,6 +62,11 @@ jobs:
             echo "${version:+Releasing v$version}${version:-Nothing to release: every commit since the last release says Release: none}"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # Before anything is built or tagged: one message naming every package npm doesn't have, where the publish would
+      # stop at the first after the tag is made. No key and no token, it only reads.
+      - name: Npm has every package
+        if: steps.next.outputs.version != ''
+        run: node .github/scripts/npm-preflight.mjs
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app
   # (with the web window's build inside); Linux's and Windows' the four programs in one folder.
