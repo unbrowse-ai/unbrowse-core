@@ -194,8 +194,10 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
 
 Until `deployment` is filled, a node on that network runs its identity and the peer network, and Settlement calls
-say it isn't deployed. A node also refuses a deployment made from other contract code than its own ("update the
-node", `chain::usable`), so the file and the release that carries it must match.
+say it isn't deployed. A node also refuses a deployment whose code on the chain isn't its own ("update the node",
+`chain/conform.rs`): it reads every contract from the Settlement the file names, so the file and the release that
+carries it must match. Before a release, `cargo test -p unbrowse-node-app shipped_networks -- --ignored` says whether
+they do.
 
 ### The command
 
