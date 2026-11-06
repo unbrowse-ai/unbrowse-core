@@ -1,3 +1,0 @@
-{ "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}",
-    "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
-    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
