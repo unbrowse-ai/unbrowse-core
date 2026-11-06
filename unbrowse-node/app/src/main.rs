@@ -2933,6 +2933,11 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     let chain::Mode::Live(l) = chain::chosen()? else {
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
+    // The node writes with the key this deploy signs with (claims, stakes, its heartbeat). One of its writes landing
+    // between the contracts that name Settlement and Settlement itself takes the nonce Settlement was to go at.
+    if listening_here(store::api_port()) {
+        return Err("the node is running here, and it writes with the key a deploy signs with: stop it first (quit the app, or stop its service), deploy, then start it again".into());
+    }
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
@@ -2954,6 +2959,11 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+/// Whether something takes connections on this machine's `port`: the node, when it is the node's API port.
+fn listening_here(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), std::time::Duration::from_secs(1)).is_ok()
 }
 
 /// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback

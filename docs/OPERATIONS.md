@@ -257,6 +257,8 @@ disclosed canary operator (R1.10, R5.9): a node counts canary sets only from tha
 them too. It needs no running node. It refuses:
 
 - on the devnet;
+- while the node is running on this machine, or while the key has a write still pending: anything else writing with
+  the key would take the nonce Settlement is to go at (`chain::key_is_quiet`);
 - when the RPC's chain id isn't the network's (`check_rpc`);
 - when the network file already names a Settlement with code on chain ("a second deployment would split the network");
 - when the key holds less gas than 16,000,000 at twice the gas price (0.80 USDC at 25 gwei);
@@ -274,8 +276,16 @@ It deploys, in order: the test USDC and test UNB if the file names none, the sta
 and seeding it), the leak proof's verifier, the route stakes, the domain proofs (`Domains`, which makes the DNSSEC
 verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`. The route stakes and the domain proofs
 both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
-another. The escrow wait (`escrow_wait` in the network file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also how long
-an HTTP binding's shares are held before they are paid. Then it prints:
+another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
+write took it (`chain::settlement_lands`). The escrow wait (`escrow_wait` in the network file, else
+`UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also how long an HTTP binding's shares are held before they are paid.
+
+A deploy that stops partway (the RPC gone, the gas run out) picks up where it stopped when run again with the same
+flags and variables. Each contract it makes is written to `~/.unbrowse/networks/<net>.deploying.json` as it goes, and a
+rerun uses each one still on the chain, the pool's seed included, so nothing is paid for twice. The route stakes, the
+domain proofs and the bounties are kept only while the key still makes the Settlement they name; otherwise they are made
+again (`chain::books_kept`). A rerun with other values is refused until that file is moved aside. The file is removed
+once the deployment is recorded. Then it prints:
 
 ```
 deploying Settlement, and the tokens and pool the network's file doesn't name, on <net> (<rpc>) as <address>: its gas is paid from that address
