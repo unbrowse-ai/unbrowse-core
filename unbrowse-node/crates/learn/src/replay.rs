@@ -572,7 +572,13 @@ fn realize(
             // A session value the store lacks is simply not sent, the way a
             // browser omits a cookie it does not hold. If the site truly needs
             // it, the call fails and the heal re-mints.
-            Class::Minted { name } => match fetch.minted(name) {
+            // A cookie someone else's body names is the owner's only where the jar's cookies go: the site check
+            // (`share::bound`) lets a body reach any host of the site, and the jar no longer knows which of its
+            // cookies that host would be sent. The node's own walk saw the browser send it, so its step sends it.
+            Class::Minted { name } => match match &f.loc {
+                Loc::Cookie(_) if step.foreign => fetch.minted_cookie(name, step_host(&step.url).as_deref()),
+                _ => fetch.minted(name),
+            } {
                 Some(v) => v,
                 None => continue,
             },
