@@ -14,7 +14,7 @@
 //! bytes. The canonical bytes are the recipe as JSON with every object's keys sorted by their UTF-8 bytes, no
 //! whitespace, strings escaped as `serde_json` escapes them (only `"`, `\` and control characters) and numbers in
 //! their shortest form. Reordering keys or reformatting a body never changes its identifier; any change to what it
-//! says does. A served body must be these bytes exactly (`verify_body`), so one identifier names one byte string.
+//! says does. A served body must be these bytes exactly (`recheck`), so one identifier names one byte string.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -520,19 +520,58 @@ pub fn content_id(bytes: &[u8]) -> String {
     format!("{HASH_PREFIX}{}", hex::encode(Sha256::digest(bytes)))
 }
 
-/// The recipe a served body holds, once it is shown to be the body `content_id` names: its bytes hash to that
-/// identifier, they are the recipe's canonical form exactly, and the recipe passes `check`. Anything else is refused,
-/// so a caller only ever runs a body whose bytes it checked.
-pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, String> {
+/// Why a body fetched from another node isn't run.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The bytes served aren't the listed body (another hash, or not the recipe's canonical form): the provider's
+    /// fault, and another provider may serve the right ones.
+    NotListed(String),
+    /// The listed bytes leak a credential the pinned detector names (R6.36): set aside, recorded to prove, never run.
+    Leaks(unbrowse_detector::Hit),
+    /// The listed bytes are refused (they set the session, the connection or a credential of their own, or go where a
+    /// route of someone else's may not): every provider serves the same, so the entry is set aside.
+    SetAside(String),
+    /// The body checks out, but isn't a route for its listing (no target step, or another site than it names).
+    Unrunnable(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NotListed(e) | Refusal::SetAside(e) | Refusal::Unrunnable(e) => f.write_str(e),
+            Refusal::Leaks(hit) => {
+                let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
+                write!(f, "the body leaks a credential ({name})")
+            }
+        }
+    }
+}
+
+/// Every check a body served for `content_id` passes before this node runs it, in order: its bytes hash to the
+/// identifier, the pinned detector finds no credential in them, they are the recipe's canonical form exactly, the
+/// recipe is held to the rules for someone else's code ([`check_foreign`]), and it goes only where `egress` lets a call
+/// go ([`goes_where_it_may`]). A kept body is checked again the same way before it is run from the cache.
+pub fn recheck(bytes: &[u8], content_id_wanted: &str, egress: unbrowse_learn::egress::Egress) -> Result<Recipe, Refusal> {
     if content_id(bytes) != content_id_wanted {
-        return Err("the body served isn't the one its listing names".into());
+        return Err(Refusal::NotListed("the body served isn't the one its listing names".into()));
     }
-    let recipe: Recipe = serde_json::from_slice(bytes).map_err(|e| format!("the body isn't a recipe: {e}"))?;
+    if let Some(hit) = unbrowse_detector::scan(bytes).first().copied() {
+        return Err(Refusal::Leaks(hit));
+    }
+    let recipe: Recipe = serde_json::from_slice(bytes).map_err(|e| Refusal::NotListed(format!("the body isn't a recipe: {e}")))?;
     if canonical(&recipe) != bytes {
-        return Err("the body served isn't in its canonical form".into());
+        return Err(Refusal::NotListed("the body served isn't in its canonical form".into()));
     }
-    check_foreign(&recipe)?;
+    check_foreign(&recipe).map_err(Refusal::SetAside)?;
+    goes_where_it_may(&recipe, egress).map_err(Refusal::SetAside)?;
     Ok(recipe)
+}
+
+/// A body served for `listing`, as a route this node can run, once it passes [`recheck`]: the only way someone else's
+/// body becomes a route.
+pub fn admit(bytes: &[u8], listing: &crate::listing::SignedListing, egress: unbrowse_learn::egress::Egress) -> Result<store::Route, Refusal> {
+    let recipe = recheck(bytes, &listing.content_id, egress)?;
+    into_route(recipe, listing).map_err(Refusal::Unrunnable)
 }
 
 /// Whether a body goes only where its calls may, under the rule a caller runs it by (R2.28): a body fetched from
@@ -550,8 +589,7 @@ pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> 
 /// (the caller's own session for the site fills every session value at call time, R2.13), and a record of the entry,
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
 /// stays with the listing, as their words (R2.25).
-pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
-    check_foreign(&recipe)?;
+fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
     let secret: HashMap<&str, bool> = recipe.params.iter().map(|p| (p.name.as_str(), p.secret)).collect();
     let steps: Vec<Step> = recipe
@@ -677,6 +715,7 @@ pub fn kept_bodies() -> Vec<(String, u64, u64)> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use unbrowse_learn::egress::Egress;
     use unbrowse_learn::replay::{replay, Fetch, Request};
     use unbrowse_learn::{Exchange, ReplayError};
 
@@ -834,14 +873,14 @@ mod tests {
         changed.endpoint.push('2');
         assert_ne!(content_id(&canonical(&changed)), id);
         // A served body is checked against its identifier and must be its canonical bytes.
-        assert_eq!(verify_body(&bytes, &id).unwrap(), recipe);
-        assert!(verify_body(shuffled.as_bytes(), &content_id(shuffled.as_bytes())).is_err(), "not canonical");
-        assert!(verify_body(&canonical(&changed), &id).is_err(), "another body");
+        assert_eq!(recheck(&bytes, &id, Egress::Own).unwrap(), recipe);
+        assert!(recheck(shuffled.as_bytes(), &content_id(shuffled.as_bytes()), Egress::Own).is_err(), "not canonical");
+        assert!(recheck(&canonical(&changed), &id, Egress::Own).is_err(), "another body");
         // So is a body that would carry a cookie's value.
         let mut cookie = recipe.clone();
         cookie.steps[0].fields.push(RecipeField { loc: Loc::Cookie("sid".into()), from: Source::Constant { value: "x".into(), seen_in: None } });
         let b = canonical(&cookie);
-        assert!(verify_body(&b, &content_id(&b)).is_err());
+        assert!(recheck(&b, &content_id(&b), Egress::Own).is_err());
     }
 
     /// A body from another node can't choose whose session it runs under or where its request goes: a `cookie`, `host`
@@ -871,7 +910,7 @@ mod tests {
             let e = check_foreign(&r).unwrap_err();
             assert!(e.starts_with("this route can't be shared"), "{loc}: {e}");
             let b = canonical(&r);
-            assert!(verify_body(&b, &content_id(&b)).is_err(), "{loc}: a served body with it is refused");
+            assert!(recheck(&b, &content_id(&b), Egress::Own).is_err(), "{loc}: a served body with it is refused");
         }
         // The owner's own session still fills cookies and minted headers; a plain fixed header still goes.
         for (loc, from) in [
@@ -962,7 +1001,7 @@ mod tests {
             terms: crate::listing::Terms { description: "Search the shop".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
             sig: String::new(),
         };
-        let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
+        let back = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap();
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
         assert_eq!(sent(&back, &inputs), sent(&r, &inputs));
         assert_eq!((back.method.as_str(), back.path.as_str(), back.site.as_str()), (r.method.as_str(), r.path.as_str(), r.site.as_str()));
@@ -1005,7 +1044,7 @@ mod tests {
             terms: crate::listing::Terms { description: "List items".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
             sig: String::new(),
         };
-        let back = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap();
+        let back = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap();
         assert!(back.write, "someone else's body that POSTs to the account before its read target writes");
         assert!(store::route_writes(&back));
         assert!(back.graph.steps.iter().all(|s| s.foreign), "every step of a fetched body is marked someone else's");
@@ -1049,10 +1088,10 @@ mod tests {
             terms: crate::listing::Terms { description: "Items".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
             sig: String::new(),
         };
-        let e = into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).unwrap_err();
+        let e = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap_err();
         assert!(e.contains("another site"), "{e}");
         listing.site = recipe.site.clone();
-        assert!(into_route(verify_body(&bytes, &listing.content_id).unwrap(), &listing).is_ok(), "named for the site it calls");
+        assert!(into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).is_ok(), "named for the site it calls");
     }
 
     #[test]
