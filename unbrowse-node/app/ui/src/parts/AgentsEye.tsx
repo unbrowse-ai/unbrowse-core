@@ -3,7 +3,7 @@ import { Button } from "@/components/quartz/ui/button";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { cn } from "@/lib/quartz/utils";
-import { onPayload, type Eye, type Scored, type Sort } from "../core";
+import { on, onPayload, type Eye, type Scored, type Sort } from "../core";
 
 // The agent's eye: while an agent's learn runs, the node's browser reports each response as it lands, then the calls
 // it weighed, the one it kept and why. Only what happened moves: a row arrives, the kept call lifts out of the stream.
@@ -21,6 +21,8 @@ type Walk = {
   picked?: Extract<Eye, { kind: "picked" }>;
   saved?: Extract<Eye, { kind: "saved" }>;
   failed?: string;
+  /** The line to the node dropped with the walk under way: how it went wasn't seen. Any event of it clears this. */
+  lost?: boolean;
 };
 
 const SHOWN = 8;
@@ -33,6 +35,7 @@ function useEye() {
       setWalk((w) => {
         if (e.kind === "started") return { id: e.walk, url: e.url, goal: e.goal, agent: e.agent, seen: [], total: 0, sorts: { ...none } };
         if (!w || w.id !== e.walk) return w;
+        w = { ...w, lost: false };
         switch (e.kind) {
           case "seen":
             return { ...w, seen: [e, ...w.seen].slice(0, SHOWN), total: w.total + 1, sorts: { ...w.sorts, [e.sort]: w.sorts[e.sort] + 1 } };
@@ -47,7 +50,12 @@ function useEye() {
         }
       }),
     );
-    return () => void off.then((f) => f());
+    // The line came back: whatever a walk under way did meanwhile was said to no one.
+    const back = on("open", () => setWalk((w) => (w && !w.saved && !w.failed ? { ...w, lost: true } : w)));
+    return () => {
+      off.then((f) => f());
+      back.then((f) => f());
+    };
   }, []);
   return walk;
 }
@@ -90,8 +98,8 @@ export function AgentsEye({ onOpenRoutes, className }: { onOpenRoutes: () => voi
     from.current = null;
   }, [walk?.id]);
 
-  const status = !walk ? "idle" : walk.failed ? "fail" : walk.saved ? "ok" : "running";
-  const word = !walk ? "Idle" : walk.failed ? "Failed" : walk.saved ? "Kept a route" : walk.picked ? "Keeping" : walk.scored ? "Weighing" : "Walking";
+  const status = !walk || walk.lost ? "idle" : walk.failed ? "fail" : walk.saved ? "ok" : "running";
+  const word = !walk ? "Idle" : walk.lost ? "Lost sight of this walk" : walk.failed ? "Failed" : walk.saved ? "Kept a route" : walk.picked ? "Keeping" : walk.scored ? "Weighing" : "Walking";
 
   return (
     <Panel className={className} aria-labelledby="eye-title">

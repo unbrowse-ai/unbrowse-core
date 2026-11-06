@@ -86,7 +86,7 @@ fn walk(a: *App, c: *ui.Context, width: f32) void {
     const fa = c.alloc();
     const w = a.eye.walk;
     const st: look.Status = if (w == null) .idle else if (w.?.failed != null) .fail else if (w.?.saved != null) .ok else .running;
-    const word = if (w) |k| (if (k.failed != null) "Failed" else if (k.saved != null) "Kept a route" else if (k.picked != null) "Keeping" else if (k.scored != null) "Weighing" else "Walking") else "Idle";
+    const word = if (w) |k| (if (k.lost) "Lost sight of this walk" else if (k.failed != null) "Failed" else if (k.saved != null) "Kept a route" else if (k.picked != null) "Keeping" else if (k.scored != null) "Weighing" else "Walking") else "Idle";
     const box = (if (width >= contentW(c)) ui.div(c).column().wFull() else ui.div(c).column().w(width)).bg(c.theme.surface).border(x.frame).rounded(12).clip();
     defer box.end();
     {
