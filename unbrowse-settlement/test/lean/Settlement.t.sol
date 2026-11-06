@@ -2125,6 +2125,22 @@ contract LeanSettlementTest is Test {
         assertGt(_bond(contributor), b0, "and half of each is staked, however large the bond");
     }
 
+    /// R6.38, spec §93: a counting line adds its price to the route's paid use, and the withheld half staked on the
+    /// route weighs `earnedWeight` of it, read after the claim's own lines; a top-up weighs its UNB.
+    function test_withheldStakeIsEarnedAndWeighsEarlyWhileATopUpWeighsItsUnb() public {
+        RouteStakes st = s.stakes();
+        _claimOneLine(ENTRY_A, 10, usd(20 ether), usd(20 ether));
+        (uint256 staked,,) = st.stakeOf(ROUTE_A, contributor);
+        (uint256 w, uint256 paidUse,) = st.weightOf(ROUTE_A, contributor);
+        assertEq(paidUse, usd(20 ether), "the counting line's price is the route's paid use");
+        assertEq(st.earlyHalflife(), 693 * 10 ** _usdcDecimals(), "693 USDC in Settlement's USDC units");
+        assertEq(w, staked * RoutePool.earlyMult(paidUse, 120_000, st.earlyHalflife()) / 10_000, "earned stake weighs early");
+        assertGt(w, staked * 11, "near twelve times on a route paid 20 USDC");
+        _topUp(contributor, ROUTE_B, 5 ether);
+        (uint256 wb,,) = st.weightOf(ROUTE_B, contributor);
+        assertEq(wb, 5 ether, "a top-up weighs its UNB");
+    }
+
     /// R6.9: the wallet is paid `c − ⌊s·c⌋` and `⌊s·c⌋` is withheld, for any claim.
     function testFuzz_withholdingPaysExactlyTheRestOfHalf(uint64 amount) public {
         uint256 a = bound(uint256(amount), usd(1 ether), usd(50 ether));
@@ -3151,7 +3167,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         assertEq(address(st.settlement()), address(s));
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.line(ROUTE_A, 1, contributor, payer, ENTRY_A);
+        st.line(ROUTE_A, 1, contributor, payer, ENTRY_A, 1);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.collect(ROUTE_A, contributor);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
