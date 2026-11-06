@@ -226,6 +226,37 @@ fn identity(node: St) -> Result<IdentityView, String> {
 
 pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.";
 
+/// Why the root key can't be used, from what reading it came to: only a read still under way is waiting on a dialog. One
+/// that failed has none to allow, and says what failed.
+fn why_locked(read: &Option<Result<IdentityView, String>>) -> String {
+    match read {
+        Some(Err(e)) => format!("The root key couldn't be read ({e}); the node tries again by itself."),
+        _ => WAITING_FOR_KEY.into(),
+    }
+}
+
+/// The first and the longest wait between tries of a key store that failed. Reading it can raise a dialog, so a try
+/// that fails isn't repeated at the pace of a network that didn't answer.
+const KEY_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+const KEY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Reads the root key until it opens, saying each try's result as it comes (`said`), with `wait` between tries: a store
+/// that failed at boot (a locked Keychain, a keyring not up yet) comes back without a restart, and with it the claims
+/// that have a window to be made in.
+fn keep_opening(mut open: impl FnMut() -> Result<IdentityView, String>, mut said: impl FnMut(Result<IdentityView, String>), mut wait: impl FnMut(std::time::Duration)) {
+    let mut gap = KEY_RETRY;
+    loop {
+        let read = open();
+        let opened = read.is_ok();
+        said(read);
+        if opened {
+            return;
+        }
+        wait(gap);
+        gap = (gap * 2).min(KEY_RETRY_MAX);
+    }
+}
+
 impl Node {
     /// Whether the root key can be read without a prompt. Everything that signs or checks a token waits for this.
     pub fn unlocked(&self) -> bool {
@@ -240,7 +271,12 @@ impl Node {
 
     /// The key store, once reading it can't stop on a dialog.
     pub fn key(&self) -> Result<&(dyn KeyStore + Send + Sync), String> {
-        if self.unlocked() { Ok(self.keys.as_ref()) } else { Err(WAITING_FOR_KEY.into()) }
+        if self.unlocked() { Ok(self.keys.as_ref()) } else { Err(self.locked_because()) }
+    }
+
+    /// Why the key can't be used yet.
+    pub fn locked_because(&self) -> String {
+        why_locked(&self.identity.reading())
     }
 }
 
@@ -643,7 +679,8 @@ const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this 
 /// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
 /// `wallet restore`: the root key from its 12 seed words or an older node's 24 words, read from stdin, for a machine
 /// where no one opens the window.
-/// Run it with the node stopped: a running node keeps the key it started with until it restarts.
+/// With a node running it signs as the new key at once, since the key is read where it is kept, and restarts by itself
+/// within a minute or so, once no call is under way, so its place on the network follows (`watch_what_it_took`).
 fn wallet_cli(args: &[String]) -> i32 {
     let (copy, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--copy");
     let copy = !copy.is_empty();
@@ -710,8 +747,8 @@ fn import_from_shell(keys: &dyn KeyStore, key_in_file: bool, backup: &str, passp
     import_root(keys, backup, passphrase)
 }
 
-/// `wallet export <file>` and `wallet import <file>`, from a shell, with the node stopped for an import (a running node
-/// keeps the key it started with until it restarts). The passphrase is the first line on stdin, so it is never an
+/// `wallet export <file>` and `wallet import <file>`, from a shell. An import into a running node's store acts as a
+/// `wallet restore` does (`wallet_cli`). The passphrase is the first line on stdin, so it is never an
 /// argument a shell's history keeps. An export never writes over a file, and only its owner can read what it writes.
 fn backup_cli(export: bool, file: &str) -> i32 {
     eprintln!("{}", if export { "the backup's passphrase (at least 10 characters), then Enter:" } else { "the backup's passphrase, then Enter:" });
@@ -2359,16 +2396,16 @@ fn network_cli(args: &[String]) -> i32 {
         }
         Some("off") => {
             s.peer_network = false;
-            "off: the node stays off the peer network from its next start (`unbrowse restart` now)"
+            "off: the node leaves the peer network once no call is under way"
         }
         // Light mode: the node still finds and fetches other nodes' routes, and serves its own listed routes' bodies.
         Some("light") => {
             s.light = true;
-            "light: from its next start the node only asks the peer network and seeds no body it fetched (`unbrowse restart` now)"
+            "light: once no call is under way the node restarts, then only asks the peer network and seeds no body it fetched"
         }
         Some("full") => {
             s.light = false;
-            "full: from its next start the node answers lookups and seeds the route bodies it fetched (`unbrowse restart` now)"
+            "full: once no call is under way the node restarts, then answers lookups and seeds the route bodies it fetched"
         }
         _ => {
             eprintln!("usage: unbrowse-node network [on|off|light|full]");
@@ -3279,6 +3316,9 @@ async fn join_peers(n: Arc<Node>, port: u16) {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             continue;
         }
+        if let Ok(me) = identity(&n) {
+            link::note_joined(&me.address);
+        }
         // Not before it is ready: a node that couldn't be paid or couldn't sign announces and serves nothing.
         if let Err(why) = health::to_join(&n) {
             if said_waiting.as_deref() != Some(why.as_str()) {
@@ -3310,6 +3350,49 @@ async fn join_peers(n: Arc<Node>, port: u16) {
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
                     _ = FUNDED.notified() => wait = BOOT_RETRY,
                 }
+            }
+        }
+    }
+}
+
+/// What the running node took at its start, and can't take back: the peer network's claim, peer key and registration
+/// are made once, under the root key of that moment, and whether it seeds. The signer is read live, so a key swapped
+/// under it (`wallet restore` from a shell, or the window's) signs at once while the network goes on as the old one.
+#[derive(Clone, Debug, PartialEq)]
+struct Took {
+    /// The address the node read its key as.
+    address: String,
+    /// On the peer network, and whether it joined as light.
+    joined: Option<bool>,
+}
+
+/// Why the running node has to start over, if it does, given what it took, the key now, and the settings now. Only a
+/// restart carries a change to any of these through everything that took them: the agents' keys, the swarm, the claims.
+fn restart_for(took: &Took, key_now: &str, kept_off: bool, light_now: bool) -> Option<&'static str> {
+    if !took.address.eq_ignore_ascii_case(key_now) {
+        return Some("the node's key changed, and it goes on the network as the new one");
+    }
+    match took.joined {
+        Some(_) if kept_off => Some("the owner took the node off the peer network"),
+        Some(light) if light != light_now => Some("the owner changed how the node takes part in the peer network"),
+        _ => None,
+    }
+}
+
+/// Follows what the running node took at its start, and restarts it, once no call is under way, when that changes.
+async fn watch_what_it_took(n: &Arc<Node>) {
+    let mut joined = None;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let Ok(view) = identity(n) else { continue };
+        let Ok(now) = chain::owner_address(n.keys.as_ref()) else { continue };
+        let settings = store::load_settings();
+        joined = n.peers().map(|_| joined.unwrap_or(settings.light));
+        if let Some(why) = restart_for(&Took { address: view.address, joined }, &format!("{now:#x}"), !network_on(), settings.light) {
+            eprintln!("node: restarting: {why}");
+            match update::restart(n) {
+                Ok(_) => return,
+                Err(e) => eprintln!("node: couldn't restart ({e}): `unbrowse restart` does it by hand"),
             }
         }
     }
@@ -3607,17 +3690,25 @@ fn main() {
         // thread and nothing else holds for it.
         let n = node.clone();
         std::thread::spawn(move || {
-            let id = root_store().and_then(|k| open_identity(k.as_ref()));
-            *n.identity.writing() = Some(id);
-            n.events.emit("identity", ());
+            keep_opening(
+                || root_store().and_then(|k| open_identity(k.as_ref())),
+                |read| {
+                    *n.identity.writing() = Some(read);
+                    n.events.emit("identity", ());
+                },
+                std::thread::sleep,
+            );
         });
         // Once the key is readable, the node says it started: signed by that key, and naming its owner if linked.
         let n = node.clone();
         tokio::spawn(async move {
-            while n.identity.reading().is_none() {
+            while !n.unlocked() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             if n.unlocked() {
+                if let Ok(me) = identity(&n) {
+                    link::note_joined(&me.address);
+                }
                 link::tell(&n, "node_started");
                 // The first agent key, made by the node itself so agents connect with no key for the owner to make
                 // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
@@ -3665,6 +3756,11 @@ fn main() {
             start_chain(&n).await;
             let peers = n.clone();
             tokio::spawn(sync::keep_running("peers", move || join_peers(peers.clone(), port)));
+            let watched = n.clone();
+            tokio::spawn(sync::keep_running("what the node took", move || {
+                let n = watched.clone();
+                async move { watch_what_it_took(&n).await }
+            }));
             sync::keep_running("claims", move || {
                 let n = n.clone();
                 async move { claim_loop(&n).await }
@@ -3748,6 +3844,50 @@ mod tests {
             let made = unbrowse_core::seed::key_of(&words).unwrap();
             assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
         }
+    }
+
+    fn opened() -> IdentityView {
+        IdentityView { address: "0xabc".into(), created: false }
+    }
+
+    /// A key store that fails at boot is tried again, further and further apart, until it opens: nothing else ever asks
+    /// again, and lines would pass their claim window with the node up and saying nothing.
+    #[test]
+    fn a_key_store_that_failed_at_boot_is_tried_again_until_it_opens() {
+        let (mut tries, mut said, mut waits) = (0, Vec::new(), Vec::new());
+        keep_opening(
+            || {
+                tries += 1;
+                if tries < 4 { Err("the keyring isn't up".to_string()) } else { Ok(opened()) }
+            },
+            |read| said.push(read.is_ok()),
+            |gap| waits.push(gap.as_secs()),
+        );
+        assert_eq!(said, [false, false, false, true], "each try is said, so the window hears the moment it opens");
+        assert_eq!(waits, [60, 120, 240]);
+    }
+
+    /// Only a read still under way waits on a dialog. One that failed has no dialog to allow, and agents told to allow one
+    /// wait for good.
+    #[test]
+    fn a_key_that_failed_to_open_never_says_to_allow_a_dialog() {
+        assert_eq!(why_locked(&None), WAITING_FOR_KEY);
+        let failed = why_locked(&Some(Err("the keyring isn't up".into())));
+        assert!(failed.contains("the keyring isn't up") && !failed.contains("dialog"), "{failed}");
+    }
+
+    /// What the running node took at its start, changed since: the key under it, or the owner's word on the network. Each
+    /// reaches the swarm, the claims and the agents' keys only through a restart.
+    #[test]
+    fn a_change_to_what_the_node_took_at_its_start_restarts_it() {
+        let took = |joined| Took { address: "0xABC".into(), joined };
+        assert_eq!(restart_for(&took(Some(false)), "0xabc", false, false), None, "the same key, however it is written");
+        assert!(restart_for(&took(Some(false)), "0xdef", false, false).unwrap().contains("key changed"));
+        assert!(restart_for(&took(None), "0xdef", false, false).is_some(), "on the network or not: the agents' keys were made from it");
+        assert!(restart_for(&took(Some(false)), "0xabc", true, false).unwrap().contains("off the peer network"));
+        assert_eq!(restart_for(&took(None), "0xabc", true, false), None, "kept off, and not on it");
+        assert!(restart_for(&took(Some(false)), "0xabc", false, true).is_some(), "light from now on");
+        assert_eq!(restart_for(&took(None), "0xabc", false, true), None, "it joins light by itself");
     }
 
     use super::*;
