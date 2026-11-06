@@ -81,6 +81,14 @@ refused instead of launching a browser, which would have none of the site's laun
 - A read that runs out of time says so (`connection.rs` `read_failed`): "the browser gave no answer within N s: it is
   still busy with this command or one ahead of it, or the page has hung". It is not retried.
 
+## A close returns once the daemon is gone (`main.rs` `send_command_with_respawn`, `connection.rs` `wait_for_daemon_exit`)
+
+Upstream's daemon answers `close` and then exits. In that gap its socket still takes a connection and drops it, so the
+next command (an `open` right after the close) failed with "Invalid response: EOF … it may or may not have run, so it
+was not retried", and the daemon's exit then removes the socket and pid file a new daemon would have made. `close`, and
+the graceful shutdown before a restart, now wait up to 5 s until the socket refuses, the `.pid` file is gone and the
+process has exited.
+
 ## A command's files stay inside one root (`cli/src/native/file_root.rs`)
 
 A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
