@@ -72,7 +72,7 @@ def still_delisted():
     for route, entry in (N.recall("entries") or {}).items():
         entry = entry.lower()
         delisted = any(l["entryId"].lower() == entry for l in s.logs("EntryDelisted"))
-        if delisted and not s.call("entry", entry)[3]:
+        if delisted and not s.call("entry", entry).live:
             out[entry] = N.recall(f"delisted-at:{entry}", 0)
     return out
 
