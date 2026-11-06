@@ -1537,27 +1537,6 @@ fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
     vec!["--profile".into(), profile, "--args".into(), switches.join(",")]
 }
 
-/// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
-/// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
-/// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
-/// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
-/// folder of the node's.
-fn on_its_own(cmd: &mut Command, home: &Path) -> Result<(), String> {
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-            cmd.env_remove(&key);
-        }
-    }
-    let _ = std::fs::create_dir_all(home);
-    let config = home.join("browser-config.json");
-    if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
-        let fresh = home.join(format!("browser-config.json.{}", std::process::id()));
-        std::fs::write(&fresh, "{}").and_then(|_| std::fs::rename(&fresh, &config)).map_err(|e| format!("the node's browser has no settings: {e}"))?;
-    }
-    cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
-    Ok(())
-}
-
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
 /// first command starts the session's browser (the one `browsers` picks), and a browser started without capture
 /// would record nothing for the node to learn. With a `tab`, the command acts on that tab of the browser, made the
@@ -1570,7 +1549,7 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     // Named whole: the CLI runs in the node's folder, where a relative name would be another file.
     let binary = binary()?;
     let mut cmd = Command::new(std::path::absolute(&binary).unwrap_or(binary));
-    on_its_own(&mut cmd, &store::home())?;
+    unbrowse_learn::mint::on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
     cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site));
@@ -2263,7 +2242,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::env::set_var("AGENT_BROWSER_CDP_PROBE_FOR_TEST", "9222");
         let mut cmd = Command::new("agent-browser");
-        on_its_own(&mut cmd, &home).unwrap();
+        unbrowse_learn::mint::on_its_own(&mut cmd, &home).unwrap();
         let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned()))).collect();
         assert!(envs.contains(&("AGENT_BROWSER_CDP_PROBE_FOR_TEST".into(), None)), "an inherited agent-browser variable is dropped");
         assert!(envs.iter().any(|(k, v)| k == "AGENT_BROWSER_RUNTIME_DIR" && v.as_deref() == Some(home.join("browser-runtime").as_os_str())));
