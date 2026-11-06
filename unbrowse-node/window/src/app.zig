@@ -24,6 +24,11 @@ pub const Text = live.Text;
 
 pub const Run = struct { ok: bool, ms: f64, text: []u8, err: []u8 };
 
+/// What a cash-out did. The node answers an empty transaction when nothing had vested yet: nothing was sent.
+pub fn cashedOut(answer: []const u8) []const u8 {
+    return if (std.mem.eql(u8, std.mem.trim(u8, answer, " \n"), "\"\"")) "Nothing was ready to cash out yet." else "Sent.";
+}
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: ?std.Io,
@@ -400,6 +405,7 @@ pub const App = struct {
         a.err.len = 0;
         switch (d.tag) {
             .generic, .settings => {},
+            .cash_out => a.toaster.push(.{ .status = .success, .title = cashedOut(d.text), .duration = 4 }),
             .close => a.close(),
             .card_limit => {
                 a.close();
