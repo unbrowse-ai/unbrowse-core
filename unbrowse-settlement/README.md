@@ -1010,9 +1010,16 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
   a fetched body whose call goes to another site than its listing names (`recipe::into_route`), so no honest payer's
   line pays it, but a payer that skips the node can; closing it on chain needs a proof that binds a route's hosts to
   its site. Inside `CREDIT_FINAL_EPOCHS` an earlier root still takes a content's credit (R2.18 as written), so a
-  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; nodes don't call `correctCredit` yet). A key a wallet granted and hasn't
+  squatter with a guessed body can still take an entry in its first 7 epochs (D-3), and a copier that pays a line of its own on its copy, from a second wallet of its own, in the same `showAndClaim` that first shows it opens the window itself: the original must then contest within 7 epochs (finding 7b; nodes don't call `correctCredit` yet). Since the external security review round 3, 2026-11-04, only a passed line paying at least the contributor's fee, from another payer than the listing's wallet, opens it (`Listings._pays`): a line of nothing, or one the copier pays its own entry, opens nothing. A key a wallet granted and hasn't
   revoked still speaks for it in a fraud proof (R-7: revoke a leaked key at once). The 18 Lows and 15 Infos of the
   report are not addressed here.
+
+- From the external security review round 3, 2026-11-04: a round's draw goes on over as many calls of `draw` as it
+  takes (`MAX_PROBES` each, `MAX_DRAW_PROBES` in all), so dead weight on the witness list (wallets that left, lowered
+  their pledge or can't post) no longer ends a round with too few witnesses after one call. Still open, proposed to
+  Lewis (economy design, spec §85 item 6 and §87): a wallet takes one seat whatever its pledge, so splitting stake
+  across wallets wins seats; and a site that controls what each witness fetches can make honest witnesses the losing
+  minority, or have a re-check overturn their binding, and take a share of their answer deposits.
 
 ### The 2026-11-02 audit fixes
 
