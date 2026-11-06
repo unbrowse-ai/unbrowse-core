@@ -454,8 +454,9 @@ jobs:
   # to them. Published by trusted publishing: npm takes this workflow's GitHub identity (OIDC) for each package, set on
   # npmjs.com, so no npm token is kept anywhere. That works from GitHub's own runners only, and only for a package npm
   # already has: a trusted publisher is set in a package's settings, so each package is published once by hand first
-  # (docs/OPERATIONS.md §10). A version npm already has is left as it is, so a rerun finishes what an earlier run
-  # started. The job runs in the `release` environment, and npm's trusted publisher names it, so only a run of main
+  # (docs/OPERATIONS.md §10). A version npm already has with the same bytes is left as it is, so a rerun finishes what
+  # an earlier run started; one it has with other bytes fails the job. The job runs in the `release` environment, and
+  # npm's trusted publisher names it, so only a run of main
   # GitHub lets into that environment can publish.
   npm:
     name: Publish to npm
