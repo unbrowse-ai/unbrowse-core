@@ -1395,7 +1395,7 @@ fn says_its_name(e: &Exchange, subject: &[String]) -> bool {
 fn document_answer(trace: &Trace) -> Option<usize> {
     (0..trace.exchanges.len()).rev().find(|&i| {
         let e = &trace.exchanges[i];
-        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) {
+        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) || its_data_failed(trace, i) {
             return false;
         }
         let Some(body) = e.response_body.as_deref() else { return false };
@@ -1406,6 +1406,20 @@ fn document_answer(trace: &Trace) -> Option<usize> {
         let links = page["links"].as_array().map(|a| a.len()).unwrap_or(0);
         let text = page["text"].as_str().map(str::len).unwrap_or(0);
         links >= 5 || text >= 1000
+    })
+}
+
+/// Whether the page at `i` sent its own site a call for data while it loaded and the call failed. Such a page, as
+/// served, shows what it shows when its data doesn't come: an empty table, and the error it keeps hidden until then.
+/// The walk that exposed it: a demo bank's accounts overview, walked signed out, whose accounts call failed, kept as a
+/// route that read "An internal error has occurred" on every call. Loading such a page answers nothing; a person
+/// signed in, or the call itself, does.
+fn its_data_failed(trace: &Trace, i: usize) -> bool {
+    let Some(host) = trace.exchanges[i].url.host_str() else { return false };
+    trace.exchanges[i + 1..].iter().take_while(|x| !x.is_main_document()).any(|x| {
+        matches!(x.resource_type.as_deref(), Some("XHR" | "Fetch"))
+            && x.status >= 400
+            && x.url.host_str().is_some_and(|h| unbrowse_learn::identity::same_site(h, host))
     })
 }
 
@@ -1719,6 +1733,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let shown = page_shown(&trace.exchanges, url, &[]);
     let passes = |i: usize| {
         !is_rejected(&rejected, &trace.exchanges[i])
+            && !(trace.exchanges[i].is_main_document() && its_data_failed(trace, i))
             && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
             && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
     };
@@ -3843,6 +3858,25 @@ $(document).ready(function() {
         let accounts = walked("GET", "https://bank.example/parabank/services_proxy/bank/customers/29528/accounts", r#"[{"id":36210,"customerId":29528,"type":"CHECKING","balance":400.50},{"id":36321,"customerId":29528,"type":"SAVINGS","balance":115.00}]"#, false);
         let got = picked_full("https://bank.example/parabank/overview.htm", "list my account balances", vec![doc, accounts]);
         assert_eq!(got.as_deref(), Ok("GET /parabank/services_proxy/bank/customers/29528/accounts"), "{got:?}");
+    }
+
+    /// The same page walked signed out: its accounts call fails, so the page shows its hidden error and an empty table.
+    /// No route is kept from it, and the page is handed to hands. A page whose failing call went to another site (an ad,
+    /// a tracker) is still its own answer.
+    #[test]
+    fn a_page_whose_own_data_call_failed_is_no_answer() {
+        let doc = walked("GET", "https://bank.example/parabank/overview.htm", OVERVIEW, true);
+        let mut failed = walked("GET", "https://bank.example/parabank/services_proxy/bank/customers/NaN", r#"{"error":"Could not find customer"}"#, false);
+        failed.status = 400;
+        assert!(picked_full("https://bank.example/parabank/overview.htm", "list my account balances", vec![doc.clone(), failed.clone()]).is_err());
+        let stories: String = (0..30).map(|i| format!("<tr><td><a href='https://news.example/item?id={i}'>A deep dive into widget number {i}</a></td></tr>")).collect();
+        let news = walked("GET", "https://news.example/", &format!("<html><body><table>{stories}</table></body></html>"), true);
+        let mut ad = walked("GET", "https://ads.vendor.example/bid", r#"{"error":"no fill"}"#, false);
+        ad.status = 404;
+        assert_eq!(picked_full("https://news.example/", "top stories", vec![news.clone(), ad]).as_deref(), Ok("GET /"));
+        let mut own = walked("GET", "https://news.example/api/flags", r#"{"error":"down"}"#, false);
+        own.status = 503;
+        assert!(picked_full("https://news.example/", "top stories", vec![news, own]).is_err(), "its own data call failed");
     }
 
     /// A goal that asks for a change is never answered by loading the page: its form page, however much it shows, is
