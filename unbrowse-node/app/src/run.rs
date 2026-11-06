@@ -295,6 +295,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 route.fields.clone()
             };
             let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+            let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET);
             truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {

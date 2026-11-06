@@ -24,7 +24,9 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     // Whether calling the route changes the site, as the agent saw it (R1.25): true marks it a write, false takes back
     // an earlier mark. A call the node's own rule counts as a write stays one either way.
     let writes = args.get("writes").and_then(Value::as_bool);
+    // A route a newer one replaced answered the agent all the same, so it can still be judged.
     let route = store::load_route(&id)
+        .or_else(|| store::restore_retired(&id))
         .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
     let page = match url.is_empty() {
         true => None,
@@ -62,7 +64,8 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     let by = a.name.clone();
     let judged = store::update_route(&id, |r| {
         if let Some(page) = &page {
-            r.judged.wrong.retain(|w| &w.page != page);
+            let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, page)).cloned().collect();
+            r.judged.wrong = kept;
             if wrong {
                 r.judged.wrong.push(store::WrongPage { page: page.clone(), why: why.clone(), by: by.clone(), at: store::now() });
                 let over = r.judged.wrong.len().saturating_sub(MOST_WRONG_PAGES);

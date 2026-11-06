@@ -886,10 +886,10 @@ pub fn set_goal(site: &str, session: &str, goal: &str) {
     }
 }
 
-/// What the session that spoke last said it is doing on `site`: the learner's flow on a site is one, and is named
-/// for the latest goal given there.
-pub fn goal_of(site: &str) -> Option<String> {
-    GOALS.locked().iter().rev().find(|(s, ..)| s == site).map(|(.., g)| g.clone())
+/// What `session` said it is doing on `site`, and nothing another session said: what it browses is learned under its own
+/// goal, so one agent's page is never kept as what another came to do.
+pub fn goal_of(site: &str, session: &str) -> Option<String> {
+    GOALS.locked().iter().rev().find(|(s, w, _)| s == site && w == session).map(|(.., g)| g.clone())
 }
 
 /// Where every browsing session's log lands: the node's to learn from, beside its other data.
@@ -2068,16 +2068,19 @@ mod tests {
         assert_eq!(super::learned(site, "8:b"), ["post-listing"], "the other session's stays");
     }
 
-    /// Goals are each session's: one session closing (its goal cleared) leaves another's in place, and the learner
-    /// names the site's flow for the latest given.
+    /// Goals are each session's: one session closing (its goal cleared) leaves another's in place, and a session that
+    /// gave none has none, whatever another came to do on the site.
     #[test]
-    fn a_session_clearing_its_goal_leaves_anothers() {
+    fn a_goal_is_the_session_s_that_gave_it() {
         let site = "goals.example";
         super::set_goal(site, "9:a", "read archived snapshots");
         super::set_goal(site, "9:b", "post a listing");
-        assert_eq!(super::goal_of(site).as_deref(), Some("post a listing"));
+        assert_eq!(super::goal_of(site, "9:a").as_deref(), Some("read archived snapshots"));
+        assert_eq!(super::goal_of(site, "9:b").as_deref(), Some("post a listing"));
+        assert_eq!(super::goal_of(site, "9:c"), None);
         super::set_goal(site, "9:b", "");
-        assert_eq!(super::goal_of(site).as_deref(), Some("read archived snapshots"));
+        assert_eq!(super::goal_of(site, "9:b"), None);
+        assert_eq!(super::goal_of(site, "9:a").as_deref(), Some("read archived snapshots"));
     }
 
     /// The owner's window shows the tab of the session that acted on the site last, or asked for the owner.

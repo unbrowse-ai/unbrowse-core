@@ -419,6 +419,13 @@ impl RouteClient {
                 .collect(),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
+        // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
+        // call opens its own, so this one is closed with the run.
+        if !runner.walled.is_empty() {
+            if let Some(b) = &runner.browser {
+                b.close();
+            }
+        }
         self.jar = runner.jar;
         self.browser = runner.browser;
         self.save_jar();
@@ -436,6 +443,11 @@ impl RouteClient {
             let asked: Vec<&str> = inputs.values().map(String::as_str).collect();
             if let Some(why) = read.then(|| crate::page::a_check_not_the_page(&answer, &asked)).flatten() {
                 return (Err(ReplayError::NotAnAnswer { status: run.target.status, why }), ledger);
+            }
+            // A page served as 404 that said back what was asked (`answer::found_nothing`) says so beside what it shows.
+            let mut answer = answer;
+            if let (true, Some(page)) = (run.target.status >= 400, answer.as_object_mut()) {
+                page.insert("status".into(), Value::from(run.target.status));
             }
             return (Ok(answer), ledger);
         }

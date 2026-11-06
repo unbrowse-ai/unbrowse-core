@@ -102,6 +102,46 @@ pub fn chromium() -> Option<String> {
     CHROMIUM.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
+/// Whether a walk may open a window when a headless browser can't get past a door: yes, unless the owner keeps windows
+/// off (`set_windows`). A window passes doors a headless browser can't, and on a server or in a test bank it has nobody
+/// to show.
+static WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets whether walks from here on may open a window.
+pub fn set_windows(on: bool) {
+    WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn windows() -> bool {
+    WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What opens `url` on try `attempt` of a door: the first try is headless, and a later one shows a window so a person
+/// can finish what the headless try couldn't, if windows are allowed. Every window this file opens is opened here.
+fn opening<'a>(url: &'a str, attempt: usize, windows: bool, then: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["open", url];
+    if attempt > 0 && windows {
+        args.push("--headed");
+    }
+    args.extend_from_slice(then);
+    args
+}
+
+/// How long a page gets to answer once it has been opened through the browser program, and how long the program gets to
+/// let a closing browser go.
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 6 });
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+
+/// Closes the browser a walk opened through the browser program when the walk ends, however it ends. Nothing comes back
+/// to a walk's session, so a browser left open only holds the site's profile against the next one that needs it.
+struct ClosesWithTheWalk<'a>(&'a dyn Fn(&[&str]) -> Result<String, MintError>);
+
+impl Drop for ClosesWithTheWalk<'_> {
+    fn drop(&mut self) {
+        let _ = (self.0)(&["close"]);
+    }
+}
+
 /// The browser the engine launches on its own: the Chrome for Testing it downloaded, else a Chrome installed here.
 pub fn engine_chromium() -> Option<std::path::PathBuf> {
     agent_browser_core::cdp::chrome::find_chrome()
@@ -231,6 +271,11 @@ fn wait_settled(
 }
 
 impl BrowserMint {
+    /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
+    pub(crate) fn close(&self) {
+        let _ = cli(&self.browser, &self.session, self.profile.as_deref()).arg("close").output();
+    }
+
     /// Executes one request in the browser: the site's page is open (for
     /// same-origin context and its cookies), then a `fetch` with the request's
     /// method, headers and body runs in it. Works for POSTs, which a plain
@@ -254,19 +299,12 @@ impl BrowserMint {
         let warm = current.starts_with(&origin) && !current.contains("captcha");
         if !warm {
             ab(&["close", "--all"])?;
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(CLOSE_WAIT);
             // Headless first: the window stays hidden unless the door needs a person.
             let mut landed = false;
             for attempt in 0..4 {
-                if attempt == 0 {
-                    ab(&["open", origin.as_str()])?;
-                } else if attempt == 1 {
-                    // Escalate to headed: the headless pass didn't land.
-                    ab(&["open", origin.as_str(), "--headed"])?;
-                } else {
-                    ab(&["open", origin.as_str(), "--headed"])?;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(6));
+                ab(&opening(origin.as_str(), attempt, windows(), &[]))?;
+                std::thread::sleep(PAGE_WAIT);
                 if !ab(&["get", "url"])?.contains("captcha") {
                     landed = true;
                     break;
@@ -377,10 +415,11 @@ impl BrowserMint {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close", "--all"])?;
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let _closes = ClosesWithTheWalk(&ab);
+        std::thread::sleep(CLOSE_WAIT);
         // Pass one opens the front door headless. If a challenge blocks,
         // pass two escalates to headed so a person can finish it.
-        ab(&["open", root])?;
+        ab(&opening(root, 0, windows(), &[]))?;
         if wait_settled(&ab, &self.capture_dir, 12)? {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
@@ -389,7 +428,7 @@ impl BrowserMint {
         }
         if ab(&["get", "url"])?.contains("captcha") {
             // Escalate to headed: a person can pass the challenge.
-            ab(&["open", root, "--headed"])?;
+            ab(&opening(root, 1, windows(), &[]))?;
             wait_settled(&ab, &self.capture_dir, 10)?;
         }
         // Pass two: with the door open (session cookies set) and the sidecar
@@ -507,6 +546,8 @@ impl BrowserMint {
             profile: self.profile.clone(),
             adopt: None,
             headed: false,
+            // A try of the page's controls has nobody waiting for it: what a site won't show an empty profile stays unshown.
+            windowless: !windows() || self.try_controls,
             args: {
                 // The browser presents the identity the caller chose: by
                 // default the node's own, so a clearance is bound to a name
@@ -568,6 +609,13 @@ impl Mint for BrowserMint {
         if let Some(session) = self.mint_in_process(url)? {
             return Ok(session);
         }
+        self.mint_by_program(url)
+    }
+}
+
+impl BrowserMint {
+    /// The mint through the browser program, for a machine where the engine can't launch Chrome.
+    fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
@@ -581,17 +629,14 @@ impl Mint for BrowserMint {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close", "--all"])?;
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let _closes = ClosesWithTheWalk(&ab);
+        std::thread::sleep(CLOSE_WAIT);
         let mut landed = false;
         for attempt in 0..4 {
             // Headless first; escalate to headed on the second attempt so a
             // person can finish a challenge the headless pass couldn't clear.
-            if attempt == 0 {
-                ab(&["open", url.as_str(), "--args", "--disable-blink-features=AutomationControlled"])?;
-            } else {
-                ab(&["open", url.as_str(), "--headed", "--args", "--disable-blink-features=AutomationControlled"])?;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(6));
+            ab(&opening(url.as_str(), attempt, windows(), &["--args", "--disable-blink-features=AutomationControlled"]))?;
+            std::thread::sleep(PAGE_WAIT);
             // A human, seeing the box, clicks it: an interactive challenge is
             // passed by clicking "Verify you are human" and waiting out the
             // clearance, which is behavior, not spoofing.
@@ -613,7 +658,7 @@ impl Mint for BrowserMint {
             return Err(MintError::Browser("the site kept challenging the browser".into()));
         }
         // Let finished requests settle and flush to the capture log.
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(CLOSE_WAIT);
         ab(&["get", "url"])?;
         let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
@@ -641,6 +686,80 @@ fn is_challenge(status: u16, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    /// The browser program, as a script: it logs what it was told, and answers with `page` for everything.
+    fn a_program(dir: &std::path::Path, page: &str) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let (program, log) = (dir.join("program"), dir.join("said.log"));
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '{page}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (program.to_string_lossy().into_owned(), log)
+    }
+
+    #[cfg(unix)]
+    fn a_mint(browser: String, dir: &std::path::Path) -> BrowserMint {
+        BrowserMint {
+            browser,
+            session: "learn_test".into(),
+            capture_dir: dir.join("capture"),
+            _host: "site.example".into(),
+            user_agent: None,
+            cdp_endpoint: None,
+            profile: None,
+            try_controls: false,
+            frames: None,
+        }
+    }
+
+    #[cfg(unix)]
+    /// One test holds the switch at a time: it is the whole process's.
+    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Every window the browser program would open goes through one rule, and that rule has a switch: with windows
+    /// off, no try of a door names one, and every try is still made.
+    #[test]
+    fn a_window_opens_only_where_the_owner_allows_it() {
+        assert_eq!(opening("https://site.example/", 0, true, &[]), ["open", "https://site.example/"]);
+        assert_eq!(opening("https://site.example/", 1, true, &["--args", "x"]), ["open", "https://site.example/", "--headed", "--args", "x"]);
+        assert_eq!(opening("https://site.example/", 3, false, &[]), ["open", "https://site.example/"]);
+        let source = include_str!("mint.rs");
+        assert_eq!(source.split(concat!("\"--he", "aded\"")).count(), 3, "one in `opening`, one in the assert above: no other place names a window");
+    }
+
+    #[cfg(unix)]
+    /// A door that never opens costs the walk its tries, and with windows off none of them shows one.
+    #[test]
+    fn a_walk_through_the_browser_program_opens_no_window_when_windows_are_off() {
+        let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("mint-windows-{}", std::process::id()));
+        let (program, log) = a_program(&dir, "Verify you are human");
+        set_windows(false);
+        let walked = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
+        set_windows(true);
+        assert!(walked.is_err(), "the door stayed shut");
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(said.lines().filter(|l| l.contains(" open https://site.example/")).count(), 4, "{said}");
+        assert!(!said.contains(concat!("--he", "aded")), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    /// A walk through the browser program leaves no browser behind, landed or not: its session is its own, nothing
+    /// returns to it, and a browser left open holds the site's profile against the next.
+    #[test]
+    fn a_walk_through_the_browser_program_closes_its_browser() {
+        let _one = SWITCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for page in ["A page of the site", "Verify you are human"] {
+            let dir = std::env::temp_dir().join(format!("mint-close-{}-{}", std::process::id(), page.len()));
+            let (program, log) = a_program(&dir, page);
+            let _ = a_mint(program, &dir).mint_by_program(&url::Url::parse("https://site.example/").unwrap());
+            let said = std::fs::read_to_string(&log).unwrap();
+            assert!(said.lines().last().is_some_and(|l| l.ends_with(" close")), "{page}: {said}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn challenge_pages_are_detected() {

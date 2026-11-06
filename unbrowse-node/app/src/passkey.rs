@@ -939,6 +939,10 @@ const BINDING: &str = "__unbrowsePasskey";
 #[cfg(test)]
 static LOSE_NEXT_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Test only: drops the next binding added to a page, the same way.
+#[cfg(test)]
+static LOSE_NEXT_BINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs in every page a guard watches, before the site's own scripts. Neither Chrome's virtual authenticator with no
 /// credential nor a headless Chrome with no authenticator ever answers a passkey sign-in: with no UI there is no one
 /// to pick another way, so the site's "Verifying it's you" waits for good and its "Try another way" does nothing. With none held, such a request
@@ -1049,7 +1053,13 @@ impl Watcher<'_> {
         // without the runtime domain being enabled — a live test in the browser
         // engine covers exactly that — and that domain is readable from the
         // page, so enabling it would cost more than the binding gains.
-        let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&session)).await;
+        #[cfg(test)]
+        let lost = LOSE_NEXT_BINDING.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let lost = false;
+        if !lost {
+            let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&session)).await;
+        }
         let mut page = Page { session, authenticator, held: None, script: None };
         let held = list_in(self.dir).iter().filter(|p| fits(&p.site, self.site())).count();
         self.tell(&mut page, held).await;
@@ -1079,11 +1089,13 @@ impl Watcher<'_> {
         page.held = Some(held);
     }
 
-    /// Puts the guard in every page again. Neither send in `tell` is answered for: a page in the middle of a navigation can
-    /// lose both, and nothing else would send it again, so that document has no guard and a site's sign-in waits for good.
-    /// The guard does nothing in a page that has it, so this is safe on every tick, and it keeps the count it reads fresh.
+    /// Puts the binding and the guard in every page again. Nothing answers for the sends in `attach` and `tell`: a page in
+    /// the middle of a navigation can lose them, and nothing else would send them again. With no guard a site's sign-in
+    /// waits for good; with no binding the guard runs but can report nothing. Both do nothing in a page that has them, so
+    /// this is safe on every tick, and it keeps the count the guard reads fresh.
     async fn reassert(&self) {
         for page in self.pages.values() {
+            let _ = self.cdp.send_command("Runtime.addBinding", Some(json!({ "name": BINDING })), Some(&page.session)).await;
             if let Some(held) = page.held {
                 let source = PAGE_GUARD.replace("HELD", &held.to_string());
                 let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
@@ -1730,8 +1742,8 @@ const signin = (n = 5) => tries(n, async (signal) => {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A guard lost on its way into a page comes back: nothing answers for the first send, so a page mid-navigation could
-    /// otherwise stay without one for good. The script is added for the next document, not this one, so this page has only
+    /// A guard lost on its way into a page comes back, and so does the binding it reports through: nothing answers for the
+    /// first sends, so a page mid-navigation could otherwise stay without either for good. The script is added for the next document, not this one, so this page has only
     /// the send that was lost.
     #[test]
     fn a_page_that_lost_its_guard_gets_it_back() {
@@ -1755,11 +1767,12 @@ const signin = (n = 5) => tries(n, async (signal) => {
             (cdp, session)
         });
         LOSE_NEXT_GUARD.store(true, std::sync::atomic::Ordering::SeqCst);
+        LOSE_NEXT_BINDING.store(true, std::sync::atomic::Ordering::SeqCst);
         enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
         let (cdp, session) = opened;
         let guarded = rt.block_on(async {
             for _ in 0..80 {
-                let r = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "navigator.credentials.__unbrowse === true", "returnByValue": true })), Some(&session)).await.unwrap();
+                let r = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "navigator.credentials.__unbrowse === true && typeof window.__unbrowsePasskey === 'function'", "returnByValue": true })), Some(&session)).await.unwrap();
                 if r["result"]["value"] == json!(true) {
                     return true;
                 }
@@ -1767,8 +1780,8 @@ const signin = (n = 5) => tries(n, async (signal) => {
             }
             false
         });
-        assert!(!LOSE_NEXT_GUARD.load(std::sync::atomic::Ordering::SeqCst), "the first send was lost");
-        assert!(guarded, "the node puts the guard back");
+        assert!(!LOSE_NEXT_GUARD.load(std::sync::atomic::Ordering::SeqCst) && !LOSE_NEXT_BINDING.load(std::sync::atomic::Ordering::SeqCst), "the first sends were lost");
+        assert!(guarded, "the node puts the guard and its way of reporting back");
         rt.block_on(cdp.close());
         drop(chrome);
         let _ = std::fs::remove_dir_all(&dir);
