@@ -83,6 +83,12 @@ reach is stopped after 10 s (`settle_held_session`). The `.lock` file stays behi
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said. On Windows a session is ready only at the port its daemon wrote.
 
+## A capture log counts as settled only once it is (`core/src/capture.rs`)
+
+`<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
+out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
+value `forget` is told is secret is replaced however short it is, where it stands on its own.
+
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
