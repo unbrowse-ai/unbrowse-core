@@ -28,6 +28,8 @@ pub const sent = [_][]const u8{
     "bounty_withdraw",
     "browsers",
     "call_route",
+    "card_limit",
+    "card_limits",
     "chain_status",
     "check_route",
     "choose_browser",
