@@ -120,8 +120,8 @@ contract BookHarness {
         return _bk.cooling[w];
     }
 
-    function firstCheckOf(bytes32 r, address w) external view returns (uint64) {
-        uint64 at = _bk.stakes[r][w].firstCheck;
+    function countingFrom(bytes32 r, address w) external view returns (uint64) {
+        uint64 at = _bk.stakes[r][w].run;
         return at == 0 ? 0 : at - 1;
     }
 }
@@ -306,7 +306,7 @@ contract RoutePoolTest is Test {
         (uint64 last, uint64 first,,) = b.seen(R, w[0], VIA);
         assertEq(first, 101, "the epoch of its first check through the entry (R6.31)");
         assertEq(last, 101);
-        assertEq(b.firstCheckOf(R, w[0]), 101);
+        assertEq(b.countingFrom(R, w[0]), 101);
 
         b.unstake(R, w[0], 10 ether, 2000, 2000 + UNBOND);
         (, bool stillCounts,) = b.stakeOf(R, w[0], 2000);

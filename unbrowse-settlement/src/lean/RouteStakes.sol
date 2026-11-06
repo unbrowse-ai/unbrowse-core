@@ -482,10 +482,10 @@ contract RouteStakes {
         return _book.isVoid(route, wallet) ? 0 : bountyOn[route][wallet];
     }
 
-    /// @notice `wallet`'s checks on `route`: the epoch of its first check there (zero: never checked), the epoch of its
-    ///         latest, and stake taken off and cooling until `coolUntil`. `lapse` keeps its name for the deployments and
-    ///         clients before spec §91; it is now the epoch its stake began counting, and stake does not lapse. A void
-    ///         record reads as nothing: what cooled there was forfeited with the bond, and `release` refuses it.
+    /// @notice `wallet`'s checks on `route`: the epoch its stake began counting (zero: it isn't, so its next check starts
+    ///         it), the epoch of its latest check, and stake taken off and cooling until `coolUntil`. `lapse` keeps its
+    ///         name for the deployments and clients before spec §91; stake does not lapse. A void record reads as
+    ///         nothing: what cooled there was forfeited with the bond, and `release` refuses it.
     function checkOf(bytes32 route, address wallet)
         external
         view
@@ -493,7 +493,7 @@ contract RouteStakes {
     {
         if (_book.isVoid(route, wallet)) return (0, 0, 0, 0);
         RoutePool.Stake storage s = _book.stakes[route][wallet];
-        lapse = s.firstCheck == 0 ? 0 : s.firstCheck - 1;
+        lapse = s.run == 0 ? 0 : s.run - 1;
         lastCheck = s.lastCheck == 0 ? 0 : s.lastCheck - 1;
         return (lapse, lastCheck, s.cool, s.coolUntil);
     }
