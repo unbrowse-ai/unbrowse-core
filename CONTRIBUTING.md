@@ -21,6 +21,7 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 |---|---|
 | Browser engine | `cargo test --manifest-path unbrowse-browser/core/Cargo.toml` |
 | Browser CLI | `cargo test --manifest-path unbrowse-browser/cli/Cargo.toml` (see [FORK.md](unbrowse-browser/FORK.md) for tests that fail by design) |
+| Browser dashboard | `cd unbrowse-browser/packages/dashboard && bun test src` |
 | Node | `cd unbrowse-node && sh scripts/apply-tls-patch.sh && cargo test --workspace` (macOS, Linux, Windows) |
 | Window | `cd unbrowse-node/window && zig build test` (Zig 0.17; native on macOS, Linux, Windows) |
 | Web window | `cd unbrowse-node/app/ui && bun install && bun run build` |
