@@ -158,7 +158,7 @@ impl RouteClient {
         // A graph a newer node saved is left for it.
         if unbrowse_files::GRAPH.writable(&path).is_ok() {
             if let Ok(json) = unbrowse_files::GRAPH.to_vec(&self.graph) {
-                let _ = write_private(&path, &json);
+                let _ = unbrowse_files::private::write(&path, &json);
             }
         }
     }
@@ -186,8 +186,8 @@ impl RouteClient {
                 return;
             }
             if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&self.jar) {
-                let _ = write_private(&path, &json);
-                let _ = narrow(dir);
+                let _ = unbrowse_files::private::write(&path, &json);
+                let _ = unbrowse_files::private::narrow(dir);
             }
         }
     }
@@ -616,71 +616,6 @@ pub fn secure_context(url: &url::Url) -> bool {
     }
 }
 
-/// Writes a file only its owner can read or change (0600), in a folder only its owner can enter (0700) when the
-/// folder is made here: session jars, routes and the activity record hold the owner's sessions and what was done with
-/// them. Written beside the file and moved over it, so a reader never sees half of it, and each write has its own
-/// temporary file: two writers of one record never write into the same one, so whichever renames last leaves a whole
-/// record, never a torn one.
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        private_dir(dir)?;
-    }
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-    let mut f = private_file(&tmp, false)?;
-    f.write_all(bytes)?;
-    drop(f);
-    std::fs::rename(&tmp, path)
-}
-
-/// A folder only its owner may enter, made if it isn't there (a folder already there keeps its mode; [`narrow`]
-/// narrows one the caller owns).
-pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
-}
-
-/// Narrows a folder the node keeps its own state in to its owner alone (0700): one made before the node made its
-/// folders private.
-pub fn narrow(dir: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-/// Opens a file only its owner may read or change: emptied first, or appended to when `append`.
-pub fn private_file(path: &std::path::Path, append: bool) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true);
-    if append {
-        o.append(true);
-    } else {
-        o.write(true).truncate(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        o.mode(0o600);
-        let f = o.open(path)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(f)
-    }
-    #[cfg(not(unix))]
-    o.open(path)
-}
-
 /// Whether a call in a heal's fresh walk is the route's target again: the same method, on the route's own origin,
 /// at a path that still holds the route's distinctive fragment. A call on another host the page also made is never
 /// it, however its path reads.
@@ -1010,7 +945,7 @@ mod tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join("shop.example.json")), 0o600);
         assert_eq!(mode(&dir), 0o700, "a folder kept before is narrowed");
-        write_private(&dir.join("new/inner.json"), b"{}").unwrap();
+        unbrowse_files::private::write(&dir.join("new/inner.json"), b"{}").unwrap();
         assert_eq!(mode(&dir.join("new")), 0o700);
         let _ = std::fs::remove_dir_all(&dir);
     }

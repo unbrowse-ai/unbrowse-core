@@ -219,7 +219,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let session = format!("learn_{id}");
     // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
     // its own, else waits for another walk launched in it to end before launching its own.
-    let profile = store::home().join("profiles").join(&host);
+    let profile = store::profile_dir(&host);
     let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
     let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
     if _profile.is_some() {
@@ -254,7 +254,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     if !jar.cookies.is_empty() {
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
-        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR, &held);
+        let _ = store::write_json(&store::jar_path(&host), &unbrowse_files::JAR, &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_of(&host);
@@ -628,7 +628,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     let route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
     // No session is kept for a host the owner excluded; the route itself is refused when it is kept.
     if let Some(name) = jar.filter(|_| !held.is_empty() && store::excluded_host(&route, &store::load_settings().excluded).is_none()) {
-        let path = store::home().join("jars").join(format!("{name}.json"));
+        let path = store::jar_path(&name);
         let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
         jar.extend(held);
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
@@ -1597,7 +1597,7 @@ fn refresh_jar(host: &str, site: &str) {
     if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
         return;
     }
-    let jar_path = store::home().join("jars").join(format!("{host}.json"));
+    let jar_path = store::jar_path(&host);
     let tokens = store::load_routes()
         .into_iter()
         .filter(|r| r.site == host)

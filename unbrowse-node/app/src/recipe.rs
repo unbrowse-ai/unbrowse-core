@@ -628,7 +628,7 @@ pub fn save_body(bytes: &[u8]) -> Result<String, String> {
         return Err("only a body's canonical bytes are kept".into());
     }
     let path = body_path(&id).ok_or("no path for the body")?;
-    unbrowse_learn::client::write_private(&path, bytes).map_err(|e| e.to_string())?;
+    unbrowse_files::private::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
