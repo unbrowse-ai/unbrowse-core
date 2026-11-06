@@ -305,6 +305,7 @@ mod tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            reads_page: false,
         }
     }
 

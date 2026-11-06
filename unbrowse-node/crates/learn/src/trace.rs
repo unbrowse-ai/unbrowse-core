@@ -41,6 +41,9 @@ impl Exchange {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
         }
+        if let Some(padded) = self.padded_json() {
+            return serde_json::from_str(padded).ok();
+        }
         let embedded = embedded_json_like(body, like)?;
         serde_json::from_str(&embedded).ok()
     }
@@ -64,6 +67,28 @@ impl Exchange {
                 Some((k.to_string(), v.to_string()))
             })
             .collect()
+    }
+
+    /// The JSON an answer carries inside a call of the name its own address gave it (`?cb=draw`, answered `draw({…});`).
+    /// That is how a page reads another host's API through a script tag: the browser logs a script, and what came back
+    /// is data the page asked for. The name is the whole test, so a page's own code is never read as one.
+    pub fn padded_json(&self) -> Option<&str> {
+        self.url.query()?;
+        let body = self.response_body.as_deref()?.trim();
+        // A server may open with a comment, so the body can't be read as anything but a script.
+        let body = match body.strip_prefix("/*") {
+            Some(rest) => rest.split_once("*/")?.1.trim_start(),
+            None => body,
+        };
+        let (name, rest) = body.split_once('(')?;
+        let name = name.trim();
+        if name.is_empty() || !self.url.query_pairs().any(|(_, v)| v == name) {
+            return None;
+        }
+        let rest = rest.trim_end();
+        let inner = rest.strip_suffix(';').unwrap_or(rest).trim_end().strip_suffix(')')?;
+        // What's inside must be JSON whole: a script that calls the same name and goes on is code.
+        (inner.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(inner).is_ok()).then_some(inner)
     }
 
     /// Whether the body answers with nothing but what the request sent: every value in it was in the request's own
@@ -108,10 +133,55 @@ impl Exchange {
         })
     }
 
+    /// Whether the answer's records are ones the request sent: its longest list of records holds no text the request
+    /// didn't carry. A page's events reported to a logger come back that way, inside an answer of its own making, and
+    /// they say what the page was asked as well as any result does. The server found none of them.
+    pub fn records_are_what_it_sent(&self) -> bool {
+        use serde_json::Value;
+        fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+            match v {
+                Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+                Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+                Value::String(s) if !s.is_empty() => out.push(s),
+                _ => {}
+            }
+        }
+        fn longest<'a>(v: &'a Value, best: &mut Option<&'a Vec<Value>>) {
+            match v {
+                Value::Array(a) => {
+                    if a.iter().filter(|x| x.is_object()).count() >= 2 && best.is_none_or(|b| a.len() > b.len()) {
+                        *best = Some(a);
+                    }
+                    a.iter().for_each(|x| longest(x, best));
+                }
+                Value::Object(o) => o.values().for_each(|x| longest(x, best)),
+                _ => {}
+            }
+        }
+        let Some(request) = self.request_body.as_deref() else { return false };
+        // A JSON body, or the JSON a form's values hold.
+        let sent: Vec<Value> = match serde_json::from_str::<Value>(request) {
+            Ok(v) => vec![v],
+            Err(_) => url::form_urlencoded::parse(request.as_bytes()).filter_map(|(_, v)| serde_json::from_str::<Value>(&v).ok()).collect(),
+        };
+        let Some(answer) = self.json_body() else { return false };
+        let mut records = None;
+        longest(&answer, &mut records);
+        let Some(records) = records else { return false };
+        let (mut said, mut carried) = (Vec::new(), Vec::new());
+        records.iter().for_each(|r| texts(r, &mut said));
+        sent.iter().for_each(|v| texts(v, &mut carried));
+        let carried: std::collections::HashSet<&str> = carried.into_iter().collect();
+        !said.is_empty() && said.iter().all(|t| carried.contains(t))
+    }
+
     /// Whether this exchange is a static asset (stylesheet, script, font, image, media).
     /// Asset bodies carry incidental text, so they are not value origins; a `Document`
     /// (the page itself) and API responses (`XHR`/`Fetch`) are not assets.
     pub fn is_asset(&self) -> bool {
+        if self.padded_json().is_some() {
+            return false;
+        }
         if let Some(rt) = &self.resource_type {
             return matches!(
                 rt.as_str(),
@@ -129,6 +199,9 @@ impl Exchange {
 
     /// Whether this exchange is code or style the page loaded: a script or a stylesheet.
     pub fn is_static_code(&self) -> bool {
+        if self.padded_json().is_some() {
+            return false;
+        }
         if let Some(rt) = &self.resource_type {
             return matches!(rt.as_str(), "Script" | "Stylesheet");
         }
@@ -495,7 +568,60 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like};
+    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, Exchange};
+
+    fn script(url: &str, body: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: "application/javascript".into(),
+            resource_type: Some("Script".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// A logger's answer plays the events it was sent back among its own values. They are the longest list in it, and
+    /// they say what the page was asked, but the server found none of them. A search that says its filters back beside
+    /// the results it found holds records of its own, and so does one sent no records.
+    #[test]
+    fn records_a_call_sent_are_not_records_it_found() {
+        let call = |request: &str, answer: &str| Exchange { request_body: Some(request.into()), method: "POST".into(), resource_type: Some("XHR".into()), ..script("https://shop.example/resource/log/create/", answer) };
+        let events = r#"[{"label":"Cabinets","query":"kitchen"},{"label":"Tiles","query":"kitchen"},{"label":"Taps","query":"kitchen"}]"#;
+        let form = format!("source=%2Fsearch&data={}", url::form_urlencoded::byte_serialize(format!(r#"{{"options":{{"events":{events}}}}}"#).as_bytes()).collect::<String>());
+        let played = format!(r#"{{"response":{{"status":"ok","data":null}},"context":{{"country":"SG","url":"/search?q=kitchen"}},"resource":{{"options":{{"events":{events}}}}}}}"#);
+        assert!(call(&form, &played).records_are_what_it_sent(), "from a form");
+        assert!(call(&format!(r#"{{"events":{events}}}"#), &played).records_are_what_it_sent(), "from a JSON body");
+        let results = r#"{"filters":[{"id":"a"},{"id":"b"}],"results":[{"title":"Oak cabinet"},{"title":"Pine cabinet"},{"title":"Ash cabinet"}]}"#;
+        assert!(!call(r#"{"q":"kitchen","filters":[{"id":"a"},{"id":"b"}]}"#, results).records_are_what_it_sent());
+        assert!(!call(r#"{"q":"kitchen"}"#, r#"{"results":[{"title":"Oak"},{"title":"Pine"}]}"#).records_are_what_it_sent());
+        assert!(!call(r#"{"q":"kitchen"}"#, r#"{"count":0}"#).records_are_what_it_sent(), "no records at all");
+    }
+
+    /// An answer inside the call its own address named is data, however the browser logged it, and read as the JSON it
+    /// holds. The name is what says so: a script that merely calls something, or names no one the address gave, is code.
+    #[test]
+    fn an_answer_inside_the_name_its_address_gave_is_data() {
+        for body in ["draw.api1({\"results\":[{\"title\":\"Pods\"}]});", "/*O_o*/\ndraw.api1({\"results\":[{\"title\":\"Pods\"}]})\n", "draw.api1( {\"results\":[{\"title\":\"Pods\"}]} ) ;"] {
+            let e = script("https://find.example/v1?q=pod&cb=draw.api1", body);
+            assert!(!e.is_asset() && !e.is_static_code(), "{body}");
+            assert_eq!(e.json_body().unwrap()["results"][0]["title"], "Pods", "{body}");
+        }
+        for (url, body) in [
+            ("https://find.example/v1?q=pod&cb=draw.api1", "other({\"results\":[]});"),
+            ("https://find.example/v1?q=pod&cb=draw.api1", "draw.api1(1, 2);"),
+            ("https://find.example/app.js", "draw({\"results\":[]});"),
+            ("https://find.example/app.js?v=draw", "draw({\"results\":[]}); more();"),
+        ] {
+            let e = script(url, body);
+            assert!(e.is_asset() && e.is_static_code(), "{url} {body}");
+            assert!(e.json_body().is_none(), "{url} {body}");
+        }
+    }
 
     /// A search with no results shrinks its page's state below another JSON blob the page carries (its settings): the
     /// page is still read as its state, the blob shaped like the route's recorded answer, never the settings because

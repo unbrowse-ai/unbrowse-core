@@ -112,6 +112,10 @@ pub struct Step {
     /// Each is swapped for what the caller sends now, so a call never asks for the search the walk made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<Held>,
+    /// The page was the answer, read as `page::answer` reads it, and `response_shape` is only a JSON script it carries (a
+    /// site's menu, its settings). That shape still says a later page is this page, but the script is never the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_page: bool,
 }
 
 /// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
@@ -420,6 +424,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     None => body_template(ex, &fields),
                 },
                 response_shape: ex.json_body().map(|v| shape(&v)),
+                reads_page: crate::page::reads_as_the_page(ex),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
                 on_load: false,
@@ -600,7 +605,7 @@ impl Walk {
         if matches!(slot.loc, Loc::Cookie(_)) {
             return None;
         }
-        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| slot.value.contains(id.as_str())) {
+        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| crate::fresh::holds(&slot.value, id)) {
             return Some(Class::Fresh { value: slot.value.clone(), id: id.clone(), clock: *clock });
         }
         if !matches!(slot.loc, Loc::Path(_)) {
@@ -1324,6 +1329,19 @@ mod page_read_tests {
         }
     }
 
+    /// A page read as text keeps the shape of the JSON script it carries: that shape is what tells a later page from a
+    /// wall the site put in its place, though the script is never the answer.
+    #[test]
+    fn a_page_answered_by_its_text_keeps_the_shape_that_guards_it() {
+        let rows: String = (0..30).map(|n| format!("<p>Lamp number {n} in a fine cut with a long name</p>")).collect();
+        let html = format!(r#"<html><body><script type="application/json">{{"navigation":{{"footer":[{{"label":"Help"}}]}}}}</script>{rows}</body></html>"#);
+        let trace = Trace { exchanges: vec![ex("GET", "https://shop.example/search/?q=lamp", "text/html", &html, None)], inputs: vec![crate::trace::Input::new("q", "lamp")] };
+        let g = build(&[trace], |e| e.url.path() == "/search/").unwrap();
+        let page = g.steps.last().unwrap();
+        assert!(page.reads_page);
+        assert!(page.response_shape.as_ref().is_some_and(|s| s.get("navigation").is_some()), "{:?}", page.response_shape);
+    }
+
     /// A search value that survives a redirect into the final path, with its case canonicalised by the site
     /// (?search=planet -> /wiki/Planet), still binds as the input, not the route's address (#23).
     #[test]
@@ -1510,6 +1528,7 @@ mod held_tests {
             on_load: false,
             foreign: false,
             held: Vec::new(),
+            reads_page: false,
         }
     }
 

@@ -380,7 +380,7 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
             return false;
         }
     }
-    let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']));
+    let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '['])) || e.padded_json().is_some();
     document || (json && e.response_body.as_ref().is_some_and(|b| b.len() > 64))
 }
 
@@ -817,9 +817,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
-        // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call and its
-        // answer says back what was asked: a search API that passes the page along (`client_url=`) answers the page.
-        let answers_the_ask = unbrowse_learn::identity::on_site(&c.host, &view.site)
+        // A call naming the page's address reports it (a beacon, an ad bid), unless it is the site's own call, or one
+        // that sends what was asked as a value of its own, and its answer says that back: a search API that passes the
+        // page along (`client_url=`) answers the page, on the site's host or the search provider's.
+        let answers_the_ask = (unbrowse_learn::identity::on_site(&c.host, &view.site) || query_values.iter().any(|v| sends_as_its_own(e, v)))
             && e.response_body.as_deref().is_some_and(|b| query_values.iter().any(|v| v.chars().count() >= 2 && carries_text(b, v)) && answer_of(e).len() > 2);
         if !c.page && !answers_the_ask && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
             out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
@@ -900,14 +901,14 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
 }
 
-/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole.
+/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole, or a string
+/// of the JSON a query or a form value holds (`data={"options":{"query":"cats"}}`).
 fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
     let v = value.trim().to_lowercase();
     if v.chars().count() < 2 {
         return false;
     }
     let same = |s: &str| s.trim().to_lowercase() == v;
-    let body = e.request_body.as_deref().unwrap_or_default();
     fn walk<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match v {
             serde_json::Value::String(s) => out.push(s),
@@ -916,16 +917,24 @@ fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
             _ => {}
         }
     }
-    let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
-    let mut strings = Vec::new();
-    walk(&json, &mut strings);
-    e.url.query_pairs().any(|(_, q)| same(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b)) || strings.iter().any(|s| same(s))
+    let holds = |text: &str| {
+        let json = serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null);
+        let mut strings = Vec::new();
+        walk(&json, &mut strings);
+        strings.iter().any(|s| same(s))
+    };
+    let body = e.request_body.as_deref().unwrap_or_default();
+    e.url.query_pairs().any(|(_, q)| same(&q) || holds(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b) || holds(&b)) || holds(body)
 }
 
-/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body.
+/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body, as sent or form-encoded.
 fn carries_the_path(e: &Exchange, path: &str) -> bool {
-    let body = e.request_body.as_deref().unwrap_or_default().to_lowercase();
-    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path)) || body.contains(path) || body.contains(&path.replace('/', "\\/"))
+    let body = e.request_body.as_deref().unwrap_or_default();
+    let lower = body.to_lowercase();
+    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path))
+        || lower.contains(path)
+        || lower.contains(&path.replace('/', "\\/"))
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| b.to_lowercase().contains(path))
 }
 
 /// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
@@ -1071,6 +1080,10 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         if !says || (list && !fed_by_the_ask(trace, e, asked)) {
             return Some(format!("it never sends \"{}\"", asked.join("\" or \"")));
         }
+    }
+    // Records the call sent are what the page reported, whatever they say of what was asked: the site found none of them.
+    if !e.is_main_document() && e.records_are_what_it_sent() {
+        return Some("its records are the ones it sent: it reports them, and answers nothing".into());
     }
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
@@ -1246,6 +1259,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let last = e.url.path_segments().and_then(|mut p| p.rfind(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()));
         let asks = |v: &String| {
             last.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(v))
+                || sends_as_its_own(e, v)
                 || unbrowse_learn::slots::slots(e).iter().any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Cookie(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(v))
         };
         !e.is_main_document() && !markup(e) && query_values.iter().any(|v| v.chars().count() >= 3 && asks(v) && says_back(e, v))
@@ -3183,6 +3197,25 @@ mod tests {
         }
     }
 
+    /// A page that reads another host's search through a script tag: the browser logs a script, and the page is a shell
+    /// that answers every value the same. The call sends what was asked, names the page it fired on, and comes back
+    /// inside the name its own address gave it, so it is the page's data.
+    #[test]
+    fn a_page_reading_its_results_through_a_script_tag_is_learned_from_that_call() {
+        let page = "https://docs.example/search/?q=pod";
+        let links: String = (0..8).map(|n| format!(r#"<a href="/docs/{n}">Docs {n}</a>"#)).collect();
+        let shell = format!("<html><head><title>Search results for pod</title></head><body><h1>Search results</h1>{links}<p>{}</p></body></html>", "Read the docs and find what you need here. ".repeat(40));
+        let found = r#"{"cursor":{"resultCount":"20"},"results":[{"title":"Pods","url":"https://docs.example/pods/"},{"title":"Pod lifecycle","url":"https://docs.example/pods/life/"},{"title":"Pod overview","url":"https://docs.example/pods/all/"}]}"#;
+        let mut search = walked("GET", "https://find.vendor.example/element/v1?num=10&q=pod&tok=AbC123%3A1793&callback=find.api123&rurl=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3Dpod", &format!("/*O_o*/\nfind.api123({found});"), false);
+        search.resource_type = Some("Script".into());
+        search.response_mime = "application/javascript".into();
+        let mut code = walked("GET", "https://docs.example/js/main.js?v=9", "(function(){var q='pod';find.go(q,{results:[1,2,3]});})();", false);
+        code.resource_type = Some("Script".into());
+        code.response_mime = "application/javascript".into();
+        let got = picked_full(page, "search docs", vec![walked("GET", page, &shell, true), code, search]).unwrap();
+        assert_eq!(got, "GET /element/v1");
+    }
+
     /// A page that shows its data in what it serves stays the page: a call beside it that its script never spells isn't
     /// what fills it.
     #[test]
@@ -3201,6 +3234,26 @@ mod tests {
     fn with_no_goal_a_pages_address_holds_no_input() {
         let trace = Trace { exchanges: vec![walked("GET", "https://bank.example/bank/overview.htm", "<html><body>Overview</body></html>", true)], inputs: Vec::new() };
         assert_eq!(path_inputs("https://bank.example/bank/overview.htm", "", &trace).0, Vec::<(String, String)>::new());
+    }
+
+    /// A site's API that takes its arguments as JSON in one query value, beside a form POST that only says which page it
+    /// fired on. The search asks by a string inside that JSON, and that is the call that answers. The POST carries the
+    /// page's address under form encoding, which hides it from a plain look at the body, and sends nothing of its own.
+    #[test]
+    fn a_search_asking_inside_the_json_it_sends_beats_a_call_that_names_the_page() {
+        let page = "https://pins.example/search/pins/?q=kitchen";
+        let links: String = (0..8).map(|n| format!(r#"<a href="/p/{n}">Pin {n}</a>"#)).collect();
+        let shell = format!("<html><head><title>Pins</title></head><body>{links}<p>{}</p></body></html>", "Find ideas for every room in your home. ".repeat(40));
+        let data = url::form_urlencoded::byte_serialize(br#"{"options":{"query":"kitchen","scope":"pins"}}"#).collect::<String>();
+        let at = url::form_urlencoded::byte_serialize(b"/search/pins/?q=kitchen").collect::<String>();
+        let search = walked("GET", &format!("https://pins.example/resource/Search/get/?source_url={at}&data={data}"), r#"{"results":[{"title":"Oak kitchen"},{"title":"White kitchen"},{"title":"Small kitchen"}]}"#, false);
+        let mut report = walked("POST", "https://pins.example/resource/Print/create/", r#"{"status":"ok","context":{"search":"on","pins":"on","kitchen":"on"}}"#, false);
+        report.request_body = Some(format!("source_url={at}&data=%7B%22fingerprint%22%3A%22ea757d13%22%7D"));
+        report.request_headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        // A suggestion box asks by the word as a plain value, which set the search, asking only inside its JSON, aside.
+        let suggest = walked("GET", "https://pins.example/resource/Suggest/get/?term=kitchen", r#"{"items":[{"term":"kitchen ideas with a long tail of words"},{"term":"kitchen sink"}]}"#, false);
+        let got = picked_full(page, "search pins", vec![walked("GET", page, &shell, true), suggest, search, report]).unwrap();
+        assert_eq!(got, "GET /resource/Search/get/");
     }
 
     /// A path is read by its words: `read` names nothing in `unread-message-count`.
