@@ -180,6 +180,20 @@ test "Rotate says what it does and moves nothing until the owner confirms" {
     try std.testing.expectEqualStrings("vault_rotate {\"site\":\"shop.example\",\"account\":\"me\"}", a.store.lastLog());
 }
 
+test "a field follows the node until the owner types in it" {
+    var field: ui.TextBuffer = .{};
+    var seen: @import("app.zig").Text = .{};
+    App.seed(&field, &seen, "0.05");
+    try std.testing.expectEqualStrings("0.05", field.text());
+    // Changed in a shell: the field shows it, and Save stays off.
+    App.seed(&field, &seen, "0.1");
+    try std.testing.expectEqualStrings("0.1", field.text());
+    // What the owner is typing stays.
+    field.set("0.7");
+    App.seed(&field, &seen, "0.2");
+    try std.testing.expectEqualStrings("0.7", field.text());
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -994,6 +1008,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
     // On, 0 turns it off, with no budget sent.
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
+    t.settle(1);
     a.auto_stake_field.set("0");
     t.settle(1);
     try t.clickText("Turn off");

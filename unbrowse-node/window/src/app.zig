@@ -82,13 +82,13 @@ pub const App = struct {
     activity_tab: usize = 0,
     exclude: ui.TextBuffer = .{},
     port_field: ui.TextBuffer = .{},
-    port_seeded: bool = false,
-    /// The per-fetch maximum as the owner types it, seeded once from the node's settings.
+    port_seen: Text = .{},
+    /// The per-fetch maximum as the owner types it, seeded from the node's settings (`seed`).
     max_fetch_field: ui.TextBuffer = .{},
-    max_fetch_seeded: bool = false,
-    /// The verifying-by-use budget as the owner types it, seeded once from the node's settings.
+    max_fetch_seen: Text = .{},
+    /// The verifying-by-use budget as the owner types it, seeded from the node's settings (`seed`).
     auto_stake_field: ui.TextBuffer = .{},
-    auto_stake_seeded: bool = false,
+    auto_stake_seen: Text = .{},
     /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
     money_advanced: bool = false,
     security_open: bool = false,
@@ -532,18 +532,17 @@ pub const App = struct {
         a.store.actWith(.settings, "accept_terms", "accept_terms", .{ .keep_off = a.keepOff() });
     }
 
-    /// Saves one setting by patching the node's own settings object, so
-    /// fields this window doesn't know survive.
+    /// Saves one setting (`Store.patchSettings`).
     pub fn saveSetting(a: *App, key: []const u8, value: std.json.Value) void {
-        var arena: std.heap.ArenaAllocator = .init(a.gpa);
-        defer arena.deinit();
-        const x = arena.allocator();
-        const raw = a.store.raw(.settings);
-        if (raw.len == 0) return;
-        var v = std.json.parseFromSliceLeaky(std.json.Value, x, raw, .{}) catch return;
-        if (v != .object) return;
-        v.object.put(x, key, value) catch return;
-        a.store.actWith(.settings, "settings", "save_settings", .{ .settings = v });
+        a.store.patchSettings(key, value);
+    }
+
+    /// Shows the node's value in a field the owner is typing into only until they change it: what the node says wins
+    /// over what the field last showed, what they typed wins over both. `seen` is the value last shown.
+    pub fn seed(box: *ui.TextBuffer, seen: *Text, value: []const u8) void {
+        if (std.mem.eql(u8, seen.get(), value)) return;
+        if (seen.len == 0 or std.mem.eql(u8, box.text(), seen.get())) box.set(value);
+        seen.set(value);
     }
 
     pub fn setPaused(a: *App, on: bool) void {
