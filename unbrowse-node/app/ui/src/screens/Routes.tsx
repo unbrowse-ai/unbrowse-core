@@ -21,6 +21,7 @@ export function Routes() {
   const chainOf = (id: string) => onChain.data?.find((c) => c.id === id);
   const shareOf = (id: string) => sharing.data?.routes.find((r) => r.id === id);
   const list = routes.data ?? [];
+  const waiting = sharing.data?.routes.filter((r) => r.why === "preview").length ?? 0;
 
   return (
     <>
@@ -31,6 +32,25 @@ export function Routes() {
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
+
+      {waiting > 0 && (
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="min-w-0 flex-1 type-body text-text-2">
+            {waiting === 1 ? "1 route will be shared" : `${count(waiting)} routes will be shared`} within a day. Keep any of them off below, or share them now.
+          </p>
+          <Button
+            size="sm"
+            variant="secondary"
+            pending={act.busy === "share_approve"}
+            onClick={async () => {
+              await act.run("share_approve", "share_approve");
+              sharing.reload();
+            }}
+          >
+            Share them now
+          </Button>
+        </div>
+      )}
 
       <Table title="Routes" count={count(list.length)} status={routes.error ? "fail" : undefined}>
         <TableHeader>
@@ -149,8 +169,10 @@ function State({ route: r, chain: c, share, broken }: { route: Route; chain: Rou
   );
 }
 
-const canShare = (r: ShareRoute) => r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local";
-const isShared = (r: ShareRoute) => r.why === "listed" || (r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why));
+// A listed route stays listed whatever is said of it here (R2.16): the only way off is its signed delist, under Listing,
+// so no button here promises one.
+const canShare = (r: ShareRoute) => r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local" && r.why !== "listed";
+const isShared = (r: ShareRoute) => r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why);
 
 function ShareToggle({ route, shared, busy, onToggle }: { route: Route; shared: boolean; busy: boolean; onToggle: (on: boolean) => void }) {
   return (
