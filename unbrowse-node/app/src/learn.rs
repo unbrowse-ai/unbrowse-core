@@ -1594,6 +1594,13 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         crate::browse::heal_done(&site);
         if let Some(again) = again {
             view = again?;
+            // Walked again, the site no longer asks: that took, as a call that passes would say.
+            let guard = walks.0.locked();
+            let asks = guard.get(&view.walk).is_none_or(|w| choice_asked(&w.trace, &site).is_some() || node.is_some() && sign_in_asked(&w.trace, url, &site).is_some());
+            drop(guard);
+            if !asks {
+                crate::setups::took(&site);
+            }
         }
     }
     let guard = walks.0.locked();
