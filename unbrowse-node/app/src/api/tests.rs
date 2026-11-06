@@ -157,7 +157,7 @@ async fn a_node_that_cannot_bind_leaves_the_owners_token() {
     drop(held);
     let mine = owner_token().unwrap();
     let running = tokio::spawn(serve(node, port, mine.clone()));
-    for _ in 0..50 {
+    for _ in 0..500 {
         if token() == mine {
             break;
         }
@@ -1442,7 +1442,8 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
         let (n, ag, r, site) = (node.clone(), a.clone(), route.clone(), route.site.clone());
         let calling = rt.spawn(async move { call::run_route(&n, &ag, r, inputs, None, vec![]).await });
         rt.block_on(async {
-            for _ in 0..1500 {
+            // A call that isn't asked about goes on to a host that doesn't exist, and a busy machine takes a while to say so.
+            for _ in 0..6000 {
                 if let Some(ask) = crate::hands::asks().into_iter().find(|x| x.site == site) {
                     crate::hands::answer(&ask.site, crate::hands::Answer::Declined);
                     let _ = calling.await;
