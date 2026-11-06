@@ -307,3 +307,8 @@ jobs:
       - run: forge test
       # What the node holds a live network to (`chain/conform.rs`) is what these sources compile to.
       - run: forge build && python3 script/runtime-manifest.py --check
+      # The antithesis harness reads the ABIs the node embeds; a read they no longer allow fails only in an
+      # Antithesis run, where it used to be logged as a skipped round.
+      - name: Antithesis harness reads match the embedded ABIs
+        working-directory: .
+        run: python3 -I antithesis/test/check_contract_reads.py
