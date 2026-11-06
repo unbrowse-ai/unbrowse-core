@@ -88,7 +88,7 @@ it starting is said. On Windows a session is ready only at the port its daemon w
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
 out worked; a failed one is tried again at the next open. The rewrite's copy is this user's alone from its first byte. A
-value `forget` is told is secret is replaced however short it is, where it stands on its own.
+value `forget` is told is secret is replaced however short it is, where it stands on its own. Another handle on the log follows a rewrite to the new file before its next line.
 
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
