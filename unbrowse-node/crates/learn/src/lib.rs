@@ -21,7 +21,6 @@ pub mod provenance;
 pub mod proxy;
 pub mod replay;
 pub mod robots;
-pub mod schema;
 /// Pictures of a walk, from the engine: what the browser shows while it walks.
 pub use agent_browser_core::screencast;
 /// The engine's DevTools line: the owner's hands on a browsing page go over it (the node's `hands`).
@@ -30,7 +29,6 @@ pub mod session;
 pub mod shown;
 pub mod site;
 pub mod snapshot;
-pub mod solver;
 pub mod slots;
 pub mod tls;
 pub mod trace;
@@ -42,8 +40,8 @@ pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step
 pub use client::RouteClient;
 pub use identity::{at_or_under, on_site, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
-pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
-pub use replay::{replay_http, HttpReplay, ReplayError};
+pub use mint::{BrowserMint, Mint, MintError, MintedSession};
+pub use replay::{HttpReplay, ReplayError};
 pub use session::{Action, Segment, Session, SocketEvent};
 pub use slots::Loc;
 pub use trace::{Exchange, Input, Trace, TraceError};

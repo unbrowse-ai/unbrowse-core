@@ -7,24 +7,16 @@
 //! - [`BrowserMint`]: the fork's browser loads the page, challenge included, and
 //!   the jar that came out is the session. Honest (spec §12): a real browser,
 //!   no stealth.
-//! - [`SolverMint`]: a paid solver service passes a Turnstile widget for the page
-//!   (spec §12 amended: allowed when no human is present).
 //! - A human handoff (the PRD's approval pattern) is the third backend an app
 //!   adds; it needs UI, so it lives above this crate.
 
-use std::collections::HashMap;
 use std::process::Command;
 
-use serde_json::json;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MintError {
     #[error("running the browser: {0}")]
     Browser(String),
-    #[error("the solver service: {0}")]
-    Solver(String),
-    #[error("request failed: {0}")]
-    Http(#[from] reqwest::Error),
 }
 
 /// A minted session: the cookie values a site's front door issued, and the
@@ -579,7 +571,7 @@ impl Mint for BrowserMint {
             let snapshot = ab(&["snapshot"])?;
             let page = format!("{title}\n{snapshot}");
             if !title.trim().is_empty()
-                && !crate::solver::ChallengeSolver::is_challenge(200, &page)
+                && !is_challenge(200, &page)
                 && !page.contains("Verify you are human")
                 && !page.contains("Human Verification")
                 && !page.contains("Access Denied")
@@ -607,124 +599,26 @@ impl Mint for BrowserMint {
     }
 }
 
-/// A paid solver service as the door-passer for Cloudflare Turnstile widgets
-/// (spec §12 amended: allowed when no human is present). Solves the widget for
-/// the page and returns its token as the session's `cf-turnstile-response` —
-/// the form submission carries it.
-pub struct SolverMint {
-    /// CapSolver API key.
-    pub api_key: String,
-    /// The page's Turnstile sitekey (the `data-sitekey` of its widget).
-    pub site_key: String,
-    /// The service's base URL: `https://api.capsolver.com` in production.
-    pub api_base: String,
-    pub client: reqwest::blocking::Client,
-}
-
-impl SolverMint {
-    pub fn new(api_key: &str, site_key: &str) -> Self {
-        Self {
-            api_key: api_key.to_string(),
-            site_key: site_key.to_string(),
-            api_base: "https://api.capsolver.com".into(),
-            client: crate::tls::blocking().build().expect("a client"),
-        }
-    }
-}
-
-impl Mint for SolverMint {
-    fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
-        let created: serde_json::Value = self
-            .client
-            .post(format!("{}/createTask", self.api_base))
-            .json(&json!({
-                "clientKey": self.api_key,
-                "task": { "type": "AntiTurnstileTaskProxyLess", "websiteURL": url.as_str(), "websiteKey": self.site_key }
-            }))
-            .send()?
-            .error_for_status()?
-            .json()?;
-        let task_id = created
-            .pointer("/taskId")
-            .and_then(|t| t.as_u64())
-            .ok_or_else(|| MintError::Solver(format!("no taskId: {created}")))?;
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let result: serde_json::Value = self
-                .client
-                .post(format!("{}/getTaskResult", self.api_base))
-                .json(&json!({ "clientKey": self.api_key, "taskId": task_id }))
-                .send()?
-                .error_for_status()?
-                .json()?;
-            match result.pointer("/status").and_then(|s| s.as_str()) {
-                Some("ready") => {
-                    let token = result
-                        .pointer("/solution/token")
-                        .and_then(|t| t.as_str())
-                        .ok_or_else(|| MintError::Solver(format!("solved but no token: {result}")))?;
-                    let mut tokens = HashMap::new();
-                    tokens.insert("cf-turnstile-response".to_string(), token.to_string());
-                    return Ok(MintedSession { cookies: HashMap::new(), tokens });
-                }
-                Some("failed") => return Err(MintError::Solver(format!("task failed: {result}"))),
-                _ => {}
-            }
-        }
-        Err(MintError::Solver("timed out waiting for the solution".into()))
-    }
+/// Is this response the site's answer or a door? The two telltales: the
+/// Cloudflare interstitial title and the challenge page's own marker.
+fn is_challenge(status: u16, body: &str) -> bool {
+    status == 403
+        || status == 503
+        || body.contains("Just a moment")
+        || body.contains("Performing security verification")
+        || body.contains("_cf_chl_opt")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
-    /// A fake CapSolver: one task, ready on the second poll, whose token is the
-    /// widget's answer.
     #[test]
-    fn solver_mint_polls_until_the_token_is_ready() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let polls_get = polls.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let app = axum::Router::new()
-                    .route(
-                        "/createTask",
-                        axum::routing::post(|| async { axum::Json(json!({ "taskId": 42, "status": "processing" })) }),
-                    )
-                    .route(
-                        "/getTaskResult",
-                        axum::routing::post(move || {
-                            let polls = polls_get.clone();
-                            async move {
-                                if polls.fetch_add(1, Ordering::SeqCst) == 0 {
-                                    axum::Json(json!({ "status": "processing" }))
-                                } else {
-                                    axum::Json(json!({ "status": "ready", "solution": { "token": "tok_0123456789" } }))
-                                }
-                            }
-                        }),
-                    );
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                tx.send(addr).unwrap();
-                axum::serve(listener, app).await.unwrap();
-            });
-        });
-        let addr = rx.recv().unwrap();
-
-        let mut mint = SolverMint::new("test-key", "site-key");
-        mint.api_base = format!("http://{addr}");
-        let url: url::Url = "https://www.example.com/checkout".parse().unwrap();
-        let minted = mint.mint(&url).expect("the fake service solves it");
-        assert_eq!(
-            minted.tokens.get("cf-turnstile-response").map(String::as_str),
-            Some("tok_0123456789")
-        );
+    fn challenge_pages_are_detected() {
+        assert!(is_challenge(403, "<html>"));
+        assert!(is_challenge(200, "Just a moment..."));
+        assert!(is_challenge(200, "window._cf_chl_opt = {cType: 'managed'}"));
+        assert!(!is_challenge(200, "{\"items\":[]}"));
     }
 
     /// The capture log of a passing visit: the site sets a cookie, and the
