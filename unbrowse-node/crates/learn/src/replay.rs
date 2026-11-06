@@ -615,6 +615,14 @@ fn realize(
         };
         out.push((f.loc.clone(), value));
     }
+    // What the caller asks now goes where the walk's own value rode inside a longer one. A value taken from a fresh
+    // answer may say it already.
+    for h in &step.held {
+        let Some(now) = inputs.get(&h.input).map(|v| h.written.write(v)) else { continue };
+        if let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc).filter(|(_, v)| !v.contains(&now)) {
+            *v = crate::graph::swapped(v, &h.sits, &now);
+        }
+    }
     Ok(out)
 }
 
@@ -693,7 +701,10 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
         Some(Body::Form { fields }) => {
             let mut out = url::form_urlencoded::Serializer::new(String::new());
             for (name, constant) in fields {
-                let given = constant.clone().or_else(|| values.iter().find(|(l, _)| l == &Loc::Form(name.clone())).map(|(_, v)| v.clone()));
+                let loc = Loc::Form(name.clone());
+                let value = || values.iter().find(|(l, _)| *l == loc).map(|(_, v)| v.clone());
+                // A constant is sent as it stood, unless a caller's value rides inside it.
+                let given = if step.held.iter().any(|h| h.loc == loc) { value() } else { constant.clone().or_else(value) };
                 if given.is_none() && unset_optional(step, &Loc::Form(name.clone())) {
                     continue;
                 }
@@ -704,6 +715,12 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
         Some(Body::Json { template, types }) => {
             let mut body = template.clone();
             fill_json(&mut body, types, values.iter().filter_map(|(loc, v)| if let Loc::Json(p) = loc { Some((p.as_str(), v)) } else { None }));
+            // A constant keeps its leaf, unless a caller's value rides inside it.
+            for (p, v) in values.iter().filter(|(l, _)| step.held.iter().any(|h| h.loc == *l)).filter_map(|(l, v)| if let Loc::Json(p) = l { Some((p, v)) } else { None }) {
+                if let Some(slot) = body.pointer_mut(p) {
+                    *slot = Value::String(v.clone());
+                }
+            }
             // A key the caller left unset goes unsent: `null` is a value to a site, and not the one the first call sent.
             for f in step.fields.iter().filter(|f| !values.iter().any(|(l, _)| *l == f.loc)) {
                 if let (Loc::Json(pointer), true) = (&f.loc, unset_optional(step, &f.loc)) {
@@ -1057,13 +1074,49 @@ mod rekey_tests {
 
     /// An optional input nobody set isn't sent, in any place a value can sit: `null` and an empty value are values to a
     /// site, and the call must be the one the walk made.
+    /// A search's word inside the JSON a call carries, and in the page's address beside it: every call asks for what
+    /// its caller asked, in each place written the way that place writes it.
+    #[test]
+    fn a_callers_value_replaces_the_walks_inside_a_longer_value() {
+        use crate::graph::{Held, Written};
+        let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written };
+        let constant = |loc: Loc, value: &str| crate::graph::Field { loc, class: Class::Constant { value: value.into(), origin: None } };
+        let step = Step {
+            exchange: 0,
+            method: "GET".into(),
+            status: 200,
+            url: "https://shop.example/get/?data={data}&from={from}".into(),
+            fields: vec![constant(Loc::Query("data".into()), r#"{"query":"kitchen"}"#), constant(Loc::Query("from".into()), "/s?q=kitchen")],
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign: false,
+            held: vec![held(Loc::Query("data".into()), "kitchen", Written::Json), held(Loc::Query("from".into()), "kitchen", Written::Percent)],
+        };
+        let graph = Graph { steps: vec![step], provisional: false, page_origin: None };
+        let mut seen = None;
+        struct Sees<'a>(&'a mut Option<url::Url>);
+        impl Fetch for Sees<'_> {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                *self.0 = Some(req.url.clone());
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        replay(&graph, &HashMap::from([("q".to_string(), "tiny \"house\"".to_string())]), &mut Sees(&mut seen)).unwrap();
+        let sent: HashMap<String, String> = seen.unwrap().query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        assert_eq!(sent["data"], r#"{"query":"tiny \"house\""}"#);
+        assert_eq!(sent["from"], "/s?q=tiny%20%22house%22");
+    }
+
     #[test]
     fn an_unset_optional_input_is_not_sent() {
         use crate::graph::{Body, Class, Field, Step};
         let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
         let step = |body: Option<Body>, fields: Vec<Field>| Step {
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
-            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false,
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
         };
         let json = step(
             Some(Body::Json { template: serde_json::json!({"q": "lamp", "after": null}), types: [("/after".to_string(), "string".to_string())].into() }),

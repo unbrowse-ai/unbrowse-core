@@ -819,6 +819,27 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
 }
 
+/// A value that goes only to a page the answer takes nothing from can't change the answer. The caller hears so, as it
+/// does for a name the route doesn't take; the route's own value, or one that reaches, says nothing.
+#[test]
+fn a_value_that_never_reaches_the_answer_is_said() {
+    let mut route = route("deaf", "shop.example", "search shop", &[]);
+    let input = |name: &str, default: &str| unbrowse_learn::Field { loc: unbrowse_learn::Loc::Query(name.into()), class: unbrowse_learn::Class::Input { name: name.into(), secret: false, default: Some(default.into()), optional: false } };
+    let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step {
+        exchange, method: "GET".into(), status: 200, url: "https://shop.example/a".into(), fields, body: None, response_shape: None,
+        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
+    };
+    route.graph = unbrowse_learn::Graph { steps: vec![step(0, vec![input("q", "lamp")]), step(1, vec![input("page", "1")])], provisional: false, page_origin: None };
+    route.inputs = vec![
+        store::RouteInput { name: "q".into(), secret: false, default: Some("lamp".into()), file: false, optional: false, options: Vec::new() },
+        store::RouteInput { name: "page".into(), secret: false, default: Some("1".into()), file: false, optional: false, options: Vec::new() },
+    ];
+    let given = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+    assert_eq!(unreached(&route, &given(&[("q", "chair"), ("page", "2")])), ["q"]);
+    assert!(unreached(&route, &given(&[("q", "lamp")])).is_empty(), "the walk's own value asks nothing new");
+    assert!(unreached(&route, &given(&[("page", "2")])).is_empty());
+}
+
 /// The agent that reads an answer judges it, and the node acts on what it says (`unbrowse_judge`): a route judged wrong
 /// for a page is passed over there, and only there, until it is judged right again; its name and default fields become
 /// the agent's. Nothing here reads the answer's words: the site answers an empty list as readily as a full one.

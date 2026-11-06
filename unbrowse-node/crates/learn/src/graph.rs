@@ -108,6 +108,127 @@ pub struct Step {
     /// but GET and HEAD writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign: bool,
+    /// The caller's values this step sends inside a longer value of its own (a search's word in a JSON a query carries).
+    /// Each is swapped for what the caller sends now, so a call never asks for the search the walk made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
+}
+
+/// A caller's value sitting inside a longer value of a request: where, whose, and as what text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub loc: Loc,
+    /// The route input it is.
+    pub input: String,
+    /// Its text in the recorded value.
+    pub sits: String,
+    pub written: Written,
+}
+
+/// How a value is written where it sits, so a new one goes in the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Written {
+    /// As it is.
+    Plain,
+    /// Inside a JSON string.
+    Json,
+    /// In an address, percent-encoded.
+    Percent,
+    /// In an address, with a plus for each space.
+    Plus,
+}
+
+impl Written {
+    pub fn write(self, value: &str) -> String {
+        const ADDRESS: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+        match self {
+            Written::Plain => value.to_string(),
+            Written::Json => serde_json::to_string(value).ok().and_then(|s| Some(s.strip_prefix('"')?.strip_suffix('"')?.to_string())).unwrap_or_default(),
+            Written::Percent => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string(),
+            Written::Plus => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string().replace("%20", "+"),
+        }
+    }
+}
+
+/// Where `part` stands whole in `value`: with no letter or digit against either end, so `dress` never matches in
+/// `address`.
+fn stands_in(value: &str, part: &str) -> Vec<usize> {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    value.match_indices(part).map(|(at, _)| at).filter(|&at| !word(value[..at].chars().next_back()) && !word(value[at + part.len()..].chars().next())).collect()
+}
+
+/// `value` with each whole `part` as `now`.
+pub fn swapped(value: &str, part: &str, now: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut from = 0;
+    for at in stands_in(value, part) {
+        out.push_str(&value[from..at]);
+        out.push_str(now);
+        from = at + part.len();
+    }
+    out.push_str(&value[from..]);
+    out
+}
+
+/// Whether what the caller sends as `input` can change what the route answers: the target sends it, or a step the
+/// target takes a value from does, or a step that may change what the site holds does (a search kept in the session
+/// and read back by the next call). A value sent only to a read the answer takes nothing from changes nothing.
+pub fn reaches_the_answer(graph: &Graph, input: &str) -> bool {
+    let Some(target) = graph.steps.last() else { return false };
+    let carries = |s: &Step| {
+        s.held.iter().any(|h| h.input == input)
+            || s.fields.iter().any(|f| matches!(&f.class, Class::Input { name, .. } | Class::File { name, .. } if name == input))
+            || matches!(&s.body, Some(Body::Upload { input: i, .. }) if i == input)
+    };
+    if graph.steps.iter().any(|s| !matches!(s.method.as_str(), "GET" | "HEAD") && carries(s)) {
+        return true;
+    }
+    let mut asks: Vec<&Step> = vec![target];
+    let mut seen: BTreeSet<usize> = BTreeSet::from([target.exchange]);
+    while let Some(s) = asks.pop() {
+        if carries(s) {
+            return true;
+        }
+        for f in &s.fields {
+            if let Class::Derived { origin } = &f.class {
+                if seen.insert(origin.exchange) {
+                    asks.extend(graph.steps.iter().find(|p| p.exchange == origin.exchange));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The caller's values `slot` holds inside a longer value. Too short a value, a number or a flag could be anything, and
+/// a secret never stays in a route, so none of those is read as one. A cookie is the session's, and an address piece
+/// stands alone or not at all.
+fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
+    if !matches!(slot.loc, Loc::Query(_) | Loc::Form(_) | Loc::Json(_) | Loc::Header(_)) {
+        return Vec::new();
+    }
+    let json = serde_json::from_str::<Value>(&slot.value).is_ok_and(|v| v.is_object() || v.is_array());
+    let address = slot.value.starts_with('/') || slot.value.contains("://") || slot.value.contains('=');
+    let mut out = Vec::new();
+    for i in inputs.iter().filter(|i| !i.secret && i.value != slot.value && i.value.chars().count() >= 3 && i.value.chars().any(char::is_alphabetic) && !crate::slots::is_flag(&i.value)) {
+        let plain = match (json, address) {
+            (true, _) => Written::Json,
+            (false, true) => Written::Percent,
+            (false, false) => Written::Plain,
+        };
+        let mut forms = vec![(plain.write(&i.value), plain), (Written::Percent.write(&i.value), Written::Percent), (Written::Plus.write(&i.value), Written::Plus)];
+        if address {
+            forms.push((i.value.clone(), Written::Percent));
+        }
+        forms.dedup_by(|a, b| a.0 == b.0);
+        for (sits, written) in forms {
+            if !stands_in(&slot.value, &sits).is_empty() && !out.iter().any(|h: &Held| h.sits == sits) {
+                out.push(Held { loc: slot.loc.clone(), input: i.name.clone(), sits, written });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,8 +366,11 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     }
                     // The site knows an id the page made up only from the steps that sent it first (the upload it
                     // names): those run first, and a preflight is the browser's own.
+                    // Only this site's steps: a beacon that sent the id to another site's analytics told this one nothing.
                     Class::Fresh { id, .. } => {
-                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && crate::fresh::carries(&a.exchanges[j], id)));
+                        let here = a.exchanges[i].url.host_str().unwrap_or_default();
+                        let same_site = |j: usize| a.exchanges[j].url.host_str().is_some_and(|h| crate::identity::same_site(h, here));
+                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && same_site(j) && crate::fresh::carries(&a.exchanges[j], id)));
                     }
                     _ => {}
                 }
@@ -300,6 +424,10 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                 sets_cookie: !ex.set_cookies().is_empty(),
                 on_load: false,
                 foreign: false,
+                held: {
+                    let bound = |loc: &Loc| fields.iter().any(|f| f.loc == *loc && matches!(f.class, Class::Input { .. }));
+                    slots(ex).iter().filter(|s| !bound(&s.loc)).flat_map(|s| held_in(s, &a.inputs)).collect()
+                },
                 fields,
             }
         })
@@ -1294,4 +1422,132 @@ mod page_read_tests {
         assert_eq!(input_name("@e7", &Loc::Path(2)), "@e7");
     }
 
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn slot(loc: Loc, value: &str) -> Slot {
+        Slot { loc, value: value.to_string() }
+    }
+
+    fn asked(value: &str) -> Vec<crate::trace::Input> {
+        vec![crate::trace::Input::new("q", value)]
+    }
+
+    /// A search's word often rides inside a longer value of the call that answers: a JSON a query carries, the page's
+    /// own address. Read as that value's own, the word would stay the walk's on every call.
+    #[test]
+    fn a_callers_value_inside_a_longer_one_is_found_as_it_is_written() {
+        let json = held_in(&slot(Loc::Query("data".into()), r#"{"options":{"query":"tiny house","scope":"pins"}}"#), &asked("tiny house"));
+        assert_eq!(json.len(), 1);
+        assert_eq!((json[0].sits.as_str(), json[0].written), ("tiny house", Written::Json));
+        let page = held_in(&slot(Loc::Header("x-source-url".into()), "/search/pins/?q=tiny%20house&rs=typed"), &asked("tiny house"));
+        assert_eq!((page[0].sits.as_str(), page[0].written), ("tiny%20house", Written::Percent));
+        let plus = held_in(&slot(Loc::Query("from".into()), "/s?k=tiny+house"), &asked("tiny house"));
+        assert_eq!((plus[0].sits.as_str(), plus[0].written), ("tiny+house", Written::Plus));
+    }
+
+    /// A value is found only where it stands whole, and never where it could be anything or must not stay.
+    #[test]
+    fn only_a_value_standing_whole_is_the_callers() {
+        assert!(held_in(&slot(Loc::Query("x".into()), "an address of dresses"), &asked("dress")).is_empty());
+        assert!(held_in(&slot(Loc::Query("q".into()), "dress"), &asked("dress")).is_empty(), "the slot is the value: an input, not held");
+        assert!(held_in(&slot(Loc::Query("x".into()), "a 10 b"), &asked("10")).is_empty());
+        assert!(held_in(&slot(Loc::Query("x".into()), "true or not"), &asked("true")).is_empty());
+        assert!(held_in(&slot(Loc::Cookie("last".into()), "shoes,dress"), &asked("dress")).is_empty(), "a cookie is the session's");
+        let secret = vec![crate::trace::Input { secret: true, ..crate::trace::Input::new("p", "hunter2x") }];
+        assert!(held_in(&slot(Loc::Query("x".into()), "pw hunter2x end"), &secret).is_empty());
+    }
+
+    #[test]
+    fn a_new_value_goes_in_the_way_the_old_one_sat() {
+        assert_eq!(Written::Json.write("say \"hi\""), r#"say \"hi\""#);
+        assert_eq!(Written::Percent.write("tiny house"), "tiny%20house");
+        assert_eq!(Written::Plus.write("tiny house"), "tiny+house");
+        assert_eq!(swapped("/q=dress&x=dresses", "dress", "coat"), "/q=coat&x=dresses");
+    }
+
+    fn exchange(method: &str, url: &str, request: Option<&str>, headers: Vec<(&str, &str)>, answer: &str) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: request.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        }
+    }
+
+    /// The call that answers is built from a walk: a word it carries inside its JSON query goes out as the caller's on
+    /// every call, whatever the input was named by the page.
+    #[test]
+    fn a_route_keeps_where_a_value_rides_inside_a_call() {
+        let url = "https://shop.example/resource/get/?data=%7B%22query%22%3A%22kitchen%22%2C%22scope%22%3A%22pins%22%7D";
+        let trace = Trace { exchanges: vec![exchange("GET", url, None, vec![], r#"{"pins":[{"id":"abcdef1"}]}"#)], inputs: asked("kitchen") };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path().ends_with("/get/")).unwrap();
+        let held = &g.steps[0].held;
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!((&held[0].loc, held[0].input.as_str(), held[0].sits.as_str()), (&Loc::Query("data".into()), "q", "kitchen"));
+    }
+
+    fn step(exchange: usize, method: &str, fields: Vec<Field>) -> Step {
+        Step {
+            exchange,
+            method: method.into(),
+            status: 200,
+            url: "https://shop.example/x".into(),
+            fields,
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign: false,
+            held: Vec::new(),
+        }
+    }
+
+    fn input() -> Field {
+        Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("a".into()), optional: false } }
+    }
+
+    fn from(exchange: usize) -> Field {
+        let origin = Origin { exchange, url: "https://shop.example/".into(), at: At::Header { name: "x-t".into() }, wrap: None };
+        Field { loc: Loc::Header("x-t".into()), class: Class::Derived { origin } }
+    }
+
+    /// A value that goes only to a read the answer takes nothing from can't change the answer, so a call must not read
+    /// as if it did. Sent by the target, by a step the target reads, or to a step that may keep it, it can.
+    #[test]
+    fn an_input_reaches_the_answer_only_along_what_the_target_depends_on() {
+        let graph = |steps| Graph { steps, provisional: false, page_origin: None };
+        assert!(!reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![])]), "q"), "a page the call never reads");
+        assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![]), step(1, "GET", vec![input()])]), "q"));
+        assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![from(0)])]), "q"), "the call reads the step");
+        assert!(reaches_the_answer(&graph(vec![step(0, "POST", vec![input()]), step(1, "GET", vec![])]), "q"), "a POST may keep it in the session");
+        let mut rides = step(0, "GET", vec![]);
+        rides.held.push(Held { loc: Loc::Query("data".into()), input: "q".into(), sits: "a".into(), written: Written::Json });
+        assert!(reaches_the_answer(&graph(vec![rides]), "q"), "inside a longer value");
+        assert!(!reaches_the_answer(&graph(vec![step(0, "GET", vec![input()])]), "another"));
+    }
+
+    /// An id the page made up is known to the site from its own earlier calls. A beacon that told another site's
+    /// analytics the same id told this site nothing, so it stays out of the route.
+    #[test]
+    fn a_beacon_to_another_site_is_no_step_of_a_route() {
+        let id = "1793959471747";
+        let beacon = exchange("POST", "https://events.metrics.example/", Some(r#"{"visit":"1793959471747"}"#), vec![("content-type", "application/json")], r#"{"status":"ok"}"#);
+        let own = exchange("POST", "https://api.shop.example/visit", Some(r#"{"visit":"1793959471747"}"#), vec![("content-type", "application/json")], r#"{"known":true}"#);
+        let call = exchange("GET", "https://api.shop.example/search", None, vec![("x-visit-id", id)], r#"{"items":[{"name":"lamp"}]}"#);
+        let trace = Trace { exchanges: vec![beacon, own, call], inputs: vec![] };
+        let g = build(std::slice::from_ref(&trace), |e| e.url.path() == "/search").unwrap();
+        let hosts: Vec<&str> = g.steps.iter().map(|s| s.url.split('/').nth(2).unwrap()).collect();
+        assert!(!hosts.contains(&"events.metrics.example"), "{hosts:?}");
+    }
 }

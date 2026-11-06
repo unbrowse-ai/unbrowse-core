@@ -184,10 +184,22 @@ fn offered(v: &str) -> bool {
 /// Keeps a reading's value as `step` asks: the first call's value stands unless the caller says otherwise.
 pub fn apply(step: &mut Step, reading: &Reading) {
     match reading {
-        Reading::Paging { loc, paging, first, sample } => bind(step, loc, paging.input(), first.as_deref(), Some(sample)),
+        Reading::Paging { loc, paging, first, sample } => {
+            let start = from_the_start(paging, first.as_deref());
+            bind(step, loc, paging.input(), start.as_deref().or(first.as_deref()), Some(sample))
+        }
         Reading::Choice { loc, name, values, first } => bind(step, loc, name, first.as_deref(), values.last().map(String::as_str)),
         Reading::Pinned { loc } => pin(step, loc),
     }
+}
+
+/// The value a count starts from, when the walk first saw it one step past its start: a page that arrives with its first
+/// results asks its data call only for what comes next, so `page=2` is where the page's reader went, not where a new
+/// search starts.
+fn from_the_start(paging: &Paging, first: Option<&str>) -> Option<String> {
+    let Paging::Count { step, .. } = paging else { return None };
+    let start = implied_first(*step);
+    (first?.parse::<u64>().ok()? == start + step).then(|| start.to_string())
 }
 
 /// `loc` as optional input `name`: a caller needn't give it. Left out, the call sends the first call's value, or, when
@@ -274,6 +286,25 @@ pub fn unplace(step: &mut Step, loc: &Loc) {
             remove_pointer(template, pointer);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// A page that serves its first results itself has its script ask for the second page first. A route learned from
+    /// that call starts a new search from the start, not from where the walk's reader had got to.
+    #[test]
+    fn a_count_first_seen_past_its_start_starts_from_the_start() {
+        let page = Paging::Count { input: "page".into(), step: 1 };
+        assert_eq!(from_the_start(&page, Some("2")).as_deref(), Some("1"));
+        assert_eq!(from_the_start(&page, Some("1")), None, "already the start");
+        assert_eq!(from_the_start(&page, Some("7")), None, "a place the walk was sent to");
+        let offset = Paging::Count { input: "offset".into(), step: 24 };
+        assert_eq!(from_the_start(&offset, Some("24")).as_deref(), Some("0"));
+        assert_eq!(from_the_start(&offset, Some("0")), None);
+        assert_eq!(from_the_start(&Paging::Token { input: "after".into(), from: "/next".into() }, Some("2")), None);
     }
 }
 
