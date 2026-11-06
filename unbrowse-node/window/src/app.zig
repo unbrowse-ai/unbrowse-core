@@ -69,6 +69,8 @@ pub const App = struct {
     run: ?Run = null,
     /// Shown once, then wiped: an agent key's setup string.
     setup: ?[]u8 = null,
+    /// A setup string that arrived while another dialog was open: shown as soon as that one closes.
+    setup_waiting: bool = false,
     /// A revealed password and whose it is ("site|account"); wiped on hide.
     revealed: ?[]u8 = null,
     revealed_key: Text = .{},
@@ -253,6 +255,9 @@ pub const App = struct {
         a.dialog = d;
         a.dialog_open = true;
         a.err.len = 0;
+        a.store.stamp +%= 1;
+        // Not an old key's setup screen where a new key's form belongs, unless it is still waiting to be seen.
+        if (!a.setup_waiting) a.wipe(&a.setup);
         a.clearRun();
         a.wipe(&a.imported);
         a.wipe(&a.link);
@@ -285,6 +290,26 @@ pub const App = struct {
         a.err.set(msg);
     }
 
+    /// Whether the dialog that asked for `d` is the one on screen, or none is open that it could be mistaken for: a late
+    /// answer is for the dialog that asked, never the one that took its place.
+    fn answersDialog(a: *App, d: store_mod.Done) bool {
+        return (d.stamp orelse a.store.stamp) == a.store.stamp;
+    }
+
+    /// Shows a setup string that came while its dialog wasn't there to show it: it is shown once, and the key exists.
+    pub fn showWaitingSetup(a: *App) void {
+        if (!a.setup_waiting or a.dialog_open) return;
+        a.setup_waiting = false;
+        a.open_setup();
+    }
+
+    fn open_setup(a: *App) void {
+        a.dialog = .new_key;
+        a.dialog_open = true;
+        a.err.len = 0;
+        a.store.stamp +%= 1;
+    }
+
     fn clearRun(a: *App) void {
         if (a.run) |r| {
             a.gpa.free(r.text);
@@ -302,7 +327,7 @@ pub const App = struct {
     }
 
     pub fn forgetSecrets(a: *App) void {
-        a.wipe(&a.setup);
+        if (!a.setup_waiting) a.wipe(&a.setup);
         a.hideReveal();
         a.hidePhrase();
     }
@@ -393,19 +418,22 @@ pub const App = struct {
 
     pub fn done(a: *App, d: store_mod.Done) void {
         defer a.refresh();
+        const mine = a.answersDialog(d);
         if (!d.ok) {
-            a.fail(d.text);
+            // A dialog that took its place isn't told of a failure that isn't its own; the owner still is.
+            if (mine or !a.dialog_open) a.fail(d.text) else a.toaster.push(.{ .status = .danger, .title = "That didn't go through", .message = d.text, .duration = 10 });
             return;
         }
-        a.err.len = 0;
+        if (mine) a.err.len = 0;
         switch (d.tag) {
             .generic, .settings => {},
-            .close => a.close(),
+            .close => if (mine) a.close(),
             .card_limit => {
-                a.close();
+                if (mine) a.close();
                 a.store.fetch(.card_limits);
             },
             .call_route => {
+                if (!mine) return;
                 const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
                     a.fail("The node's answer couldn't be read.");
                     return;
@@ -425,6 +453,11 @@ pub const App = struct {
                 a.wipe(&a.setup);
                 a.setup = a.gpa.dupe(u8, r.setup) catch null;
                 std.crypto.secureZero(u8, @constCast(r.setup));
+                if (mine and a.dialog_open) return;
+                // The owner left the dialog while the key was being made. It exists, and this is the only time its
+                // setup is shown.
+                a.setup_waiting = true;
+                a.showWaitingSetup();
             },
             .vault_reveal => {
                 const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;
@@ -433,6 +466,7 @@ pub const App = struct {
                 std.crypto.secureZero(u8, @constCast(v));
             },
             .open_link => {
+                if (!mine) return;
                 a.wipe(&a.link);
                 a.link = a.gpa.dupe(u8, d.text) catch null;
             },
@@ -452,7 +486,7 @@ pub const App = struct {
                     a.fail("The node's answer couldn't be read.");
                     return;
                 };
-                a.close();
+                if (mine) a.close();
                 if (r.previous) |p| {
                     a.toaster.push(.{ .status = .success, .title = std.fmt.allocPrint(d.arena, "Restored {s}", .{r.address}) catch "Restored", .message = std.fmt.allocPrint(d.arena, "The key for {s} is kept in your Keychain.", .{p}) catch "", .duration = 8 });
                 } else a.toaster.push(.{ .status = .success, .title = "That's this node's key already", .duration = 4 });

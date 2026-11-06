@@ -194,6 +194,107 @@ test "a field follows the node until the owner types in it" {
     try std.testing.expectEqualStrings("0.7", field.text());
 }
 
+test "a late answer is for the dialog that asked, never the one that took its place" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    const x = arena.allocator();
+    // A delete asked for, then its dialog left for another with something typed in it.
+    a.open(.delete_route);
+    const asked = a.store.stamp;
+    a.close();
+    a.open(.add_login);
+    a.fields[0].set("shop.example");
+    a.done(.{ .tag = .close, .label = "delete", .stamp = asked, .ok = true, .text = "null", .arena = x });
+    try std.testing.expect(a.dialog_open);
+    try std.testing.expectEqualStrings("shop.example", a.field(0));
+    // Its failure isn't shown as this dialog's.
+    a.done(.{ .tag = .close, .label = "delete", .stamp = asked, .ok = false, .text = "no such route", .arena = x });
+    try std.testing.expectEqual(@as(usize, 0), a.err.len);
+    // Its own answer closes it.
+    a.done(.{ .tag = .close, .label = "add", .stamp = a.store.stamp, .ok = true, .text = "null", .arena = x });
+    try std.testing.expect(!a.dialog_open);
+}
+
+test "a route's late answer never shows in another route's dialog" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    a.open(.run_route);
+    a.target.set("r1");
+    const asked = a.store.stamp;
+    a.close();
+    a.open(.run_route);
+    a.target.set("r2");
+    a.done(.{ .tag = .call_route, .label = "run", .stamp = asked, .ok = true, .text = "{\"ok\":true,\"ms\":10,\"data\":{\"from\":\"r1\"}}", .arena = arena.allocator() });
+    try std.testing.expect(a.run == null);
+}
+
+test "a key made after its dialog was left still shows its setup, once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.open(.new_key);
+    const asked = a.store.stamp;
+    a.close();
+    a.open(.add_login);
+    a.done(.{ .tag = .agent_create, .label = "create", .stamp = asked, .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"unb_setup_string\"}", .arena = arena.allocator() });
+    try std.testing.expect(a.dialog == .add_login);
+    a.close();
+    t.settle(1);
+    try std.testing.expect(a.dialog == .new_key and a.dialog_open);
+    try std.testing.expect(t.containsText("unb_setup_string"));
+    // Seen and closed, the next new key opens on its form.
+    a.close();
+    a.open(.new_key);
+    t.settle(1);
+    try std.testing.expect(a.setup == null);
+    try std.testing.expect(t.hasText("Add the agent"));
+}
+
+test "a failed action says so on whichever screen pressed it" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.go(.routes);
+    a.done(.{ .tag = .generic, .label = "share-r1", .ok = false, .text = "the route is gone", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.hasText("the route is gone"));
+}
+
+test "pressing Rotate twice before the node answers moves the password once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = "shop.example", .account = "me" });
+    a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = "shop.example", .account = "me" });
+    try std.testing.expectEqual(@as(usize, 1), a.store.log.items.len);
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -723,7 +824,7 @@ test "settings choose the browser; an import says what it kept and what to delet
     snap(&t, "test-browser");
     try t.clickText("Use Brave");
     try std.testing.expectEqualStrings("choose_browser {\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\"}", a.store.lastLog());
-    a.store.busy_len = 0;
+    a.store.running_n = 0;
     // The owner's choice: it says so, and the node can be given the pick back.
     a.store.put(.browsers, "{\"using\":\"/b\",\"chosen\":\"/b\",\"found\":[{\"name\":\"Brave\",\"path\":\"/b\",\"downloaded\":false},{\"name\":\"Chrome for Testing\",\"path\":\"/t\",\"downloaded\":true}],\"downloading\":false,\"download_error\":null}");
     t.settle(1);
@@ -731,7 +832,7 @@ test "settings choose the browser; an import says what it kept and what to delet
     try std.testing.expect(!t.hasText("Download Chrome for Testing"));
     try t.clickText("Let the node pick");
     try std.testing.expectEqualStrings("choose_browser {\"path\":null}", a.store.lastLog());
-    a.store.busy_len = 0;
+    a.store.running_n = 0;
 
     a.go(.vault);
     t.settle(1);
@@ -1085,6 +1186,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
     t.settle(1);
     a.auto_stake_field.set("0");
+    a.store.running_n = 0;
     t.settle(1);
     try t.clickText("Turn off");
     try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
