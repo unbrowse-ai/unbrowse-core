@@ -24,7 +24,7 @@ These hold for every public batch, and `run_bank.py` keeps them:
 
 ## Run it on a scratch node
 
-Run the bank on a node of its own, never the owner's. Judgments rewrite routes, a
+`sh scratch-node.sh <folder>` does all of this, and CI runs the same script. Run the bank on a node of its own, never the owner's. Judgments rewrite routes, a
 walk changes a site's browser profile, and a node that shares what it learns may
 list a wrong route. The owner's real node also has a real wallet. Each trap below
 was read from the code, and the first three reach the owner's machine:
