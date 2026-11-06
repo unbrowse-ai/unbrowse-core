@@ -721,6 +721,15 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         if step in ("first", "replay") and check["outcome"] == "pass" and not input_name:
             check["outcome"], check["why"] = "fail", "no_bound_input"
 
+    # A search whose every real answer was a list of records, answering the nonsense value with no list at all (a
+    # cursor, a link to look elsewhere, the request said back), found nothing for it: the list is what it finds, and
+    # there is none. Kubernetes' search provider answers that way.
+    lists = [c for c in checks if c["step"] in ("first", "replay", "call_unrelated") and c.get("outcome") == "pass"]
+    if lists and all((c.get("evidence") or {}).get("kind") == "records" for c in lists):
+        for check in checks:
+            if check["step"] == "no_results" and (check.get("outcome"), check.get("why")) == ("ok_but_wrong", "results_for_nonsense") and (check.get("evidence") or {}).get("kind") == "object":
+                check["outcome"], check["why"] = "pass", "no_records_where_the_others_had_them"
+
     # Nothing found means something only beside a search that finds things: a page blank for every value says no
     # more for the nonsense value than for the rest.
     real = [c for c in checks if c["step"] in ("first", "replay", "call_unrelated")]
