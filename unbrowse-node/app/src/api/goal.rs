@@ -351,7 +351,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
         Err(_) => false,
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), |e| node.share.demoted(e));
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
@@ -367,7 +367,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
         match call_entry(node, a, &entry, body.inputs.clone(), url, !unbrowse_learn::goal::asks_a_change(goal), body.fields.clone()).await {
-            Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
+            Ok(r) if !use_failed(&r) => {
                 let reputation = reputation_json(&ranking, &entry);
                 let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
                 if pick.explored == Some(id) {
@@ -378,7 +378,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             // A use that ran and failed demotes the entry in this node only (R5.4): a failure reaches shared
             // reputation only from a verified person.
             Ok(r) => {
-                rank::reputation::demote(id);
+                node.share.demote(id);
                 failures.push(json!({ "entry_id": entry, "error": r["error"] }))
             }
             // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says

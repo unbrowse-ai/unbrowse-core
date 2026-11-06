@@ -35,6 +35,8 @@ use crate::sync::Locked;
 /// What one node keeps in memory about other nodes' bodies.
 #[derive(Default)]
 pub struct Share {
+    /// The entries that failed in this node (R5.4).
+    demoted: Mutex<crate::rank::reputation::Demoted>,
     /// The providers set aside for a body, on R7.20's doubling schedule.
     providers: Mutex<Providers>,
     /// The entries that served nothing, on R7.12's.
@@ -61,6 +63,8 @@ pub struct Share {
 /// The files the two schedules are kept in, under the node's home.
 pub const SET_ASIDE_FILE: &str = "set-aside.json";
 pub const DARK_FILE: &str = "dark-entries.json";
+/// The file local demotions are kept in, under the node's home.
+pub const DEMOTED_FILE: &str = "demoted.json";
 
 impl Share {
     /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
@@ -69,6 +73,7 @@ impl Share {
         Share {
             providers: Mutex::new(Providers::open(home.join(SET_ASIDE_FILE))),
             dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
+            demoted: Mutex::new(crate::rank::reputation::Demoted::open(home.join(DEMOTED_FILE))),
             ..Share::default()
         }
     }
@@ -136,6 +141,16 @@ impl Share {
         let all = self.listings.locked();
         let ps = all.get(&entry)?;
         ps.iter().rev().find(|p| p.listing.terms.description == description).or(ps.last()).cloned()
+    }
+
+    /// A use of `entry` ran and failed: it goes last in this node's picks for `LOCAL_DEMOTION` (R5.4).
+    pub fn demote(&self, entry: FixedBytes<32>) {
+        self.demoted.locked().demote(entry, store::now());
+    }
+
+    /// Whether a failure here still demotes `entry`.
+    pub fn demoted(&self, entry: FixedBytes<32>) -> bool {
+        self.demoted.locked().demoted(entry, store::now())
     }
 
     /// The epoch an entry that served nothing comes back in, while it is off the ranking.
@@ -1709,6 +1724,27 @@ mod tests {
         assert_eq!(seen(), 3, "the site heard nothing");
         assert!(store::load_route(&read.id).is_none(), "the copy is dropped, so it isn't offered");
         assert!(recipe::load_body(&read.fetched.as_ref().unwrap().content_id).is_none(), "and its body");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A failure is a failure however the call came: one that named the entry demotes it as one a goal picked does
+    /// (R5.4), and that outlasts a restart inside its two hours.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_failed_call_that_named_its_entry_demotes_it_past_a_restart() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("demoted");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let (mut n, agent) = listed("demoted", &["route-items"]).await;
+        Arc::get_mut(&mut n).unwrap().share = Share::kept(&store::home());
+        // A kept copy pointed at a port nothing answers on: the use runs, and fails.
+        kept(1, "route-items", false);
+        let r = call_kept(&n, &agent, "route-items").await.expect("the call ran");
+        assert_eq!(r["ok"], serde_json::json!(false), "{r}");
+        let entry = chain::test_entry("route-items");
+        assert!(n.share.demoted(entry));
+        assert!(Share::kept(&store::home()).demoted(entry), "a restart keeps it");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }
