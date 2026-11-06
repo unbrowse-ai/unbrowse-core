@@ -4,7 +4,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { readFileSync } from "node:fs";
-import plugin, { UnbrowseService, doAction, browseAction, searchAction, callAction, unbrowseProvider, unbrowseRoutesProvider } from "../dist/index.js";
+import plugin, { UnbrowseService, unbrowse, doAction, browseAction, searchAction, callAction, unbrowseProvider, unbrowseRoutesProvider } from "../dist/index.js";
 
 // What the node serves: its agent primitives, from the manifest the node writes (unbrowse-node/agent-api.json).
 const api = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
@@ -234,4 +234,35 @@ test("the routes provider lists what the node knows, and says nothing when it ca
   const none = await unbrowseRoutesProvider.get(down, message("hi"), {});
   assert.equal(none.text, "");
   assert.ok(none.data.error);
+});
+
+test("a token set after the agent started turns the actions on, and its calls carry it", async () => {
+  const settings = { UNBROWSE_NODE: base };
+  const rt = await runtime({ settings });
+  assert.equal(await doAction.validate(rt), false, "no token yet");
+  settings.UNBROWSE_AGENT_TOKEN = TOKEN;
+  assert.equal(await doAction.validate(rt), true);
+  assert.ok((await unbrowse(rt).node.search("")).length > 0, "the node took the token set later");
+});
+
+test("a token taken away turns the actions off again", async () => {
+  const settings = { UNBROWSE_NODE: base, UNBROWSE_AGENT_TOKEN: TOKEN };
+  const rt = await runtime({ settings });
+  assert.equal(await doAction.validate(rt), true);
+  delete settings.UNBROWSE_AGENT_TOKEN;
+  assert.equal(await doAction.validate(rt), false);
+});
+
+test("a changed token keeps the agent's browsing session, so its page stays its own", async () => {
+  const settings = { UNBROWSE_NODE: base, UNBROWSE_AGENT_TOKEN: "an-older-token" };
+  const rt = await runtime({ settings });
+  const session = unbrowse(rt).node.session;
+  settings.UNBROWSE_AGENT_TOKEN = TOKEN;
+  assert.equal(unbrowse(rt).node.session, session);
+  assert.ok((await unbrowse(rt).node.search("")).length > 0, "the new token is the one sent");
+});
+
+test("the client stays the same one while nothing changes", async () => {
+  const rt = await runtime();
+  assert.equal(unbrowse(rt).node, unbrowse(rt).node);
 });
