@@ -307,8 +307,15 @@ pub async fn leave(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(Strin
     Ok((tx, back))
 }
 
+/// Whether a wallet's stake on a route should come off by itself: it left, and a claim on a line it earned while it
+/// listed staked the withheld half there since (R6.9). It left to have its UNB back, and only it can take stake off.
+pub fn stake_left_behind(left: bool, staked: U256) -> bool {
+    left && !staked.is_zero()
+}
+
 /// Frees every route stake of this wallet's that has finished cooling, so it leaves the bond (R6.24), and withdraws
-/// the wallet's own UNB out of the bond, with no word from the owner. Nothing while nothing has cooled or is free.
+/// the wallet's own UNB out of the bond, with no word from the owner. A wallet that left takes off what its last claims
+/// staked, to cool like the rest. Nothing while nothing has cooled or is free.
 pub async fn unbond_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
@@ -316,23 +323,33 @@ pub async fn unbond_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
     let st_addr = stakes_of(&read, &d).await?;
     let st = RouteStakes::new(st_addr, &read);
     let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
+    let b = LeanSettlement::new(d.settlement, &read).bondOf(me).call().await.map_err(|e| e.to_string())?;
     let mut cooled = Vec::new();
+    let mut behind = Vec::new();
     for route in staked_routes(&read, st_addr, d.block, me).await? {
         let c = st.checkOf(route, me).call().await.map_err(|e| e.to_string())?;
         if !c.cool.is_zero() && c.coolUntil <= now {
             cooled.push(route);
         }
+        if b.left {
+            let staked = st.stakeOf(route, me).call().await.map_err(|e| e.to_string())?.staked;
+            if stake_left_behind(b.left, staked) {
+                behind.push((route, staked));
+            }
+        }
     }
-    let b = LeanSettlement::new(d.settlement, &read).bondOf(me).call().await.map_err(|e| e.to_string())?;
-    if cooled.is_empty() && b.filled <= b.bond {
-        return Ok(None);
-    }
-    if !cooled.is_empty() {
+    if !cooled.is_empty() || !behind.is_empty() {
         let p = as_signer(owner_signer(keys)?).await?;
         let st = RouteStakes::new(st_addr, &p);
-        for route in cooled {
-            send!(st.release(route), "freeing cooled stake");
+        for route in cooled.iter() {
+            send!(st.release(*route), "freeing cooled stake");
         }
+        for (route, staked) in behind {
+            send!(st.unstakeFrom(route, staked), "taking stake a claim left behind off a route");
+        }
+    }
+    if cooled.is_empty() && b.filled <= b.bond {
+        return Ok(None);
     }
     unbond(chain, keys).await.map(Some)
 }

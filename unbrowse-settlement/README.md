@@ -153,7 +153,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `_kept[payer][agent][epoch]` | the most generous terms a key held for an epoch before a re-authorisation lowered them |
 | `_claimed[payer][agent][epoch]` | the total claimed under one voucher stream |
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)` |
-| `_bond[wallet]` | `filled`, `joined`, `left`, `tenure`: the bond is the wallet's stake on routes in `RouteStakes` (R6.24, spec §85), so this holds no price, balance or schedule of its own |
+| `_bond[wallet]` | `filled`, `joined`, `left`, `leftAt`, `tenure`: the bond is the wallet's stake on routes in `RouteStakes` (R6.24, spec §85), so this holds no price, balance or schedule of its own |
 | `_vesting[wallet][14]`, `_matured[wallet]` | claims still vesting, one bucket per epoch, and vested ones folded out |
 | `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `domainHash`, `route` (the route whose pool its lines feed; zero would mean the entry's own id, which no entry of this deployment has: every entry is credited from a listing) |
 | `feeOf[contributor]` | the contributor's fee, one price for every entry it lists |
@@ -385,8 +385,10 @@ Each wallet has one entry bond in UNB (`_bond`), behind every entry it lists.
   The node takes every stake off and leaves in one owner command (`leave`), and pays the UNB back when it has cooled.
   Its entries leave the live set at once, however many: each entry records its contributor's tenure, and leaving starts
   a new one (`_isLive`). Claims still vesting go on vesting and vested ones
-  stay withdrawable.  stay withdrawable. It has no base until it lists again, which is a new join at that epoch's price. A line on its entries signed before it left is still
-  claimed, and paid in full: there is no bond to withhold into. Once fraud proofs exist (§12), a late proof against a
+  stay withdrawable. A line signed for an epoch it listed in, the one it left in included, is still claimed and still
+  the line of a wallet that lists: half is withheld and staked on the line's route (`_lists`, `leftAt`), so leaving,
+  claiming and listing again in one transaction withholds what staying would. A line signed for a later epoch vests
+  whole. The node takes what such a claim staked off again and pays it back when it has cooled. A late proof against a
   wallet that left still reaches its whole bond, waiting in `unbonding`, and every claim of its still vesting.
 
 Proven frauds would count ten joins each in the pressure, but nothing records one: `_fraudsThisEpoch` is never
@@ -525,7 +527,7 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 22,512 / 39,481 (2,064 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
+`LeanSettlement` 22,811 / 39,780 (1,765 bytes of room under EIP-170); `Domains` 22,382 / 36,475; `Listings` 11,775 /
 12,038 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
 creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it

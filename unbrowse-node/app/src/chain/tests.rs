@@ -224,6 +224,15 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     assert!(e.contains("UNBROWSE_ARC_MAINNET_V4_MANAGER"), "the refusal names the v4 way too: {e}");
 }
 
+/// A claim on a line a wallet earned while it listed stakes the withheld half even after it left, and only it can take
+/// that off. Stake of a wallet still in stays where it is.
+#[test]
+fn only_a_wallet_that_left_takes_stake_off_by_itself() {
+    assert!(stake_left_behind(true, U256::from(1)));
+    assert!(!stake_left_behind(true, U256::ZERO), "nothing there, nothing to send");
+    assert!(!stake_left_behind(false, U256::from(1)), "a wallet that lists keeps its stake");
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;
