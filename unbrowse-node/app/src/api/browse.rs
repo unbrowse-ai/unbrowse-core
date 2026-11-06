@@ -261,6 +261,23 @@ pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: O
     }
 }
 
+/// A card payment that went without asking, in the activity the owner reads: nothing about it is silent.
+pub(super) fn paid_within_limit(node: &Arc<Node>, a: &Agent, card: &str, site: &str, amount: Option<f64>) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: site.to_string(),
+        what: format!("Paid {} with {card} on {site}, within your limit", amount.map(|x| x.to_string()).unwrap_or_default()),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    node.events.emit("activity", ());
+}
+
 /// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
 /// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
 /// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
@@ -280,7 +297,31 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         return Ok(());
     }
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
+    // Within the owner's limit nothing asks (spec §103): the amount the agent states has to be on the page, so an agent
+    // can't state one the page never shows. Anything else asks, and says why.
+    let amount = crate::browse::card_amount(args);
+    let shows = match amount {
+        Some(x) => {
+            let (b, s) = (browser.clone(), session.to_string());
+            tokio::task::spawn_blocking(move || crate::browse::checkout_shows(&b, &s, x)).await.unwrap_or(false)
+        }
+        None => false,
+    };
+    let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let over = match amount.filter(|_| !shows) {
+        Some(x) if vault::card_limits(&keep).iter().any(|l| l.card == card.label && l.site == on) => Err(Some(format!("the agent says this costs {x}, and the page doesn't show that"))),
+        _ => vault::take_from_limit(&keep, &card.label, &on, amount, store::now()),
+    };
+    let over = match over {
+        Ok(()) => {
+            paid_within_limit(node, a, &shown, &on, amount);
+            crate::browse::grant_card(&on, &card.label, session);
+            return Ok(());
+        }
+        Err(why) => why,
+    };
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
     // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
     // asks again.
     crate::browse::grant_card(&on, &card.label, session);

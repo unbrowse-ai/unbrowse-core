@@ -142,16 +142,24 @@ unbrowse_browse  do: ["fill", "@e14", "vault:card:visa:cvv"]
 unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
 ```
 
-- **Every checkout asks the owner.** Your first card fill on a page waits while the window shows the owner the card,
-  the site and the page itself, where they read the amount (up to 5 minutes). Once they approve, the rest of that
-  checkout's card fields go straight in for 10 minutes; a later purchase asks again. A refusal or no answer comes back
-  as the fill's error: tell the user, don't retry it.
+- **Cards are the one payment that asks, and only when it costs more than expected.** The owner can set a limit on a card
+  and a site. Say what the checkout costs on your first card fill, and the amount must be on the page:
+
+  ```
+  unbrowse_browse  do: ["fill", "@e12", "vault:card:visa:number", "--amount", "12.50"]
+  ```
+
+  Within the limit nothing waits, and the rest of that checkout's card fields go straight in for 10 minutes. With no limit,
+  past one, past the day's total, or with no amount, the fill waits while the window shows the owner the card, the site and
+  the page, where they read the amount (up to 5 minutes). A refusal or no answer comes back as the fill's error: tell the
+  user, don't retry it. Say the true amount: the owner reads every payment in Activity.
 - The node fills a card only into a page that came over https, into a field whose own frame is on the page's site.
   A card field inside another site's frame gets nothing; ask the owner to finish that payment on the page themselves
   (below).
 - You never see the card: what the browser returns says the reference where the page shows the number, code or
   expiry, and the checkout page runs no `eval` while you're on it.
-- A checkout you drive becomes a route whose card inputs are references. **Every call of it asks the owner**, showing
+- A checkout you drive becomes a route whose card inputs are references. A call of it asks the owner unless you pass
+  what it costs as the input `card_amount` and that fits their limit. When it asks, the window shows
   the card, the site, what the route does and the values you send, so send what you mean to buy. The card goes only
   to the route's own site.
 - A card the vault doesn't have: the owner adds it (`unbrowse vault card add <label>`); you never do.

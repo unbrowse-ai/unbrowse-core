@@ -2812,6 +2812,12 @@ fn vault_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
+        ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
+            for l in vault::card_limits(&k) {
+                println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
+            }
+        }),
+        ("card", 5 | 6) if a(1) == "limit" => card_limit_cli(a(2), a(3), a(4), args.get(5).map(String::as_str)),
         ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2))).map(|_| println!("removed the card {}", a(2))),
         ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
@@ -2849,6 +2855,24 @@ fn vault_cli(args: &[String]) -> i32 {
 
 /// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code and the
 /// name on the card. Never from a command line, where it would sit in the shell's history and the process list.
+/// `vault card limit <card> <site> <per payment> [per day]`. An agent can reach a shell, so this asks as the window does:
+/// a limit lets agents spend without asking.
+fn card_limit_cli(card: &str, site: &str, per_payment: &str, per_day: Option<&str>) -> Result<(), String> {
+    let n = |v: &str| v.trim().parse::<f64>().map_err(|_| format!("{v} isn't an amount"));
+    let (one, day) = (n(per_payment)?, per_day.map(n).transpose()?);
+    let day = day.unwrap_or(one);
+    let a = serde_json::json!({ "card": card, "site": site, "per_payment": one, "per_day": day });
+    if let Some(question) = commands::asks_the_owner("card_limit", &a) {
+        let keys = root_store()?;
+        shell_owner_yes(keys.as_ref(), root_in_file(), &question)?;
+    }
+    match vault::set_card_limit(&cli_vault_keep()?, card, site, one, day, "You")? {
+        Some(l) => println!("agents may pay up to {} a payment and {} a day with {} on {} without asking; past that they ask", l.per_payment, l.per_day, l.card, l.site),
+        None => println!("every payment with {card} on {site} asks again"),
+    }
+    Ok(())
+}
+
 fn card_add_cli(label: &str) -> Result<(), String> {
     let mut lines = Vec::new();
     for what in ["card number", "expiry (MM/YY)", "security code", "name on the card"] {

@@ -23,6 +23,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey, Sealer};
 
+use crate::sync::Locked;
 use crate::store::{self, Activity};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -287,6 +288,116 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
     Ok(out)
 }
 
+// ---- limits on card payments ----
+
+/// What the owner lets agents pay with a card on one site without asking them (spec §103). Cards are the one payment the
+/// node asks about, and it asks only for what is more than expected: past a limit, past the day's total, or with no
+/// amount stated. With no limit set it asks every time. The amounts are in whatever currency the site charges.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardLimit {
+    pub card: String,
+    pub site: String,
+    pub per_payment: f64,
+    pub per_day: f64,
+    /// The day (`store::now()` over a day) `spent` is for.
+    #[serde(default)]
+    pub day: u64,
+    #[serde(default)]
+    pub spent: f64,
+}
+
+/// The account limits are kept under, beside the cards: no card's label reads this way (`clean_label`). They are kept as
+/// a card is, so a program that can write this user's files can't raise one.
+const LIMITS: &str = "~limits";
+
+/// Held while limits are read and written back, so two payments at once can't both take the day's last room.
+static LIMITS_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The limits as kept. One that can't be read counts as none, so the owner is asked: this fails closed.
+fn read_limits(keep: &Keep) -> Vec<CardLimit> {
+    keep.get(Slot::Card, CARDS, LIMITS).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn write_limits(keep: &Keep, all: &[CardLimit]) -> Result<(), String> {
+    keep.put(Slot::Card, CARDS, LIMITS, &serde_json::to_string(all).map_err(|e| e.to_string())?)
+}
+
+/// The owner's limits, with what each has spent today.
+pub fn card_limits(keep: &Keep) -> Vec<CardLimit> {
+    let day = store::now() / 86_400;
+    read_limits(keep).into_iter().map(|l| if l.day == day { l } else { CardLimit { day, spent: 0.0, ..l } }).collect()
+}
+
+/// Sets what `card` may pay on `site` without asking; a `per_payment` of zero takes the limit away, so every payment asks
+/// again. Only the owner sets one: it lets agents spend without asking, so it waits on their yes as a higher cap does
+/// (`commands::asks_the_owner`).
+pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per_day: f64, who: &str) -> Result<Option<CardLimit>, String> {
+    let card = clean_label(card)?;
+    if !cards().iter().any(|c| c.label == card) {
+        return Err(format!("no card named {card} in the vault"));
+    }
+    let site = unbrowse_learn::identity::site_of(&clean_site(site)?);
+    if !per_payment.is_finite() || !per_day.is_finite() || per_payment < 0.0 || per_day < 0.0 {
+        return Err("a limit is an amount of zero or more".into());
+    }
+    if per_payment > 0.0 && per_day < per_payment {
+        return Err("the day's limit can't be under the limit on one payment".into());
+    }
+    let _held = LIMITS_HELD.locked();
+    let mut all = read_limits(keep);
+    let kept = all.iter().find(|l| l.card == card && l.site == site).cloned();
+    all.retain(|l| !(l.card == card && l.site == site));
+    let set = (per_payment > 0.0).then(|| CardLimit {
+        card: card.clone(),
+        site: site.clone(),
+        per_payment,
+        per_day,
+        day: kept.as_ref().map_or(0, |k| k.day),
+        spent: kept.as_ref().map_or(0.0, |k| k.spent),
+    });
+    all.extend(set.clone());
+    write_limits(keep, &all)?;
+    let what = match &set {
+        Some(l) => format!("Agents may pay up to {} a payment and {} a day with {card} on {site} without asking", l.per_payment, l.per_day),
+        None => format!("Every payment with {card} on {site} asks again"),
+    };
+    store::log_activity(&Activity { at: store::now(), who: who.into(), site, what, kind: "vault".into(), result: "done".into(), ms: None, unb: None, tx: None, note: None });
+    Ok(set)
+}
+
+/// Whether a payment of `amount` fits `limit` on `day`. `Ok` needs no asking. `Err(Some(why))` is more than expected, and
+/// says why to the owner; `Err(None)` is a payment with no limit set, which simply asks.
+fn fits(limit: Option<&CardLimit>, amount: Option<f64>, day: u64) -> Result<(), Option<String>> {
+    let Some(l) = limit else { return Err(None) };
+    let Some(amount) = amount.filter(|a| a.is_finite() && *a > 0.0) else {
+        return Err(Some("the agent didn't say how much this costs".into()));
+    };
+    if amount > l.per_payment {
+        return Err(Some(format!("this costs {amount}, over your limit of {} a payment", l.per_payment)));
+    }
+    let spent = if l.day == day { l.spent } else { 0.0 };
+    if spent + amount > l.per_day {
+        return Err(Some(format!("this costs {amount} and {spent} went out today, over your limit of {} a day", l.per_day)));
+    }
+    Ok(())
+}
+
+/// Takes a payment from `card`'s limit on `site`: `Ok` when it fits, and it is counted against the day. Otherwise the
+/// owner is asked, and `Err` says why when there is a reason to give (`fits`). A limit that can't be saved asks too, so
+/// nothing goes out uncounted.
+pub fn take_from_limit(keep: &Keep, card: &str, site: &str, amount: Option<f64>, now: u64) -> Result<(), Option<String>> {
+    let day = now / 86_400;
+    let _held = LIMITS_HELD.locked();
+    let mut all = read_limits(keep);
+    let at = all.iter().position(|l| l.card == card && l.site == site);
+    fits(at.map(|i| &all[i]), amount, day)?;
+    let (Some(i), Some(amount)) = (at, amount) else { return Err(None) };
+    let spent = if all[i].day == day { all[i].spent } else { 0.0 };
+    all[i].day = day;
+    all[i].spent = spent + amount;
+    write_limits(keep, &all).map_err(|_| Some("the node couldn't count this against your limit".to_string()))
+}
+
 // ---- payment cards ----
 
 /// A payment card in the vault, as the index keeps it: no number, expiry or code, only what tells the owner's cards
@@ -348,6 +459,15 @@ pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, who: &str)
 }
 
 pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
+    // A card added later under this label is another card: it starts with no limit.
+    {
+        let _held = LIMITS_HELD.locked();
+        let mut limits = read_limits(keep);
+        if limits.iter().any(|l| l.card == label) {
+            limits.retain(|l| l.card != label);
+            write_limits(keep, &limits)?;
+        }
+    }
     let mut all = cards();
     let before = all.len();
     all.retain(|c| c.label != label);
@@ -971,6 +1091,62 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limit() -> CardLimit {
+        CardLimit { card: "visa".into(), site: "shop.example".into(), per_payment: 50.0, per_day: 80.0, day: 10, spent: 0.0 }
+    }
+
+    /// With no limit nothing changes: every payment asks, and there is nothing to explain.
+    #[test]
+    fn a_card_with_no_limit_asks_every_time() {
+        assert_eq!(fits(None, Some(1.0), 10), Err(None));
+    }
+
+    /// The owner is asked only for what is more than expected, and is told why.
+    #[test]
+    fn only_a_payment_past_its_limit_asks() {
+        let l = limit();
+        assert_eq!(fits(Some(&l), Some(50.0), 10), Ok(()), "up to the limit");
+        assert!(fits(Some(&l), Some(50.01), 10).unwrap_err().unwrap().contains("a payment"));
+        assert!(fits(Some(&l), None, 10).unwrap_err().unwrap().contains("didn't say"), "no amount is never within a limit");
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert!(fits(Some(&l), Some(bad), 10).is_err(), "{bad} is no amount");
+        }
+    }
+
+    #[test]
+    fn a_day_of_small_payments_stops_at_the_days_limit() {
+        let l = CardLimit { spent: 70.0, ..limit() };
+        assert_eq!(fits(Some(&l), Some(10.0), 10), Ok(()), "up to the day's limit");
+        assert!(fits(Some(&l), Some(10.01), 10).unwrap_err().unwrap().contains("a day"));
+        assert_eq!(fits(Some(&l), Some(50.0), 11), Ok(()), "a new day starts from nothing");
+    }
+
+    /// The limit is the one for this card on this site, kept sealed, and what fits is counted.
+    #[test]
+    fn a_limit_is_kept_sealed_and_counts_what_it_lets_through() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let home = store::scratch_home("card-limits");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(true, &keys, &home).unwrap();
+        store::write_json(&cards_path(), &unbrowse_files::CARDS, &[CardInfo { label: "visa".into(), last4: "4242".into(), created: 1 }]).unwrap();
+        assert!(set_card_limit(&keep, "amex", "shop.example", 5.0, 5.0, "You").unwrap_err().contains("no card"));
+        assert!(set_card_limit(&keep, "visa", "shop.example", 50.0, 10.0, "You").unwrap_err().contains("under"));
+        set_card_limit(&keep, "visa", "https://www.shop.example/checkout", 50.0, 80.0, "You").unwrap();
+        let now = 86_400 * 10;
+        assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(50.0), now), Ok(()));
+        assert!(take_from_limit(&keep, "visa", "shop.example", Some(40.0), now).is_err(), "the day's room is counted");
+        assert_eq!(take_from_limit(&keep, "visa", "other.example", Some(1.0), now), Err(None), "another site has its own");
+        assert_eq!(take_from_limit(&keep, "amex", "shop.example", Some(1.0), now), Err(None), "another card has its own");
+        let file = std::fs::read_to_string(sealed_file(&home)).unwrap();
+        assert!(!file.contains("per_payment") && !file.contains("shop.example\\\"") , "the limits are sealed, not in the clear");
+        set_card_limit(&keep, "visa", "shop.example", 0.0, 0.0, "You").unwrap();
+        assert_eq!(take_from_limit(&keep, "visa", "shop.example", Some(1.0), now), Err(None), "a limit taken away asks again");
+        set_card_limit(&keep, "visa", "shop.example", 5.0, 5.0, "You").unwrap();
+        let _ = remove_card(&keep, "visa");
+        assert!(card_limits(&keep).is_empty(), "a card removed takes its limits with it");
+    }
 
     /// Each exporter names its columns its own way; the columns are found by what their names say. These are the
     /// header rows real exports start with.

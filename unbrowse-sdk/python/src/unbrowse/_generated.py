@@ -330,6 +330,15 @@ class Card(TypedDict):
     name: str
 
 
+class CardLimit(TypedDict):
+    card: str
+    site: str
+    per_payment: float
+    per_day: float
+    day: int
+    spent: float
+
+
 class ChainStatus(TypedDict):
     up: bool
     error: Optional[str]
@@ -1602,6 +1611,8 @@ OWNER_WEB: Dict[str, str] = {
     "bounty_withdraw": "sent",
     "browsers": "sent",
     "call_route": "sent",
+    "card_limit": "asked",
+    "card_limits": "sent",
     "chain_status": "sent",
     "check_route": "sent",
     "choose_browser": "sent",
@@ -1783,6 +1794,14 @@ class OwnerCommands:
     def call_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> OwnerCallResult:
         """Runs a kept route as the owner, with no fee."""
         return self.command("call_route", _args({"id": id}, inputs=inputs))
+
+    def card_limit(self, card: str, site: str, per_payment: float, per_day: float) -> Optional[CardLimit]:
+        """Sets what agents may pay with a card on one site without asking you, a payment and a day (spec §103): past either, or with no amount stated, the node asks. A per_payment of 0 takes the limit away, so every payment asks again."""
+        return self.command("card_limit", {"card": card, "site": site, "per_payment": per_payment, "per_day": per_day})
+
+    def card_limits(self) -> List[CardLimit]:
+        """What agents may pay with each card on each site without asking, and what went out today."""
+        return self.command("card_limits")
 
     def chain_status(self) -> ChainStatus:
         """Whether the chain is up, the network the node runs on, and the contracts it uses there."""
