@@ -355,7 +355,7 @@ fn writes(route: &store::Route) -> bool {
 /// a listing set or ended meanwhile stays as it was set.
 fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
-    let _ = store::update_route(&route.id, |now| {
+    let kept = store::update_route(&route.id, |now| {
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
             now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
@@ -373,6 +373,9 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
             }
         }
     });
+    if let (true, Ok(Some(r))) = (ok, &kept) {
+        crate::learn::try_the_page_again(r);
+    }
 }
 
 /// What a failed call tells its caller: which step failed and how, and of what the site said only the target's own
