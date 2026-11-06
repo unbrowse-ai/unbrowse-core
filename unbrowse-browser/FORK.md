@@ -171,6 +171,10 @@ A dialog pauses its own page, active or not, so the daemon tracks one per page o
 
 The pointer is one for each page, as Chrome has it (`follow_pointer_to_active_page`): a button held on one tab isn't held on another. It records an event only once Chrome took it, and a drag that fails after its press lets go.
 
+## A locator's mark is its own (`native/actions.rs` `located_mark`, `clear_located_mark`)
+
+`nth`, `getbyrole` and the `getby*` locators mark what they find with an attribute and act on what carries it. Upstream's value was always `true`, so a mark left on a page (a click that navigated clears the next page, and the back-forward cache brings the old one back) picked the old element. Each use now has its own value, the mark is set in the selected frame where the action looks, and taking it off waits 500 ms at most: a dialog the action opened gives no answer.
+
 ## A ref lives as long as its document (`native/element.rs` `ref_still_in_its_document`, `native/actions.rs` `forget_document`)
 
 A ref carries the loader of the document a snapshot numbered it in, and is refused as stale once another document is loaded, however that happened: a click that navigated, a form sent, a page's own script. Upstream fell back to role and name, so an old `@e3` pressed the next page's same-named control and reported success. The fallback still serves a node re-rendered in the same document. `setcontent` replaces every node under one loader, so it drops the refs itself. A frame selection goes with its document too (`Page.frameNavigated`, `Page.frameDetached`). `back`, `forward` and `reload` wait for the page to get there instead of a fixed pause, and a navigation or new tab that fails leaves the caller's refs and frame alone. Ref numbers carry on across a session's pages rather than restarting at `e1`.

@@ -11270,6 +11270,7 @@ async fn handle_presentational_getbyrole(
     // later presentational token wrongly win.
     // A function of `root` (the document to search), so it can run against the
     // top document or a selected frame's document, not just the global one.
+    let (id, mark) = located_mark();
     let locate_body = format!(
         r#"(root) => {{
             const VALID_ROLES = new Set(['alert','alertdialog','application','article','banner','blockquote','button','caption','cell','checkbox','code','columnheader','combobox','complementary','contentinfo','definition','deletion','dialog','directory','document','emphasis','feed','figure','form','generic','grid','gridcell','group','heading','img','insertion','link','list','listbox','listitem','log','main','mark','marquee','math','meter','menu','menubar','menuitem','menuitemcheckbox','menuitemradio','navigation','none','note','option','paragraph','presentation','progressbar','radio','radiogroup','region','row','rowgroup','rowheader','scrollbar','search','searchbox','separator','slider','spinbutton','status','strong','subscript','superscript','switch','tab','table','tablist','tabpanel','term','textbox','time','timer','toolbar','tooltip','tree','treegrid','treeitem']);
@@ -11302,7 +11303,7 @@ async fn handle_presentational_getbyrole(
                 // answer a query for none/presentation.
                 if (isPresentational && (isFocusable(el) || el.getAttributeNames().some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
-                el.setAttribute('data-agent-browser-located', 'true');
+                el.setAttribute('data-agent-browser-located', {mark});
                 return true;
             }}
             return false;
@@ -11329,25 +11330,47 @@ async fn handle_presentational_getbyrole(
         ));
     }
 
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
-
-    // Clean up the marker in whichever document it was set in.
-    if let Some(mgr) = state.browser.as_ref() {
-        if let Ok(top_session) = mgr.active_session_id() {
-            let top_session = top_session.to_string();
-            let _ = eval_body_in_active_frame(
-                mgr,
-                state.active_frame_id.as_deref(),
-                &top_session,
-                &state.iframe_sessions,
-                "(root) => { root.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located'); }",
-            )
-            .await;
-        }
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
+}
+
+/// How long taking a mark off may hold a command. The action it served may have left the page held by a dialog, and an
+/// evaluate there gets no answer until the dialog goes, with the daemon's state lock held all that time. It still runs
+/// then: giving up here only stops waiting for it.
+const LOCATED_MARK_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A value for the element a locator found, its own to this use. A mark can outlive its command: a click that navigated
+/// takes it off the next page, so the page keeps it, and the back-forward cache brings that page back. A fixed value
+/// would then pick the old element instead of the one just found, and report success.
+fn located_mark() -> (String, String) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mark = format!("'{id}'");
+    (id, mark)
+}
+
+fn located_selector(id: &str) -> String {
+    format!("[data-agent-browser-located='{id}']")
+}
+
+/// Takes the mark off in the document a locator set it in.
+async fn clear_located_mark(state: &DaemonState, id: &str) {
+    let Some(mgr) = state.browser.as_ref() else { return };
+    let Ok(top_session) = mgr.active_session_id() else { return };
+    let selector = located_selector(id);
+    let body = format!(
+        "(root) => {{ root.querySelector({})?.removeAttribute('data-agent-browser-located'); }}",
+        serde_json::to_string(&selector).unwrap_or_default()
+    );
+    let clearing = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        top_session,
+        &state.iframe_sessions,
+        &body,
+    );
+    let _ = tokio::time::timeout(LOCATED_MARK_CLEANUP_WAIT, clearing).await;
 }
 
 /// Evaluate a `(root) => {...}` body against the active frame's document, or the
@@ -11601,6 +11624,7 @@ async fn handle_semantic_locator(
         .and_then(|v| v.as_str())
         .ok_or(format!("Missing '{}' parameter", param_name))?;
     let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (id, mark) = located_mark();
 
     let match_fn = if exact {
         format!(
@@ -11626,111 +11650,92 @@ async fn handle_semantic_locator(
                 format!("(s) => !!s && s.includes({value_json})")
             };
             format!(
-                r#"(() => {{
+                r#"(root) => {{
                 const matches = {matches_fn};
-                const label = Array.from(document.querySelectorAll('label')).find(el => matches(el.textContent));
+                const label = Array.from(root.querySelectorAll('label')).find(el => matches(el.textContent));
                 if (label) {{
                     const forId = label.getAttribute('for');
-                    const target = forId ? document.getElementById(forId) : label.querySelector('input,select,textarea');
-                    if (target) {{ target.setAttribute('data-agent-browser-located', 'true'); return true; }}
+                    const target = forId ? root.getElementById(forId) : label.querySelector('input,select,textarea');
+                    if (target) {{ target.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 }}
-                const aria = Array.from(document.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
-                if (aria) {{ aria.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                const referenced = Array.from(document.querySelectorAll('[aria-labelledby]')).find(el => {{
+                const aria = Array.from(root.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
+                if (aria) {{ aria.setAttribute('data-agent-browser-located', {mark}); return true; }}
+                const referenced = Array.from(root.querySelectorAll('[aria-labelledby]')).find(el => {{
                     const text = el.getAttribute('aria-labelledby').split(/\s+/)
-                        .map(id => {{ const r = document.getElementById(id); return r ? r.textContent : ''; }})
+                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
                         .join(' ');
                     return matches(text);
                 }});
-                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', 'true'); return true; }}
+                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             )
         }
         "placeholder" => format!(
-            r#"(() => {{
-                const el = document.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "alttext" => format!(
-            r#"(() => {{
-                const el = document.querySelector('img[alt={val}], [alt={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('img[alt={val}], [alt={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "title" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[title={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('[title={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "testid" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[data-testid={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
+            r#"(root) => {{
+                const el = root.querySelector('[data-testid={val}]');
+                if (el) {{ el.setAttribute('data-agent-browser-located', {mark}); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         _ => {
             // "text" strategy
             format!(
-                r#"(() => {{
-                    const all = document.querySelectorAll('*');
+                r#"(root) => {{
+                    const all = root.querySelectorAll('*');
                     for (const el of all) {{
                         if (el.children.length === 0 && {match_fn}) {{
-                            el.setAttribute('data-agent-browser-located', 'true');
+                            el.setAttribute('data-agent-browser-located', {mark});
                             return true;
                         }}
                     }}
                     return false;
-                }})()"#,
+                }}"#,
                 match_fn = match_fn,
             )
         }
     };
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: query,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
+    let located = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        &session_id,
+        &state.iframe_sessions,
+        &query,
+    )
+    .await?;
 
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if !located.as_bool().unwrap_or(false) {
         return Err(format!("No element found by {} '{}'", strategy, value));
     }
 
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
 }
@@ -11771,55 +11776,37 @@ async fn handle_nth(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .and_then(|v| v.as_i64())
         .ok_or("Missing 'index' parameter")?;
 
+    let (id, mark) = located_mark();
     let js = format!(
-        r#"(() => {{
-            const els = document.querySelectorAll({sel});
+        r#"(root) => {{
+            const els = root.querySelectorAll({sel});
             const idx = {idx} < 0 ? els.length + {idx} : {idx};
             if (idx < 0 || idx >= els.length) return false;
-            els[idx].setAttribute('data-agent-browser-located', 'true');
+            els[idx].setAttribute('data-agent-browser-located', {mark});
             return true;
-        }})()"#,
+        }}"#,
         sel = serde_json::to_string(selector).unwrap_or_default(),
         idx = index,
     );
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: js,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
+    let found = eval_body_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        &session_id,
+        &state.iframe_sessions,
+        &js,
+    )
+    .await?;
 
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if !found.as_bool().unwrap_or(false) {
         return Err(format!(
             "No element at index {} for selector '{}'",
             index, selector
         ));
     }
 
-    let located = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, located).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
+    let action_result = execute_subaction(cmd, state, &located_selector(&id)).await;
+    clear_located_mark(state, &id).await;
 
     action_result
 }
