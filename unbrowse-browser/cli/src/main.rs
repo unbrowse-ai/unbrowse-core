@@ -1675,10 +1675,8 @@ fn main() {
     {
         cmd["argv"] = json!(read_batch_stdin(&flags));
     }
-    match cmd.get("action").and_then(|v| v.as_str()) {
-        Some("read") => cmd["tls"] = json!(tls::session_options(&flags, &flags.session)),
-        Some("close") => tls::clear_session(&flags.session),
-        _ => {}
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("read") {
+        cmd["tls"] = json!(tls::session_options(&flags, &flags.session));
     }
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -1862,6 +1860,22 @@ fn main() {
         no_console: flags.no_console,
         plugins: Some(plugin_registry_json.as_str()),
     };
+
+    // A close with nothing to close: starting a daemon to close it would only start and stop one.
+    if nothing_to_close(
+        cmd.get("action").and_then(|v| v.as_str()),
+        connection::daemon_ready(&flags.session),
+        connection::session_held(&flags.session),
+    ) {
+        tls::clear_session(&flags.session);
+        let resp = connection::Response {
+            success: true,
+            data: Some(json!({ "closed": true })),
+            ..Default::default()
+        };
+        print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+        return;
+    }
 
     let daemon_result = match ensure_daemon(&flags.session, &daemon_opts) {
         Ok(result) => result,
@@ -2278,11 +2292,26 @@ fn send_command_with_respawn(
     if closing {
         if let Ok(resp) = &result {
             if resp.success && closed_the_browser(resp) {
-                connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5));
+                // The trust goes with the session, so only once the session has: a close that asked for a yes, or
+                // failed, leaves the session and what it trusts as they were.
+                tls::clear_session(session);
+                if !connection::wait_for_daemon_exit(session, pid, std::time::Duration::from_secs(5)) {
+                    eprintln!(
+                        "{} The browser closed, but session '{}' is taking a while to leave: the next command may have to wait for it",
+                        color::warning_indicator(),
+                        session
+                    );
+                }
             }
         }
     }
     result
+}
+
+/// Whether a close finds no daemon: nothing answers, and no live process holds the session. One that holds it without
+/// answering is still there to be stopped.
+fn nothing_to_close(action: Option<&str>, ready: bool, held: bool) -> bool {
+    action == Some("close") && !ready && !held
 }
 
 /// A close that shut the daemon's browser down (`{"closed": true}`), not one
@@ -2378,10 +2407,8 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
-        match parsed.get("action").and_then(|v| v.as_str()) {
-            Some("read") => parsed["tls"] = json!(tls::session_options(flags, &flags.session)),
-            Some("close") => tls::clear_session(&flags.session),
-            _ => {}
+        if parsed.get("action").and_then(|v| v.as_str()) == Some("read") {
+            parsed["tls"] = json!(tls::session_options(flags, &flags.session));
         }
 
         let action = parsed
