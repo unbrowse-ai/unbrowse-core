@@ -25,6 +25,10 @@ pub struct Field {
     /// The whole value, when it reads as an address with a query: an example is cut short, and a query sits at the end.
     #[serde(skip)]
     pub asking: Option<String>,
+    /// The example's text, whole: an example is cut short, and what a record says back of a search can sit past the cut
+    /// ("ASOS DESIGN satin midi slip dress").
+    #[serde(skip)]
+    pub whole: Option<String>,
 }
 
 /// Asks for the whole answer, in a call's `fields`.
@@ -115,14 +119,16 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
     let path = if path.is_empty() { "." } else { path };
     let (kind, example) = kind_of(v);
     let asking = v.as_str().filter(|s| s.contains('?') && !s.contains(char::is_whitespace)).map(String::from);
+    let whole = v.as_str().filter(|s| s.chars().count() <= LONG_TEXT && addresses(s).is_empty()).map(|s| s.to_lowercase());
     match out.iter_mut().find(|f| f.path == path) {
         Some(f) if f.kind == "empty" && kind != "empty" => {
             f.kind = kind;
             f.example = example;
             f.asking = asking;
+            f.whole = whole;
         }
         Some(_) => {}
-        None => out.push(Field { path: path.to_string(), kind, example, asking }),
+        None => out.push(Field { path: path.to_string(), kind, example, asking, whole }),
     }
 }
 
@@ -263,8 +269,9 @@ fn keys(path: &str) -> Vec<&str> {
 /// The rule `defaults` chooses by, as a number a route's saved defaults are stamped with: raise it whenever `defaults`
 /// would choose otherwise for the same answer, and every route's defaults are chosen again once. 2: a list of records
 /// beats counts as rich as it, and a name written as text names the record (2026-11-06). 3: a list that leads back to the
-/// page is its menu, not its records (2026-11-07).
-pub const DEFAULTS_RULE: u32 = 3;
+/// page is its menu, not its records (2026-11-07). 4: a record says back the search in the whole text it holds, past the
+/// example's cut (2026-11-07).
+pub const DEFAULTS_RULE: u32 = 4;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -385,7 +392,8 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // said back.
     for f in &usable {
         let a_record = main_list.is_none() || !records_of(&f.path).is_empty();
-        if a_record && f.kind != "long text" && f.example.as_deref().is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()))) {
+        let says = |e: &str| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()));
+        if a_record && f.kind != "long text" && f.whole.as_deref().or(f.example.as_deref()).is_some_and(says) {
             keep.push(&f.path);
         }
     }
@@ -683,6 +691,19 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 
 #[cfg(test)]
 mod tests {
+    /// A shop's search for `dress`: each product's name is a description longer than an example, with the word past the
+    /// cut, beside its brand. The description says the search back, so it comes back by default, not only the brand.
+    #[test]
+    fn a_record_says_the_search_back_past_the_example_cut() {
+        let products: Vec<serde_json::Value> = (0..12)
+            .map(|n| serde_json::json!({ "id": 200000 + n, "brandName": "ASOS DESIGN", "description": format!("ASOS DESIGN satin bias cut midi slip dress in shade {n}"), "price": { "current": { "text": format!("£{n}.00") } } }))
+            .collect();
+        let answer = serde_json::json!({ "search": { "products": products, "itemCount": 2000 } });
+        // A goal that names the price keeps it, so what else comes back is what says the search back, and the brand.
+        let chosen = defaults(&paths(&answer), "search ASOS products with their price", &["dress".to_string()]);
+        assert!(chosen.iter().any(|p| p == "search.products[].description"), "{chosen:?}");
+    }
+
     use super::*;
 
     /// A search's answer that describes its filters at length, each leading back to the page, beside results known only
