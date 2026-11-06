@@ -51,7 +51,7 @@ never to broken.
 
 **Built.**
 
-- The body: `recipe::of_route` compiles a route into `unbrowse.recipe/1`, refusing rather than scrubbing a route that
+- The body: `recipe::of_route` compiles a route into `unbrowse.recipe/1` (or `/2` when it has optional inputs or a next page), refusing rather than scrubbing a route that
   would carry anything of the session; `recipe::check` runs on both sides; `recipe::content_id` is `sha256:` over
   canonical JSON. [SHARING.md §1](../SHARING.md#1-routes-as-recipes).
 - Signed listings and posted roots: `listing::publish` (sign, keep, `postRoot`), `listing::verify` (signature against

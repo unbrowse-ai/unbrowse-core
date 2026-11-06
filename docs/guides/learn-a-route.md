@@ -53,3 +53,22 @@ body, one that reaches an excluded site, one you kept off or delisted, or one wh
 `unbrowse share route <id> off`. All of it: [SHARING.md §4](../SHARING.md#4-automatic-sharing).
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever).
+
+## Filters and next pages
+
+A route takes more than the walk asked for when the walk shows it (`crates/learn/src/paging.rs`,
+`crates/learn/src/controls.rs`):
+
+- **From the call's repeats:** a value that climbs is a page number or offset, a value the last answer handed over is a
+  token, and a short value a reader changed is a choice. An opaque value keeps the first call's value.
+- **From a server-rendered page:** its GET form and the links that change one query key say what it takes.
+- **By trying the page:** once a read is learned, the node opens its page in the background and tries its controls one at
+  a time (`learn::try_the_page`), opening collapsed panels and putting each toggle back. It leaves alone a page's header
+  and footer, dialogs, forms that post, sign-in forms and switches.
+
+Trying the page runs in a new, empty browser profile that is thrown away after, because a click on a signed-in page can
+change what an account holds. Nothing there is signed in, so a route that needs a session shows nothing new this way. A
+site that refuses an empty profile shows nothing either.
+
+These are the route's optional inputs, with the values the page offers in `options`. An optional input left unset sends
+the first call's value, or nothing. When an answer is one page of a list, `result.more` holds the inputs that read on.
