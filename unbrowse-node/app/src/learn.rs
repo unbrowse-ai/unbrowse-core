@@ -921,7 +921,9 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
     let sends_asked = asked.iter().filter(|v| v.chars().count() >= 3 && !unbrowse_learn::slots::is_flag(v)).any(|v| {
         unbrowse_learn::trace::carries_whole(e.url.as_str(), v) || e.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v))
     });
-    if sends_asked || shown.says(e) {
+    // A call the page's own script spells (`Shown::asks_for`) is the page filling itself: what it showed as served is
+    // its frame, not the answer.
+    if sends_asked || shown.says(e) || (own && shown.asks_for(e)) {
         return None;
     }
     if shown.judges() {
@@ -2512,6 +2514,227 @@ mod tests {
         // stays browse, not a route.
         let login = walked("GET", "https://the-internet.herokuapp.com/login", r#"<html><body><h2>Login Page</h2><form><input type="text"/><input type="password"/><button>Login</button></form><a href="/">home</a></body></html>"#, true);
         assert!(picked_full("https://the-internet.herokuapp.com/login", "sign in", vec![login]).is_err(), "a bare login form is not a document route");
+    }
+
+    /// A demo bank's accounts overview as it is served: the table's head and foot, its rows left to a script.
+    const OVERVIEW: &str = r#"
+
+
+
+<!-- <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+ -->
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta charset="UTF-8">
+		<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+		<title>ParaBank | Accounts Overview</title>
+		<link href="template.css" rel="stylesheet"
+			type="text/css" />
+		<link href="style.css" rel="stylesheet"
+			type="text/css" />
+		<script src="webjars/jquery/4.0.0/jquery.min.js"></script>
+	</head>
+
+	<body
+		>
+		<div id="mainPanel">
+			
+				
+				
+					
+
+
+
+<div id="topPanel">
+  <a href="admin.htm"><img src="images/clear.gif" width="56" height="42" border="0" class="admin"/></a>
+  <a href="index.htm"><img src="images/logo.gif" alt="ParaBank" width="136" height="31" border="0" class="logo" title="ParaBank"/></a>
+  <p class="caption">Experience the difference</p>
+</div>
+<div id="headerPanel" style="background: url(images/header-customer.jpg) 0 0 no-repeat;">
+  
+
+
+<ul class="leftmenu">
+  <li class="Solutions">Solutions</li>
+  <li><a href="about.htm">About Us</a></li>
+  <li><a href="services.htm">Services</a></li>
+  <li><a href="http://www.parasoft.com/jsp/products.jsp">Products</a></li>
+  <li><a href="http://www.parasoft.com/jsp/pr/contacts.jsp">Locations</a></li>
+  <li><a href="admin.htm">Admin Page</a></li>
+  
+</ul>
+  
+
+
+<ul class="button">
+  <li class="home"><a href="index.htm">home</a></li>
+  <li class="aboutus"><a href="about.htm">about</a></li>
+  <li class="contact"><a href="contact.htm">contact</a></li>
+</ul>
+</div>
+				
+			
+			<div id="bodyPanel">
+				<div id="leftPanel">
+					
+						
+						
+							
+
+
+<p class="smallText"><b>Welcome</b> Ada Customer</p>
+
+<h2>Account Services</h2>
+
+
+
+<ul>
+  <li><a href="openaccount.htm">Open New Account</a></li>
+  <li><a href="overview.htm">Accounts Overview</a></li>
+  <li><a href="transfer.htm">Transfer Funds</a></li>
+  <li><a href="billpay.htm">Bill Pay</a></li>
+  <li><a href="findtrans.htm">Find Transactions</a></li>
+  <li><a href="updateprofile.htm">Update Contact Info</a></li>
+  <li><a href="requestloan.htm">Request Loan</a></li>
+  <li><a href="logout.htm">Log Out</a></li>
+</ul>
+						
+					
+				</div>
+				<div id="rightPanel">
+					
+
+
+<div id="overviewAccountsApp">
+	<div id="showOverview">
+		<h1 class="title">
+			Accounts Overview
+		</h1>
+		<table id="accountTable" class="gradient-style">
+			<thead>
+				<tr>
+					<th>Account</th>
+					<th>Balance*</th>
+					<th>Available Amount</th>
+				</tr>
+			</thead>
+			<tbody></tbody>
+			<tfoot>
+				<tr>
+					<td colspan="3">*Balance includes deposits that may be subject to holds</td>
+				</tr>
+			</tfoot>
+		</table>
+	</div>
+
+	<div id="showError" style="display: none">
+		<h1 class="title">
+			Error!
+		</h1>
+		<p class="error">
+			An internal error has occurred and has been logged.
+		</p>
+	</div>
+</div>
+
+<script>
+$(document).ready(function() {
+      
+      function formatCurrency(amount) {
+      	if (amount == null) {
+      		return "$0.00";
+      	}
+          amount = parseFloat(amount);
+          var isNegative = amount < 0;
+          amount = Math.abs(amount);
+          var formattedAmount = amount.toFixed(2);
+          formattedAmount = (isNegative ? '-$' : '$') + formattedAmount;
+          return formattedAmount;
+      }
+    
+    var $overviewTable = $('#accountTable tbody');
+    var $showOverview = $('#showOverview');
+    var $showError = $('#showError');
+
+    $.ajax({
+        url: "services_proxy/bank/customers/" + 29528 + "/accounts",
+        type: "GET",
+        timeout: 30000,
+        success: function(response) {
+            var accounts = response;
+            var totalBalance = 0;
+            
+            $.each(accounts, function(index, account) {
+                var availableBalance = account.balance < 0 ? 0 : account.balance;
+                totalBalance += parseFloat(account.balance);
+                
+                var row = '<tr>' +
+                            '<td><a href="activity.htm?id=' + account.id + '">' + account.id + '</a></td>' +
+                            '<td>' + formatCurrency(account.balance) + '</td>' +
+                            '<td>' + formatCurrency(availableBalance) + '</td>' +
+                          '</tr>';
+                          
+                $overviewTable.append(row);
+            });
+            
+            var totalRow = '<tr>' +
+                              '<td align="right"><b>Total</b></td>' +
+                              '<td><b>' + formatCurrency(totalBalance) + '</b></td>' +
+                              '<td>&nbsp;</td>' +
+                            '</tr>';
+                            
+            $overviewTable.append(totalRow);
+            
+            $showOverview.show();
+        },
+        error: function(xhr, status, error) {
+            $showOverview.hide();
+            $showError.show();
+            console.error("Server returned " + status + ": " + error);
+        }
+    });
+});
+</script>
+
+				</div>
+			</div>
+		</div>
+		
+
+
+<div id="footermainPanel">
+  <div id="footerPanel">
+    <ul>
+      <li><a href="index.htm">Home</a>| </li>
+      <li><a href="about.htm">About Us</a>| </li>
+      <li><a href="services.htm">Services</a>| </li>
+      <li><a href="http://www.parasoft.com/jsp/products.jsp">Products</a>| </li>
+      <li><a href="http://www.parasoft.com/jsp/pr/contacts.jsp">Locations</a>| </li>
+      <li><a href="sitemap.htm">Site Map</a>| </li>
+      <li><a href="contact.htm">Contact Us</a></li>
+    </ul>
+    <p class="copyright">&copy; Parasoft. All rights reserved.</p>
+    <ul class="visit">
+      <li>Visit us at:</li>
+      <li><a href="http://www.parasoft.com/" target="_blank">www.parasoft.com</a></li>
+    </ul>
+  </div>
+</div>
+	</body>
+</html>
+"#;
+
+    /// A signed-in page that fills its table from the site's own call answers a goal for that table with the call.
+    /// The walk that exposed it: a demo bank's accounts overview, whose rows come from
+    /// `/services_proxy/bank/customers/{id}/accounts` (id, type, balance), answered "needs clicks or typing".
+    #[test]
+    fn a_table_filled_by_the_sites_own_call_is_answered_by_it() {
+        let doc = walked("GET", "https://bank.example/parabank/overview.htm", OVERVIEW, true);
+        let accounts = walked("GET", "https://bank.example/parabank/services_proxy/bank/customers/29528/accounts", r#"[{"id":36210,"customerId":29528,"type":"CHECKING","balance":400.50},{"id":36321,"customerId":29528,"type":"SAVINGS","balance":115.00}]"#, false);
+        let got = picked_full("https://bank.example/parabank/overview.htm", "list my account balances", vec![doc, accounts]);
+        assert_eq!(got.as_deref(), Ok("GET /parabank/services_proxy/bank/customers/29528/accounts"), "{got:?}");
     }
 
     /// A goal that asks for a change is never answered by loading the page: its form page, however much it shows, is

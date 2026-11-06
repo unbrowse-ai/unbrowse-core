@@ -23,6 +23,8 @@ const MOST_VALUES: usize = 4000;
 #[derive(Clone, Debug, Default)]
 pub struct Shown {
     text: String,
+    /// The documents as served, scripts and all, in lower case: where a page that fills itself spells what it asks for.
+    served: String,
     words: usize,
     subject: Vec<String>,
     names: Vec<String>,
@@ -32,11 +34,14 @@ impl Shown {
     /// What the page at `url` showed: its documents among `pages`, and `read`, what the agent read off it.
     pub fn of<'e>(pages: impl IntoIterator<Item = &'e Exchange>, read: &[String], url: &str) -> Shown {
         let mut text = String::new();
+        let mut served = String::new();
         for e in pages {
             let body = e.response_body.as_deref().unwrap_or_default();
             if crate::page::is_html(body) {
                 text.push_str(&content(body));
                 text.push('\n');
+                served.push_str(&body.to_lowercase());
+                served.push('\n');
             }
         }
         for r in read {
@@ -59,7 +64,32 @@ impl Shown {
             }
         }
         subject.retain(|w| !names.contains(w) && !w.is_empty());
-        Shown { text, words, subject, names }
+        Shown { text, served, words, subject, names }
+    }
+
+    /// Whether the page's own document asks for `e` by itself: its scripts spell the call's address, piece by piece
+    /// around the ids in it, and hold those ids. A page that fills a table from such a call (`"/customers/" + 29528 +
+    /// "/accounts"`) shows only the table's head until the call answers, so what it showed as served is no measure of
+    /// the call: the page named it. The first piece may drop the leading segments the page's own address supplies
+    /// (a relative address), keeping two at least; every other piece stands whole.
+    pub fn asks_for(&self, e: &Exchange) -> bool {
+        let segs: Vec<String> = e.url.path_segments().into_iter().flatten().filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect();
+        let id = |s: &str| s.chars().any(|c| c.is_ascii_digit()) && (s.chars().all(|c| c.is_ascii_digit()) || s.chars().count() >= 8);
+        let mut pieces: Vec<Vec<&str>> = vec![Vec::new()];
+        let mut ids: Vec<&str> = Vec::new();
+        for s in &segs {
+            if id(s) {
+                ids.push(s);
+                pieces.push(Vec::new());
+            } else {
+                pieces.last_mut().expect("a piece").push(s);
+            }
+        }
+        pieces.retain(|p| !p.is_empty());
+        let Some((first, rest)) = pieces.split_first() else { return false };
+        let spelled_first = (0..first.len()).filter(|&k| first.len() - k >= 2).any(|k| self.served.contains(&first[k..].join("/")));
+        let spelled_rest = rest.iter().all(|p| self.served.contains(&format!("/{}", p.join("/"))));
+        spelled_first && spelled_rest && ids.iter().all(|i| self.served.contains(i))
     }
 
     /// Whether the page showed enough to judge a call by.
@@ -254,4 +284,19 @@ mod tests {
         assert!(!shown.says(&exchange("https://api.shop.example/x", "application/json", r#"{"kind":"desk"}"#)));
         assert!(!shown.says(&exchange("https://api.shop.example/x", "application/json", r#")]}' [["abc"]]"#)), "an answer that isn't JSON says nothing");
     }
+    /// A page that fills its table from its own call spells the call in its script: the call is the page's own,
+    /// whatever the served page showed. One whose script names another address, or holds another id, doesn't.
+    #[test]
+    fn a_page_asks_for_the_call_its_script_spells() {
+        let page = r#"<html><body><table id="t"><thead><tr><th>Account</th><th>Balance</th></tr></thead><tbody></tbody></table>
+            <script>$.ajax({ url: "services_proxy/bank/customers/" + 29528 + "/accounts", type: "GET" });</script></body></html>"#;
+        let doc = exchange("https://bank.example/parabank/overview.htm", "text/html", page);
+        let shown = Shown::of([&doc], &[], "https://bank.example/parabank/overview.htm");
+        let call = |u: &str| exchange(u, "application/json", "[]");
+        assert!(shown.asks_for(&call("https://bank.example/parabank/services_proxy/bank/customers/29528/accounts")));
+        assert!(!shown.asks_for(&call("https://bank.example/parabank/services_proxy/bank/customers/11111/accounts")), "another id");
+        assert!(!shown.asks_for(&call("https://bank.example/parabank/services_proxy/bank/customers/29528/loans")), "another address");
+        assert!(!shown.asks_for(&call("https://bank.example/collect")), "one segment is nothing spelled");
+    }
+
 }
