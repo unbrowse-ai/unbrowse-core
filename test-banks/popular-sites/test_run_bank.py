@@ -29,6 +29,7 @@ from run_bank import (
     pick_sample,
     problems,
     read_answer,
+    record_title,
     run_site,
     shorten,
     step_that_writes,
@@ -145,6 +146,34 @@ class EvidenceTests(unittest.TestCase):
         read = read_answer({"meta": {"total": 2}, "data": {"items": [{"title": "Steel kettle", "id": 1}, {"title": "Glass kettle", "id": 2}]}})
         self.assertEqual((read["kind"], read["count"]), ("records", 2))
         self.assertEqual(read["lines"], ["Steel kettle", "Glass kettle"])
+
+    def test_a_product_is_named_by_its_title_not_the_brand_beside_it(self):
+        product = {"item": {"primary_brand": {"name": "Owala"}, "product_description": {"title": "Owala 24 oz water bottle"}}, "fulfillment": {"product_id": "9"}}
+        self.assertEqual(record_title(product), "Owala 24 oz water bottle")
+
+    def test_a_records_own_name_beats_a_title_deeper_in_it(self):
+        self.assertEqual(record_title({"name": "Ana Lim", "profile": {"title": "Ms"}}), "Ana Lim")
+
+    def test_of_two_lists_as_long_the_one_that_names_itself_is_the_records(self):
+        slots = [{"component_id": f"950463{n}-sponsored-{n}"} for n in range(3)]
+        products = [{"item": {"product_description": {"title": f"LEGO set {n}"}}} for n in range(3)]
+        for answer in ({"layout": slots, "data": products}, {"data": products, "layout": slots}):
+            self.assertEqual(read_answer(answer)["lines"], ["LEGO set 0", "LEGO set 1", "LEGO set 2"])
+
+    def test_a_list_with_text_beats_a_longer_list_known_only_by_ids(self):
+        pins = [{"id": f"e1_AfqPShz{n}jKlSE0u0kXU4eGV9N3", "images": {"orig": {"url": f"https://img.test/{n}.jpg"}}} for n in range(25)]
+        guides = [{"term": f"kitchen {w}", "image_medium_url": f"https://img.test/{w}.jpg"} for w in ("cabinets", "islands", "tiles")]
+        for answer in ({"results": pins, "rankedGuides": guides}, {"rankedGuides": guides, "results": pins}):
+            self.assertEqual(read_answer(answer)["lines"], ["kitchen cabinets", "kitchen islands", "kitchen tiles"])
+
+    def test_ids_alone_are_still_read_when_nothing_has_text(self):
+        pins = [{"id": f"e1_AfqPShz{n}jKlSE0u0kXU4eGV9N3", "images": {"orig": {"url": f"https://img.test/{n}.jpg"}}} for n in range(25)]
+        self.assertEqual(read_answer({"results": pins})["count"], 25)
+
+    def test_of_two_lists_with_text_the_longer_is_the_records(self):
+        crumbs = [{"title": w} for w in ("Home", "Lamps", "Brass")]
+        items = [{"title": f"Brass lamp {n}"} for n in range(9)]
+        self.assertEqual(read_answer({"crumbs": crumbs, "items": items})["count"], 9)
 
     def test_a_record_with_obfuscated_keys_is_named_by_its_longest_text(self):
         read = read_answer({"A": [{"C": "Blue Film Poster", "A?": "A", "K": {"A?": "A"}}, {"C": "Modern Poster", "A?": "A"}]})
