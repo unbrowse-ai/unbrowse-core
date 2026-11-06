@@ -176,6 +176,12 @@ release would hold them off the network with nothing to update to. A release's `
 waits in the targets (`min_wanted`) and applies when stable reaches it, by the daily refresh or by `promote`. Until
 then nodes on canary still meet older nodes.
 
+A halt runs at once, in a queue of its own: every other change waits for a release to finish, and GitHub keeps only the
+newest pending run of a queue, so a halt behind a release could be replaced by the next merge. If a release is publishing
+at that moment, each signed the same metadata version and npm takes one. When the release loses, its `npm` job fails
+with `other bytes`: rerun its `Sign the update metadata` job, and it signs on top of the halt. When the halt loses, its
+run goes red with the same message: run it again straight away.
+
 **Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
 <name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
 xxd -p -c 64` prints):
