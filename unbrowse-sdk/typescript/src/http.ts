@@ -1,19 +1,10 @@
-export const DEFAULT_NODE = "http://127.0.0.1:7788";
+import { DEFAULT_PORT, ERRORS } from "./generated.js";
+
+export const DEFAULT_NODE = `http://127.0.0.1:${DEFAULT_PORT}`;
 
 /**
- * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`:
- *
- * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed
- * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum
- * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
- * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
- * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
- * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
- * - `browser_missing` (422, named by the node): the goal needs the node's browser and the node has none (or the call
- *   said `browser: "never"`); `BrowserMissingError` says what's missing and how to get it
- * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
- * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
+ * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`, or from the
+ * code its body names. Each code, its status, its class and what it means are the node's: `ERRORS` (agent-api.json).
  */
 export class UnbrowseError extends Error {
   constructor(
@@ -82,36 +73,32 @@ export class NodeConnectionError extends UnbrowseError {}
 /** Status 0: the node didn't answer in time. Also a `NodeConnectionError`. */
 export class NodeTimeoutError extends NodeConnectionError {}
 
-const CLASSES: Record<string, typeof UnbrowseError> = {
-  bad_request: BadRequestError,
-  unauthorized: AuthenticationError,
-  payment_required: PaymentRequiredError,
-  forbidden: PermissionDeniedError,
-  not_found: NotFoundError,
-  conflict: ConflictError,
-  unprocessable: UnprocessableEntityError,
-  browser_missing: BrowserMissingError,
-  unavailable: NodeUnavailableError,
-  unreachable: NodeConnectionError,
-  timeout: NodeTimeoutError,
+/** The classes by their names in `ERRORS`. */
+const BY_NAME: Record<string, typeof UnbrowseError> = {
+  BadRequestError,
+  AuthenticationError,
+  PaymentRequiredError,
+  PermissionDeniedError,
+  NotFoundError,
+  ConflictError,
+  UnprocessableEntityError,
+  BrowserMissingError,
+  NodeUnavailableError,
+  NodeConnectionError,
+  NodeTimeoutError,
 };
+
+const CLASSES: Record<string, typeof UnbrowseError> = Object.fromEntries(ERRORS.filter((e) => e.class).map((e) => [e.code, BY_NAME[e.class]]));
 
 /** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
 export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
   return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
 }
 
-const CODES: Record<number, string> = {
-  400: "bad_request",
-  401: "unauthorized",
-  402: "payment_required",
-  403: "forbidden",
-  404: "not_found",
-  409: "conflict",
-  422: "unprocessable",
-  502: "bad_gateway",
-  503: "unavailable",
-};
+/** Each status the node answers with, as its code: the first `ERRORS` names for it (422 is `unprocessable` unless the
+ * body names `browser_missing`). */
+const CODES: Record<number, string> = {};
+for (const e of ERRORS) if (e.status > 0 && !(e.status in CODES)) CODES[e.status] = e.code;
 
 export function env(name: string): string | undefined {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
