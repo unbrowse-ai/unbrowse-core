@@ -107,8 +107,27 @@ pub struct Node {
 
 type St<'a> = &'a Arc<Node>;
 
+/// Holds the first run's lock on this home while the key is made: `first-key.lock`, dropped with the file. Without it,
+/// two programs starting for the first time (the node and `unb`, say) each find no key and each make one, and their
+/// writes can interleave: the key of one beside the seed words of the other, and one of them running on a key the store
+/// no longer holds. A lock that can't be had is no reason to refuse a key, so it is passed over.
+fn first_run_lock() -> Option<std::fs::File> {
+    let path = store::home().join("first-key.lock");
+    std::fs::create_dir_all(store::home()).ok()?;
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// The root key's identity, making the key on a first run. `load_or_create` looks in the store again once it has the
+/// lock, so whoever waited on another's first run takes that key. A key already there needs no lock.
+fn first_key(store: &dyn KeyStore) -> Result<unbrowse_core::Identity, String> {
+    let _first = matches!(store.get(), Ok(None)).then(first_run_lock);
+    load_or_create(store).map_err(|e| e.to_string())
+}
+
 fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
-    let id = load_or_create(store).map_err(|e| e.to_string())?;
+    let id = first_key(store)?;
     link::set_node(&id.address.to_checksum());
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
@@ -745,7 +764,7 @@ fn root_address(keys: &dyn KeyStore) -> Result<Option<String>, String> {
     if keys.get().map_err(|e| e.to_string())?.is_none() {
         return Ok(None);
     }
-    let id = load_or_create(keys).map_err(|e| e.to_string())?;
+    let id = first_key(keys)?;
     Ok(Some(id.address.to_checksum()))
 }
 
@@ -3681,6 +3700,31 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
+    #[test]
+    fn two_first_runs_make_one_key_with_its_words() {
+        let home = store::scratch_home("first-key");
+        for round in 0..64 {
+            let key = home.join(format!("root-{round}.key"));
+            let both = std::sync::Barrier::new(2);
+            let ids: Vec<String> = std::thread::scope(|s| {
+                let run = || {
+                    store::use_home(&home);
+                    let keys = FileStore::new(key.clone(), None);
+                    both.wait();
+                    first_key(&keys).unwrap().address.to_checksum()
+                };
+                let (a, b) = (s.spawn(run), s.spawn(run));
+                vec![a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_eq!(ids[0], ids[1], "round {round}: each run took another key");
+            let keys = FileStore::new(key, None);
+            let words = keys.seed().unwrap().expect("its seed words");
+            let made = unbrowse_core::seed::key_of(&words).unwrap();
+            assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
+        }
+    }
+
     use super::*;
 
     #[test]
