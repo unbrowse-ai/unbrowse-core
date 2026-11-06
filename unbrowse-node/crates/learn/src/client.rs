@@ -48,12 +48,15 @@ pub struct RouteClient {
     judged_write: bool,
     /// Whose rule every request of the call is held to: whose route this is.
     egress: crate::egress::Egress,
+    /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
+    /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
+    sign_in: Option<SignIn>,
 }
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
+        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -101,6 +104,18 @@ impl RouteClient {
         self
     }
 
+    /// How to sign the site in again. A route this node didn't learn itself never takes one: it never runs in the
+    /// browser, and the owner's login is never spent on someone else's route.
+    pub fn with_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
+        self.sign_in = sign_in.filter(|_| self.egress == crate::egress::Egress::Own);
+        self
+    }
+
+    /// Takes in a session the browser earned since this client read its jar.
+    pub fn absorb(&mut self, jar: HashMap<String, String>) {
+        self.jar.extend(jar);
+    }
+
     pub fn with_session_store(mut self, dir: impl Into<PathBuf>) -> Self {
         self.store = Some(dir.into());
         self.load_jar();
@@ -119,6 +134,7 @@ impl RouteClient {
         static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.browser = host.map(|host| BrowserMint {
+            try_controls: false,
             frames: None,
             browser: browser.to_string(),
             cdp_endpoint: None,
@@ -274,12 +290,26 @@ impl RouteClient {
             return (first, first_ledger);
         };
         let home = self.home().map(|(_, h)| h);
-        let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
+        if self.browser.is_none() {
+            return (first, first_ledger);
+        }
         // One re-walk per site at a time: a burst of calls that all fail must not open a browser each.
         let Some(_healing) = HealGuard::take(&root) else {
             eprintln!("   [heal] {root} is already being re-walked; this call fails instead of opening another browser");
             return (first, first_ledger);
         };
+        // An answer that says the session is gone wants signing in, not a re-walk: a walk signed out reads the signed-out
+        // page. A retry that may have written stands as it is, as anywhere else.
+        if first.as_ref().err().is_some_and(session_gone) {
+            if let Some(jar) = self.sign_in.as_mut().and_then(|sign_in| sign_in()) {
+                self.jar.extend(jar);
+                let (again, ledger) = self.run(inputs);
+                if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
+                    return (again, ledger);
+                }
+            }
+        }
+        let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
         let sighting = mint.sight(&root);
         let _ = std::fs::remove_dir_all(&mint.capture_dir);
         let sighting = match sighting {
@@ -624,6 +654,15 @@ pub fn secure_context(url: &url::Url) -> bool {
 /// Whether a call in a heal's fresh walk is the route's target again: the same method, on the route's own origin,
 /// at a path that still holds the route's distinctive fragment. A call on another host the page also made is never
 /// it, however its path reads.
+/// What signs a site in again: the session it earned, or None when it didn't.
+pub type SignIn = Box<dyn FnMut() -> Option<HashMap<String, String>> + Send>;
+
+/// Whether an answer says the session is gone, rather than that the site moved: a refusal, a value only a session
+/// holds, or a page that isn't the answer (a sign-in the site sent the call to).
+fn session_gone(e: &ReplayError) -> bool {
+    matches!(e, ReplayError::Failed { status: 401 | 403, .. } | ReplayError::MissingMinted(_) | ReplayError::NotAnAnswer { .. })
+}
+
 fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
     ex.method == method && origin_of(ex.url.as_str()) == origin && ex.url.path().contains(frag)
 }
@@ -637,6 +676,16 @@ fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
     for f in o.fields.iter().filter(|f| matches!(f.class, crate::graph::Class::Input { .. })) {
         match n.fields.iter_mut().find(|nf| nf.loc == f.loc) {
             Some(nf) => nf.class = f.class.clone(),
+            // A walk that didn't use a filter or turn a page doesn't send it, and the site still takes it: an optional
+            // input goes back where it was.
+            None if matches!(f.class, crate::graph::Class::Input { optional: true, .. }) => {
+                if let crate::graph::Class::Input { name, .. } = &f.class {
+                    crate::paging::place_optional(n, &f.loc, name, None);
+                }
+                if let Some(nf) = n.fields.iter_mut().find(|nf| nf.loc == f.loc) {
+                    nf.class = f.class.clone();
+                }
+            }
             None => return false,
         }
     }
@@ -648,6 +697,48 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use crate::trace::{Exchange, Trace};
+
+    /// A heal's walk used no filter, and the site still takes one: it goes back, and the heal isn't refused for it.
+    #[test]
+    fn a_heal_keeps_an_input_the_walk_left_out() {
+        let page = |url: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(r#"{"items":[1]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let graph = |url: &str| build(&[Trace { exchanges: vec![page(url)], inputs: Vec::new() }], |_| true).unwrap();
+        let mut old = graph("https://shop.example/api");
+        crate::paging::place_optional(old.steps.last_mut().unwrap(), &Loc::Query("sort".into()), "sort", None);
+        let mut new = graph("https://shop.example/api");
+        assert!(carry_inputs(&old, &mut new));
+        assert!(new.steps[0].fields.iter().any(|f| f.loc == Loc::Query("sort".into()) && matches!(f.class, crate::graph::Class::Input { optional: true, .. })));
+    }
+
+    /// The owner's login is theirs: a route that came from another node never spends it, whatever a caller hands it.
+    #[test]
+    fn someone_elses_route_never_signs_in() {
+        let g = Graph { steps: Vec::new(), provisional: false, page_origin: None };
+        let client = RouteClient::new(g.clone()).with_egress(crate::egress::Egress::Foreign).with_sign_in(Some(Box::new(|| None)));
+        assert!(client.sign_in.is_none());
+        assert!(RouteClient::new(g).with_sign_in(Some(Box::new(|| None))).sign_in.is_some());
+    }
+
+    /// Only an answer that says the session is gone asks for a sign-in: a site that moved, or a bad value, isn't one.
+    #[test]
+    fn a_sign_in_is_for_a_session_gone() {
+        let failed = |status| ReplayError::Failed { step: 0, url: String::new(), status, body: String::new() };
+        assert!(session_gone(&failed(401)) && session_gone(&failed(403)));
+        assert!(session_gone(&ReplayError::NotAnAnswer { status: 200, why: String::new() }));
+        assert!(!session_gone(&failed(404)) && !session_gone(&failed(500)));
+        assert!(!session_gone(&ReplayError::MissingInput("q".into())));
+    }
 
     /// A heal walks the page with its example query; the caller's input goes back where the old route had it,
     /// so the healed call answers the caller's query, not the example's.
@@ -670,7 +761,7 @@ mod tests {
         };
         let mut old = build(&[search("alloy")], |ex| ex.url.path().contains("crates")).unwrap();
         let q = old.steps.last_mut().unwrap().fields.iter_mut().find(|f| f.loc == Loc::Query("q".into())).unwrap();
-        q.class = crate::graph::Class::Input { name: "q".into(), secret: false, default: Some("alloy".into()) };
+        q.class = crate::graph::Class::Input { name: "q".into(), secret: false, default: Some("alloy".into()), optional: false };
         let mut healed = build(&[search("tauri")], |ex| ex.url.path().contains("crates")).unwrap();
         assert!(carry_inputs(&old, &mut healed));
         let f = healed.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("q".into())).unwrap();

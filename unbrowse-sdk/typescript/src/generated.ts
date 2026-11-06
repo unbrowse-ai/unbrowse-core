@@ -177,6 +177,7 @@ export type CallResult = {
   fields?: Fields | null;
   ignored_inputs?: string[];
   inputs?: string[];
+  more?: Record<string, string>;
   bounties?: BountyAsks;
   network?: {
     entry_id: string;
@@ -607,7 +608,14 @@ export type RouteChain = {
 };
 export type RouteEntries = { site: string; what: string; default: string | null; entries: EntryStanding[] };
 export type RouteFailure = { route_id: string; error: string | null } | { entry_id: string; error: string | null };
-export type RouteInput = { name: string; default: string | null; secret: boolean; kind?: "text" | "file" };
+export type RouteInput = {
+  name: string;
+  default: string | null;
+  secret: boolean;
+  kind?: "text" | "file";
+  optional?: boolean;
+  options?: { value: string; label?: string }[];
+};
 export type RouteStake = {
   staked: number;
   counts: boolean;

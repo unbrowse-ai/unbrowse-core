@@ -29,6 +29,10 @@ use crate::store;
 /// What a body says it is: a recipe in this format, version 1.
 pub const FORMAT: &str = "unbrowse.recipe/1";
 
+/// A body that also says how to read on, or takes optional inputs. A route with neither compiles to version 1, byte for
+/// byte, so its identifier doesn't change.
+pub const FORMAT_2: &str = "unbrowse.recipe/2";
+
 /// The prefix of a content identifier, naming its hash.
 pub const HASH_PREFIX: &str = "sha256:";
 
@@ -56,6 +60,9 @@ pub struct Recipe {
     pub browser_assisted: bool,
     /// The setup graph: every step in the order it runs, the target last.
     pub steps: Vec<RecipeStep>,
+    /// How the call reads on to its list's next page (version 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<unbrowse_learn::paging::Paging>,
 }
 
 /// One value the caller supplies.
@@ -68,6 +75,15 @@ pub struct Param {
     /// Its JSON type where the route says one (a body leaf), else `string`.
     #[serde(rename = "type")]
     pub kind: String,
+    /// A caller needn't give it (version 2): left out, `default` goes, or nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// What the call sends when a caller gives nothing: the page's own value, as a constant would be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// The values the page offers. Only on a call that needs no session: a signed-in page's list may be the reader's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<unbrowse_learn::controls::Choice>,
 }
 
 /// The kind of session a call needs (R2.2): none, the site's cookies, or a bearer token in `authorization`. The
@@ -257,15 +273,25 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let mut params: Vec<Param> = Vec::new();
     let mut add_param = |name: &str, secret: bool, kind: String| match params.iter_mut().find(|p| p.name == name) {
         Some(p) => p.secret |= secret,
-        None => params.push(Param { name: name.into(), secret, kind }),
+        None => params.push(Param { name: name.into(), secret, kind, optional: false, default: None, options: Vec::new() }),
     };
+    let mut optional: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut steps = Vec::with_capacity(route.graph.steps.len());
     for (n, step) in route.graph.steps.iter().enumerate() {
         let mut fields = Vec::with_capacity(step.fields.len());
         for f in &step.fields {
             let at = format!("step {} {}", n + 1, f.loc);
             let from = match &f.class {
-                Class::Input { name, secret, default } => {
+                // An optional input's default is the page's own value, held to what a constant is held to.
+                Class::Input { name, secret: false, default, optional: true } => {
+                    if let Some(d) = default {
+                        unsourced(&at, &f.loc, d, detect)?;
+                    }
+                    add_param(name, false, type_at(step, &f.loc));
+                    optional.insert(name.clone(), default.clone());
+                    Source::Param { name: name.clone() }
+                }
+                Class::Input { name, secret, default, .. } => {
                     removed.extend(default.iter().map(|d| (d.clone(), at.clone())));
                     add_param(name, *secret, type_at(step, &f.loc));
                     Source::Param { name: name.clone() }
@@ -329,8 +355,19 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     } else {
         SessionType::None
     };
+    for p in &mut params {
+        if let Some(default) = optional.get(&p.name) {
+            p.optional = true;
+            p.default = default.clone();
+            if session == SessionType::None {
+                p.options = route.inputs.iter().find(|i| i.name == p.name).map(|i| i.options.clone()).unwrap_or_default();
+            }
+        }
+    }
+    let extended = route.paging.is_some() || !optional.is_empty();
     let recipe = Recipe {
-        format: FORMAT.into(),
+        format: if extended { FORMAT_2 } else { FORMAT }.into(),
+        paging: route.paging.clone(),
         site: route.site.clone(),
         method: target.method.clone(),
         endpoint: target.url.clone(),
@@ -377,8 +414,16 @@ fn without_shapes(r: &Recipe) -> Value {
 /// runs: it is a recipe of this format; no cookie travels with a value; no credential field holds a value the site
 /// doesn't serve publicly; no header holds a token with no public source; and no string in it names a vault login.
 pub fn check(r: &Recipe) -> Result<(), String> {
-    if r.format != FORMAT {
+    if r.format != FORMAT && r.format != FORMAT_2 {
         return Err(format!("not a recipe this client reads ({})", r.format));
+    }
+    for p in &r.params {
+        if p.secret && (p.optional || p.default.is_some() || !p.options.is_empty()) {
+            return Err(refuse(format!("{} is a secret with a value in the body", p.name)));
+        }
+        if let Some(d) = &p.default {
+            unsourced(&format!("input {}", p.name), &Loc::Query(p.name.clone()), d, false)?;
+        }
     }
     for (n, s) in r.steps.iter().enumerate() {
         for f in &s.fields {
@@ -592,6 +637,7 @@ pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> 
 fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
     let secret: HashMap<&str, bool> = recipe.params.iter().map(|p| (p.name.as_str(), p.secret)).collect();
+    let optional: HashMap<&str, Option<&String>> = recipe.params.iter().filter(|p| p.optional).map(|p| (p.name.as_str(), p.default.as_ref())).collect();
     let steps: Vec<Step> = recipe
         .steps
         .iter()
@@ -607,7 +653,7 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
                 .map(|f| Field {
                     loc: f.loc.clone(),
                     class: match &f.from {
-                        Source::Param { name } => Class::Input { name: name.clone(), secret: secret.get(name.as_str()).copied().unwrap_or(false), default: None },
+                        Source::Param { name } => Class::Input { optional: optional.contains_key(name.as_str()), name: name.clone(), secret: secret.get(name.as_str()).copied().unwrap_or(false), default: optional.get(name.as_str()).copied().flatten().cloned() },
                         Source::Constant { value, seen_in } => Class::Constant { value: value.clone(), origin: seen_in.clone() },
                         Source::Response { origin } => Class::Derived { origin: origin.clone() },
                         Source::Session { name } => Class::Minted { name: name.clone() },
@@ -630,6 +676,10 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
     let mut route = store::Route::from_graph(id, what, recipe.root.clone(), Graph { steps, provisional: false, page_origin: unbrowse_learn::graph::origin_of(&recipe.root) }).ok_or("the body has no target step")?;
     if route.site != recipe.site || route.site != listing.site {
         return Err("the body calls another site than its listing names".into());
+    }
+    route.paging = recipe.paging.clone();
+    for i in &mut route.inputs {
+        i.options = recipe.params.iter().find(|p| p.name == i.name).map(|p| p.options.clone()).unwrap_or_default();
     }
     route.yours = false;
     route.listing = None;
@@ -1104,4 +1154,45 @@ mod tests {
         assert!(load_body("sha256:00").is_none());
         assert!(save_body(serde_json::to_string_pretty(&recipe).unwrap().as_bytes()).is_err());
     }
+
+    /// A route that reads on keeps doing so on another node: the next page, the filter left unset, and the value the
+    /// page itself sends all come through the body. An option list stays home when the call needs a session.
+    #[test]
+    fn a_body_carries_how_a_call_reads_on() {
+        use unbrowse_learn::paging::{place_optional, Paging};
+        let mut route = store::Route::from_graph("r".into(), "search".into(), "https://shop.example/search".into(), serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "sets_cookie": false, "fields": [
+                { "loc": { "in": "query", "key": "page" }, "class": "input", "name": "page", "secret": false, "default": "1", "optional": true },
+            ] }],
+        })).unwrap()).unwrap();
+        place_optional(route.graph.steps.last_mut().unwrap(), &Loc::Query("sort".into()), "sort", None);
+        route = store::Route { paging: Some(Paging::Count { input: "page".into(), step: 1 }), ..store::Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap() };
+        route.inputs.iter_mut().find(|i| i.name == "sort").unwrap().options = vec![unbrowse_learn::controls::Choice { value: "price".into(), label: Some("Price".into()) }];
+        let r = of_route(&route).unwrap();
+        assert_eq!(r.format, FORMAT_2);
+        assert_eq!(r.paging, route.paging);
+        let page = r.params.iter().find(|p| p.name == "page").unwrap();
+        assert!(page.optional && page.default.as_deref() == Some("1"), "no caller has to name the first page");
+        assert_eq!(r.params.iter().find(|p| p.name == "sort").unwrap().options.len(), 1, "a public call shares what the page offers");
+        check(&r).unwrap();
+        let bytes = canonical_json(&serde_json::to_value(&r).unwrap());
+        let read: Recipe = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, r);
+    }
+
+    #[test]
+    fn a_body_never_says_a_secret_has_a_value() {
+        let mut r = of_route(&store::Route::from_graph("r".into(), "x".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "needs_browser": false, "sets_cookie": false, "fields": [
+                { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" },
+            ] }],
+        })).unwrap()).unwrap()).unwrap();
+        assert_eq!(r.format, FORMAT, "a route with neither stays the version it always was");
+        r.params[0].secret = true;
+        r.params[0].default = Some("hunter2".into());
+        assert!(check(&r).unwrap_err().contains("secret"));
+    }
+
 }
