@@ -92,7 +92,9 @@ node keeps it and answers later prompts itself. A vault login an agent fills arm
 owner with no password and no second factor, so one an agent could make would be a credential stronger than its own
 key. Read the risk before you rely on it, and turn it off for a site with
 `unbrowse passkey never <site>` or everywhere with `passkey off`
-([README](../../README.md#website-passkeys-on-by-default)). Cards are filled by reference
+([README](../../README.md#website-passkeys-on-by-default)). On a site the vault has a login for and no passkey, a passkey
+prompt is refused at once, so the site offers its other ways in (Google's "Try another way") instead of waiting for good;
+the password and any second step are then the site's as usual. Cards are filled by reference
 (`vault:card:<label>:<field>`). Cards are the one payment the node asks about. With no limit set, every checkout asks. Set a
 limit in the app (Vault, Card limits) or with `unbrowse-node vault card limit <card> <site> <per payment> [per day]`, and only
 what costs more than that asks.

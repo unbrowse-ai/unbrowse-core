@@ -23,6 +23,9 @@ captures/
 # design working files
 .taste-skill/
 
+# local audit working files: they stay on the machine and out of commits
+.audit/
+
 # python
 __pycache__/
 *.pyc

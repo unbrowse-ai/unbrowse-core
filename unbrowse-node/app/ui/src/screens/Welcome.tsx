@@ -2,12 +2,13 @@ import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
-import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type AddFunds, type Money } from "../core";
+import { PRIVACY_URL, TERMS_URL, type AddFunds, type Money } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Advanced } from "../parts/Advanced";
 import { Mark, Uni } from "../parts/Uni";
 import { isDevnet, payments } from "../lib/payments";
+import { hasAnswer, keepsOff, termsDue } from "../lib/terms";
 import { usd } from "../lib/money";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
 
@@ -19,21 +20,24 @@ export function Welcome({ onDone }: { onDone: () => void }) {
   const node = useNode();
   const id = node.identity;
   const settings = node.settings.data;
-  const acknowledged = settings?.terms_accepted === TERMS_VERSION;
-  const [stayOff, setStayOff] = useState(settings?.peer_network === false);
+  // None until the owner touches it: settings may not have arrived when this first draws, and a guess from then must
+  // not be saved as their answer.
+  const [choice, setChoice] = useState<boolean | null>(null);
+  const stayOff = keepsOff(choice, settings?.peer_network);
   const [saving, setSaving] = useState<string | null>(null);
 
-  // The node joins the peer network unless the owner keeps it off here (or later in Settings); opening the node records
-  // which version of the terms it was shown, so a new version is shown once.
+  // The node holds off the peer network until the owner answers here (or from a shell): opening the node records that
+  // they were shown the terms it carries, and whether they keep it off. Looking at this screen records nothing.
   const open = async () => {
-    if (settings && (!acknowledged || (settings.peer_network !== false) === stayOff)) {
+    if (settings && hasAnswer(termsDue(settings.terms_accepted, node.info.terms_version), choice)) {
       setSaving("");
       try {
-        await node.saveSettings({ ...settings, terms_accepted: TERMS_VERSION, peer_network: !stayOff });
+        await node.acceptTerms(stayOff);
       } catch (e) {
         setSaving(String(e));
         return;
       }
+      setSaving(null);
     }
     onDone();
   };
@@ -81,14 +85,14 @@ export function Welcome({ onDone }: { onDone: () => void }) {
 
         <div className="flex max-w-(--measure) flex-col gap-3">
           <p className="type-body text-text-2">
-            Once you sign in, your node joins the network, under the{" "}
+            When you open it, your node joins the network, under the{" "}
             <a className="text-text-1 underline" href={TERMS_URL} target="_blank" rel="noreferrer">Terms of Service</a> and{" "}
             <a className="text-text-1 underline" href={PRIVACY_URL} target="_blank" rel="noreferrer">Privacy Policy</a>. Routes go
             straight between nodes run by other people; what your node shares, serves and calls is your responsibility, not
             Unbrowse's.
           </p>
           <label className="flex items-start gap-3 type-body text-text-2">
-            <Checkbox className="mt-1" checked={stayOff} onCheckedChange={(v) => setStayOff(v === true)} />
+            <Checkbox className="mt-1" checked={stayOff} onCheckedChange={(v) => setChoice(v === true)} />
             <span>Keep my node off the network</span>
           </label>
         </div>

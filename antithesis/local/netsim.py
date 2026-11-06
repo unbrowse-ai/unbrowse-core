@@ -181,8 +181,10 @@ class Node:
         (self.data / "settings.json").write_text(json.dumps({
             "map_while_browsing": False, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": self.api,
             "storage_gb": 1.0, "excluded": [], "share_routes": "all", "share_notice_seen": True, "private_network": True,
-            "terms_accepted": "2026-10-29", "peer_network": True, "light": False, "auto_update": False, "passkeys": False,
+            "peer_network": True, "light": False, "auto_update": False, "passkeys": False,
             "passkeys_never": [], "chain": "arc-testnet", "max_fetch_usdc": 0.5}))
+        # The node holds off the network until its terms are acknowledged; a node with no window does it from a shell.
+        subprocess.run([self.binary, "terms", "accept"], env=self.env(), stdout=subprocess.DEVNULL, check=True)
 
     def start(self):
         self.proc = subprocess.Popen([self.binary], env=self.env(), stdout=open(self.home / "node.log", "a"), stderr=subprocess.STDOUT,

@@ -23,8 +23,8 @@ test {
 }
 
 const canned = .{
-    .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true}" },
-    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true}" },
+    .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true,\"terms_version\":\"2026-11-01\"}" },
+    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\"}" },
     .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
@@ -45,6 +45,91 @@ fn snap(t: *ui.Tester, name: []const u8) void {
 
 fn scratch() std.heap.ArenaAllocator {
     return .init(std.testing.allocator);
+}
+
+const terms_text = "{\"version\":\"2026-11-01\",\"terms\":\"# Terms of Service\\n\\nThe node joins the Network.\\nIt runs on\\nyour machine.\",\"privacy\":\"# Privacy Policy\\n\\nWhat leaves this machine.\"}";
+const settings_due = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-10-29\",\"peer_network\":true}";
+const settings_off = "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":null,\"peer_network\":false}";
+
+test "the first-run screen stands before everything until the owner answers, and seeing it answers nothing" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_due);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Before your node joins the network"));
+    try std.testing.expect(!t.hasText("Online"));
+    // The terms can't be answered before they can be read.
+    try std.testing.expect(t.hasText("Reading the terms…"));
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    a.store.put(.terms_text, terms_text);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Version 2026-11-01"));
+    try std.testing.expect(t.hasText("The node joins the Network. It runs on your machine."));
+    try t.clickText("Privacy Policy");
+    t.settle(1);
+    try std.testing.expect(t.hasText("What leaves this machine."));
+    snap(&t, "test-first-run");
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":false}", a.store.lastLog());
+    // The node's answer lifts it.
+    a.store.put(.settings, canned[1][1]);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Before your node joins the network"));
+    try std.testing.expect(t.hasText("Online"));
+}
+
+test "keeping the node off on the first-run screen is the answer the node gets" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_due);
+    a.store.put(.terms_text, terms_text);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try t.clickText("Keep my node off the network");
+    t.settle(1);
+    try std.testing.expect(t.containsText("Routes stay on this computer"));
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
+}
+
+test "an owner already off the network stays off when asked about new terms" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, settings_off);
+    a.store.put(.terms_text, terms_text);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try t.clickText("Open my node");
+    try std.testing.expectEqualStrings("accept_terms {\"keep_off\":true}", a.store.lastLog());
+}
+
+test "a node older than the question asks nothing of the owner" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true}");
+    a.store.put(.settings, settings_due);
+    try std.testing.expect(!a.termsDue());
 }
 
 test "overview shows the node, its routes and what needs a look" {
@@ -68,6 +153,31 @@ test "overview shows the node, its routes and what needs a look" {
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"paused\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"storage_gb\":5") != null);
     snap(&t, "test-overview");
+}
+
+test "Rotate says what it does and moves nothing until the owner confirms" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.vault_list, "[{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Rotate");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try std.testing.expect(t.containsText("The site isn't told"));
+    try t.clickText("Keep this password");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Rotate");
+    t.settle(1);
+    try t.clickText("Rotate password");
+    try std.testing.expectEqualStrings("vault_rotate {\"site\":\"shop.example\",\"account\":\"me\"}", a.store.lastLog());
 }
 
 test "the agent's eye follows a walk and the calls" {
@@ -655,7 +765,7 @@ test "a node that can't start yet says the one amount that starts it; sharing is
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
     // As the node's `money` answers for an empty node: one amount, no breakdown.
     a.store.put(.money, money_empty);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
@@ -896,7 +1006,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2400 });
     defer t.deinit();
@@ -914,7 +1024,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try t.clickText("Turn on");
     try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
     // On, 0 turns it off, with no budget sent.
-    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
     a.auto_stake_field.set("0");
     t.settle(1);
     try t.clickText("Turn off");
@@ -978,7 +1088,7 @@ test "the security hold and verifying are explained where their controls are, un
     try std.testing.expect(!t.hasText("Add to the hold"));
     try std.testing.expect(!t.containsText("Join price"));
     try std.testing.expect(!t.containsText("Delegate"));
-    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
     a.go(.settings);
     a.settings_advanced = true;
     t.settle(1);

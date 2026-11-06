@@ -87,8 +87,10 @@ unbrowse start    # run the node alone, in the foreground (unbrowse-node)
 ```
 
 The window talks to the node over `127.0.0.1` with the owner's token, and closing it leaves the node running for
-agents ([the-app.md](the-app.md)). On a machine no one opens the window on, `unbrowse start` is the node, and its own
-commands (`unbrowse agent new`, `vault`, `session`, `wallet restore` and the rest) run from a shell
+agents ([the-app.md](the-app.md)). Its first-run screen shows the terms and offers keeping the node off the network; the
+node doesn't join until that is answered. On a machine no one opens the window on, `unbrowse start` is the
+node: it serves agents at once and stays off the network, saying why, until you run `unbrowse terms show` and
+`unbrowse terms accept`. Its own commands (`unbrowse agent new`, `vault`, `session`, `wallet restore` and the rest) run from a shell
 ([CLI.md §2](../CLI.md#2-unbrowse-node-commands)). To keep it running, make it a service
 ([OPERATIONS.md §7](../OPERATIONS.md#7-running-a-node-as-a-service)). Run your agents as their own OS user, never as
 yourself: `unbrowse-node agent-user install`, then `unbrowse-node agent-user run -- <agent>`
