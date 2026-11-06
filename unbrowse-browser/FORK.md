@@ -97,7 +97,7 @@ Saved state is found by its whole name, `<restore key>-<session id>`, never by p
 
 ## A network-idle wait reads only its own page (`native/browser.rs` `poll_network_idle`)
 
-The quiet period is measured from the page's own last event, so another tab's traffic can't hold it off. A closed event stream is an error, not idle. Events lost to a full stream clear what was pending, since the finish of a pending request may be among them.
+The quiet period is measured from the page's own last event, so another tab's traffic can't hold it off. A closed event stream is an error, not idle. Events lost to a full stream clear what was pending, since the finish of a pending request may be among them. A wait begun after a click still counts the call that click sent: the connection keeps what each page has in flight (`core/src/cdp/client.rs` `RequestsInFlight`), since CDP can't be asked. An `EventSource` and a call open past 10 s don't count: a page keeps those for as long as it lives, and a wait would never end.
 
 ## One browser's state is one value (`native/actions.rs` `PerBrowser`, `relaunch_browser`, `auth_challenge_answer`)
 
