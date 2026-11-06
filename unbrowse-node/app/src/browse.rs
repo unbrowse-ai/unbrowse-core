@@ -137,6 +137,13 @@ fn to_close(open: &[(String, std::time::Duration)], tab: Option<&str>, asked: Op
     close
 }
 
+/// Whether closing `going`, the idle tabs, closes the site's browser: nothing is about to act there (`tab`), and they
+/// are every tab it has (`every`, the node's heal tab among them). A browser refuses to close its last tab, so the
+/// browser itself is closed instead.
+fn closes_the_browser(every: &[String], going: &[String], tab: Option<&str>) -> bool {
+    tab.is_none() && !going.is_empty() && every.iter().all(|l| going.contains(l))
+}
+
 /// Looks over `site`'s browser before the tab `tab` acts there: closes the sessions' tabs that went idle, and makes
 /// room under the cap for a new one ([`to_close`]). At most once a [`SWEEP_EVERY`], and always before a new tab is
 /// made.
@@ -153,6 +160,7 @@ fn sweep(site: &str, tab: Option<&str>) {
         swept.push((site.to_string(), std::time::Instant::now()));
     }
     let Some(labels) = tab_labels(site) else { return };
+    let every = labels.clone();
     let heal = heal_tab();
     let now = std::time::Instant::now();
     let open: Vec<(String, std::time::Duration)> = {
@@ -171,7 +179,24 @@ fn sweep(site: &str, tab: Option<&str>) {
             .collect()
     };
     let asked = crate::hands::asking_tab(site);
-    for t in to_close(&open, tab, asked.as_deref()) {
+    let going = to_close(&open, tab, asked.as_deref());
+    // A browser never closes its last tab, so a page handed to an agent that never came back would keep the site's
+    // browser running for good: with nothing about to act, the browser whose every tab went idle closes whole.
+    if closes_the_browser(&every, &going, tab) {
+        let last = going[0].clone();
+        if run(site, Some(last.as_str()), &["close"]).is_ok_and(|o| o.status.success()) {
+            closed(&sockets(), site);
+            OPENED.locked().retain(|s| s != site);
+            let sessions: Vec<String> = TABS.locked().iter().filter(|h| h.site == site && !h.session.is_empty()).map(|h| h.session.clone()).collect();
+            TABS.locked().retain(|h| h.site != site);
+            scripts_closed(site, None);
+            for session in sessions {
+                forget_session(site, &session);
+            }
+        }
+        return;
+    }
+    for t in going {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
             let mut tabs = TABS.locked();
             let session = tabs.iter().find(|h| h.site == site && h.tab == t).map(|h| h.session.clone()).unwrap_or_default();
@@ -2261,6 +2286,19 @@ mod tests {
         let site = "heal.example";
         super::in_front(site, super::HEAL);
         assert_eq!(super::others(site, &mine), 0);
+    }
+
+    /// A page handed to an agent that never came back is the browser's last tab, which a browser won't close: when every
+    /// tab of a site's browser has gone idle and nothing is about to act, the browser closes, never only its tabs.
+    #[test]
+    fn a_browser_whose_every_tab_went_idle_closes_whole() {
+        let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert!(super::closes_the_browser(&s(&["t0"]), &s(&["t0"]), None), "the one page nobody came back to");
+        assert!(super::closes_the_browser(&s(&["t0", "t1"]), &s(&["t1", "t0"]), None));
+        assert!(!super::closes_the_browser(&s(&["t0", "t1"]), &s(&["t1"]), None), "another session's tab keeps it open");
+        assert!(!super::closes_the_browser(&s(&["t0", "heal"]), &s(&["t0"]), None), "a heal in progress keeps it open");
+        assert!(!super::closes_the_browser(&s(&["t0"]), &s(&["t0"]), Some("t1")), "a tab about to act keeps it open");
+        assert!(!super::closes_the_browser(&s(&["t0"]), &s(&[]), None), "nothing idle, nothing closes");
     }
 
     /// A session's tab that went unused for a while closes; past the cap, a new session's tab takes the place of the
