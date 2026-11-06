@@ -419,6 +419,13 @@ impl RouteClient {
                 .collect(),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
+        // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
+        // call opens its own, so this one is closed with the run.
+        if !runner.walled.is_empty() {
+            if let Some(b) = &runner.browser {
+                b.close();
+            }
+        }
         self.jar = runner.jar;
         self.browser = runner.browser;
         self.save_jar();

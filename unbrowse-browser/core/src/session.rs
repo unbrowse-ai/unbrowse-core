@@ -145,6 +145,22 @@ mod tests {
         assert_eq!(next_after_refusal(&MintOptions::default()), Next::Person);
     }
 
+    /// An owner who keeps windows off keeps every ask that needs none: the clean browser is still tried, and only the
+    /// window goes. A walk stops where a window would have been next.
+    #[test]
+    fn a_refusal_never_reaches_a_window_the_owner_keeps_off() {
+        let warm = MintOptions { profile: Some("/tmp/site-profile".into()), windowless: true, ..Default::default() };
+        assert_eq!(next_after_refusal(&warm), Next::Clean);
+        let clean = MintOptions {
+            profile: Some("/tmp/profiles/6f1c".into()),
+            adopt: Some("/tmp/profiles/site.example".into()),
+            windowless: true,
+            ..Default::default()
+        };
+        assert_eq!(next_after_refusal(&clean), Next::Stop);
+        assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..Default::default() }), Next::Stop);
+    }
+
     /// A site accepts a browser with no past, so that browser is what the next
     /// walk opens from; the refused one is kept, out of the profiles' way.
     #[test]
@@ -298,6 +314,9 @@ pub struct MintOptions {
     pub adopt: Option<String>,
     /// Show the browser (front doors challenge headless far more readily).
     pub headed: bool,
+    /// Never show one, whoever asks: the owner keeps windows off this machine (a server, a test bank). A walk that
+    /// only a window could take further ends at its refusal, and says so.
+    pub windowless: bool,
     /// Extra Chrome arguments.
     pub args: Vec<String>,
     /// How long to let the walk settle before harvesting.
@@ -473,6 +492,8 @@ enum Next {
     Clean,
     /// Ask in a browser with a window: the last browser the walk can be.
     Person,
+    /// Nothing is left that may be asked: the last browser the walk can be has a window, and the owner keeps windows off.
+    Stop,
 }
 
 /// How a refused walk continues. A refusal is the site's answer only once the
@@ -485,10 +506,15 @@ enum Next {
 /// only what a window is for: a page offering a widget is a door for a person to
 /// pass, and a page that refuses outright is a question a window can still
 /// change the answer to. Only a browser the walk launched gets here: one it
-/// attached to is its owner's, and is left for them untouched.
+/// attached to is its owner's, and is left for them untouched. An owner who keeps windows off (`windowless`) keeps the
+/// clean browser, which needs none, and goes without the last.
 fn next_after_refusal(opts: &MintOptions) -> Next {
     let remembers = matches!(&opts.profile, Some(_)) && opts.adopt.is_none();
-    if remembers { Next::Clean } else { Next::Person }
+    match (remembers, opts.windowless) {
+        (true, _) => Next::Clean,
+        (false, false) => Next::Person,
+        (false, true) => Next::Stop,
+    }
 }
 
 /// A throwaway profile beside the remembered one, for asking the site whether
@@ -574,7 +600,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         }
         None => {
             let mut launch = LaunchOptions::default();
-            launch.headless = !opts.headed;
+            launch.headless = !opts.headed || opts.windowless;
             launch.profile = opts.profile.clone();
             launch.args = opts.args.clone();
             launch.executable_path = opts.executable_path.clone();
@@ -1029,6 +1055,7 @@ async fn walk_tab(
                         }
                         return Box::pin(mint(retry)).await;
                     }
+                    Next::Stop => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
                 }
             }
         } else {
