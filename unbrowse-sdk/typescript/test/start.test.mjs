@@ -3,60 +3,14 @@
 // does, exiting 3 until its first key is made.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Unbrowse, NodeConnectionError } from "../dist/index.js";
+import { STUB, TOKEN, answers, freePort } from "./stub-node.mjs";
 
 let dir;
 let program;
-
-// The token is made of parts at runtime, as the node derives one; it is no real key.
-const TOKEN = ["stub", "agent", Date.now().toString(36)].join("-");
-
-const STUB = `#!/usr/bin/env node
-const http = require("node:http");
-const fs = require("node:fs");
-const path = require("node:path");
-const home = process.env.UNBROWSE_HOME;
-fs.mkdirSync(home, { recursive: true });
-const log = (what) => fs.appendFileSync(path.join(home, "stub.log"), what + "\\n");
-if (process.argv[2] === "agent" && process.argv[3] === "token") {
-  // The first key exists once the node has been up a moment.
-  if (!fs.existsSync(path.join(home, "key-made"))) { console.error("no live agent key yet"); process.exit(3); }
-  console.log(process.env.STUB_TOKEN);
-  process.exit(0);
-}
-log("started " + (process.env.UNBROWSE_BROWSER || ""));
-const port = Number(process.env.UNBROWSE_PORT);
-http.createServer((req, res) => {
-  const url = new URL(req.url, "http://x");
-  res.setHeader("content-type", "application/json");
-  if (url.pathname === "/v1/node/proof") return res.end(JSON.stringify({ address: "0x1", signature: "0x2", agents: [] }));
-  if (req.headers.authorization !== "Bearer " + process.env.STUB_TOKEN) { res.statusCode = 401; return res.end(JSON.stringify({ error: "unknown, revoked or expired agent key" })); }
-  if (url.pathname === "/v1/whoami") return res.end(JSON.stringify({ agent: "agent", address: "0xabc", node: "stub", browser: "missing", browser_fetch: true }));
-  res.statusCode = 404; res.end(JSON.stringify({ error: "no such route" }));
-}).listen(port, "127.0.0.1", () => setTimeout(() => fs.writeFileSync(path.join(home, "key-made"), "1"), 300));
-process.on("SIGTERM", () => { log("stopped"); process.exit(0); });
-`;
-
-async function freePort() {
-  const s = http.createServer();
-  await new Promise((r) => s.listen(0, "127.0.0.1", r));
-  const port = s.address().port;
-  await new Promise((r) => s.close(r));
-  return port;
-}
-
-async function answers(port) {
-  try {
-    await fetch(`http://127.0.0.1:${port}/v1/node/proof?challenge=00`);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 before(() => {
   dir = mkdtempSync(join(tmpdir(), "unbrowse-start-"));
