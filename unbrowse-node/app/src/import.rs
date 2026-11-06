@@ -161,6 +161,9 @@ fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
     };
+    // No browser of the node's took them, so no walk will see them: a walk's jar would otherwise drop them as gone.
+    let only = if profiles == 0 { jar_only(&mine, &jar, store::now() as f64) } else { BTreeMap::new() };
+    store::write_json(&store::jar_only_path(host), &unbrowse_files::JAR, &only)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: "You".into(),
@@ -174,6 +177,15 @@ fn keep(host: &str, mine: Vec<Cookie>, from: &str) -> Result<Kept, String> {
         note: Some(format!("{} cookies from {from}", jar.len())),
     });
     Ok(Kept { host: host.to_string(), cookies: jar.len(), profiles, profile_error })
+}
+
+/// The cookies of an import the jar kept, as cookies only the jar holds: each lasts as long as it says, a session cookie
+/// as long as a profile would keep it.
+fn jar_only(mine: &[Cookie], jar: &BTreeMap<String, String>, now: f64) -> BTreeMap<String, store::JarOnly> {
+    mine.iter()
+        .filter(|c| jar.get(&c.name).is_some_and(|v| *v == c.value))
+        .map(|c| (c.name.clone(), store::JarOnly { value: c.value.clone(), until: c.expires.unwrap_or(now + SESSION_KEPT) }))
+        .collect()
 }
 
 /// The host an owner named, as a session is named for one: `https://www.shop.example/login` is `www.shop.example`.
@@ -554,6 +566,18 @@ mod tests {
             expires: None,
             same_site: None,
         }
+    }
+
+    /// An import no browser took stands in the jar alone, each cookie for as long as it says, and one the jar didn't keep
+    /// isn't marked at all.
+    #[test]
+    fn an_import_no_browser_took_is_marked_for_as_long_as_it_lasts() {
+        let (short, session, dropped) = (Cookie { expires: Some(50.0), ..cookie("short", "shop.example", true, "/") }, cookie("session", "shop.example", true, "/"), cookie("other", "shop.example", true, "/"));
+        let jar = BTreeMap::from([("short".to_string(), short.value.clone()), ("session".to_string(), session.value.clone()), ("other".to_string(), "a newer one".to_string())]);
+        let only = jar_only(&[short, session, dropped], &jar, 1000.0);
+        assert_eq!(only.len(), 2);
+        assert_eq!(only["short"].until, 50.0);
+        assert_eq!(only["session"].until, 1000.0 + SESSION_KEPT);
     }
 
     #[test]
