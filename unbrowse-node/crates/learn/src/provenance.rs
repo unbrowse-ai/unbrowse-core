@@ -14,6 +14,20 @@ use crate::trace::Trace;
 /// Values shorter than this are too common to trace ("1", "en", "true") and are not searched.
 pub const MIN_TRACEABLE: usize = 6;
 
+/// Whether a value is one plain word (`Flight`, `homes`, `ONLINE`): letters only, written as a word is (lower case,
+/// capitalised, or all capitals). Like a short value it is too common to trace: a page's code sends the words it
+/// uses, and an answer that says the same word (a config's `"productLine": "Flight"`) is not where it came from. A
+/// token or an id is not a word: it has digits, or its letters' case runs at random.
+pub fn a_plain_word(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else { return false };
+    let rest: Vec<char> = chars.collect();
+    value.chars().count() <= 24
+        && value.chars().all(char::is_alphabetic)
+        && (first.is_lowercase() || first.is_uppercase())
+        && (rest.iter().all(|c| c.is_lowercase()) || value.chars().all(char::is_uppercase))
+}
+
 /// How many characters before a value in text are kept to find it again.
 const TEXT_CONTEXT: usize = 32;
 
@@ -65,7 +79,7 @@ pub fn find_origin(trace: &Trace, before: usize, value: &str) -> Option<Origin> 
 /// the route's host and a third party's (ad tech, metrics) takes the route's
 /// host, so the dependency graph doesn't grow steps on other sites.
 pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<Origin> {
-    if value.len() < MIN_TRACEABLE {
+    if value.len() < MIN_TRACEABLE || a_plain_word(value) {
         return None;
     }
     let n = before.min(trace.exchanges.len());
@@ -226,6 +240,37 @@ fn without_query(url: &url::Url) -> String {
     url.to_string()
 }
 
+/// The value at `pointer` in `v`, where a key written as a field with the arguments it was asked with
+/// (`search({"input":{"dest":"Bangkok","acid":"7f3a…"}})`, a GraphQL cache's key for one query) stands for that field
+/// however it is asked: the arguments are the ask's own (what was searched, an id made for that ask), so the same page
+/// asked again holds the field under the new ask's key. Only where the exact key is missing, and only when the object
+/// holds that field under one key alone: two are two asks, and neither is taken for the other.
+pub fn at_pointer<'v>(v: &'v Value, pointer: &str) -> Option<&'v Value> {
+    if let Some(found) = v.pointer(pointer) {
+        return Some(found);
+    }
+    let mut at = v;
+    for part in pointer.split('/').skip(1) {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        at = match at {
+            Value::Object(m) => match m.get(&key) {
+                Some(next) => next,
+                None => {
+                    let field = key.split_once('(').filter(|(name, _)| !name.is_empty() && key.ends_with(')')).map(|(name, _)| format!("{name}("))?;
+                    let mut asked = m.iter().filter(|(k, _)| k.starts_with(&field) && k.ends_with(')'));
+                    match (asked.next(), asked.next()) {
+                        (Some((_, next)), None) => next,
+                        _ => return None,
+                    }
+                }
+            },
+            Value::Array(a) => a.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(at)
+}
+
 /// Reads the value at `at` from a response: how replay takes a derived value from a fresh
 /// response.
 pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
@@ -234,7 +279,7 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
         At::Header { name } => ex.response_header(name).map(str::to_string),
         At::Json { pointer } => {
             let json: Value = ex.json_body()?;
-            match json.pointer(pointer)? {
+            match at_pointer(&json, pointer)? {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
                 other => Some(other.to_string()),
@@ -309,6 +354,20 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 mod tests {
     use super::*;
     use crate::trace::Exchange;
+
+    /// A page's GraphQL cache keys each query by the arguments it was asked with, an id made for the ask among them: the
+    /// page asked again holds the same field under a new key, and the value is read from there. Two asks of one field
+    /// are two keys, and neither is taken for the other.
+    #[test]
+    fn a_field_keyed_by_its_arguments_is_read_however_it_was_asked() {
+        let walked = r#"/ROOT_QUERY/searchQueries/search({"input":{"acid":"a1","dest":"Bangkok"}})/flexibleDatesConfig/useCase"#;
+        let now = serde_json::json!({ "ROOT_QUERY": { "searchQueries": { r#"search({"input":{"acid":"b2","dest":"Tokyo"}})"#: { "flexibleDatesConfig": { "useCase": "DATE_RANGE" } } } } });
+        assert_eq!(at_pointer(&now, walked), Some(&serde_json::json!("DATE_RANGE")));
+        let two = serde_json::json!({ "q": { "search({\"a\":1})": { "x": 1 }, "search({\"a\":2})": { "x": 2 } } });
+        assert_eq!(at_pointer(&two, "/q/search({\"a\":3})/x"), None);
+        assert_eq!(at_pointer(&two, "/q/search({\"a\":2})/x"), Some(&serde_json::json!(2)), "the exact key first");
+        assert_eq!(at_pointer(&now, "/ROOT_QUERY/other/x"), None, "a plain key is the key");
+    }
 
     fn ex(body: &str, headers: &[(&str, &str)]) -> Exchange {
         Exchange {
