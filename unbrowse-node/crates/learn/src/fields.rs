@@ -299,6 +299,23 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     out
 }
 
+/// The defaults for a page read (`page::read`: title, state, text, links): `defaults` when they say back what the
+/// caller asked, else, when the page's rendered text says it back, the page as it renders (title, text, links). A
+/// page whose state is a scrap of config (a footer's links, a script's settings) renders its results in its text,
+/// and a default cut from that scrap answers every search the same.
+pub fn page_defaults(answer: &Value, defaults: Vec<String>, asked: &[String]) -> Vec<String> {
+    let asked: Vec<String> = asked.iter().map(|a| a.trim().to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
+    let Some(text) = answer.get("text").and_then(Value::as_str).filter(|_| answer.get("title").is_some()) else { return defaults };
+    if asked.is_empty() || defaults.is_empty() || answer.get("state").is_none_or(Value::is_null) {
+        return defaults;
+    }
+    let says = |t: &str| asked.iter().any(|a| t.contains(a.as_str()));
+    if says(&project(answer, &defaults).to_string().to_lowercase()) || !says(&text.to_lowercase()) {
+        return defaults;
+    }
+    ["title", "text", "links"].map(String::from).to_vec()
+}
+
 /// A path read as keys and records: `items[].price` is `items`, each, `price`.
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
@@ -495,6 +512,36 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A page whose state is a scrap of config (a footer's columns of links) and whose text renders the results is
+    /// answered by what it renders: its default fields say back what was searched. A state that holds the results
+    /// keeps its own fields.
+    #[test]
+    fn a_page_whose_state_never_says_the_search_answers_with_what_it_renders() {
+        let footer: Vec<Value> = (0..6).map(|i| json!({"textContent": format!("Help {i}"), "href": format!("/help/{i}"), "qa": format!("footer:link-{i}")})).collect();
+        let page = json!({
+            "title": "Search Results | Films",
+            "state": {"company": {"name": "Media Co", "href": "https://media.example/"}, "desktopColumn1": footer},
+            "text": format!("Search results for alien\nAlien (1979)\nAliens (1986)\nAlien: Romulus (2024)\n{}", "Help\nAbout\n".repeat(LONG_TEXT)),
+            "links": [{"text": "Help", "url": "https://films.example/help"}, {"text": "Alien", "url": "https://films.example/m/alien"}],
+        });
+        let asked = vec!["alien".to_string()];
+        let d = defaults(&paths(&page), "search titles", &asked);
+        assert!(!project(&page, &d).to_string().to_lowercase().contains("alien"), "the state defaults miss the search: {d:?}");
+        assert_eq!(page_defaults(&page, d, &asked), ["title", "text", "links"]);
+        // A state that says the search back keeps its fields.
+        let held = json!({
+            "title": "alien | Search results",
+            "state": {"results": [{"name": "Alien", "year": 1979}, {"name": "Aliens", "year": 1986}]},
+            "text": "Search results for alien\nAlien (1979)",
+            "links": [],
+        });
+        let d = defaults(&paths(&held), "search titles", &asked);
+        assert_eq!(page_defaults(&held, d.clone(), &asked), d);
+        // Nothing asked, or a text that doesn't say it either: the defaults stay.
+        let d = defaults(&paths(&page), "search titles", &[]);
+        assert_eq!(page_defaults(&page, d.clone(), &[]), d);
+    }
 
     fn markets() -> Value {
         let m = |t: &str, ask: &str, rules: &str| {
