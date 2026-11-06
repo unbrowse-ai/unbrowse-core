@@ -980,7 +980,7 @@ fn a_value_that_never_reaches_the_answer_is_said() {
     let input = |name: &str, default: &str| unbrowse_learn::Field { loc: unbrowse_learn::Loc::Query(name.into()), class: unbrowse_learn::Class::Input { name: name.into(), secret: false, default: Some(default.into()), optional: false } };
     let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step {
         exchange, method: "GET".into(), status: 200, url: "https://shop.example/a".into(), fields, body: None, response_shape: None,
-        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
+        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
     };
     route.graph = unbrowse_learn::Graph { steps: vec![step(0, vec![input("q", "lamp")]), step(1, vec![input("page", "1")])], provisional: false, page_origin: None };
     route.inputs = vec![

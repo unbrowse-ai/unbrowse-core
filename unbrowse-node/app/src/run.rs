@@ -288,9 +288,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let v = scrub.json(v);
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
-            // with what it renders) name nothing here: they are chosen again.
+            // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
+            // search's category, for a word that has none) is no other shape, and what an agent is shown stays the same.
             let all = unbrowse_learn::fields::paths(&v);
-            let held = route.fields.iter().all(|p| all.iter().any(|f| &f.path == p));
+            let held = route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len();
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
@@ -298,7 +299,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let defaults = if !route.judged.fields && (route.fields.is_empty() || stale) {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
-                let d = unbrowse_learn::fields::defaults(&all, &route.what, &asked);
+                let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
                 let d = unbrowse_learn::fields::page_defaults(&v, d, &asked);
                 if !d.is_empty() && v.to_string().len() >= unbrowse_learn::fields::WHOLE_UNDER {
                     learned_fields = Some(d.clone());
@@ -891,6 +892,48 @@ mod tests {
         store::delete_route("r1").unwrap();
         record(&r, None, true, 10, None, None, None);
         assert!(store::load_route("r1").is_none());
+    }
+
+    /// A search's answers differ a little from value to value. One that lacks a small field the route's defaults name is
+    /// still the same answer, so the defaults stay. Chosen again from that answer alone, they fell on its facets and slot
+    /// ids, and an agent asking for that value got no product named.
+    #[test]
+    fn defaults_that_still_name_most_of_an_answer_stay() {
+        store::scratch_home("run-keepfields");
+        let results: Vec<String> = (0..30).map(|n| format!(r#"{{"id":"p{n}","item":{{"sku":"s{n}","title":"Lamp {n}"}}}}"#)).collect();
+        let facets: Vec<String> = (0..300).map(|n| format!(r#"{{"facet":"f{n}","label":"Facet number {n} of the list on the side"}}"#)).collect();
+        let answer = format!(r#"{{"results":[{}],"facets":[{}]}}"#, results.join(","), facets.join(","));
+        let port = test_site(vec![("/rows", 200, "application/json", answer)]);
+        let mut r = read_route("search", &format!("http://127.0.0.1:{port}/rows"));
+        r.what = "search lamps".into();
+        r.fields = vec!["results[].item.sku".into(), "results[].item.title".into(), "category.name".into()];
+        r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&r).unwrap();
+        let got = call("search", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        assert_eq!(got.data.as_ref().unwrap()["results"][7]["item"]["sku"], "s7", "{:?}", got.fields);
+        assert!(got.data.as_ref().unwrap().get("facets").is_none(), "{:?}", got.fields);
+        assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the defaults are kept");
+    }
+
+    /// A call's defaults read the route's own page: filters that lead back to it are its menu, and the call hands back what
+    /// it found, though each filter says more of itself than a found record does.
+    #[test]
+    fn a_routes_defaults_leave_out_what_leads_back_to_its_page() {
+        store::scratch_home("run-menu");
+        let filters: Vec<String> = (0..30).map(|n| format!(r#"{{"id":"f{n}","icon":{n},"color":"dark","border":"none","hover":"light","label":"Lamp filter {n}","query":"lamp {n}","link":"/search/?q=lamp%20{n}&rs=filter"}}"#)).collect();
+        let found: Vec<String> = (0..30).map(|n| format!(r#"{{"id":"p{n}","image":"https://img.example/{n}.jpg"}}"#)).collect();
+        let answer = format!(r#"{{"filters":[{}],"results":[{}]}}"#, filters.join(","), found.join(","));
+        let port = test_site(vec![("/rows", 200, "application/json", answer)]);
+        let mut r = read_route("search", &format!("http://127.0.0.1:{port}/rows"));
+        r.what = "search lamps".into();
+        r.root = format!("http://127.0.0.1:{port}/search/?q=lamp");
+        store::save_route(&r).unwrap();
+        let got = call("search", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        let data = got.data.as_ref().unwrap();
+        assert_eq!(data["results"][7]["id"], "p7", "{data}");
+        assert!(data.get("filters").is_none(), "{data}");
     }
 
     /// A page route learned while it answered with the page's phrasebook kept that phrasebook's fields as its defaults.
