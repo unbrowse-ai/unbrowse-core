@@ -185,8 +185,10 @@ fn today_path() -> std::path::PathBuf {
     store::home().join("autolist.json")
 }
 
-fn today() -> Today {
-    store::read_json::<Today>(&today_path(), &unbrowse_files::AUTOLIST).on(store::now() / 86_400)
+/// Today's count, strictly: a count that is there and can't be read is an error, never a fresh day, which would list
+/// the day's cap again.
+fn today() -> Result<Today, String> {
+    Ok(store::read_json_strict::<Today>(&today_path(), &unbrowse_files::AUTOLIST)?.on(store::now() / 86_400))
 }
 
 /// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
@@ -263,12 +265,22 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             return Vec::new();
         }
     }
-    let mut day = today();
+    let mut day = match today() {
+        Ok(day) => day,
+        Err(e) => {
+            store::tell_once(&today_path(), &format!("sharing: nothing is listed by itself until today's count reads: {e}"));
+            return Vec::new();
+        }
+    };
     let mut listed = Vec::new();
     for id in this_pass(&ready, s.list_per_day(), day.listed) {
-        // Counted before the write: a listing that lands but answers an error still counts against the day.
+        // Counted before the write: a listing that lands but answers an error still counts against the day. A count
+        // that can't be kept stops the pass: the next one would read the day as not spent and list again.
         day.listed += 1;
-        let _ = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day);
+        if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
+            store::tell_once(&today_path(), &format!("sharing: nothing more is listed by itself until today's count can be kept: {e}"));
+            break;
+        }
         match crate::list_route(node, id.clone()).await {
             Ok(_) => {
                 state().failed.remove(&id);
@@ -391,7 +403,8 @@ fn view_of(routes: Vec<Route>) -> View {
     let s = store::load_settings();
     let (ready, mut standing) = plan(&routes, &s, signed_in_since());
     let st = state();
-    let day = today();
+    // What the window shows; the pass that lists refuses an unreadable count (`today`).
+    let day = today().unwrap_or_default();
     let per_day = s.list_per_day();
     // Those today's cap leaves for later, and those a stop holds back, are said so.
     let room = per_day.saturating_sub(day.listed) as usize;
@@ -483,6 +496,15 @@ pub fn announce() {
 mod tests {
     use super::*;
     use crate::store::{Listing, RouteStats};
+
+    /// Today's listing count that is there and can't be read is never a fresh day: that would list the day's cap again.
+    #[test]
+    fn a_days_count_that_doesnt_read_is_never_a_fresh_day() {
+        let _home = store::scratch_home("autolist-day-spoiled");
+        assert!(today().is_ok_and(|d| d.listed == 0));
+        std::fs::write(today_path(), b"{ not json").unwrap();
+        assert!(today().is_err());
+    }
 
     /// A route a node learned of a public search: nothing of the session in its body.
     fn route(id: &str, site: &str, passed: u64, days: u32) -> Route {

@@ -111,11 +111,16 @@ pub fn read_json_opt<T: DeserializeOwned>(path: &Path, format: &Format) -> Optio
 
 /// Tells the owner, once a run, that a file a newer node wrote was left unread.
 fn refused(path: &Path, r: &unbrowse_files::Refusal) {
+    tell_once(path, &r.message(path));
+}
+
+/// Says `what` about the file at `path` once a run: a pass that meets the same unreadable file each time says so once.
+pub fn tell_once(path: &Path, what: &str) {
     static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut told = TOLD.locked();
     if !told.iter().any(|p| p == path) {
         told.push(path.to_path_buf());
-        eprintln!("{}", r.message(path));
+        eprintln!("{what}");
     }
 }
 

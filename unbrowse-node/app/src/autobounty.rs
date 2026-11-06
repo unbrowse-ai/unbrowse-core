@@ -99,8 +99,10 @@ fn memory_path(me: Address) -> std::path::PathBuf {
     chain::dir().join(format!("bounty-auto-{me:#x}.json"))
 }
 
-pub fn load(me: Address) -> Memory {
-    store::read_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO)
+/// The owner's bounty memory, strictly: one that is there and can't be read is an error, never empty, which would lose
+/// what was named and asked.
+pub fn load(me: Address) -> Result<Memory, String> {
+    store::read_json_strict(&memory_path(me), &unbrowse_files::BOUNTY_AUTO)
 }
 
 /// One writer at a time: the agent's answers, the pass and the calls that write named lines all change the file.
@@ -109,7 +111,7 @@ static MEMORY: Mutex<()> = Mutex::new(());
 /// Changes the owner's memory as the file holds it now, and writes it back.
 fn edit<T>(me: Address, change: impl FnOnce(&mut Memory) -> T) -> Result<T, String> {
     let _one = MEMORY.lock().map_err(|e| e.to_string())?;
-    let mut m = load(me);
+    let mut m = load(me)?;
     let out = change(&mut m);
     store::write_json(&memory_path(me), &unbrowse_files::BOUNTY_AUTO, &m)?;
     Ok(out)
@@ -134,7 +136,7 @@ pub fn naming_for(me: Address, payer: Address, entry: FixedBytes<32>) -> Option<
         return None;
     }
     let _one = MEMORY.lock().ok()?;
-    load(me).named.values().filter(|n| n.entry == entry && n.line.is_none()).min_by_key(|n| (n.at, n.bounty, n.report)).map(|n| [n.bounty, n.report])
+    load(me).ok()?.named.values().filter(|n| n.entry == entry && n.line.is_none()).min_by_key(|n| (n.at, n.bounty, n.report)).map(|n| [n.bounty, n.report])
 }
 
 /// Whether a call by the owner's wallet to `entry` should be paid for, even from a body this node keeps, because it
@@ -398,7 +400,7 @@ pub struct Done {
 pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), listed: &[Listed], on: bool) -> Result<Option<(Board, Done)>, String> {
     let me = chain::owner_address(keys)?;
     let Some(board) = chain::bounty_board(chain_, me).await? else { return Ok(None) };
-    let memory = load(me);
+    let memory = load(me)?;
     let plan = plan(&board, listed, &memory, on, chain::ANSWER_LEAD);
     let mut done = Done { plan: plan.clone(), ..Default::default() };
     let mut errors = Vec::new();
@@ -696,7 +698,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet, or this network has none: answer once a reply asks you".into()));
     };
     let _one = MEMORY.lock().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut memory = load(me);
+    let mut memory = load(me).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let mut named = None;
     let (what, next, answered) = match (intent, id, rid) {
         (Some(intent), None, None) => {
