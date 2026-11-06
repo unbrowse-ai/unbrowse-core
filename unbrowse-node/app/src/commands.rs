@@ -215,7 +215,7 @@ pub fn under_current_names(cmd: &str, mut a: Value) -> Value {
 /// A route-coin write's answer, after telling the window something moved.
 fn coin_write<T: serde::Serialize>(node: &Node, r: Result<T, String>) -> Result<Value, OwnerError> {
     node.events.emit("activity", ());
-    out(r?)
+    out(r.map_err(chain::coin_error)?)
 }
 
 pub static OWNER_COMMANDS: &[OwnerCommand] = &[

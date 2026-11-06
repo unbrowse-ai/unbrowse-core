@@ -93,6 +93,41 @@ pub mod manager_abi {
 use coin_abi::{CoinBounties, CoinStakes, RouteCoin, RouteCoins};
 use pools_abi::CoinPools;
 
+/// The coin contracts' custom errors by selector, read from their artifacts' ABIs.
+fn coin_errors() -> &'static HashMap<[u8; 4], String> {
+    static ERRORS: std::sync::OnceLock<HashMap<[u8; 4], String>> = std::sync::OnceLock::new();
+    ERRORS.get_or_init(|| {
+        let artifacts = [
+            include_str!("../../contracts/CoinSettlement.json"),
+            include_str!("../../contracts/CoinStakes.json"),
+            include_str!("../../contracts/CoinBounties.json"),
+            include_str!("../../contracts/RouteCoins.json"),
+            include_str!("../../contracts/CoinPools.json"),
+        ];
+        let mut errors = HashMap::new();
+        for a in artifacts {
+            let v: serde_json::Value = serde_json::from_str(a).unwrap_or_default();
+            for e in v["abi"].as_array().into_iter().flatten().filter(|e| e["type"] == "error") {
+                let name = e["name"].as_str().unwrap_or_default();
+                let types: Vec<&str> = e["inputs"].as_array().into_iter().flatten().filter_map(|i| i["type"].as_str()).collect();
+                let selector = alloy::primitives::keccak256(format!("{name}({})", types.join(",")));
+                errors.insert([selector[0], selector[1], selector[2], selector[3]], name.to_string());
+            }
+        }
+        errors
+    })
+}
+
+/// A coin command's error with a coin contract's custom error named: `custom error 0x085de625` reads as
+/// `the contract refused it: TooEarly`.
+pub fn coin_error(e: String) -> String {
+    let Some(at) = e.find("custom error 0x") else { return e };
+    let hex = e[at + "custom error 0x".len()..].get(..8).unwrap_or_default();
+    let Some(name) = alloy::hex::decode(hex).ok().and_then(|b| <[u8; 4]>::try_from(b).ok()).and_then(|s| coin_errors().get(&s)) else { return e };
+    let what = e.split(": server returned").next().unwrap_or(&e);
+    format!("{what}: the contract refused it: {name}")
+}
+
 /// A route-coin deployment's contracts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoinSet {
@@ -502,8 +537,12 @@ pub async fn coin_graduate(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: &
 pub async fn coin_collect(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: &str) -> Result<CoinDone, String> {
     let (_, c, id, coin, p) = writing(chain, keys, entry).await?;
     let coin = launched(coin)?;
-    let tx = send!(CoinPools::new(c.pools, &p).collect(coin), "collecting the coin pool's fees");
-    Ok(done(id, coin, "collected", vec![tx], 0.0, "UNB", "The fees go to the coin's staked, checked holders, to claim with coin_claim"))
+    let pools = CoinPools::new(c.pools, &p);
+    // The same call simulated first says what it collects: the fees the pool's position holds now.
+    let fees = pools.collect(coin).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(pools.collect(coin), "collecting the coin pool's fees");
+    let note = format!("{} UNB and {} coins went to the coin's staked, checked holders, to claim with coin_claim", unb_f(fees.unbFees), unb_f(fees.coinFees));
+    Ok(done(id, coin, "collected", vec![tx], unb_f(fees.unbFees), "UNB", &note))
 }
 
 /// Redeems `coins` of `entry`'s expired coin for their share of the UNB its curve holds (R6.7a). A coin past its
@@ -890,6 +929,14 @@ pub async fn note_failures(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coin_contracts_custom_error_is_named() {
+        let e = r#"withdrawing unstaked coins: server returned an error response: error code 3: execution reverted: custom error 0x085de625, data: "0x085de625""#;
+        assert_eq!(coin_error(e.into()), "withdrawing unstaked coins: the contract refused it: TooEarly");
+        assert_eq!(coin_error("no route".into()), "no route");
+        assert_eq!(coin_error("x: custom error 0xdeadbeef".into()), "x: custom error 0xdeadbeef");
+    }
 
     #[test]
     fn every_deployment_file_from_before_route_coins_runs_the_stake_economy() {
