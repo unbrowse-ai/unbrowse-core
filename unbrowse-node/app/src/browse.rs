@@ -905,7 +905,35 @@ pub fn page_file(site: &str) -> PathBuf {
 /// The session for a site: one browser per site, so a login holds across the agent's steps. Two sites never share
 /// one: the name spells the site out in what a session name may hold (lower-case letters, digits, `_` and `-`), a dot
 /// as `_`, a hyphen as `--` and any other byte as `-` and its hex, so the name is that site's and no other's.
+///
+/// The name is also the site's socket in `sockets()`, and a Unix socket's path holds at most 103 bytes: a long host
+/// under a long home would be a session the browser refuses to start. A name that doesn't fit there keeps as much of
+/// itself as fits and ends in a hash of the whole name, so it is still that site's alone; a name that fits is
+/// unchanged, and so are the profile and logs kept under it.
 pub fn session_of(site: &str) -> String {
+    fitted(spelled(site), sockets().as_os_str().len())
+}
+
+/// The longest a Unix socket's path may be (`sun_path` less its terminating NUL, on macOS the shorter).
+const SOCKET_PATH_MAX: usize = 103;
+
+/// `name` cut to fit, with its socket, in a folder whose path is `dir` bytes long: its head, `-`, and 12 hex digits of
+/// the whole name's SHA-256. Unchanged when it fits, or when the folder leaves no room for even a cut one.
+fn fitted(name: String, dir: usize) -> String {
+    use sha2::Digest;
+    let room = SOCKET_PATH_MAX.saturating_sub(dir + "/".len() + ".sock".len());
+    const HASH: usize = 12;
+    let head = room.saturating_sub(HASH + 1);
+    if name.len() <= room || head < "browse_".len() + 1 {
+        return name;
+    }
+    let hash = sha2::Sha256::digest(name.as_bytes());
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}", &name[..head], &hex[..HASH])
+}
+
+/// The site spelled out as a session name, before it is fitted to its socket.
+fn spelled(site: &str) -> String {
     let mut name = String::from("browse_");
     for b in site.bytes() {
         match b {
@@ -2253,6 +2281,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sockets);
     }
 
+    /// A site's socket always fits the 103 bytes a Unix socket's path may hold, however long its host or the node's
+    /// home: a name that fits stays as it was, a longer one is cut and ends in a hash of the whole, so two long hosts
+    /// that share their first labels still get two sessions.
+    #[test]
+    fn a_long_host_under_a_long_home_still_gets_a_socket() {
+        let short = spelled("news.ycombinator.com");
+        assert_eq!(fitted(short.clone(), "/Users/a/.unbrowse/browser".len()), short);
+        let long_home = "/Users/someone.with.a.long.name/.unbrowse/browser".len();
+        let hosts = ["accounts.a-very-long-subdomain.example-company.co.uk", "accounts.a-very-long-subdomain.example-company.co.nz"];
+        let names: Vec<String> = hosts.iter().map(|h| fitted(spelled(h), long_home)).collect();
+        for name in &names {
+            assert!(long_home + 1 + name.len() + ".sock".len() <= SOCKET_PATH_MAX, "{name}");
+            assert!(name.starts_with("browse_accounts_a"), "{name}");
+            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'), "{name}");
+        }
+        assert_ne!(names[0], names[1]);
+        assert_eq!(names[0], fitted(spelled(hosts[0]), long_home), "the same site, the same session");
+        // A folder with no room even for a cut name leaves the name whole, for the browser to say why.
+        assert_eq!(fitted(spelled(hosts[0]), 100), spelled(hosts[0]));
+    }
+
     /// Two sites never share a browser: whatever separates their names separates their sessions, and so their
     /// profiles, logs and the guards kept for each.
     #[test]
@@ -2266,7 +2315,7 @@ mod tests {
             }
         }
         // A site's name stays what it was where nothing but dots separates its labels.
-        assert_eq!(session_of("shop.co.uk"), "browse_shop_co_uk");
+        assert_eq!(spelled("shop.co.uk"), "browse_shop_co_uk");
         // A name that holds no site is no session at all.
         assert!(site_for(&args(&["snapshot"]), Some("/"), "").is_err());
     }
