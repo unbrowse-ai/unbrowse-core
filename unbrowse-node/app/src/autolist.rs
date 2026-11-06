@@ -377,6 +377,7 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
         tx: None,
         note: Some(note),
     });
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     s.share_preview_told = Some(store::now());
     let _ = store::save_settings(&s);
@@ -384,6 +385,7 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
 
 /// The owner has seen which routes the node will share (`share_status`): the first listing may go (R2.8).
 pub fn previewed() {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     if !s.share_previewed {
         s.share_previewed = true;
@@ -483,6 +485,7 @@ pub fn notice(mode: ShareMode) -> Option<String> {
 /// Says the notice on the node's log the first time it runs with sharing on, and records that it did. The window
 /// shows the same once, and marks it seen the same way.
 pub fn announce() {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     if s.share_notice_seen {
         return;

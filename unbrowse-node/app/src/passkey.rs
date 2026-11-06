@@ -241,6 +241,7 @@ fn flag(env: Option<&str>, setting: bool) -> bool {
 
 /// Turns passkeys on or off in the owner's settings.
 pub fn set_enabled(on: bool) -> Result<(), String> {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     s.passkeys = on;
     store::save_settings(&s)

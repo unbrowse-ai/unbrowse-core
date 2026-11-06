@@ -73,6 +73,7 @@ pub async fn withdraw(node: &Arc<Node>, id: u64) -> Result<chain::BountyDone, St
 
 /// Whether the node takes the bounty steps for its owner (spec §88, `autobounty`): `on` sets it, none only reads it.
 pub fn auto(on: Option<bool>) -> Result<Value, String> {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     if let Some(on) = on {
         s.bounty_auto = on;
