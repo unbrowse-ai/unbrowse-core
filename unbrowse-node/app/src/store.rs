@@ -44,6 +44,14 @@ pub fn jar_path(name: &str) -> PathBuf {
     jars_dir().join(format!("{name}.json"))
 }
 
+/// Where how far each cookie of that jar goes is kept, beside it: the `Domain` the walk, the site's own answers or
+/// an import set a cookie for, so a call sends it where the browser that earned it would
+/// ([`unbrowse_learn::client::scope_path`]). Nothing that reads the jar reads this by mistake: it is not named
+/// `<host>.json`.
+pub fn jar_scope_path(name: &str) -> PathBuf {
+    unbrowse_learn::client::scope_path(&jars_dir(), name)
+}
+
 /// The folder of the node's browser profiles, one per host.
 pub fn profiles_dir() -> PathBuf {
     home().join("profiles")

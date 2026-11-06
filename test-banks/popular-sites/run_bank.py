@@ -870,16 +870,22 @@ def command_report(args):
 
 def compare_to_baseline(baseline, entries):
     """How a run stands against the checks each site passed: `baseline` is {site: [steps]}. A check that passed and now
-    answers wrong has regressed. A wall or a site down is no fault of a build and no proof of one, so it says nothing.
+    answers wrong has regressed. A wall or a site down is no fault of a build and no proof of one, so it says nothing, and
+    a wall anywhere says nothing of the whole site: what follows a refused first ask follows from the refusal. A live list
+    that answers a value differently on the recheck (`unstable`) is the site moving on, not the route going wrong.
     Check by check, since a site's own verdict in a run that was read may be a person's, and this run has only the rule."""
     latest = {e["site"]: e for e in entries}
-    cant_tell = ("blocked", "requires_account", "not_applicable", "not_tested")
+    cant_tell = ("blocked", "requires_account", "not_applicable", "not_tested", "unstable")
+    walled = ("blocked", "requires_account")
     out = {"passed": [], "regressed": [], "cant_tell": []}
     for site, steps in baseline.items():
         final = {c["step"]: c.get("outcome", "not_tested") for c in (latest.get(site) or {}).get("checks", [])}
         now = {step: final.get(step, "not_tested") for step in steps}
         wrong = {step: o for step, o in now.items() if o != "pass" and o not in cant_tell}
-        if wrong:
+        wall = next((o for o in final.values() if o in walled), None)
+        if wall:
+            out["cant_tell"].append({"site": site, "outcome": wall})
+        elif wrong:
             out["regressed"].append({"site": site, "outcome": ", ".join(f"{step}: {o}" for step, o in wrong.items())})
         elif all(o == "pass" for o in now.values()):
             out["passed"].append({"site": site, "outcome": "pass"})

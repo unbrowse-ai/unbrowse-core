@@ -169,9 +169,10 @@ macOS the first Keychain read can wait on a dialog; starts the chain, then joins
 runs the claim loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
 
 **On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
-`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session),
-`profiles/` (each site's browser profile), `devnet/` (the local chain), `versions/` (unpacked releases) and
-`owner.token` (readable only by the owner).
+`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session)
+with `jars/<host>.json.scope` (how far each of its cookies reaches — the `Domain` the site set it for, so a call
+sends a clearance down the site as the browser that earned it would), `profiles/` (each site's browser profile),
+`devnet/` (the local chain), `versions/` (unpacked releases) and `owner.token` (readable only by the owner).
 
 ```mermaid
 flowchart TB

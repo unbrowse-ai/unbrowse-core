@@ -257,6 +257,10 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
         let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
         let _ = store::write_json(&store::jar_path(&host), &unbrowse_files::JAR, &held);
+        // And how far each cookie goes is rewritten beside it, whole, as the jar is: the `Domain` the walk saw the
+        // site set a cookie for, so a route's steps on any host of the site send the clearance this walk earned
+        // without opening a browser — and a walk that recorded no reach says so, rather than leaving the last one.
+        let _ = store::write_json(&store::jar_scope_path(&host), &unbrowse_files::JAR, &jar.domains);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_of(&host);
@@ -2026,9 +2030,18 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
             _ => None,
         })
         .collect();
-    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &crate::browse::cookies(site), host, &tokens);
+    let held = crate::browse::cookies(site);
+    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &held, host, &tokens);
     if !jar.is_empty() {
         let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
+        // The browser is the truth for cookies, and for how far each goes: the reach of a cookie it holds set for
+        // the site's domain is rewritten beside the jar with it, so a call sends each cookie where this browser
+        // would — down the site, while a cookie set for the one host stays the jar's word alone. A browser holding
+        // nothing changes neither, as `jar_with` has it.
+        if !held.is_empty() {
+            let scope = unbrowse_learn::mint::scopes_of(&held, host);
+            let _ = store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope);
+        }
     }
 }
 
