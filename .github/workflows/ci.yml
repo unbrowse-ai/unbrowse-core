@@ -305,3 +305,8 @@ jobs:
         with:
           version: v1.8.5
       - run: forge test
+      # The antithesis harness reads the ABIs the node embeds; a read they no longer allow fails only in an
+      # Antithesis run, where it used to be logged as a skipped round.
+      - name: Antithesis harness reads match the embedded ABIs
+        working-directory: .
+        run: python3 -I antithesis/test/check_contract_reads.py
