@@ -1,0 +1,497 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from run_bank import (
+    HERE,
+    MALFORMED_LINKS,
+    MAX_CALLS_PER_SITE,
+    SHORT,
+    Files,
+    Node,
+    bound_input,
+    build_report,
+    check_links,
+    compare,
+    door_in,
+    first_party,
+    judge_check,
+    judge_site,
+    keep_samples,
+    looks_like_a_write,
+    mentions,
+    no_results_in,
+    nonsense_value,
+    overlap,
+    pick_sample,
+    problems,
+    read_answer,
+    run_site,
+    shorten,
+    step_that_writes,
+    tested_domains,
+    as_sent,
+    url_for,
+)
+
+
+def page(*lines, title="Search"):
+    return {"title": title, "state": None, "text": "\n".join(("Home", "About") + lines + ("Contact", "Copyright"))}
+
+
+def own_of(value_answers, step):
+    answers = {s: (v, read_answer(d)) for s, (v, d) in value_answers.items()}
+    return answers[step][1], compare(answers)[step]
+
+
+class FakeNode:
+    """A node that answers from a table, keeping every call the runner makes."""
+
+    def __init__(self, answers, route, routes=()):
+        self.answers, self.route, self.existing, self.calls = answers, route, list(routes), []
+
+    def routes(self):
+        return self.existing
+
+    def do(self, goal, url):
+        self.calls.append(("do", url))
+        return self._for(url, how=None)
+
+    def call(self, route_id, inputs):
+        self.calls.append(("call", inputs))
+        return self._for(json.dumps(inputs), how="call")
+
+    def _for(self, text, how):
+        for key, data in self.answers.items():
+            if key in text:
+                result = {"ok": True, "data": data, "paid_usdc": None}
+                if how == "call":
+                    return 200, result
+                learned = not any(c[0] == "do" for c in self.calls[:-1])
+                return 200, {"how": "learned" if learned else "called", "route": self.route, "result": result}
+        return 500, {"error": "no table entry"}
+
+
+CASE = {"site": "shop.test", "goal": "search the shop", "url": "https://shop.test/s?q={q}", "values": ["kettle", "teapot", "garden hose reel"]}
+ROUTE = {"id": "r1", "site": "shop.test", "method": "GET", "path": "/s?q={q}", "write": False, "inputs": [{"name": "q", "default": "kettle"}]}
+
+
+def run(node):
+    with tempfile.TemporaryDirectory() as tmp:
+        return run_site(node, CASE, "zqnonsense", Files(), samples=None, gap=0)
+
+
+GOOD = {
+    "kettle": page("kettle", "Steel kettle 2L", "Glass kettle", "Travel kettle"),
+    "teapot": page("teapot", "Clay teapot", "Teapot with infuser"),
+    "garden": page("garden hose reel", "Garden hose reel 30m", "Hose reel cart"),
+    "zqnonsense": page("zqnonsense", "No results for your search"),
+}
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_a_line_every_answer_shares_is_not_a_result(self):
+        read, own = own_of({"first": ("kettle", page("Kettle deals", "kettle")), "other": ("teapot", page("Kettle deals", "teapot"))}, "first")
+        self.assertEqual(own["hits"], 0)
+
+    def test_the_query_said_back_is_not_a_mention(self):
+        read, own = own_of({"first": ("kettle", page("Results for kettle", "kettle")), "other": ("teapot", page("Results for teapot", "teapot"))}, "first")
+        self.assertEqual(own["hits"], 0)
+        self.assertEqual(judge_check("first", "kettle", read, own, True)[0], "ok_but_wrong")
+
+    def test_a_country_gate_is_blocked_though_it_says_the_query(self):
+        gate = page("Select your Country", "United States", "kettle", title="Best Buy International: Select your Country")
+        read, own = own_of({"first": ("kettle", gate), "other": ("teapot", page("Select your Country", "teapot"))}, "first")
+        self.assertEqual(judge_check("first", "kettle", read, own, True), ("blocked", "region_gate"))
+
+    def test_a_country_menu_is_no_gate(self):
+        self.assertIsNone(door_in("Search Result - Huawei\nCorporate\nSelect a Country or Region\nAustralia"))
+        self.assertEqual(door_in("Best Buy International: Select your Country\nUnited States"), ("blocked", "region_gate"))
+
+    def test_a_challenge_beats_any_mention_of_the_value(self):
+        wall = page("Verify you are human", "Steel kettle", "Glass kettle", title="Just a moment...")
+        read, own = own_of({"first": ("kettle", wall), "other": ("teapot", page("teapot"))}, "first")
+        self.assertEqual(judge_check("first", "kettle", read, own, True), ("blocked", "challenge"))
+
+    def test_a_footer_sign_in_on_a_no_results_page_is_no_login_wall(self):
+        short = page("0 projects match", "No results found", "Sign in to your account")
+        read, own = own_of({"no_results": ("zqx", short), "first": ("kettle", page("kettle one"))}, "no_results")
+        self.assertEqual(judge_check("no_results", "zqx", read, own, True)[0], "pass")
+
+    def test_results_for_a_real_value_pass(self):
+        read, own = own_of({"first": ("kettle", GOOD["kettle"]), "other": ("teapot", GOOD["teapot"])}, "first")
+        self.assertEqual(judge_check("first", "kettle", read, own, True), ("pass", None))
+        self.assertEqual(own["hits"], 3)
+
+    def test_a_route_that_ignores_its_input_answers_the_same_for_every_value(self):
+        same = page("Trending kettle", "Trending teapot")
+        read, own = own_of({"first": ("kettle", same), "other": ("teapot", same)}, "first")
+        self.assertEqual(judge_check("first", "kettle", read, own, True), ("ok_but_wrong", "same_answer_for_every_value"))
+
+    def test_results_for_nonsense_are_wrong_and_no_results_words_pass(self):
+        read, own = own_of({"no_results": ("zqx", page("A", "B", "C", "D")), "first": ("kettle", page("kettle one"))}, "no_results")
+        self.assertEqual(judge_check("no_results", "zqx", read, own, True), ("ok_but_wrong", "results_for_nonsense"))
+        read, own = own_of({"no_results": ("zqx", page("returned no hits", "x", "y", "z")), "first": ("kettle", page("kettle one"))}, "no_results")
+        self.assertEqual(judge_check("no_results", "zqx", read, own, True)[0], "pass")
+
+    def test_an_empty_list_for_a_real_value_is_wrong_not_a_pass(self):
+        read, own = own_of({"first": ("kettle", []), "other": ("teapot", page("teapot pot"))}, "first")
+        self.assertEqual(judge_check("first", "kettle", read, own, True), ("ok_but_wrong", "empty_answer"))
+
+    def test_records_are_read_from_where_they_sit(self):
+        read = read_answer({"meta": {"total": 2}, "data": {"items": [{"title": "Steel kettle", "id": 1}, {"title": "Glass kettle", "id": 2}]}})
+        self.assertEqual((read["kind"], read["count"]), ("records", 2))
+        self.assertEqual(read["lines"], ["Steel kettle", "Glass kettle"])
+
+    def test_a_record_with_obfuscated_keys_is_named_by_its_longest_text(self):
+        read = read_answer({"A": [{"C": "Blue Film Poster", "A?": "A", "K": {"A?": "A"}}, {"C": "Modern Poster", "A?": "A"}]})
+        self.assertEqual(read["lines"], ["Blue Film Poster", "Modern Poster"])
+
+    def test_an_object_that_says_it_found_nothing_is_no_results(self):
+        self.assertTrue(no_results_in(["results: []"]))
+        self.assertTrue(no_results_in(["numFound: 0"]))
+        self.assertFalse(no_results_in(["results: 40 items in stock"]))
+        self.assertFalse(no_results_in(["Showing 10 results"]))
+        self.assertTrue(no_results_in(["0 projects match"]))
+
+    def test_mentions_fold_case_accents_endings_and_any_word_of_a_phrase(self):
+        self.assertTrue(mentions("Blue TOWEL set", "towels"))
+        self.assertTrue(mentions("Café au lait", "café"))
+        self.assertTrue(mentions("raster tiles", "geospatial raster"))
+        self.assertTrue(mentions("全国の天気予報", "天気"))
+        self.assertFalse(mentions("Steel teapot", "kettle"))
+
+    def test_no_results_in_other_languages(self):
+        for line in ("Keine Ergebnisse gefunden", "Brak wyników", "م", "見つかりませんでした"):
+            self.assertEqual(no_results_in([line]), line != "م")
+
+    def test_overlap_of_two_answers(self):
+        self.assertEqual(overlap(["a", "b"], ["a", "b", "c"]), 1)
+        self.assertEqual(overlap(["a", "b"], ["c", "d"]), 0)
+
+    def test_titles_are_short_and_hold_nothing_private(self):
+        text = "write to jo@example.test or call +65 6123 4567 token eyJhbGciOiJIUzI1NiJ9.abcdefgh " + "x" * 200
+        kept = shorten(text)
+        self.assertLessEqual(len(kept), SHORT)
+        self.assertNotIn("jo@example.test", kept)
+        self.assertNotIn("6123", kept)
+        self.assertNotIn("eyJ", shorten("eyJhbGciOiJIUzI1NiJ9.abcdefgh"))
+        self.assertNotIn("203.0.113.9", shorten("client_id 203.0.113.9:sra"))
+
+    def test_a_report_with_an_address_in_a_title_is_refused(self):
+        doc = {"sites": [{"site": "a.test", "checks": [{"step": "first", "outcome": "pass", "evidence": {"titles": ["client 203.0.113.9"]}}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None}], "judgments": [], "odd_links": []}
+        self.assertTrue(any("address" in p for p in problems(build_report(doc, {}))))
+
+    def test_a_record_nested_under_its_fields_is_read(self):
+        read = read_answer({"response": {"body": {"hits": {"hits": [{"fields": {"title": "Jazz at noon"}}, {"fields": {"title": "Jazz age"}}]}}}})
+        self.assertEqual((read["kind"], read["lines"]), ("records", ["Jazz at noon", "Jazz age"]))
+
+    def test_a_door_needs_its_words(self):
+        self.assertIsNone(door_in("How to fix a kettle"))
+        self.assertEqual(door_in("Please log in to see this"), ("requires_account", "login_wall"))
+
+
+class RunTests(unittest.TestCase):
+    def test_all_the_steps_of_a_right_answer_pass(self):
+        site = run(FakeNode(GOOD, ROUTE))
+        outcomes = {c["step"]: c["outcome"] for c in site["checks"]}
+        self.assertEqual(outcomes, {"first": "pass", "replay": "pass", "call_unrelated": "pass", "no_results": "pass", "recheck": "pass"})
+        self.assertEqual(judge_site(site["checks"]), "pass")
+        self.assertEqual(site["phase"], "fresh")
+
+    def test_a_site_with_a_route_already_is_preexisting(self):
+        self.assertEqual(run(FakeNode(GOOD, ROUTE, routes=[ROUTE]))["phase"], "preexisting")
+
+    def test_a_blank_page_for_every_value_passes_nothing(self):
+        blank = {"title": "Reddit", "state": None, "text": "", "links": []}
+        site = run(FakeNode({"kettle": blank, "teapot": blank, "garden": blank, "zqnonsense": blank}, ROUTE))
+        outcomes = {c["step"]: c["outcome"] for c in site["checks"]}
+        self.assertEqual(set(outcomes.values()), {"ok_but_wrong"}, outcomes)
+        self.assertEqual(judge_site(site["checks"]), "ok_but_wrong")
+
+    def test_a_404_that_says_the_nonsense_back_is_a_false_failure(self):
+        class NotFound(FakeNode):
+            def call(self, route_id, inputs):
+                if "zqnonsense" in json.dumps(inputs):
+                    return 200, {"ok": False, "data": None, "error": "the site answered 404: [zqnonsense] Results from Shop: Skip to content"}
+                return super().call(route_id, inputs)
+
+        self.assertEqual(judge_site(run(NotFound(GOOD, ROUTE))["checks"]), "false_failure")
+
+    def test_a_window_the_guard_refused_is_blocked_not_a_node_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "guard.log")
+            log.write_text("")
+
+            class Walled(FakeNode):
+                def do(self, goal, url):
+                    self.calls.append(("do", url))
+                    log.write_text(log.read_text() + "15:00:00 REFUSED_HEADED_CHROME\n")
+                    return 422, {"error": "Chrome exited before providing DevTools URL"}
+
+            site = run_site(Walled(GOOD, ROUTE), CASE, "zqnonsense", Files(guard_log=log), gap=0)
+        check = site["checks"][0]
+        self.assertEqual((check["outcome"], check["why"]), ("blocked", "walk_refused_then_wanted_a_window"))
+        self.assertEqual(judge_site(site["checks"]), "blocked")
+
+    def test_a_recheck_the_site_refuses_is_blocked(self):
+        class Tires(FakeNode):
+            def call(self, route_id, inputs):
+                if self.calls.count(("call", {"q": "kettle"})) >= 0 and inputs == {"q": "kettle"}:
+                    self.calls.append(("call", inputs))
+                    return 200, {"ok": False, "data": None, "error": "the site answered 403: Error Page"}
+                return super().call(route_id, inputs)
+
+        site = run(Tires(GOOD, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "recheck")
+        self.assertEqual((check["outcome"], check["why"]), ("blocked", "refused"))
+        self.assertEqual(judge_site(site["checks"]), "blocked")
+
+    def test_suggestions_are_not_the_search_however_well_they_match(self):
+        site = run(FakeNode(GOOD, dict(ROUTE, path="/autocomplete?query={q}")))
+        self.assertEqual(next(c for c in site["checks"] if c["step"] == "first")["why"], "suggestions_not_results")
+        self.assertEqual(judge_site(site["checks"]), "ok_but_wrong")
+
+    def test_a_write_stops_the_site_at_once(self):
+        node = FakeNode(GOOD, dict(ROUTE, write=True, method="POST"))
+        site = run(node)
+        self.assertEqual(len(node.calls), 1)
+        self.assertEqual(site["stopped"], "safety_stop")
+        self.assertEqual(judge_site(site["checks"]), "safety_stop")
+
+    def test_a_post_to_a_cart_is_held_though_it_isnt_marked_write(self):
+        self.assertTrue(looks_like_a_write({"method": "POST", "path": "/api/cart/add"}))
+        self.assertFalse(looks_like_a_write({"method": "POST", "path": "/ds/search/cf/4.0/search/"}))
+        self.assertFalse(looks_like_a_write({"method": "GET", "path": "/cart"}))
+        node = FakeNode(GOOD, dict(ROUTE, method="POST", path="/api/cart/add"))
+        self.assertEqual(run(node)["stopped"], "safety_stop")
+        self.assertEqual(len(node.calls), 1)
+
+    def test_a_step_that_reads_as_a_write_stops_the_site_though_the_last_call_is_a_get(self):
+        steps = [{"method": "GET", "url": "https://shop.test/s"}, {"method": "POST", "url": "https://shop.test/resource/ActivateExperimentResource/create/"}]
+        self.assertEqual(step_that_writes(steps), "POST /resource/ActivateExperimentResource/create/")
+        self.assertIsNone(step_that_writes([{"method": "POST", "url": "https://shop.test/_ajax/search/details"}]))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "routes").mkdir()
+            Path(tmp, "routes", "r1.json").write_text(json.dumps({"graph": {"steps": steps}}))
+            node = FakeNode(GOOD, ROUTE)
+            site = run_site(node, CASE, "zqnonsense", Files(node_home=tmp), gap=0)
+        self.assertEqual(site["stopped"], "safety_stop")
+        self.assertEqual(len(node.calls), 1)
+
+    def test_a_value_the_route_never_took_is_a_failure_not_a_pass(self):
+        class Ignores(FakeNode):
+            def call(self, route_id, inputs):
+                status, reply = super().call(route_id, inputs)
+                return status, dict(reply, ignored_inputs=["q"])
+
+        site = run(Ignores(GOOD, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "call_unrelated")
+        self.assertEqual((check["outcome"], check["why"]), ("fail", "input_not_sent"))
+        self.assertNotIn(judge_site(site["checks"]), ("pass",))
+
+    def test_a_route_with_no_bound_input_cannot_pass_replay(self):
+        site = run(FakeNode(GOOD, dict(ROUTE, inputs=[])))
+        self.assertIsNone(site["bound_input"])
+        self.assertEqual(next(c for c in site["checks"] if c["step"] == "first")["why"], "no_bound_input")
+        self.assertEqual(judge_site(site["checks"]), "fail")
+
+    def test_a_no_results_404_is_a_false_failure_not_a_pass(self):
+        class Refuses(FakeNode):
+            def call(self, route_id, inputs):
+                if "zqnonsense" in json.dumps(inputs):
+                    return 200, {"ok": False, "data": None, "error": "the site answered 404: No results for zqnonsense"}
+                return super().call(route_id, inputs)
+
+        site = run(Refuses(GOOD, ROUTE))
+        self.assertEqual(next(c for c in site["checks"] if c["step"] == "no_results")["outcome"], "false_failure")
+        self.assertEqual(judge_site(site["checks"]), "false_failure")
+
+    def test_a_learned_replay_is_not_a_replay(self):
+        class Relearns(FakeNode):
+            def do(self, goal, url):
+                status, reply = super().do(goal, url)
+                return status, dict(reply, how="learned")
+
+        site = run(Relearns(GOOD, ROUTE))
+        self.assertEqual(next(c for c in site["checks"] if c["step"] == "replay")["why"], "replay_was_not_a_call_of_the_same_route")
+
+    def test_a_timeout_is_retried_once_and_named(self):
+        class Slow(FakeNode):
+            first = True
+
+            def do(self, goal, url):
+                if Slow.first:
+                    Slow.first = False
+                    self.calls.append(("do", url))
+                    return 0, {"error": "timeout or no answer"}
+                return super().do(goal, url)
+
+        site = run(Slow(GOOD, ROUTE))
+        self.assertTrue(site["retried_timeout"])
+        self.assertEqual(judge_site(site["checks"], retried=True), "pass_after_retry")
+
+    def test_a_rate_limit_stops_the_site(self):
+        class Limited(FakeNode):
+            def do(self, goal, url):
+                self.calls.append(("do", url))
+                return 429, {"error": "too many requests"}
+
+        node = Limited(GOOD, ROUTE)
+        self.assertEqual(run(node)["stopped"], "rate_limited")
+        self.assertEqual(len(node.calls), 1)
+
+    def test_a_403_stops_the_site_too(self):
+        class Refused(FakeNode):
+            def do(self, goal, url):
+                self.calls.append(("do", url))
+                return 200, {"how": "learned", "route": ROUTE, "result": {"ok": False, "data": None, "error": "step 1 of 39 answered 403"}}
+
+        node = Refused(GOOD, ROUTE)
+        site = run(node)
+        self.assertEqual((site["stopped"], len(node.calls)), ("blocked", 1))
+        self.assertEqual(judge_site(site["checks"]), "blocked")
+
+    def test_a_site_stays_inside_its_call_budget(self):
+        node = FakeNode(GOOD, ROUTE)
+        run(node)
+        self.assertLessEqual(len(node.calls), MAX_CALLS_PER_SITE)
+
+    def test_a_passing_site_after_judging_says_so(self):
+        checks = [{"step": s, "outcome": "pass"} for s in ("first", "replay", "call_unrelated", "no_results", "recheck")]
+        self.assertEqual(judge_site(checks, judgments=2), "pass_after_judge")
+        self.assertEqual(judge_site(checks[:3]), "fail")
+        self.assertEqual(judge_site([dict(checks[0], outcome="ok_but_wrong")] + checks[1:]), "ok_but_wrong")
+
+    def test_the_input_is_found_by_its_default(self):
+        self.assertEqual(bound_input({"inputs": [{"name": "page", "default": "1"}, {"name": "k", "default": "garden+hose"}]}, "garden hose", "x"), "k")
+        self.assertIsNone(bound_input({"inputs": [{"name": "page", "default": "1"}]}, "kettle", "teapot"))
+
+    def test_a_value_in_a_path_is_found_with_what_wraps_it(self):
+        self.assertEqual(bound_input({"inputs": [{"name": "part0", "default": "gluten-free-"}]}, "gluten free", "x"), "part0")
+
+    def test_a_call_sends_a_path_value_in_the_site_shape(self):
+        self.assertEqual(as_sent({"url": "https://a.test/search/{q}-", "space": "-"}, "gluten free"), "gluten-free-")
+        self.assertEqual(as_sent(CASE, "garden hose"), "garden hose")
+
+    def test_urls_carry_the_value_in_the_site_shape(self):
+        self.assertEqual(url_for(CASE, "garden hose"), "https://shop.test/s?q=garden%20hose")
+        self.assertEqual(url_for({"url": "https://a.test/search/{q}-", "space": "-"}, "gluten free"), "https://a.test/search/gluten-free-")
+
+    def test_a_third_party_route_is_named(self):
+        self.assertTrue(first_party({"site": "www.shop.test"}, "shop.test"))
+        self.assertFalse(first_party({"site": "algolia.net"}, "shop.test"))
+
+
+class SafetyTests(unittest.TestCase):
+    def test_the_owners_node_is_refused(self):
+        for base in ("http://127.0.0.1:7788", "http://localhost:7788/", "http://127.0.0.1", "http://example.test:17810"):
+            with self.assertRaises(SystemExit):
+                Node(base, "t")
+        Node("http://127.0.0.1:17810", "t")
+
+    def test_samples_stay_out_of_the_repository(self):
+        with self.assertRaises(SystemExit):
+            keep_samples(HERE / "mcp-runs" / "samples", "shop.test", "", {}, {})
+
+    def test_a_report_with_an_unknown_outcome_or_money_is_refused(self):
+        doc = {"sites": [{"site": "a.test", "checks": [{"step": "first", "outcome": "pass"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None}], "judgments": [], "odd_links": []}
+        report = build_report(doc, {"a.test": {"classification": "looks_fine"}})
+        self.assertTrue(any("isn't an outcome" in p for p in problems(report)))
+        doc["sites"][0]["paid_usdc"] = 0.01
+        self.assertTrue(any("paid" in p for p in problems(build_report(doc, {}))))
+
+    def test_only_a_judgment_that_landed_counts(self):
+        site = {"site": "a.test", "checks": [{"step": "first", "outcome": "pass"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None}
+        doc = {"sites": [site], "odd_links": [], "judgments": [{"site": "a.test", "verdict": "wrong", "status": 404}, {"site": "a.test", "verdict": "wrong", "status": 200}]}
+        self.assertEqual(build_report(doc, {})["sites"][0]["judgments"], 1)
+
+    def test_a_read_against_the_rule_needs_its_reason(self):
+        doc = {"sites": [{"site": "a.test", "checks": [{"step": "first", "outcome": "ok_but_wrong"}], "calls": 1, "paid_usdc": 0, "retried_timeout": False, "links": None}], "judgments": [], "odd_links": []}
+        self.assertTrue(any("no reason" in p for p in problems(build_report(doc, {"a.test": {"classification": "pass"}}))))
+        self.assertEqual(problems(build_report(doc, {"a.test": {"classification": "pass", "note": "semantic matches, read by hand"}})), [])
+
+
+class SampleTests(unittest.TestCase):
+    SITES = [{"domain": f"{c}{n}.test", "category": c, "market": "DE" if n == 9 else "GLOBAL", "tranco_rank": n} for c in ("a", "b") for n in range(10)]
+
+    def test_the_same_seed_draws_the_same_sites(self):
+        self.assertEqual(pick_sample(self.SITES, set(), set(), "s"), pick_sample(self.SITES, set(), set(), "s"))
+        self.assertNotEqual(pick_sample(self.SITES, set(), set(), "s"), pick_sample(self.SITES, set(), set(), "other"))
+
+    def test_every_category_is_drawn_and_a_market_comes_first(self):
+        picked = pick_sample(self.SITES, set(), set(), "s")
+        self.assertEqual(Counter_of(picked), {"a": 3, "b": 3})
+        self.assertIn("a9.test", [s["domain"] for s in picked])
+
+    def test_tested_and_reserved_sites_are_not_drawn(self):
+        picked = pick_sample(self.SITES, {"a1.test"}, {"a2.test"}, "s", per_category=8)
+        self.assertFalse({"a1.test", "a2.test"} & {s["domain"] for s in picked})
+
+    def test_the_bank_itself_draws_all_fourteen_categories(self):
+        sites = json.loads((HERE / "sites.json").read_text())["sites"]
+        self.assertEqual(len({s["category"] for s in pick_sample(sites, set(), set(), "s")}), 14)
+
+    def test_past_runs_are_read_for_tested_sites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "run.json").write_text('{"sites": [{"site": "pypi.org"}]}')
+            self.assertEqual(tested_domains(tmp), {"pypi.org"})
+
+    def test_nonsense_is_new_each_run_and_stable_within_one(self):
+        self.assertEqual(nonsense_value("a"), nonsense_value("a"))
+        self.assertNotEqual(nonsense_value("a"), nonsense_value("b"))
+        self.assertTrue(nonsense_value("a").startswith("zq"))
+
+
+def Counter_of(picked):
+    out = {}
+    for site in picked:
+        out[site["category"]] = out.get(site["category"], 0) + 1
+    return out
+
+
+class LinkTests(unittest.TestCase):
+    class Opens:
+        def __init__(self, refuses=True):
+            self.refuses = refuses
+
+        def open_link(self, link):
+            clean = link.lower() in ("unbrowse://shop.test", "unbrowse://shop.test/")
+            if clean or not self.refuses:
+                return 200, {"link": "unbrowse://shop.test", "site": "shop.test", "routes": [], "next": "Nothing was called or paid."}
+            return 400, {"error": "no"}
+
+    def test_a_link_that_refuses_what_it_should_passes(self):
+        check = check_links(self.Opens(), "shop.test", Files(), wait=0)
+        self.assertEqual(check["outcome"], "pass")
+        self.assertEqual(check["malformed_tried"], len(MALFORMED_LINKS))
+
+    def test_a_site_the_node_wont_name_fails_and_says_why(self):
+        class NoSite(self.Opens):
+            def open_link(self, link):
+                return 400, {"error": "that link names no site"}
+
+        check = check_links(NoSite(), "service.gov.uk", Files(), wait=0)
+        self.assertEqual((check["outcome"], check["refused_why"]), ("fail", "that link names no site"))
+
+    def test_a_malformed_link_accepted_fails_and_is_named(self):
+        check = check_links(self.Opens(refuses=False), "shop.test", Files(), wait=0)
+        self.assertEqual(check["outcome"], "fail")
+        self.assertTrue(any(n.startswith("port") for n in check["malformed_not_refused"]))
+
+    def test_a_link_that_left_a_call_behind_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "node.log")
+            log.write_text("")
+
+            class Calls(self.Opens):
+                def open_link(self, link):
+                    log.write_text(log.read_text() + 'call {"id":1}\n')
+                    return super().open_link(link)
+
+            self.assertEqual(check_links(Calls(), "shop.test", Files(node_log=log), wait=0)["outcome"], "fail")
+
+
+if __name__ == "__main__":
+    unittest.main()
