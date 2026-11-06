@@ -14189,3 +14189,57 @@ async fn e2e_http_basic_credentials_reach_the_log_as_their_name() {
     assert!(log.to_lowercase().contains("authorization"), "the log keeps the header: {log}");
     assert!(!log.contains(&STANDARD.encode("me:Basic-Pass-41")), "{log}");
 }
+
+/// A mark left on an element is what a page back from the back-forward cache holds: the clean-up after a click that
+/// navigated ran on the next page. It must not pick the element of the next command.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_mark_left_on_a_page_never_picks_the_next_element() {
+    let page = "data:text/html,<button data-agent-browser-located=true onclick=\"window.pressed='first'\">a</button><button onclick=\"window.pressed='second'\">b</button>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    let nth = json!({ "id": "3", "action": "nth", "selector": "button", "index": 1, "subaction": "click" });
+    assert_success(&execute_command(&nth, &mut state).await);
+    assert_evaluate(&mut state, "4", "window.pressed", json!("second")).await;
+    let text = json!({ "id": "5", "action": "getbytext", "text": "b", "subaction": "click" });
+    assert_success(&execute_command(&text, &mut state).await);
+    assert_evaluate(&mut state, "6", "window.pressed", json!("second")).await;
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+}
+
+/// A click that opens a confirm leaves the page blocked: taking the mark off can't wait for it, and the command holds
+/// the state lock while it does.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_located_click_that_opens_a_dialog_answers_at_once() {
+    let page = "data:text/html,<button onclick=\"confirm('sure?')\">go</button>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    let text = json!({ "id": "3", "action": "getbytext", "text": "go", "subaction": "click" });
+    let clicked = tokio::time::timeout(std::time::Duration::from_secs(8), execute_command(&text, &mut state))
+        .await
+        .expect("the mark's clean-up waited on a page a dialog holds");
+    assert_success(&clicked);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "dialog", "response": "dismiss" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await);
+}
+
+/// `frame` says where commands act, so a locator finds and marks there, where its action then looks.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_locator_acts_in_the_selected_frame() {
+    let page = "data:text/html,<button onclick=\"window.pressed='top'\">go</button><iframe id=f srcdoc=\"<button onclick=&quot;parent.pressed='frame'&quot;>go</button>\"></iframe>";
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": page }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "#f" }), &mut state).await);
+    let text = json!({ "id": "4", "action": "getbytext", "text": "go", "subaction": "click" });
+    assert_success(&execute_command(&text, &mut state).await);
+    let nth = json!({ "id": "5", "action": "nth", "selector": "button", "index": 0, "subaction": "text" });
+    assert_success(&execute_command(&nth, &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "mainframe" }), &mut state).await);
+    assert_evaluate(&mut state, "7", "window.pressed", json!("frame")).await;
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
