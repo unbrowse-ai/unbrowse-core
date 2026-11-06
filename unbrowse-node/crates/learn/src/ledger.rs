@@ -24,11 +24,18 @@ use crate::graph::{Graph, Step};
 /// to the page sends that call again, so calling it does nothing a visit doesn't. Those read, and are not commits.
 /// One rule, used by the ledger and by the store's labelling.
 pub fn writes(step: &Step) -> bool {
+    writes_as(step, step.foreign)
+}
+
+/// [`writes`], with the step read as someone else's code (`foreign`) or as the node's own walk, whatever its mark: a
+/// fetched route is held to the foreign rule even before its steps carry the mark, and a body is published as its
+/// own walk read it, whichever node marked it.
+pub fn writes_as(step: &Step, foreign: bool) -> bool {
     if matches!(step.method.as_str(), "GET" | "HEAD") {
         return false;
     }
     // A step of someone else's body says its own path and body: a decoy `search` path or `query` value proves nothing.
-    if step.method != "POST" || step.foreign {
+    if step.method != "POST" || foreign {
         return true;
     }
     if step.on_load && (200..300).contains(&step.status) && !step.sets_cookie {
