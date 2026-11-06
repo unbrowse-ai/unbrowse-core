@@ -22,6 +22,9 @@ pub struct Field {
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub example: Option<String>,
+    /// The whole value, when it reads as an address with a query: an example is cut short, and a query sits at the end.
+    #[serde(skip)]
+    pub asking: Option<String>,
 }
 
 /// Asks for the whole answer, in a call's `fields`.
@@ -111,13 +114,15 @@ fn walk(v: &Value, prefix: &str, depth: usize, out: &mut Vec<Field>) {
 fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
     let path = if path.is_empty() { "." } else { path };
     let (kind, example) = kind_of(v);
+    let asking = v.as_str().filter(|s| s.contains('?') && !s.contains(char::is_whitespace)).map(String::from);
     match out.iter_mut().find(|f| f.path == path) {
         Some(f) if f.kind == "empty" && kind != "empty" => {
             f.kind = kind;
             f.example = example;
+            f.asking = asking;
         }
         Some(_) => {}
-        None => out.push(Field { path: path.to_string(), kind, example }),
+        None => out.push(Field { path: path.to_string(), kind, example, asking }),
     }
 }
 
@@ -257,8 +262,9 @@ fn keys(path: &str) -> Vec<&str> {
 /// `items[]`), or the answer itself.
 /// The rule `defaults` chooses by, as a number a route's saved defaults are stamped with: raise it whenever `defaults`
 /// would choose otherwise for the same answer, and every route's defaults are chosen again once. 2: a list of records
-/// beats counts as rich as it, and a name written as text names the record (2026-11-06).
-pub const DEFAULTS_RULE: u32 = 2;
+/// beats counts as rich as it, and a name written as text names the record (2026-11-06). 3: a list that leads back to the
+/// page is its menu, not its records (2026-11-07).
+pub const DEFAULTS_RULE: u32 = 3;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -305,14 +311,49 @@ fn singular(w: &str) -> &str {
     }
 }
 
+/// Whether `value` is an address that asks `page` again: the same host and path, with a query that still holds a value of
+/// the page's own query. A product's link may carry the search too, on another path, and a record's link on the page's
+/// own path (`/item?id=5`) that carries none of it is a record.
+fn asks_the_page_again(value: &str, page: &url::Url) -> bool {
+    if !value.contains('?') {
+        return false;
+    }
+    let Ok(to) = page.join(value) else { return false };
+    let same = to.host_str() == page.host_str() && to.path().trim_end_matches('/') == page.path().trim_end_matches('/');
+    let held: Vec<String> = page.query_pairs().map(|(_, v)| v.to_lowercase()).filter(|v| v.chars().count() >= 2).collect();
+    same && to.query_pairs().any(|(_, v)| held.iter().any(|h| v.to_lowercase().contains(h.as_str())))
+}
+
+/// The lists of an answer whose records lead back to `page` still asking what it was asked: other ways of asking it (its
+/// filters, its tabs, the searches it suggests, its next page). They are the page's menu, not what it found, however much
+/// each record says of itself: a filter describes its look and its link at length, and a found record may be an id and
+/// an image. A list inside one is part of it.
+fn menus_of(fields: &[Field], page: &url::Url) -> Vec<String> {
+    let mut out: Vec<String> = fields
+        .iter()
+        .filter(|f| !records_of(&f.path).is_empty() && f.asking.as_deref().is_some_and(|e| asks_the_page_again(e, page)))
+        .map(|f| records_of(&f.path).to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The fields a call hands back by default, for a route that does `goal` and was asked `asked` (its inputs' values):
 /// every field the goal names, by a key of its path or, for a field with a look of its own (a price, a link, a day),
 /// by values of that look; then each matching record's name; then what says back the caller's search. An answer the
 /// goal names nothing in hands back the first fields of its records, so a call is never empty by default.
 pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<String> {
+    defaults_on(fields, goal_text, asked, "")
+}
+
+/// `defaults`, for a route learned on `page`: the lists that lead back to it (`menus_of`) are not read.
+pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &str) -> Vec<String> {
     let wanted = goal::fields(goal_text);
     let asked: Vec<String> = asked.iter().map(|a| a.to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
-    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path))).collect();
+    let menus = url::Url::parse(page).map(|p| menus_of(fields, &p)).unwrap_or_default();
+    let in_a_menu = |f: &Field| menus.iter().any(|m| f.path.starts_with(m.as_str()));
+    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path)) && !in_a_menu(f)).collect();
     let mut keep: Vec<&str> = Vec::new();
     // An answer with a list of records answers with them: the richest such list is its answer, and what sits outside
     // every list (the request said back, the session, settings) is about the call.
@@ -643,6 +684,47 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search's answer that describes its filters at length, each leading back to the page, beside results known only
+    /// by an id and an image. The filters held more fields and said the search back, so a caller asking for the results
+    /// got the filters. What leads back to the page is its menu; what it found is the answer, however little it says.
+    #[test]
+    fn a_list_that_leads_back_to_the_page_is_its_menu_not_its_records() {
+        let page = "https://pics.example/search/pins/?q=kitchen";
+        let chip = |label: &str| {
+            json!({ "id": "1", "display": { "text": label, "icon": 3, "color": "#111", "border": "#222", "hover": "#333" },
+                    "action": { "feed_url": format!("https://pics.example/search/pins/?rs=guide&source=one_bar&q=kitchen%20{label}"), "title": label, "query": format!("kitchen {label}"),
+                                "filters": [{ "id": "2", "action": { "feed_url": "/search/videos/?q=kitchen&rs=filter", "id": "3" } }] },
+                    "aux": { "entered_query": "kitchen", "label": label, "pos": 1, "rs": "guide", "type": "GUIDE" } })
+        };
+        let pin = |n: u32| json!({ "id": format!("e1_{n}"), "type": "pin", "images": { "orig": { "width": 1, "height": 2, "url": format!("https://img.example/{n}.jpg") } } });
+        let chips: Vec<Value> = ["cabinets", "tiles", "taps"].into_iter().map(chip).collect();
+        let pins: Vec<Value> = (0..25).map(pin).collect();
+        let answer = json!({ "data": { "modules": chips, "results": pins, "guides": [{ "term": "kitchen ideas" }, { "term": "kitchen tiles" }] } });
+        let d = defaults_on(&paths(&answer), "search pins", &["kitchen".into()], page);
+        assert!(d.iter().any(|f| f == "data.results[].id"), "{d:?}");
+        assert!(d.iter().any(|f| f.starts_with("data.results[].images")), "{d:?}");
+        assert!(d.iter().any(|f| f == "data.guides[].term"), "what says back the search stays: {d:?}");
+        assert!(!d.iter().any(|f| f.contains("modules")), "{d:?}");
+    }
+
+    /// Only a way back to the page is a menu. A product's link carries the search on another path, and a record's link on
+    /// the page's own path carries none of it: both are records, and an address with nothing asked says nothing.
+    #[test]
+    fn a_link_is_a_way_back_only_on_the_pages_path_still_asking_what_it_asked() {
+        let page = url::Url::parse("https://shop.example/s?k=lamp").unwrap();
+        assert!(asks_the_page_again("/s?k=lamp&page=2", &page));
+        assert!(asks_the_page_again("/s/?k=brass%20lamp&rh=color", &page));
+        assert!(asks_the_page_again("https://shop.example/s?k=lamp+shade", &page));
+        assert!(!asks_the_page_again("/dp/B0001?keywords=lamp&qid=1", &page), "a product that carries the search");
+        assert!(!asks_the_page_again("/s?id=5", &page), "the page's path, asking something else");
+        assert!(!asks_the_page_again("https://other.example/s?k=lamp", &page), "another host");
+        assert!(!asks_the_page_again("/s", &page));
+        let nothing = url::Url::parse("https://shop.example/item").unwrap();
+        assert!(!asks_the_page_again("/item?id=5", &nothing), "a page asked nothing has nothing to ask again");
+        let shop = json!({ "items": [{ "title": "Brass lamp", "url": "/dp/1?keywords=lamp", "price": 3, "sku": "a" }, { "title": "Paper lamp", "url": "/dp/2?keywords=lamp", "price": 4, "sku": "b" }] });
+        assert!(defaults_on(&paths(&shop), "search lamps", &["lamp".into()], page.as_str()).iter().any(|f| f == "items[].title"));
+    }
     use serde_json::json;
 
     /// A page whose state is a scrap of config (a footer's columns of links) and whose text renders the results is
