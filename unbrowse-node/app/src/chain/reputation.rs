@@ -71,6 +71,17 @@ fn record_claim(r: &mut UseRecord, ev: &LeanSettlement::Claimed, amount: f64, ep
     }
 }
 
+/// Names each entry the record holds with no site or words after `held`, the listings this node holds now. A credit is
+/// read once, and a node can read the entry's listing long after it: named only then, the entry would stay out of its
+/// route for as long as the node runs, and this node's default would differ from a node that read it first (R5.20).
+fn name_entries(r: &mut UseRecord, held: &std::collections::HashMap<FixedBytes<32>, (String, String)>) {
+    for (id, e) in r.listed.iter_mut().filter(|(_, e)| e.1.is_empty() && e.2.is_empty()) {
+        if let Some((site, what)) = held.get(id) {
+            (e.1, e.2) = (site.clone(), what.clone());
+        }
+    }
+}
+
 pub(super) static RECORD: tokio::sync::Mutex<Option<UseRecord>> = tokio::sync::Mutex::const_new(None);
 
 /// The block every node reading this chain agrees on: its finalized block, or its head on a chain whose RPC names
@@ -199,6 +210,9 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         r.to = to;
     }
 
+    if r.listed.values().any(|e| e.1.is_empty() && e.2.is_empty()) {
+        name_entries(r, &crate::listing::held_names(d));
+    }
     let mut h = History { canary_operator: Some(r.platform), ..History::default() };
     let mut ids: Vec<_> = r.listed.keys().copied().collect();
     ids.sort();
@@ -261,6 +275,23 @@ mod tests {
         assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[(30, 0)]), None, "back in the live set");
         assert_eq!(ended_at(listed, [(20, 1), (40, 0), (50, 0)].into_iter(), &[(30, 0)]), Some((40, 0)), "ended again");
         assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[(20, 3)]), None, "left and listed again in one block");
+    }
+
+    /// A credit is read once, and the entry's listing can come later: the next read names the entry after it. A name
+    /// the record has already stays.
+    #[test]
+    fn an_entry_takes_the_name_of_a_listing_read_after_its_credit() {
+        let (read, unread, named) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2), FixedBytes::repeat_byte(3));
+        let mut r = UseRecord::default();
+        for id in [read, unread] {
+            r.listed.insert(id, (Address::repeat_byte(9), String::new(), String::new(), (1, 0)));
+        }
+        r.listed.insert(named, (Address::repeat_byte(9), "shop.example".into(), "Search items".into(), (1, 0)));
+        let held = [(read, ("shop.example".to_string(), "Look up items".to_string())), (named, ("other.example".to_string(), "Other".to_string()))].into();
+        name_entries(&mut r, &held);
+        assert_eq!((r.listed[&read].1.as_str(), r.listed[&read].2.as_str()), ("shop.example", "Look up items"));
+        assert_eq!((r.listed[&unread].1.as_str(), r.listed[&unread].2.as_str()), ("", ""), "no listing yet");
+        assert_eq!(r.listed[&named].2, "Search items");
     }
 
     /// A failed line claimed past the cap pays like a passed one, but the ranking reads it as a failure of the entry,
