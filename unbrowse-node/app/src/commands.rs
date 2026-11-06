@@ -1114,6 +1114,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "entries",
         run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
     },
+    OwnerCommand {
+        name: "open_link",
+        description: "What an unbrowse:// link names: a site's routes, or one route, as the network lists them and the chain proves them. Calls nothing and pays nothing.",
+        input: || args(json!({ "link": s() }), &["link"]),
+        returns: || r("LinkPreview"),
+        web: Web::Sent,
+        sdk_ts: "openLink",
+        sdk_py: "open_link",
+        run: |node, a| Box::pin(async move { out(crate::api::do_open(node, &arg::<String>(a, "link")?).await.map_err(|(_, why)| why)?) }),
+    },
     // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
     OwnerCommand {
         name: "bounty_post",
@@ -1624,6 +1634,7 @@ mod tests {
         let passphrase = ["a long ", "pass", "phrase"].concat();
         let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
+            ("open_link", json!({ "link": "unbrowse://example.com" })),
             ("identity", json!({})),
             ("link_status", json!({})),
             ("funding", json!({})),

@@ -38,6 +38,7 @@ mod rank;
 mod recipe;
 mod report;
 mod reserve;
+mod routelink;
 mod rpc;
 mod run;
 mod share;
