@@ -141,6 +141,9 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let parts = chain::money_parts(&node.chain, keys).await?;
     let epoch = chain::current_epoch(&node.chain).await?;
     let signed = chain::signed_unclaimed(epoch);
+    // What each deposit can still pay is less what was signed on that deposit: a key the wallet granted draws on the
+    // wallet's, and a line of its is nothing to the node's.
+    let signed_here = chain::signed_unclaimed_on(epoch, None);
     // The owner's account deposit counts while it pays for one of this node's agents.
     let account: Option<Address> = live_keys.iter().find_map(|a| a.pays_from());
     let account_deposit = match account {
@@ -170,7 +173,8 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
     let site = link::sites().remove(0);
     let add_funds_url = Some(link::fund_page(&site, &format!("{me:#x}"), chain_id, &usdc(needed), &link::nonce()?));
     let balance = parts.held + parts.deposit - signed + account_deposit.unwrap_or(0.0);
-    let available = (parts.spendable - signed).max(0.0) + movable + account_deposit.unwrap_or(0.0);
+    let on_account = account_deposit.map(|d| (d - chain::signed_unclaimed_on(epoch, account)).max(0.0)).unwrap_or(0.0);
+    let available = (parts.spendable - signed_here).max(0.0) + movable + on_account;
     Ok(Money {
         balance: usdc(balance.max(0.0)),
         available_to_spend: usdc(available),
