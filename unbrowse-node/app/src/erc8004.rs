@@ -87,7 +87,12 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let owner = signer.address();
     let saved: Registration = store::read_json(&saved_path(chain, owner), &unbrowse_files::ERC8004);
     if saved.chain_id == chain_id && saved.registry == format!("{:#x}", net.identity) && !saved.agent_id.is_empty() {
-        return Ok(saved);
+        // The file is a copy, and an identity is an ERC-721 that can move. A chain that doesn't answer leaves it standing:
+        // the node starts offline on what it knows.
+        return match holder(net.identity, &saved.agent_id).await {
+            Some(now) if now != owner => Err(moved_away(&saved.agent_id, now)),
+            _ => Ok(saved),
+        };
     }
     // A chain that only says it is an Arc network (an RPC that isn't one) has no registry to register in.
     if provider().get_code_at(net.identity).await.map_err(|e| e.to_string())?.is_empty() {
@@ -100,7 +105,13 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let found = match inflight::settle(&p, REGISTERING).await? {
         Settled::Waiting(s) => return Err(format!("registering the identity ({:#x}) isn't mined yet, so nothing more was sent: the node looks at it again each pass", s.tx)),
         Settled::Landed(_, receipt) => Some(registered(&receipt)?),
-        Settled::Clear => held_by(net.identity, owner, chain.registry_from()?).await?,
+        Settled::Clear => match held_by(net.identity, owner, chain.registry_from()?).await? {
+            Some(found) => Some(found),
+            None => {
+                no_second(net.identity, owner, chain.registry_from()?).await?;
+                None
+            }
+        },
     };
     let (agent_id, block, anchor) = match found {
         Some(found) => found,
@@ -124,6 +135,35 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     store::write_json(&saved_path(chain, owner), &unbrowse_files::ERC8004, &r)?;
     inflight::done(REGISTERING)?;
     Ok(r)
+}
+
+/// Who holds identity `agent_id` now, if the chain answers.
+async fn holder(registry: Address, agent_id: &str) -> Option<Address> {
+    let p = provider();
+    IdentityRegistry::new(registry, &p).ownerOf(agent_id.parse().ok()?).call().await.ok()
+}
+
+fn moved_away(agent_id: &str, now: Address) -> String {
+    format!("identity {agent_id} is held by {now:#x} now, and an owner has one identity, ever, so no second one was registered: transfer it back to go on")
+}
+
+/// Refuses a registration that would give `owner` a second identity, for an owner with no identity `held_by` can find.
+/// That leaves two ways it may still have had one: it registered one and moved it away, or it holds one someone else
+/// registered, which `held_by`'s read of `Registered` can't see. Either way the registry would take a second, and an
+/// owner has one identity, ever (`ensure`). Asked only before a registration, so its read of the logs is rare.
+async fn no_second(registry: Address, owner: Address, from: u64) -> Result<(), String> {
+    let p = provider();
+    let reg = IdentityRegistry::new(registry, &p);
+    if !reg.balanceOf(owner).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Err(format!("{owner:#x} holds an identity it didn't register, so no second one was registered: this node can't take on one that was transferred to it"));
+    }
+    let filter = Filter::new().address(registry).event_signature(IdentityRegistry::Registered::SIGNATURE_HASH).topic2(owner.into_word());
+    for log in chain::logs(&p, filter, from, None).await? {
+        let Ok(event) = IdentityRegistry::Registered::decode_log(&log.inner) else { continue };
+        let now = reg.ownerOf(event.agentId).call().await.map_err(|e| e.to_string())?;
+        return Err(moved_away(&event.agentId.to_string(), now));
+    }
+    Ok(())
 }
 
 /// What a registration is kept under while it is out (`inflight`).
@@ -435,6 +475,58 @@ mod tests {
         publish(other.keys.as_ref(), &found, "b", &peer, &["/ip4/127.0.0.1/tcp/4001".into()]).await.unwrap();
         let at = IdentityRegistry::new(registry, &provider()).getMetadata(found.agent_id.parse().unwrap(), REGISTERED_AT.into()).call().await.unwrap();
         assert_eq!(at.as_ref(), found.block.to_string().as_bytes());
+        drop(anvil);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The stand-in registry's `ownerOf` and `balanceOf` moved as an ERC-721 transfer moves them: it has no transfer of
+    /// its own, and the node reads only these.
+    async fn transfer(rpc: &str, id: u64, from: Address, to: Address) {
+        use alloy::sol_types::SolValue;
+        let p = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+        let slot = |key: Vec<u8>| alloy::primitives::keccak256(key);
+        let word = |x: U256| B256::from(x);
+        let set = |at: B256, value: B256| {
+            let p = p.clone();
+            async move {
+                let _: serde_json::Value = p.raw_request("anvil_setStorageAt".into(), (arc::ARC_TESTNET.identity, at, value)).await.unwrap();
+            }
+        };
+        set(slot((U256::from(id), U256::from(1)).abi_encode()), to.into_word()).await;
+        set(slot((from, U256::from(2)).abi_encode()), word(U256::ZERO)).await;
+        set(slot((to, U256::from(2)).abi_encode()), word(U256::from(1))).await;
+    }
+
+    /// An identity moved away isn't this owner's any more, whatever the file says, and the registry would gladly take a
+    /// second: the node says so instead, with the file or without it, and so does the wallet it moved to.
+    /// `cargo test -p unbrowse-node-app an_identity_moved_away -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn an_identity_moved_away_is_said_and_never_registered_over() {
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("erc8004-moved");
+        let anvil = testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        anvil.with_registry().await;
+        let n = testchain::node("a");
+        testchain::on_arc_devnet(&n, anvil.port);
+        let keys = n.keys.as_ref();
+        let owner = chain::owner_address(keys).unwrap();
+        let other = testchain::node("b");
+        let them = chain::owner_address(other.keys.as_ref()).unwrap();
+        let registry = arc::ARC_TESTNET.identity;
+        let first = ensure(&n.chain, keys, "a").await.unwrap();
+        transfer(&anvil.url(), first.agent_id.parse().unwrap(), owner, them).await;
+
+        let said = ensure(&n.chain, keys, "a").await.unwrap_err();
+        assert!(said.contains("held by"), "the file isn't taken over the chain: {said}");
+        std::fs::remove_file(saved_path(&n.chain, owner)).unwrap();
+        let said = ensure(&n.chain, keys, "a").await.unwrap_err();
+        assert!(said.contains("held by"), "and with the file gone: {said}");
+        assert_eq!(registrations(registry, owner).await, 1, "no second identity");
+
+        let said = ensure(&n.chain, other.keys.as_ref(), "b").await.unwrap_err();
+        assert!(said.contains("didn't register"), "the wallet it moved to registers none either: {said}");
+        assert_eq!(registrations(registry, them).await, 0);
         drop(anvil);
         let _ = std::fs::remove_dir_all(&home);
     }
