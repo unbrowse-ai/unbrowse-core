@@ -29,6 +29,10 @@ global price (§85), a node that joins on its own wallet (§86), a witness that 
 deposit (§87, proposed), the node's bounty steps on by default (§88), no delegation (§89), and bounties in the first
 contract deployment, built as §84 says (§90). The *Mining the Machine Web* PDF was built on 1 November, before §83 to §90.
 
+*Internal APIs Drift* is a draft and still gives the old four-way fee split, 60% to the contributor (pages 5, 9 and 11).
+The split is 55% contributor, 30% website, 5% node, 5% platform, 5% burned (spec §47.2): that is what the contracts do
+and what the other papers say. It changes in unbrowse-papers, as every copy here does.
+
 The papers are the design and the protocol is normative. [Spec status](../docs/SPEC-STATUS.md) records, rule by rule,
 what this repository's code does about each rule, and every place where it doesn't yet follow the protocol.
 
