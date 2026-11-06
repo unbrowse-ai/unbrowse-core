@@ -531,7 +531,7 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
 `LeanSettlement` 23,327 / 38,400 (1,249 bytes of room under EIP-170); `Domains` 22,399 / 36,492; `Listings` 9,823 /
-10,121 (inside Settlement's creation code); `RouteStakes` 17,615 / 41,857 (7,295 bytes of room under EIP-3860: its
+10,121 (inside Settlement's creation code); `RouteStakes` 18,103 / 42,345 (6,807 bytes of room under EIP-3860: its
 creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
 needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
@@ -730,7 +730,7 @@ Settlement's part is one call per claimed line (`line`), `collect` and the `forf
 | `RouteStakes` | Who may call | What it does |
 |---|---|---|
 | `stakeOn`, `unstakeFrom`, `release` | the wallet | assigns stake; takes it off to cool; frees cooled stake. `Staked(wallet, route, delta, staked, assigned)` |
-| `register(route, wallet, k)`, `unfreeze(route, k, wallet)`, `clearVoid(route, wallet)` | anyone | judges a record against proof `k`; settles a frozen backer once decided; takes a convicted wallet's record out of a route |
+| `register(route, wallet, k)`, `unfreeze(route, k, wallet)`, `clearVoid(route, wallet)` | anyone | judges a record against proof `k`; settles a frozen backer once decided, taking nothing more from one convicted since, whose frozen stake went with its bond; takes a convicted wallet's record out of a route. A proof clears its own route itself; the others can't be walked in a bounded call, so a node with stake on one clears it (`chain::clear_void_due`) |
 | `line(...)`, `collect(route, who)` | Settlement only | a claimed line's pool part and checks; a collection (a route's key) |
 | `convict(...)`, `decide(route, k, spared)`, `checkFor(...)` | the court only | a conviction; the vote's outcome; a fresh payer's check |
 | `stakeOf`, `checkOf`, `seenOf`, `routePool`, `proofOf`, `proofsOn`, `frozenOf`, `markOf`, `marked`, `assigned`, `cooling`, `payersOf`, `frauds` | view | the books |

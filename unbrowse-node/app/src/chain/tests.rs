@@ -233,6 +233,14 @@ fn only_a_wallet_that_left_takes_stake_off_by_itself() {
     assert!(!stake_left_behind(false, U256::from(1)), "a wallet that lists keeps its stake");
 }
 
+/// Only a convicted wallet can hold a void record: nothing is sent for the route's other stakers.
+#[test]
+fn only_convicted_stakers_are_candidates_for_a_clear() {
+    let (a, b, c) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+    assert_eq!(void_candidates(&[a, b], &[b, c]), vec![b]);
+    assert!(void_candidates(&[a], &[]).is_empty());
+}
+
 #[test]
 fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
     let day = 86_400;

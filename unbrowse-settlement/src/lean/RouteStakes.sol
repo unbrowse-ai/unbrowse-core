@@ -186,7 +186,7 @@ contract RouteStakes {
     /// @dev Stakes UNB Settlement has just taken in for `who` on `route` with its weight, clearing a record a fraud proof
     ///      left void.
     function _stakeAs(address who, bytes32 route, uint256 amount, uint256 weight, uint64 now_) private {
-        if (_book.isVoid(route, who)) _burnUsdc += _book.clearVoid(route, who, now_);
+        if (_book.isVoid(route, who)) _clearVoid(route, who, now_);
         _book.stake(route, who, amount, weight, type(uint256).max, now_);
     }
 
@@ -308,7 +308,7 @@ contract RouteStakes {
         returns (uint32 k, uint256 own)
     {
         uint64 now_ = epoch();
-        own = _forfeit(w);
+        own = _forfeit(w, route, now_);
         k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
         _mark(w, now_);
         _settleForfeit(w, own);
@@ -320,7 +320,7 @@ contract RouteStakes {
     ///         route, so no backer's stake is taken, and marks nobody (R6.33, R6.36). `w`'s entries on `route` are taken
     ///         down: no later line on them is paid.
     function forfeitLeak(address w, bytes32 route, bytes32 entry) external onlyCourt returns (uint256 own) {
-        own = _forfeit(w);
+        own = _forfeit(w, route, epoch());
         takenDown[takedownKey(w, route)] = true;
         _settleForfeit(w, own);
         emit Convicted(w, route, 0, entry, own);
@@ -328,11 +328,14 @@ contract RouteStakes {
 
     /// @dev What every fraud proof forfeits of `w` (R6.16): it is recorded on `w` and its route stakes are void.
     ///      Returns its bond, its stake on every route, cooling and frozen included; UNB already cooled out of the bond
-    ///      is no part of it.
-    function _forfeit(address w) private returns (uint256 bond) {
+    ///      is no part of it. Stake a proof took stops counting at once (R6.27), or the pool would go on paying its
+    ///      weight, which nobody can collect. The proof's route is cleared here, the one record the proof names; a
+    ///      wallet's other routes can't be walked in a bounded call, so anyone with stake on one clears it (`clearVoid`).
+    function _forfeit(address w, bytes32 route, uint64 now_) private returns (uint256 bond) {
         frauds[w] += 1;
         bond = _book.assigned[w];
         _book.forfeitWallet(w);
+        _clearVoid(route, w, now_);
     }
 
     /// @dev Has Settlement forfeit `w`'s bond `bond`, its claims still vesting and its pool earnings, the reporter's
@@ -361,10 +364,11 @@ contract RouteStakes {
     ///         collect on the route again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
-        (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
+        (uint256 burn, uint64 until, bool own) = _book.unfreeze(route, k, wallet, epoch());
         // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
-        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5).
-        uint256 d = bountyOn[route][wallet];
+        // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5). Stake a
+        // conviction since took with the wallet's bond has nothing to go back.
+        uint256 d = own ? bountyOn[route][wallet] : 0;
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
         if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
@@ -379,7 +383,11 @@ contract RouteStakes {
     /// @notice Takes a convicted wallet's void record out of `route`'s books, anyone may; what it had earned there is
     ///         burned.
     function clearVoid(bytes32 route, address wallet) external {
-        _burnUsdc += _book.clearVoid(route, wallet, epoch());
+        _clearVoid(route, wallet, epoch());
+    }
+
+    function _clearVoid(bytes32 route, address wallet, uint64 now_) private {
+        _burnUsdc += _book.clearVoid(route, wallet, now_);
     }
 
     function _mark(address w, uint64 at) private returns (uint64 until) {
@@ -476,12 +484,14 @@ contract RouteStakes {
 
     /// @notice `wallet`'s checks on `route`: the epoch of its first check there (zero: never checked), the epoch of its
     ///         latest, and stake taken off and cooling until `coolUntil`. `lapse` keeps its name for the deployments and
-    ///         clients before spec §91; it is now the epoch its stake began counting, and stake does not lapse.
+    ///         clients before spec §91; it is now the epoch its stake began counting, and stake does not lapse. A void
+    ///         record reads as nothing: what cooled there was forfeited with the bond, and `release` refuses it.
     function checkOf(bytes32 route, address wallet)
         external
         view
         returns (uint64 lapse, uint64 lastCheck, uint256 cool, uint64 coolUntil)
     {
+        if (_book.isVoid(route, wallet)) return (0, 0, 0, 0);
         RoutePool.Stake storage s = _book.stakes[route][wallet];
         lapse = s.firstCheck == 0 ? 0 : s.firstCheck - 1;
         lastCheck = s.lastCheck == 0 ? 0 : s.lastCheck - 1;
