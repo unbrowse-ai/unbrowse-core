@@ -227,6 +227,20 @@ impl Ledger {
         }
     }
 
+    /// The site answered `step`'s request to `asked` with `ex`. What it says of the write is read from the hop that
+    /// took the write, so a mark never takes a verdict from a page the write merely led to: a POST that landed and
+    /// was sent on to a 404 was still sent, and one sent on to a sign-in that answers 200 was never proven. Any
+    /// redirect the answer came through leaves the mark `Sent`, whatever the last hop said: the first hop's status
+    /// is a 3xx, which proves nothing either way. A 2xx whose own words say it failed proves nothing either.
+    pub fn heard(&mut self, step: usize, asked: &url::Url, ex: &crate::trace::Exchange) {
+        let says_it_failed = (200..300).contains(&ex.status) && crate::answer::not_an_answer(ex, true).is_some();
+        if ex.url != *asked || says_it_failed {
+            self.sending(step);
+        } else {
+            self.answered(step, ex.status);
+        }
+    }
+
     /// The ledger of a call made twice (a heal's retry): a call that may have committed in either attempt did.
     pub fn fold(mut self, other: Ledger) -> Ledger {
         let rank = |s: MarkState| match s {
@@ -255,9 +269,10 @@ impl Ledger {
         self.marks.iter().any(CommitMark::possible)
     }
 
-    /// What the call did, for a route that writes (`writes`) or only reads.
+    /// What the call did, for a route that writes (`writes`) or only reads. A mark is a write whatever the caller read
+    /// of the route: `writes` is read before the call, and a heal can hand it a chain that writes.
     pub fn effect(&self, writes: bool) -> Effect {
-        if !writes {
+        if !writes && self.marks.is_empty() {
             return Effect::ReadOnly;
         }
         if self.marks.iter().any(|m| m.state == MarkState::Confirmed) {
@@ -344,6 +359,74 @@ mod tests {
     }
 
     /// A write that never reached the site (refused, or refused before dispatch) may run again as it was.
+    fn answer(url: &str, status: u16, body: &str) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: "POST".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        }
+    }
+
+    /// A write redirected to another page was taken by the hop before it: what that page answers is no verdict on the
+    /// write. A 404 at the end never says nothing was sent, and a 200 at the end never proves it landed.
+    #[test]
+    fn a_redirected_write_is_judged_by_no_page_it_led_to() {
+        let asked: url::Url = "https://shop.example/api/orders".parse().unwrap();
+        for (landed, status) in [("https://shop.example/orders/gone", 404), ("https://shop.example/signin", 401), ("https://shop.example/signin", 200)] {
+            let mut l = write_route();
+            let target = l.marks.last().unwrap().step;
+            l.sending(target);
+            l.heard(target, &asked, &answer(landed, status, "<html></html>"));
+            assert_eq!(l.marks.last().unwrap().state, MarkState::Sent, "{landed} {status}");
+            assert_eq!(l.retry(true), Retry::CheckFirst, "{landed} {status}");
+        }
+    }
+
+    /// An answer straight from the hop that took the write is read as ever: a refusal sent nothing, a 2xx landed.
+    #[test]
+    fn an_answer_from_the_hop_that_took_the_write_is_its_verdict() {
+        let asked: url::Url = "https://shop.example/api/orders".parse().unwrap();
+        let state = |status, body| {
+            let mut l = write_route();
+            let target = l.marks.last().unwrap().step;
+            l.sending(target);
+            l.heard(target, &asked, &answer(asked.as_str(), status, body));
+            l.marks.last().unwrap().state
+        };
+        assert_eq!(state(400, ""), MarkState::NotSent);
+        assert_eq!(state(201, r#"{"id":"o1"}"#), MarkState::Confirmed);
+        assert_eq!(state(500, ""), MarkState::Sent);
+    }
+
+    /// A site that answers every failure 200 says so in its body: the write isn't proven, and may still have landed.
+    #[test]
+    fn a_2xx_that_says_it_failed_proves_no_write() {
+        let asked: url::Url = "https://shop.example/api/orders".parse().unwrap();
+        let mut l = write_route();
+        let target = l.marks.last().unwrap().step;
+        l.sending(target);
+        l.heard(target, &asked, &answer(asked.as_str(), 200, r#"{"success":false,"error":"card declined"}"#));
+        assert_eq!(l.marks.last().unwrap().state, MarkState::Sent);
+        assert_eq!(l.effect(true), Effect::MaybeCommitted);
+    }
+
+    /// `writes` is read before the call; a heal may hand it a chain that writes, and the marks of that run stand.
+    #[test]
+    fn a_mark_counts_though_the_route_was_read_as_a_read() {
+        let mut l = write_route();
+        let target = l.marks.last().unwrap().step;
+        l.sending(target);
+        assert_eq!(l.effect(false), Effect::MaybeCommitted);
+        assert_eq!(l.retry(false), Retry::CheckFirst);
+    }
+
     #[test]
     fn a_write_that_sent_nothing_may_retry() {
         let mut ledger = write_route();
@@ -359,9 +442,9 @@ mod tests {
     /// A read heals and retries as it always has, whatever its statuses.
     #[test]
     fn a_read_heals_and_retries_as_today() {
-        let mut ledger = write_route();
-        ledger.sending(2);
-        ledger.answered(2, 500);
+        let mut ledger = Ledger::of(&read_graph());
+        ledger.sending(1);
+        ledger.answered(1, 500);
         assert_eq!(ledger.effect(false), Effect::ReadOnly);
         assert_eq!(ledger.retry(false), Retry::AsIs);
     }

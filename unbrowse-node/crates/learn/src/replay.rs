@@ -48,6 +48,10 @@ pub enum ReplayError {
     /// The call's rule (`egress::Egress`) refused a request before anything was sent: it says which rule.
     #[error("the call wasn't made: {0}")]
     Refused(String),
+    /// The site answered, and the call's rule refused where its redirect leads: the request before it was made, so
+    /// the site may hold it, and this never says otherwise.
+    #[error("the site answered, and where it sent the call was refused: {0}")]
+    RefusedHop(String),
     #[error("file input `{input}`: {reason}")]
     File { input: String, reason: String },
 }
@@ -241,9 +245,11 @@ pub fn replay_reseeded(
     fetch: &mut impl Fetch,
     root: usize,
 ) -> Result<HttpReplay, ReplayError> {
-    match replay(graph, inputs, fetch) {
+    let mut ledger = crate::ledger::Ledger::of(graph);
+    match replay_ledgered(graph, inputs, fetch, &mut ledger) {
         Ok(r) => Ok(r),
-        Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() => {
+        // A write the site may hold is never sent again, stale or not.
+        Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() && ledger.sent_nothing() => {
             let step = &graph.steps[root - 1];
             let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph))?;
             let url = request_url(step, &values)?;
@@ -375,7 +381,7 @@ pub fn replay_ledgered(
         // From here the request may reach the site, whatever the transport answers or fails with.
         ledger.sending(n);
         let ex = fetch.fetch(&req)?;
-        ledger.answered(n, ex.status);
+        ledger.heard(n, &req.url, &ex);
         // The recorded status is the expected one: a route learned through a
         // guest probe that answers 401 does the same on every call.
         let expected = (200..400).contains(&ex.status) || ex.status == step.status;
@@ -540,12 +546,15 @@ fn upload(
         // The answer keeps no copy of what was sent.
         ex.request_body = None;
         if !((200..400).contains(&ex.status) || ex.status == step.status) {
-            ledger.answered(n, ex.status);
+            // The chunks before this one are at the site: a refusal of the rest doesn't take them back.
+            if offset == 0 {
+                ledger.heard(n, &req.url, &ex);
+            }
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
         offset += len;
         if last {
-            ledger.answered(n, ex.status);
+            ledger.heard(n, &req.url, &ex);
             return Ok(ex);
         }
     }
@@ -1022,6 +1031,42 @@ mod reseed_tests {
             self.reseeded.set(true);
             Ok(())
         }
+    }
+
+    /// The reseed's second run is a second send: a write the site may hold never gets one, however stale the answer.
+    #[test]
+    fn a_write_the_site_may_hold_is_not_sent_again_by_a_reseed() {
+        let mut g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        for s in &mut g.steps {
+            s.method = "PUT".into();
+        }
+        struct Refuses {
+            sent: Cell<usize>,
+        }
+        impl Fetch for Refuses {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.sent.set(self.sent.get() + 1);
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 500,
+                    response_headers: vec![],
+                    response_body: None,
+                    response_mime: String::new(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        // A stale verdict on an answer that may have landed: a shape the recording never saw.
+        let target = g.steps.len();
+        g.steps[target - 1].status = 500;
+        g.steps[target - 1].response_shape = Some(serde_json::json!({ "items": "array" }));
+        let mut runner = Refuses { sent: Cell::new(0) };
+        assert!(replay_reseeded(&g, &HashMap::new(), &mut runner, 1).is_err());
+        assert_eq!(runner.sent.get(), g.steps.len(), "every step once, none twice");
     }
 
     #[test]
