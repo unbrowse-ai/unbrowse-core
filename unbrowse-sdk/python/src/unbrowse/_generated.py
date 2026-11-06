@@ -762,6 +762,7 @@ class KeptRouteStats(TypedDict):
     last_error: Optional[str]
     pass_days: int
     last_pass_day: int
+    fields_rule: int
 
 
 class KeyBackup(TypedDict):

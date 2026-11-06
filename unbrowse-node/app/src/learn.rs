@@ -613,9 +613,13 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     // A header value seen once with no source (a bearer token the page held) is the session's: the jar keeps it,
     // beside the cookies, and the route on disk only names it.
     let held = unbrowse_learn::graph::session_headers(&mut graph);
+    graph.page_origin = unbrowse_learn::graph::origin_of(root);
     let jar = unbrowse_learn::client::jar_name(&graph);
+    // One address can answer many operations (a GraphQL endpoint): the body's values that name the operation are part
+    // of which call it is, so two operations are two routes, never one that a judgment of either rewrites.
     let id = {
-        let h = Keccak256::digest(format!("{} {}", target.method, target.url).as_bytes());
+        let operation = graph.steps.last().map(operation_of).unwrap_or_default();
+        let h = Keccak256::digest(format!("{} {}{operation}", target.method, target.url).as_bytes());
         hex::encode(&h[..8])
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
@@ -724,6 +728,27 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     Ok(route)
 }
 
+/// Whether two requests to one address are the same operation, as a repeat of a call for the next page or with a filter
+/// set is: the same query keys, and the same value wherever both bodies hold, at their top, one that reads as a name
+/// (letters, no digits: a GraphQL `operationName`), the caller's own values aside. A cursor, or a filter's choice (a
+/// query's `sort=price`, a body's variables) may differ; another method at the same address (`method=photos.search`
+/// with its own keys, beside `tags.getRelated`) is another call.
+fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, asked: &[&str]) -> bool {
+    let name = |v: &str| !v.is_empty() && v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit()) && !asked.contains(&v);
+    let query = |e: &unbrowse_learn::Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<std::collections::BTreeMap<_, _>>();
+    let (qa, qb) = (query(a), query(b));
+    if qa.keys().ne(qb.keys()) {
+        return false;
+    }
+    let json = |e: &unbrowse_learn::Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+    match (json(a), json(b)) {
+        (Some(serde_json::Value::Object(ja)), Some(serde_json::Value::Object(jb))) => {
+            !ja.iter().any(|(k, va)| matches!((va, jb.get(k)), (serde_json::Value::String(x), Some(serde_json::Value::String(y))) if name(x) && name(y) && x != y))
+        }
+        _ => true,
+    }
+}
+
 /// When the reader asked for more, or set a filter, the walk holds the same call several times. The route is the
 /// first of them that sends what the caller asked for (the same call made before it, as the page opened with nothing
 /// typed yet, asked for something else), and whatever changed between it and the ones after it while the caller's
@@ -736,13 +761,14 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     // once) isn't the call, whatever it sent: the copy that answered is.
     let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
     let any_answered = answered(picked);
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
     let repeats: Vec<&unbrowse_learn::Exchange> = trace
         .exchanges
         .iter()
         .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
+        .filter(|e| same_operation(e, picked, &asked))
         .filter(|e| !any_answered || answered(e))
         .collect();
-    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
     let sends_asked = |e: &unbrowse_learn::Exchange| slots(e).iter().any(|s| asked.contains(&s.value.as_str()));
     let from = repeats.iter().position(|e| sends_asked(e)).unwrap_or(0);
     let repeats = &repeats[from.min(repeats.len())..];
@@ -867,6 +893,34 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     let sent = |v: &String| sends_value(e, v);
     let (path, keys) = (path_words(&bare(&c.path)), c.keys.iter().flat_map(|k| goal::key_words(k)).collect::<Vec<_>>());
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
+}
+
+/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole.
+fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    if v.chars().count() < 2 {
+        return false;
+    }
+    let same = |s: &str| s.trim().to_lowercase() == v;
+    let body = e.request_body.as_deref().unwrap_or_default();
+    fn walk<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
+    let mut strings = Vec::new();
+    walk(&json, &mut strings);
+    e.url.query_pairs().any(|(_, q)| same(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b)) || strings.iter().any(|s| same(s))
+}
+
+/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body.
+fn carries_the_path(e: &Exchange, path: &str) -> bool {
+    let body = e.request_body.as_deref().unwrap_or_default().to_lowercase();
+    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path)) || body.contains(path) || body.contains(&path.replace('/', "\\/"))
 }
 
 /// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
@@ -1094,6 +1148,15 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             && shows_nothing(e, &shown, &view.site, query_values).is_none()
         {
             held.push((h, score, i, reasons));
+        }
+    }
+    // A call that sends what the page was asked as a value of its own (`query: "cats"`) asks the site for it; one that
+    // carries it only inside the page's own address (`uri: "/search/cats/videos"`) asks about the page. Where the walk
+    // holds the first, the second answers nothing asked.
+    if let Some(path) = url::Url::parse(&view.url).ok().map(|u| percent_encoding::percent_decode_str(u.path()).decode_utf8_lossy().to_lowercase()).filter(|p| p.matches('/').count() >= 2) {
+        let own = |i: usize| query_values.iter().any(|v| sends_as_its_own(&trace.exchanges[i], v));
+        if held.iter().any(|h| own(h.2)) {
+            held.retain(|h| own(h.2) || !carries_the_path(&trace.exchanges[h.2], &path));
         }
     }
     // A goal for one thing on a page that names it (`/price/btc`, `/crates/serde`) is answered by the call that asks
@@ -1332,14 +1395,60 @@ fn rejected_calls(page: &str, goal: Option<&str>) -> Vec<unbrowse_learn::Step> {
 
 /// Whether exchange `e` is one of the rejected calls (`same_call`).
 fn is_rejected(rejected: &[unbrowse_learn::Step], e: &Exchange) -> bool {
-    rejected.iter().any(|s| same_call(s, &e.method, &e.url))
+    rejected.iter().any(|s| same_call(s, &e.method, &e.url, e.request_body.as_deref()))
+}
+
+/// The value a field fixes that names which call it is: a constant, or a value seen once that reads as a name (letters,
+/// no digits), which a key or a token never does.
+fn naming_value(class: &unbrowse_learn::graph::Class) -> Option<&String> {
+    use unbrowse_learn::graph::Class;
+    match class {
+        Class::Constant { value, .. } => Some(value),
+        Class::Unconfirmed { value } if value.chars().any(char::is_alphabetic) && !value.chars().any(|c| c.is_ascii_digit()) => Some(value),
+        _ => None,
+    }
+}
+
+/// What a step's body says of which operation it is: each body key it fixes to a naming value (`naming_value`), in
+/// order. Empty for a body that fixes none, and for no body: such a call is told apart by its address alone.
+fn operation_of(step: &unbrowse_learn::Step) -> String {
+    use unbrowse_learn::slots::Loc;
+    let mut named: Vec<String> = step
+        .fields
+        .iter()
+        .filter(|f| matches!(f.loc, Loc::Json(_) | Loc::Form(_)))
+        .filter_map(|f| naming_value(&f.class).map(|v| format!("{:?}={v}", f.loc)))
+        .collect();
+    named.sort();
+    if named.is_empty() { String::new() } else { format!(" {}", named.join("&")) }
+}
+
+/// Whether a request names the operation `step` names, where the step's template can't say it: every value the step
+/// fixes at a key of the query or the body (`method=flickr.photos.search`, a JSON body's `operationName`) is the same
+/// in the request, where the request sends that key. A template writes a fixed query value as a placeholder too, and an
+/// API that answers every operation at one address (`POST /graphql`) tells them apart only by these. A value seen once
+/// counts when it reads as a name (letters, no digits): a key or a token seen once is still free to change.
+fn names_the_same_operation(step: &unbrowse_learn::Step, u: &url::Url, body: Option<&str>) -> bool {
+    use unbrowse_learn::slots::Loc;
+    let json: Option<serde_json::Value> = body.and_then(|b| serde_json::from_str(b).ok());
+    let form: Vec<(String, String)> = body.filter(|_| json.is_none()).map(|b| url::form_urlencoded::parse(b.as_bytes()).into_owned().collect()).unwrap_or_default();
+    step.fields.iter().all(|f| {
+        let Some(fixed) = naming_value(&f.class) else { return true };
+        let sent = match &f.loc {
+            Loc::Query(k) => u.query_pairs().find(|(q, _)| q == k).map(|(_, v)| v.into_owned()),
+            Loc::Form(k) => form.iter().find(|(q, _)| q == k).map(|(_, v)| v.clone()),
+            Loc::Json(p) => json.as_ref().and_then(|j| j.pointer(p)).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())),
+            _ => return true,
+        };
+        sent.is_none_or(|v| &v == fixed)
+    })
 }
 
 /// Whether a request is the call `step` makes, whatever values it sends: the same method and host, the same path with
 /// any piece the step fills (an input, a session value, an earlier answer's) taking any value, and every query value
 /// the step fixes the same where the request sends that key. A different fixed value (`type=suggest` against
 /// `type=full`) is another call; a different search is the same one.
-fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url) -> bool {
+fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url, body: Option<&str>) -> bool {
     let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return false };
     if !step.method.eq_ignore_ascii_case(method) || at.host_str() != u.host_str() {
         return false;
@@ -1352,6 +1461,7 @@ fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url) -> bool {
     want.len() == got.len()
         && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g)
         && at.query_pairs().all(|(k, v)| filled(&v) || u.query_pairs().find(|(gk, _)| *gk == k).is_none_or(|(_, gv)| gv == v))
+        && names_the_same_operation(step, u, body)
 }
 
 /// The walk's candidates without the rejected calls.
@@ -2046,7 +2156,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         share: None,
         fields: Vec::new(),
         judged: Default::default(),
-        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
+        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None },
     })
 }
 
@@ -2207,11 +2317,17 @@ fn learn_from_session(
             let passes = |i: usize| {
                 goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
             };
+            // With a goal, the rule picks as a walk's does (`rule_pick`): by what each answer holds of the goal (records
+            // that say back what was asked over a call that only scores higher), not by score alone.
+            let ruled = goal.and_then(|g| rule_pick(trace, &view, g, &values, scores.clone()).ok()).filter(|(i, _)| passes(*i));
             match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-                None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
-                    Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                    None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                None => match ruled {
+                    Some((i, reasons)) => (i, "the rule", reasons),
+                    None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
+                        Some((_, i, _, reasons)) => (i, "the rule", reasons),
+                        None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                    },
                 },
             }
         }
@@ -2622,9 +2738,76 @@ mod tests {
         };
         let flags = step("https://shop.example/api/v1/raw/{path[4]}/s?term={term}&state=IA");
         let at = |u: &str| url::Url::parse(u).unwrap();
-        assert!(same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=IA&visitor=1")));
-        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=CA")), "another fixed value is another call");
-        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/t?term=lego")), "another path is another call");
+        assert!(same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=IA&visitor=1"), None));
+        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=CA"), None), "another fixed value is another call");
+        assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/t?term=lego"), None), "another path is another call");
+    }
+
+    /// Of two calls to one GraphQL address, the one that sends the search as its own value answers the search page, not
+    /// the one that sends the page's address for its metadata. The walk that exposed it: a video site's search page,
+    /// whose metadata call (`uri: "/search/cats/videos"`) says "cats" back in the page's title.
+    #[test]
+    fn a_call_sending_the_value_beats_one_sending_the_pages_address() {
+        let url = "https://www.video.example/search/cats/videos";
+        let mut meta = walked("POST", "https://api.video.example/v1/graphql", r#"{"data":{"metadata":{"title":"cats videos - Video Site","description":"Watch cats videos"}}}"#, false);
+        meta.request_body = Some(r#"{"operationName":"METADATA_QUERY","variables":{"uri":"/search/cats/videos"}}"#.into());
+        let hits: String = (0..10).map(|i| format!(r#"{{"node":{{"title":"Funny cats {i}","xid":"x{i}"}}}}"#)).collect::<Vec<_>>().join(",");
+        let mut search = walked("POST", "https://search.video.example/v1", &format!(r#"{{"data":{{"search":{{"videos":{{"edges":[{hits}]}}}}}}}}"#), false);
+        search.request_body = Some(r#"{"operationName":"SEARCH_QUERY","variables":{"query":"cats","shouldIncludeVideos":true}}"#.into());
+        let got = picked(url, "search the site's videos", vec![meta, search]);
+        assert_eq!(got.as_deref(), Ok("POST /v1"), "{got:?}");
+        assert!(got.is_ok_and(|_| true));
+    }
+
+    /// Another method at one address is another call, not a repeat of it: the photo search a page sent after its
+    /// related-tags call, both to `/services/rest`, is kept as itself. A repeat for the next page (a cursor with digits)
+    /// still is the same call.
+    #[test]
+    fn another_method_at_one_address_is_no_repeat() {
+        let tags = walked("GET", "https://api.photos.example/services/rest?tag=lighthouse&method=photos.tags.getRelated&format=json", r#"{"tags":{"source":"lighthouse","tag":[{"_content":"sea"}]}}"#, false);
+        let photos = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=1", r#"{"photos":{"photo":[{"title":"Lighthouse at dusk"}]}}"#, false);
+        let page2 = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=2", r#"{"photos":{"photo":[{"title":"Old lighthouse"}]}}"#, false);
+        let trace = Trace { exchanges: vec![tags.clone(), photos.clone(), page2.clone()], inputs: vec![unbrowse_learn::Input::new("text", "lighthouse")] };
+        let (first, readings) = first_of_repeats(&trace, &photos);
+        assert!(first.url.query().unwrap_or_default().contains("photos.search"), "{}", first.url);
+        use unbrowse_learn::paging::Reading;
+        let loc_of = |r: &Reading| match r {
+            Reading::Paging { loc, .. } | Reading::Choice { loc, .. } | Reading::Pinned { loc } => loc.clone(),
+        };
+        assert_eq!(readings.iter().map(loc_of).collect::<Vec<_>>(), vec![unbrowse_learn::Loc::Query("page".into())]);
+        assert!(!same_operation(&tags, &photos, &["lighthouse"]) && same_operation(&photos, &page2, &["lighthouse"]));
+    }
+
+    /// Two operations at one address are two routes: their ids differ by the body's naming values, and a body that
+    /// names none (or no body) leaves the id as the address alone.
+    #[test]
+    fn two_operations_at_one_address_are_two_routes() {
+        let step = |videos: bool| -> unbrowse_learn::Step {
+            serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false, "response_shape": {},
+                "fields": [{ "loc": { "in": "json", "key": "/operationName" }, "class": "unconfirmed", "value": "SEARCH_QUERY" }, { "loc": { "in": "json", "key": "/variables/shouldIncludeVideos" }, "class": "constant", "value": videos.to_string(), "origin": null }, { "loc": { "in": "json", "key": "/variables/query" }, "class": "input", "name": "search", "secret": false, "default": "cats" }] })).unwrap()
+        };
+        assert_ne!(operation_of(&step(true)), operation_of(&step(false)));
+        let plain: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/s?q={q}", "needs_browser": false, "response_shape": {}, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }] })).unwrap();
+        assert_eq!(operation_of(&plain), "");
+    }
+
+    /// One address that answers many operations (a REST method in the query, a GraphQL operation in the body) tells
+    /// them apart only by the value the step fixes there: rejecting one operation passes over no other. The walks that
+    /// exposed it: a photo site's related-tags call (`method=` a constant its template writes as a placeholder) and a
+    /// video site's stories operation at one GraphQL address; judging each wrong passed over the search beside it.
+    #[test]
+    fn rejecting_one_operation_at_an_address_passes_over_no_other() {
+        let rest: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://api.photos.example/services/rest?tag={tag}&method={method}", "needs_browser": false, "response_shape": {},
+            "fields": [{ "loc": { "in": "query", "key": "tag" }, "class": "input", "name": "text", "secret": false, "default": "sunset" }, { "loc": { "in": "query", "key": "method" }, "class": "constant", "value": "photos.tags.getRelated", "origin": null }] })).unwrap();
+        let at = |u: &str| url::Url::parse(u).unwrap();
+        assert!(same_call(&rest, "GET", &at("https://api.photos.example/services/rest?tag=bridge&method=photos.tags.getRelated"), None));
+        assert!(!same_call(&rest, "GET", &at("https://api.photos.example/services/rest?text=bridge&method=photos.photos.search"), None));
+        let gql: unbrowse_learn::Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false, "response_shape": {},
+            "fields": [{ "loc": { "in": "json", "key": "/operationName" }, "class": "unconfirmed", "value": "SEARCH_STORIES" }, { "loc": { "in": "json", "key": "/variables/query" }, "class": "input", "name": "search", "secret": false, "default": "cats" }, { "loc": { "in": "json", "key": "/extensions/key" }, "class": "unconfirmed", "value": "k9f3a77c" }] })).unwrap();
+        let body = |op: &str, key: &str| format!(r#"{{"operationName":"{op}","variables":{{"query":"dogs"}},"extensions":{{"key":"{key}"}}}}"#);
+        assert!(same_call(&gql, "POST", &at("https://search.video.example/v1"), Some(&body("SEARCH_STORIES", "k9f3a77c"))));
+        assert!(same_call(&gql, "POST", &at("https://search.video.example/v1"), Some(&body("SEARCH_STORIES", "z1z1z1z1"))), "a key seen once may change");
+        assert!(!same_call(&gql, "POST", &at("https://search.video.example/v1"), Some(&body("SEARCH_VIDEOS", "k9f3a77c"))), "another operation is another call");
     }
 
     /// A settings file names every word somewhere deep inside it, and on/off switches named for them: it holds none of

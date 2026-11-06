@@ -308,7 +308,7 @@ mod tests {
     }
 
     fn graph(steps: Vec<Step>) -> Graph {
-        Graph { steps, provisional: false }
+        Graph { steps, provisional: false, page_origin: None }
     }
 
     /// A write route: a session POST that answered with a cookie (not a commit), then the target POST.
