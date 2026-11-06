@@ -11145,6 +11145,27 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
 /// Verify that AGENT_BROWSER_STATE env var restores cookies at auto-launch
 /// time (when the browser is lazily launched by a command like `navigate`
 /// rather than an explicit `launch` command).
+/// `--state` reaches a new daemon through the environment, so the first command auto-launches. A file that won't load stops
+/// that launch as it stops `launch`: going on would run the session logged out with nothing said.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_state_file_that_wont_load_stops_an_auto_launch() {
+    let guard = EnvGuard::new(&["AGENT_BROWSER_STATE"]);
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-state.json");
+    guard.set("AGENT_BROWSER_STATE", missing.to_str().unwrap());
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "navigate", "url": "data:text/html,opened-anyway" }),
+        &mut state,
+    )
+    .await;
+
+    assert_eq!(resp["success"], false, "got: {resp}");
+    assert!(state.browser.is_none(), "the failed launch must not leave a browser behind");
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_state_env_restores_cookies_on_auto_launch() {
