@@ -405,6 +405,13 @@ would serve: their bytes are on disk, the body isn't one it set aside (`Share::s
 isn't in light mode. A kept body that fails is let go: its route is deleted and the node stops providing it
 (`share::drop_cached`).
 
+**Keeping serves the listing too (spec §103).** A node that fetched a body also serves that route's signed listing, the one
+it paid under, kept on disk with its proof (`listing::held_listing`), and announces itself under the site's key. So a
+route stays findable while its contributor is offline, with nothing to turn on. A seeker checks every listing itself, so a
+keeper can't change one or make one up, and the serving share pays it for the bodies it serves. It serves a listing only
+while the body is on disk and the chain shows the listing standing, read at most once a minute (`KEPT_LISTINGS_FOR`), and
+stops when the route is delisted or let go. A light node serves none.
+
 **The body store is bounded** by `storage_gb` (IPFS's pinning and garbage collection). The node's own bodies and those
 its agents used within 7 days are pinned; past the bound the others are let go least recently used first, and each
 one let go is no longer provided (`share::trim`, `stop_providing_body`). Records of it already on other peers lapse
