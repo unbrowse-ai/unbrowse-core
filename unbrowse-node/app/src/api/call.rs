@@ -261,7 +261,11 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
-    let (inputs, ignored) = bind_inputs(&route, inputs);
+    let (inputs, mut ignored) = bind_inputs(&route, inputs);
+    // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
+    ignored.extend(unreached(&route, &inputs));
+    ignored.sort();
+    ignored.dedup();
     // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
     // checked live on the way in.
     if paying.is_none() {
