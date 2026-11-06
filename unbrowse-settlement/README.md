@@ -869,7 +869,7 @@ Foundry, with solc 0.8.28, `via_ir`, the optimizer at 200 runs and the `cancun` 
 ```sh
 cd unbrowse-settlement
 forge build                                  # about 2.5 minutes cold (via_ir)
-forge test                                   # every suite, the Phase 1 contract's too
+forge test                                   # every suite
 forge test --match-path 'test/lean/*'        # the lean contracts only
 forge test --match-contract SixDecimal       # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
@@ -886,7 +886,6 @@ forge test --match-path 'test/lean/*' --gas-report
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
-| `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
 
@@ -959,11 +958,10 @@ deployment made from other code: "Settlement on … was deployed from other cont
 
 ## 11. The Phase 1 contract
 
-[`src/Settlement.sol`](src/Settlement.sol), [`src/lib/Split.sol`](src/lib/Split.sol) and
-[`script/Deploy.s.sol`](script/Deploy.s.sol) are the earlier design: UNB credits, an epoch job that posts Merkle roots
-of payouts, a council that approves each epoch (`approveEpoch`), disputes, skill bonds and a 55 / 30 / 5 / 10 split.
-The node neither deploys nor calls it, and nothing in the lean contracts depends on it. It is kept with its tests
-(`test/Settlement.t.sol`, `test/EpochGate.t.sol`). `forge test` still runs them.
+The earlier design (UNB credits, an epoch job posting Merkle roots of payouts, a council approving each epoch, disputes,
+skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and nothing depended on it. It was removed;
+`git show df2ae10b:unbrowse-settlement/src/Settlement.sol` has its last version, with `src/lib/Split.sol`,
+`script/Deploy.s.sol` and its tests beside it.
 
 [MIGRATION.md](MIGRATION.md) is the record of how the lean contracts moved to the current economics.
 
