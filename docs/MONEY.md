@@ -326,6 +326,12 @@ its routes: its entries leave the live set and its vesting claims go on vesting.
 their withheld half; the node takes that stake off in its next pass (`chain::unbond_due`), and it cools like the rest.
 Listing again joins again, paying nothing. Delisting releases nothing: the one bond stands behind every entry.
 
+**A convicted wallet's stake stops counting.** A proof forfeits the whole bond at once and clears the record on its
+own route, so that route's pool stops paying it there and then. A wallet's other routes can't be walked in one call:
+each keeps its void weight until `clearVoid`, which anyone may send and which pays nobody. Until then the route's
+pool goes on setting aside that weight's share, which burns when the record is cleared. A node with stake on such a
+route clears it, since the void weight comes out of what its own stake earns (`chain::clear_void_due`).
+
 **What the node pays by itself, and what the owner sets.**
 
 | By itself | Bounded by | The owner sets it with |
