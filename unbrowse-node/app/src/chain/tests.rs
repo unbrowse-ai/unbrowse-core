@@ -1213,28 +1213,32 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
         entry: None,
         holders: None,
         bounty: None,
+        lapsed: false,
     };
     store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
     store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
     store::write_json(&folder.join("1-8.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // its window has closed
     let none = std::collections::BTreeMap::new();
-    assert_eq!(unclaimed(&folder, 10), Ok(7.0));
-    assert!(covered_by(&folder, 10, 3.0, 10.0, &none).is_ok());
-    assert!(covered_by(&folder, 10, 3.5, 10.0, &none).is_err(), "7 already signed for, 3.5 more is past a deposit of 10");
-    assert!(covered_by(&folder.join("none"), 10, 3.5, 3.5, &none).is_ok());
+    let all = |_: u32, _: u64| true;
+    assert_eq!(unclaimed(&folder, 10, all), Ok(7.0));
+    assert_eq!(unclaimed(&folder, 10, |a, _| a == 1), Ok(3.0), "one payer's streams");
+    assert!(covered_by(&folder, 10, 3.0, 10.0, &none, all).is_ok());
+    assert!(covered_by(&folder, 10, 3.5, 10.0, &none, all).is_err(), "7 already signed for, 3.5 more is past a deposit of 10");
+    assert!(covered_by(&folder.join("none"), 10, 3.5, 3.5, &none, all).is_ok());
     // A call in flight holds its place against the deposit too, in any agent's stream still claimable.
     let places = std::collections::BTreeMap::from([((2, 10), 1.0), ((0, 3), 50.0)]);
-    assert!(covered_by(&folder, 10, 2.5, 10.0, &places).is_err(), "7 signed and 1 held: 2.5 more is past 10");
-    assert!(covered_by(&folder, 10, 2.0, 10.0, &places).is_ok(), "a place in a closed window holds nothing");
+    assert!(covered_by(&folder, 10, 2.5, 10.0, &places, all).is_err(), "7 signed and 1 held: 2.5 more is past 10");
+    assert!(covered_by(&folder, 10, 2.0, 10.0, &places, all).is_ok(), "a place in a closed window holds nothing");
+    assert!(covered_by(&folder, 10, 6.0, 10.0, &places, |a, _| a == 1).is_ok(), "another payer's place holds nothing either");
     // A receipt file that doesn't read is an error, never nothing signed.
     std::fs::write(folder.join("3-10.json"), "not json").unwrap();
-    assert!(unclaimed(&folder, 10).is_err());
-    assert!(covered_by(&folder, 10, 0.1, 1_000.0, &none).is_err());
+    assert!(unclaimed(&folder, 10, all).is_err());
+    assert!(covered_by(&folder, 10, 0.1, 1_000.0, &none, all).is_err());
     let _ = std::fs::remove_dir_all(&folder);
 }
 
 fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
-    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), bounty: None }
+    Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), bounty: None, lapsed: false }
 }
 
 /// A receipt file written while lines carried a trial-credit flag still reads, and makes the line it always made:
@@ -1772,7 +1776,7 @@ async fn pays_and_claims(decimals: u8) {
     let now = current_epoch(&chain).await.unwrap();
     let written = |agent: u32, n: usize, amount: f64| {
         let lines: Vec<Receipt> = (0..n)
-            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None, bounty: None })
+            .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None, bounty: None, lapsed: false })
             .collect();
         store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
     };
@@ -2448,6 +2452,72 @@ async fn an_owners_stake_that_may_still_land_is_not_staked_again() {
     assert!(store::load_stakes().iter().any(|r| route_key(r).ok() == route_key("route-a").ok()), "the verifier checks it now");
     stake_route(&chain, &keys, "route-a", 100.0).await.expect("with nothing out, a stake is a stake");
     assert_eq!(route_stake(&chain, &keys, "route-a").await.unwrap().staked, 200.0);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A key the owner's wallet granted draws on that wallet's deposit, and a node's own key on the node's: what one payer's
+/// agents signed is no claim on the other's. `cargo test -p unbrowse-node-app a_deposit_answers_only`
+#[test]
+fn a_deposit_answers_only_for_the_lines_of_its_own_payer() {
+    let _home = store::scratch_home("per-payer");
+    let own = crate::agents::Agent { index: 1, name: "own".into(), address: String::new(), cap_usdc: 100.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, auto: false, cap_set: false, payers: vec![] };
+    let wallet = crate::agents::Agent { index: 2, name: "wallet's".into(), payers: vec![(0, Some(format!("{:#x}", Address::repeat_byte(0xaa))))], ..own.clone() };
+    store::write_json(&store::home().join("agents.json"), &unbrowse_files::AGENTS, &vec![own, wallet]).unwrap();
+    add_receipt(1, 10, "route-a", 8.0, true, 0.0, 100.0, 10.0).unwrap();
+    assert!(reserve(2, 10, 5.0, 0.0, 100.0, 5.0).is_ok(), "the node's 8 are nothing to the wallet's deposit");
+    assert!(reserve(1, 10, 5.0, 0.0, 100.0, 10.0).is_err(), "and they count against the node's own");
+}
+
+/// A call in flight was checked against its payer's deposit and will write its line under the stream's payer, so a
+/// change of payer waits for the next stream, as it does for a line already written.
+#[test]
+fn a_call_in_flight_keeps_the_payer_it_was_checked_against() {
+    let _home = store::scratch_home("payer-flip");
+    assert_eq!(moving_payer(7, 10, |from| from), 10, "a stream that hasn't begun moves now");
+    let place = reserve(7, 10, 1.0, 0.0, 100.0, 100.0).unwrap();
+    assert_eq!(moving_payer(7, 10, |from| from), 11, "a call holding a place has begun it");
+    drop(place);
+    assert_eq!(moving_payer(7, 10, |from| from), 10, "and one that ended without a line hasn't");
+    add_receipt(7, 10, "route-a", 1.0, true, 0.0, 100.0, 100.0).unwrap();
+    assert_eq!(moving_payer(7, 10, |from| from), 11, "a line has");
+    std::fs::write(receipts_path(8, 10), "not json").unwrap();
+    assert_eq!(moving_payer(8, 10, |from| from), 11, "a file that doesn't read may hold lines");
+}
+
+/// A line's window is its epoch and the next, and what is left unpaid is what the chain says, not this node's marks: a
+/// watchtower pays lines the node never saw go.
+#[test]
+fn a_closed_window_leaves_what_the_chain_did_not_pay() {
+    assert!(!window_closed(9, 9) && !window_closed(9, 10), "still open");
+    assert!(window_closed(9, 11));
+    let lines = [line(4.0, true, false), line(1.0, true, true), line(9.0, false, false)];
+    assert_eq!(left_unpaid(&lines, 0.0), 5.0, "a failed line owes nothing");
+    assert_eq!(left_unpaid(&lines, 1.0), 4.0);
+    assert_eq!(left_unpaid(&lines, 5.0), 0.0, "a tower paid them all");
+}
+
+/// A node away through a whole window never visits it again: the owner hears what it left unpaid, once.
+/// `cargo test -p unbrowse-node-app a_line_whose_window_closed -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_line_whose_window_closed_is_said_once() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("lapsed-line", 0.01, 1).await;
+    let a = crate::agents::create(&keys, "away", 10.0, 30, 0).unwrap().0;
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_receipt(a.index, epoch, "route-a", 0.01, true, 0.0, 10.0, 100.0).unwrap();
+    for _ in 0..3 {
+        advance_day(&chain).await.unwrap();
+    }
+    let now = current_epoch(&chain).await.unwrap();
+    assert!(window_closed(epoch, now));
+    tell_lapsed(&chain, &keys, now).await.unwrap();
+    assert!(receipts(a.index, epoch).unwrap()[0].lapsed, "the line says so");
+    let told = || store::read_activity(50).into_iter().filter(|e| e.what.contains("never claimed")).count();
+    assert_eq!(told(), 1);
+    tell_lapsed(&chain, &keys, now + 1).await.unwrap();
+    assert_eq!(told(), 1, "once");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

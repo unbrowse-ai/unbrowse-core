@@ -65,12 +65,13 @@ fn named_elsewhere(all: &[agents::Agent], wallet: Option<Address>) -> Vec<agents
 /// Has key `a` pay from `want` from here, as `follow` does: a stream already begun in epoch `now` keeps its payer until
 /// the next.
 fn move_payer(a: &agents::Agent, want: Option<Address>, now: u64, note: impl FnOnce(u64) -> String) {
-    let begun = chain::receipts(a.index, now).is_ok_and(|r| !r.is_empty());
-    let from = if begun { now + 1 } else { now };
-    if let Err(e) = agents::set_payer(a.index, from, want) {
-        eprintln!("owner's nodes: {}: {e}", a.name);
-        return;
-    }
+    let from = match chain::moving_payer(a.index, now, |from| agents::set_payer(a.index, from, want).map(|()| from)) {
+        Ok(from) => from,
+        Err(e) => {
+            eprintln!("owner's nodes: {}: {e}", a.name);
+            return;
+        }
+    };
     store::log_activity(&store::Activity {
         at: store::now(),
         who: "This node".into(),

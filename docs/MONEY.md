@@ -164,6 +164,11 @@ write. A kept write is let go once it lands and is written down, or once its non
 that has held for three minutes. A write that sits unmined for five minutes holds back every write after it, so a no-op
 at its nonce, at twice the fee, takes its place (`rpc::unstick`), and whoever made the write makes it again.
 
+**A line nobody claimed.** A window that closes with a passed line unpaid can't be reopened, and the claim pass only
+visits the two epochs still open. So once an epoch the node reads what the chain paid under each closed stream
+(`chain::tell_lapsed`): lines a tower paid are marked claimed, and the rest are marked `lapsed`, with the owner told once
+what they left unpaid.
+
 Earnings vest for 14 epochs from the claim. Waiting moves that: a line a payee claims goes in the epoch it is signed or
 just after, and one left to the payer's backstop as late as half way through the next epoch, so it starts vesting and
 shows in its contributor's demand
