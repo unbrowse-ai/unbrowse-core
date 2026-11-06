@@ -531,8 +531,8 @@ capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `ans
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
 `LeanSettlement` 23,327 / 38,400 (1,249 bytes of room under EIP-170); `Domains` 22,399 / 36,492; `Listings` 9,823 /
-10,121 (inside Settlement's creation code); `RouteStakes` 18,205 / 42,447 (6,705 bytes of room under EIP-3860: its
-creation code carries `FraudCourt`'s); `FraudCourt` 23,445 / 23,843; `Bounties` 10,557 / 18,371 (7 November 2026).
+10,121 (inside Settlement's creation code); `RouteStakes` 18,205 / 43,422 (5,730 bytes of room under EIP-3860: its
+creation code carries `FraudCourt`'s); `FraudCourt` 24,420 / 24,818 (156 bytes of room under EIP-170); `Bounties` 10,557 / 18,371 (7 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
 needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
 1,335 bytes of Settlement's room, with nothing it does changed.
