@@ -504,6 +504,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The target is the route's last step, and everything reads it as that. An upload the walk made after it, even one
+    /// the target's own answer opened, isn't part of what it answers.
+    #[test]
+    fn a_route_ends_at_its_target_whatever_the_walk_did_after_it() {
+        let g = build(&[resumable_walk()], |e| e.url.path().ends_with("/upload/studio")).unwrap();
+        assert!(g.steps.last().is_some_and(|s| s.url.contains("/upload/studio")), "{:?}", g.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
+    }
+
     #[test]
     fn a_replay_opens_a_new_session_and_uploads_where_its_answer_says() {
         let g = build(&[resumable_walk()], |e| e.url.path().ends_with("createvideo")).unwrap();
