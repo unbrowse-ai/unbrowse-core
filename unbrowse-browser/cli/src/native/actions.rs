@@ -709,6 +709,9 @@ pub struct DaemonState {
     pub while_busy: Arc<WhileBusy>,
     /// What belongs to the browser now open. See [`PerBrowser`].
     pub per_browser: PerBrowser,
+    /// Unbrowse fork: the `launch` command the open browser came from. A browser that dies comes back from it, not from
+    /// the environment; `close` clears it, and from then on the environment decides again.
+    launched_with: Option<Value>,
 }
 
 /// Unbrowse fork: what a labelled tab's session had numbered, parked while another session's command
@@ -778,6 +781,15 @@ fn default_idle_shutdown_is_blocked(
     browser_blocks_shutdown: bool,
 ) -> bool {
     is_webdriver || (!provider_owned && browser_blocks_shutdown)
+}
+
+/// A task watching a browser that is gone has nothing left to do, and would hold what it watches.
+impl Drop for PerBrowser {
+    fn drop(&mut self) {
+        for task in [self.fetch_handler_task.take(), self.dialog_handler_task.take()].into_iter().flatten() {
+            task.abort();
+        }
+    }
 }
 
 impl std::ops::Deref for DaemonState {
@@ -879,6 +891,7 @@ impl DaemonState {
             last_persisted_binding: None,
             while_busy: Arc::new(WhileBusy::default()),
             per_browser: PerBrowser::default(),
+            launched_with: None,
         }
     }
 
@@ -972,35 +985,15 @@ impl DaemonState {
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
                         let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
-                            let _ = client
-                                .send_command(
-                                    "Fetch.continueWithAuth",
-                                    Some(json!({
-                                        "requestId": request_id,
-                                        "authChallengeResponse": {
-                                            "response": "ProvideCredentials",
-                                            "username": user,
-                                            "password": pass,
-                                        }
-                                    })),
-                                    Some(&sid),
-                                )
-                                .await;
-                        } else {
-                            let _ = client
-                                .send_command(
-                                    "Fetch.continueWithAuth",
-                                    Some(json!({
-                                        "requestId": request_id,
-                                        "authChallengeResponse": {
-                                            "response": "CancelAuth",
-                                        }
-                                    })),
-                                    Some(&sid),
-                                )
-                                .await;
-                        }
+                        let source = event.params.pointer("/authChallenge/source").and_then(Value::as_str);
+                        let answer = auth_challenge_answer(source, creds.as_ref());
+                        let _ = client
+                            .send_command(
+                                "Fetch.continueWithAuth",
+                                Some(json!({ "requestId": request_id, "authChallengeResponse": answer })),
+                                Some(&sid),
+                            )
+                            .await;
                     }
                     Some(event) if event.method == "Target.attachedToTarget" => {
                         let Some(sid) = event
@@ -2915,14 +2908,8 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     let browser = state.browser.take();
-    state.launch_hash = None;
-    state.webmcp_enabled = false;
-    state.network_auto_attach_installed = false;
-    state.iframe_sessions.clear();
-    state.active_iframe_sessions.clear();
+    state.per_browser = PerBrowser::default();
     state.webmcp.clear_all();
-    state.screencasting = false;
-    state.reset_input_state();
     state.update_stream_client().await;
 
     let close_error = if let Some(mut mgr) = browser {
@@ -2942,6 +2929,37 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     if let Some(err) = close_error {
         return Err(err);
     }
+    Ok(())
+}
+
+/// The answer to a login prompt. Chrome raises the same event for a proxy and for a site, and `source` says which. The
+/// proxy's credentials are for the proxy: any page could ask for them with a 401 and read them from the `Authorization`
+/// header it gets back.
+fn auth_challenge_answer(source: Option<&str>, credentials: Option<&(String, String)>) -> Value {
+    match (source, credentials) {
+        (Some("Proxy"), Some((username, password))) => {
+            json!({ "response": "ProvideCredentials", "username": username, "password": password })
+        }
+        _ => json!({ "response": "CancelAuth" }),
+    }
+}
+
+/// Brings a browser back for a command that needs one. One the owner launched comes back as they launched it: its proxy,
+/// profile and identity are in that command and nowhere in the environment. A key since changed is the one to use.
+async fn relaunch_browser(state: &mut DaemonState, plugins: Vec<crate::plugins::PluginConfig>) -> Result<(), String> {
+    let Some(mut launch) = state.launched_with.clone() else {
+        auto_launch(state, plugins).await?;
+        state.webmcp_enabled = launch_options_from_env().webmcp;
+        return Ok(());
+    };
+    if has_active_browser_session(state) {
+        close_before_implicit_relaunch(state).await?;
+    }
+    if let Some(key) = state.session_name.clone() {
+        launch["restoreKey"] = json!(key);
+    }
+    handle_launch(&launch, state).await?;
+    state.webmcp_enabled = launch.get("webmcp").and_then(Value::as_bool).unwrap_or_else(|| launch_options_from_env().webmcp);
     Ok(())
 }
 
@@ -3351,11 +3369,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
             if state.browser.is_some() || state.active_provider_session.is_some() {
                 let _ = auto_save_restore_state(state).await;
             }
-            if let Err(e) = auto_launch(state, plugins_from_command_or_env(cmd)).await {
+            if let Err(e) = relaunch_browser(state, plugins_from_command_or_env(cmd)).await {
                 let context = auto_launch_error_context(env::var("AGENT_BROWSER_CDP").is_ok());
                 return error_response(&id, &format!("{}: {}", context, e));
             }
-            state.webmcp_enabled = launch_options_from_env().webmcp;
             lifecycle_launched = true;
         } else {
             lifecycle_reused = true;
@@ -3456,6 +3473,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
             let result = handle_launch(cmd, state).await;
             if result.is_ok() {
                 state.webmcp_enabled = webmcp_enabled;
+                state.launched_with = Some(cmd.clone());
             }
             result
         }
@@ -6228,15 +6246,7 @@ async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     super::capture::flush(state, true);
     let save_result = auto_save_restore_state(state).await;
     close_all_browser_backends(state).await?;
-
-    // Stop background Fetch handler
-    if let Some(task) = state.fetch_handler_task.take() {
-        task.abort();
-    }
-    {
-        let mut map = state.origin_headers.write().await;
-        map.clear();
-    }
+    state.launched_with = None;
     state.session_setup = SessionSetup::default();
 
     if let Some(server) = state.inspect_server.take() {
@@ -15283,6 +15293,48 @@ mod tests {
         state.restore_validation_pending = true;
         assert_eq!(auto_save_restore_state(&mut state).await, Ok(None));
         assert_eq!(state.restore_save_status, "skipped_restore_unchecked");
+    }
+
+    /// A closed browser leaves nothing for the next one to read as its own: a dialog that blocks commands, a frame that
+    /// no longer exists, a route that would never fire on its first tab, a proxy login it wasn't launched with.
+    #[tokio::test]
+    async fn a_closed_browser_leaves_nothing_behind() {
+        let mut state = DaemonState::new();
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: None,
+        });
+        state.active_frame_id = Some("frame".to_string());
+        state.refs_target = Some("page".to_string());
+        state.opened_from.insert("popup".to_string(), "page".to_string());
+        state.tabs_by_session = true;
+        state.tracing_state.active = true;
+        state.routes.write().await.push(RouteEntry { url_pattern: "*".to_string(), response: None, abort: false, resource_types: Vec::new() });
+        state.origin_headers.write().await.insert("o".to_string(), HashMap::new());
+        *state.proxy_credentials.write().await = Some(("u".to_string(), "p".to_string()));
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.pending_dialog.is_none());
+        assert!(state.active_frame_id.is_none() && state.refs_target.is_none());
+        assert!(state.opened_from.is_empty() && !state.tabs_by_session);
+        assert!(!state.tracing_state.active, "a trace can't outlive the browser it was recording");
+        assert!(state.routes.read().await.is_empty());
+        assert!(state.origin_headers.read().await.is_empty());
+        assert!(state.proxy_credentials.read().await.is_none());
+    }
+
+    /// The same event asks for a proxy's login and a site's. Only the proxy gets it.
+    #[test]
+    fn a_login_prompt_gets_the_proxys_credentials_only_from_the_proxy() {
+        let credentials = ("user".to_string(), "pass".to_string());
+        assert_eq!(auth_challenge_answer(Some("Proxy"), Some(&credentials))["response"], "ProvideCredentials");
+        assert_eq!(auth_challenge_answer(Some("Server"), Some(&credentials)), json!({ "response": "CancelAuth" }));
+        assert_eq!(auth_challenge_answer(None, Some(&credentials))["response"], "CancelAuth", "unknown is not the proxy");
+        assert_eq!(auth_challenge_answer(Some("Proxy"), None)["response"], "CancelAuth");
     }
 
     #[test]
