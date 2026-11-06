@@ -171,7 +171,12 @@ pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<
 /// What this node's agents signed for and not yet seen claimed, in every voucher epoch still claimable at `epoch`:
 /// already spent, though the deposit still shows it until the claim (`unclaimed`).
 pub fn signed_unclaimed(epoch: u64) -> f64 {
-    unclaimed(&dir().join("receipts"), epoch).unwrap_or(0.0)
+    unclaimed(&dir().join("receipts"), epoch, |_, _| true).unwrap_or(0.0)
+}
+
+/// The same, for the keys drawing on `wallet`'s deposit in each stream (`None`, the node's own).
+pub fn signed_unclaimed_on(epoch: u64, wallet: Option<Address>) -> f64 {
+    unclaimed(&dir().join("receipts"), epoch, |a, e| crate::agents::payer_at(a, e) == wallet).unwrap_or(0.0)
 }
 
 /// What this identity earned, read back from the chain's events: its take of each claimed line of its entries
