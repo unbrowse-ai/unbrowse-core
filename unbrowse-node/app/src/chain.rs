@@ -679,9 +679,11 @@ impl Chain {
     /// records. Nothing is started and no cheat is used. With none recorded the node still runs (its identity, the
     /// peer network), and only what needs Settlement says why it can't.
     async fn start_live(&self, l: Live) -> Result<Option<Deployment>, String> {
+        // Named before the RPC is asked: a node waiting on its network's RPC is still on that network, so `dir` and `url`
+        // must never answer with the devnet's folder and port meanwhile, however long the wait.
+        set_live(Some(l.clone()));
         check_rpc(&l).await?;
         let file = network_file(l.net)?;
-        set_live(Some(l.clone()));
         *self.live.locked() = Some(l.clone());
         *self.registry_from.locked() = file.registry_from;
         Ok(self.settle(&l, &file).await.ok())
