@@ -496,9 +496,22 @@ pub fn only_reads(goal: &str) -> bool {
 /// writes runs, paid for without the owner, only for a goal that asks for a change: a goal that names none, however
 /// it is worded, only reads.
 pub fn asks_a_change(goal: &str) -> bool {
-    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
     let words = words(goal);
     WRITES.iter().any(|w| words.contains(*w))
+}
+
+/// The words that ask for a change (`asks_a_change`, `opens_with_a_change`).
+const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+
+/// Whether `goal` opens by asking for a change ("submit the order", "register an account", "check out", "log in"):
+/// its first word is the change it asks for. Loading a page changes nothing, so no call a page sends by itself as it
+/// loads does what such a goal asks: someone has to take the step on it. A goal that only names a change further on
+/// ("track my order", "latest blog post") opens with something else and is not one.
+pub fn opens_with_a_change(goal: &str) -> bool {
+    let mut words = goal.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase());
+    let first = words.next().unwrap_or_default();
+    let second = words.next().unwrap_or_default();
+    (first == "check" && second == "out") || (first == "log" && matches!(second.as_str(), "in" | "out" | "on")) || WRITES.contains(&first.as_str())
 }
 
 /// Whether `goal` opens by asking to inspect data ("list ...", "check ..." but not "check out"). A walk's candidate
@@ -514,6 +527,16 @@ pub fn opens_with_a_read(goal: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_goal_opens_with_a_change_by_its_first_word() {
+        for goal in ["submit a pizza order form", "register a new customer account", "Send a message", "check out the cart", "log in to the bank", "book a table for two", "post a comment"] {
+            assert!(opens_with_a_change(goal), "{goal:?} opens with a change");
+        }
+        for goal in ["track my order", "read the latest blog post", "search orders", "check guest access", "list comments", "top stories", ""] {
+            assert!(!opens_with_a_change(goal), "{goal:?} opens with no change");
+        }
+    }
 
     #[test]
     fn a_goal_that_names_a_read_only_reads() {
