@@ -727,6 +727,12 @@ pub fn load_body(content_id: &str) -> Option<Vec<u8>> {
     (self::content_id(&bytes) == content_id).then_some(bytes)
 }
 
+/// A kept body's bytes as the file holds them, whether or not they still hash to its name: `recheck` says, where
+/// [`load_body`] would call bytes that changed on disk a body the store let go of.
+pub fn kept_bytes(content_id: &str) -> Option<Vec<u8>> {
+    std::fs::read(body_path(content_id)?).ok()
+}
+
 /// Forgets a kept body's bytes. Gone already is fine.
 pub fn drop_body(content_id: &str) {
     if let Some(path) = body_path(content_id) {

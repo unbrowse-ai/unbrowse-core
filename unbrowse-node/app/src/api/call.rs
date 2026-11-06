@@ -278,6 +278,13 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
     }
+    // A body kept before a rule was added, or set aside since, runs on no path: nothing is sent, and the copy goes.
+    if paying.is_none() {
+        if let Err(why) = share::may_run_kept(node, &route) {
+            share::drop_cached(node, &route).await;
+            return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's and no longer passes the checks a fetched body passes, so nothing reached the site: {why}. Use another route for the site, or learn one with unbrowse_do")));
+        }
+    }
     let notes = input_notes(&route, &inputs);
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
