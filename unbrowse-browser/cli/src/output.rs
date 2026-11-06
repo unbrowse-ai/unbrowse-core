@@ -3959,6 +3959,7 @@ Plugins:
   plugin add <ref>           Add a plugin from npm or GitHub
   plugin [list]              List configured plugins
   plugin show <name>         Show one configured plugin
+  plugin remove <name>       Remove a plugin from the config
   plugin run <name> <type>   Run a command.run or custom plugin request
 
 Confirmation:
