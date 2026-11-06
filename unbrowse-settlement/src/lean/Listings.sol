@@ -76,17 +76,19 @@ contract Listings {
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
-        // The epoch, plus one, the content's window opened: at the first credit made by a claim paying a line on its
-        // entry, or at the first move of its credit to an earlier listing. Zero while neither has happened.
+        // The epoch, plus one, the content's window opened: at the first claim paying a use of its entry, or at the first
+        // move of its credit to an earlier listing. Zero while neither has happened.
         uint64 since;
     }
 
     /// @notice Epochs after a content's window opens during which an earlier listing of it may still take the credit
     ///         (R2.18). After them the credit is final, so nobody holding a guessed root can take an entry once its
-    ///         builder is established and earning on it. The window opens when a claim that pays a line on the entry
-    ///         credits it, or when a contest first moves its credit; a bare `show` opens nothing, so a copier that shows
-    ///         a later copy before the original's first claim never makes its credit final by waiting (2026-11-04
-    ///         review, finding 7).
+    ///         builder is established and earning on it. The window opens at the first claim that pays a use of the entry,
+    ///         whichever way it is claimed (`creditPaid`), or when a contest first moves its credit. A `show` opens
+    ///         nothing, because it costs nothing: a copier that shows a later copy before the original's first claim
+    ///         never makes its credit final by waiting (2026-11-04 review, finding 7). A use somebody paid for does,
+    ///         since the node shows a listing bare and claims the entry's lines plainly from then on, and a window only a
+    ///         `showAndClaim` opened would stand open for good (audit 2026-11-06).
     uint64 public constant CREDIT_FINAL_EPOCHS = 7;
 
     mapping(bytes32 => Place) private _place;
@@ -121,7 +123,7 @@ contract Listings {
     ///         that carries a listing someone already showed costs little and never fails for it.
     function show(Shown[] calldata shown) external {
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false, false);
+            _offer(shown[i], false);
         }
     }
 
@@ -130,7 +132,17 @@ contract Listings {
     ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
     ///         is credited, the listing shown is earlier and the credit isn't final yet.
     function correctCredit(Shown calldata shown) external {
-        _offer(shown, true, false);
+        _offer(shown, true);
+    }
+
+    /// @notice Only Settlement, at the first claim of a line that uses entry `id`: passed, paying at least its
+    ///         contributor's fee and more than nothing, and paid by another payer than the contributor, the rule a line
+    ///         checks a route by (R6.27). A line of nothing, or one a copier pays itself, costs it nothing and starts no
+    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has.
+    function creditPaid(bytes32 id) external {
+        if (msg.sender != address(settlement)) revert NotCredited();
+        Place storage p = _place[id];
+        if (p.since == 0) p.since = settlement.epoch() + 1;
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
@@ -149,8 +161,7 @@ contract Listings {
     ) external {
         if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            Listing calldata l = shown[i].listing;
-            _offer(shown[i], false, _pays(vs, lines, entryIdOf(l.contentId), walletOf(l.agentId)));
+            _offer(shown[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
         // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
@@ -164,27 +175,8 @@ contract Listings {
         }
     }
 
-    /// @dev Whether one of a claim's lines is a use of `id` that opens its credit window: passed, paying at least the
-    ///      fee of `wallet` (whom the listing shown credits) and more than nothing, and paid by another payer than
-    ///      `wallet`, the rule Settlement checks a route by (R6.27). A line the copier pays itself, or one that pays
-    ///      nothing, costs it nothing, so it would start the clock that makes a copy's credit final (external security
-    ///      review round 3, 2026-11-04). `vs[i]` is line `i`'s voucher, as `claimBatch` reads them.
-    function _pays(LeanSettlement.Voucher[] calldata vs, LeanSettlement.Line[] calldata lines, bytes32 id, address wallet)
-        private
-        view
-        returns (bool)
-    {
-        uint256 fee = settlement.feeOf(wallet);
-        for (uint256 i; i < lines.length && i < vs.length; ++i) {
-            LeanSettlement.Line calldata l = lines[i];
-            if (l.entryId == id && l.passed && l.amount != 0 && l.amount >= fee && vs[i].payer != wallet) return true;
-        }
-        return false;
-    }
-
-    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final. `paid`: the claim
-    ///      showing it pays a line on its entry.
-    function _offer(Shown calldata x, bool correcting, bool paid) private {
+    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final.
+    function _offer(Shown calldata x, bool correcting) private {
         Listing calldata l = x.listing;
         bytes32 id = entryIdOf(l.contentId);
         uint64 at = settlement.rootBlock(x.root);
@@ -212,9 +204,9 @@ contract Listings {
         if (!court.signedFor(wallet, d, x.sig, true)) revert BadSignature();
         // A smart account's signature is pinned as it is credited, so a later key rotation can't void it as evidence.
         if (wallet.code.length != 0) court.pin(wallet, d, x.sig);
-        // The window opens once, at a paying claim's credit or the first move; a chain of corrections never renews it.
+        // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
         uint64 since = now_.since;
-        if (since == 0 && (paid || now_.rootBlock != 0)) since = e + 1;
+        if (since == 0 && now_.rootBlock != 0) since = e + 1;
         _place[id] = Place(at, leaf, since);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.

@@ -757,10 +757,67 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice, "no clock started: the original takes its content back");
     }
 
+    /// R2.18: a credit goes final once its entry has been used and paid for, however the claim reached the chain. The node
+    /// shows a listing bare and claims plainly from then on, so a window only `showAndClaim` opened would never open, and
+    /// a root posted earlier could take the entry from its established builder for good (audit D-3 again).
+    function test_aCreditGoesFinalAfterAPaidPlainClaim() public {
+        Listings.Shown memory squat = _postOne(MALLORY_PK, CONTENT); // a guessed body, never served
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        ls.show(_one(real));
+        _claimWith(_none(), id, 10 ether); // a plain claim: no listing carried
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(squat);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "the builder keeps its entry");
+    }
+
+    /// The rule is the use, not the way it was claimed: a plain claim of a line of nothing starts no clock.
+    function test_aPlainLineOfNothingOpensNoWindow() public {
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        ls.show(_one(copy));
+        _claimWith(_none(), id, 0);
+        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        ls.correctCredit(original);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "no clock started: the original takes its content back");
+    }
+
+    /// `creditPaid` is Settlement's: nobody else starts a content's clock.
+    function test_onlySettlementOpensACreditsWindow() public {
+        vm.expectRevert(Listings.NotCredited.selector);
+        ls.creditPaid(_id(CONTENT));
+    }
+
+    /// An earlier listing of the contributor's own, naming no site, doesn't turn its route's entry into a skill's: the
+    /// site's share of every later line would go to the author (R4.9, R4.13).
+    function test_anEarlierListingOfItsOwnNeverChangesAnEntrysKind() public {
+        Listings.Listing[] memory one = new Listings.Listing[](1);
+        one[0] = _listing(alice, CONTENT);
+        one[0].site = "";
+        uint256[] memory pks = new uint256[](1);
+        pks[0] = ALICE_PK;
+        Listings.Shown memory skill = _post(one, pks)[0];
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory route = _postOne(ALICE_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        ls.show(_one(route));
+        (, bytes32 before,,) = s.entry(id);
+        assertTrue(before != 0, "a route's entry");
+        ls.correctCredit(skill);
+        (, bytes32 dh,,) = s.entry(id);
+        assertEq(dh, before, "still the route's, for its site");
+    }
+
     /// Finding 7b (2026-11-04 review): a copier that shows its later copy before the original's first claim, with no
-    /// line paid on it, starts no clock. However long the route then earns without anyone showing the original, the
-    /// original's earlier root still takes the credit; the window opens only when that contest moves it, so a squatter
-    /// still can't take it once that is final.
+    /// line paid on it, starts no clock: waiting makes nothing final, and the original's earlier root still takes the
+    /// credit however long it is left. The first paid use opens the window, and a squatter can't take the entry once
+    /// that is final.
     function test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal() public {
         Listings.Shown memory squat = _postOne(MALLORY_PK, CONTENT); // a guessed body, earlier still
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
@@ -770,7 +827,7 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
         ls.show(_one(copy)); // free, and nothing paid
         vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        _claimWith(_none(), id, 10 ether); // the route earns, for the copier, with no listing carried
+        _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
         assertEq(earned(copier), 5.5 ether);
 
         ls.correctCredit(original);

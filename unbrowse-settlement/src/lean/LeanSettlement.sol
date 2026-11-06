@@ -159,6 +159,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor;
         bool live;
         uint32 tenure;
+        bool used; // a claim has paid a use of it: its credit's window is open (`Listings.creditPaid`)
         bytes32 domainHash;
         bytes32 route;
     }
@@ -1035,9 +1036,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         earliest, and any listing shown outranks a `listEntry`. Moving an entry to another contributor makes it
     ///         live under that contributor, who joins the network here if it hasn't (R6.8: the chain first learns of its
     ///         listing now, and withholds its claims from then on). The contributor already holding it keeps its entry as it was, live or delisted, so showing
-    ///         one of its listings never undoes its own delisting.
+    ///         one of its listings never undoes its own delisting, and an earlier listing of its own naming no site never
+    ///         turns a route's entry into a skill's, whose lines pay no site (R4.9, R4.13).
     ///         `route` is the key of the route the listing names (`Listings.routeKeyOf`), whose pool the entry's lines feed;
-    ///         it is set when the entry moves to a new contributor.
+    ///         it is set when the entry moves to a new contributor, with `domainHash`.
     function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, bytes32 route) external {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
@@ -1045,9 +1047,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             if (_isLive(e)) _count(e.contributor, _routeOf(e, entryId), false);
             _list(e, contributor);
             e.route = route;
+            e.domainHash = domainHash;
             _count(contributor, route, true);
         }
-        e.domainHash = domainHash;
     }
 
     /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't. An entry
@@ -1340,6 +1342,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 pool; // the contributor share's pool part
         address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         uint256 used; // the line's price when it counts (R4.33), for the route's paid use (R6.38)
+        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, renews
+        // no stake and counts no payer (`stakes.line`).
+        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
             // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still
@@ -1361,12 +1366,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // the books as the contributor's own.
             toContributor = amount * CONTRIB_PCT / 100;
             pool = Bond.poolPart(toContributor);
-            // A line that pays nothing, or less than the contributor's fee, is no use of the route: it checks nothing,
-            // renews no stake and counts no payer (`stakes.line`).
-            if (line.passed && amount != 0 && amount >= feeOf[contributor]) {
+            if (counts) {
                 checker = v.payer;
                 used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
             }
+        }
+        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18).
+        if (counts && !e.used && v.payer != contributor) {
+            e.used = true;
+            listings.creditPaid(line.entryId);
         }
         uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
         if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
