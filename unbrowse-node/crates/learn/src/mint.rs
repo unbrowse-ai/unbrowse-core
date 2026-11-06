@@ -325,7 +325,7 @@ impl BrowserMint {
             return Err(MintError::Browser("a file's bytes can't be sent from the page; the upload runs over plain HTTP only".into()));
         }
         let expr = format!(
-            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000)]);}})()",
+            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000),r.url]);}})()",
             url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
             method = serde_json::to_string(&req.method).unwrap_or_default(),
             body = req.text().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
@@ -368,7 +368,9 @@ impl BrowserMint {
         }
         Ok(crate::trace::Exchange {
             method: req.method.clone(),
-            url: req.url.clone(),
+            // Where the page's fetch landed: it follows redirects and its status is the last hop's, so the ledger
+            // reads the move from this.
+            url: parsed.get(4).and_then(|v| v.as_str()).and_then(|u| url::Url::parse(u).ok()).unwrap_or_else(|| req.url.clone()),
             request_headers: vec![],
             request_body: None,
             status,
