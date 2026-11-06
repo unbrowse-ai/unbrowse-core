@@ -51,6 +51,9 @@ contract Royalties {
     /// @notice Each entry's staked units: what its running sum is divided over.
     mapping(bytes32 entryId => uint256) public totalStaked;
     mapping(bytes32 entryId => uint256) private _acc;
+    /// @notice The entry shares taken and not yet paid out: USDC Settlement holds for holders' claims, rounding dust
+    ///         included.
+    uint256 public held;
     mapping(bytes32 entryId => mapping(address holder => Position)) private _pos;
 
     event Minted(bytes32 indexed entryId, address units, address indexed contributor);
@@ -85,6 +88,7 @@ contract Royalties {
         uint256 s = totalStaked[entryId];
         if (s == 0) return false;
         _acc[entryId] += amount * ACC / s;
+        held += amount;
         emit Paid(entryId, amount);
         return true;
     }
@@ -122,6 +126,7 @@ contract Royalties {
         amount = p.owed;
         if (amount == 0) return 0;
         p.owed = 0;
+        held -= amount;
         settlement.payRoyalty(msg.sender, entryId, amount);
         emit Claimed(entryId, msg.sender, amount);
     }

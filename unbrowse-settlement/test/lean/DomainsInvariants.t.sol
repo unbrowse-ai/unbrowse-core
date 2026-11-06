@@ -339,6 +339,7 @@ contract DomainsHandler is Test {
         for (uint256 i; i < 2; ++i) {
             sum += s.escrow(keccak256(bytes(names[i])));
         }
+        sum += s.royalties().held(); // entry shares royalty units took, not yet claimed (route token)
     }
 
     function escrowMatches() external view returns (bool) {

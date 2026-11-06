@@ -797,6 +797,7 @@ contract SettlementHandler is Test {
         sum += vb;
         sum += _earnedAndEscrowed();
         sum += pooled();
+        sum += s.royalties().held(); // entry shares royalty units took, not yet claimed (route token)
     }
 
     /// The USDC the route pools hold for their stakers, rounding dust included.

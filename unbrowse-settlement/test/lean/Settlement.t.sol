@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
+import {Royalties} from "../../src/lean/Royalties.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
@@ -1138,6 +1139,13 @@ contract LeanSettlementTest is Test {
             uint256 before = paid(contributor);
             for (uint256 i; i < perEpoch; ++i) {
                 _claimOneLine(ENTRY_A, i, usd(1 ether), (i + 1) * usd(1 ether));
+            }
+            // Once the entry's credit is final its share goes to its royalty units, staked for the contributor, which
+            // claims them the same epoch (the route token).
+            Royalties roy = s.royalties();
+            if (roy.earned(ENTRY_A, contributor) != 0) {
+                vm.prank(contributor);
+                roy.claim(ENTRY_A);
             }
             made[k] = paid(contributor) - before;
             if (k + 1 < epochs) _warpEpochs(1);
@@ -3247,6 +3255,10 @@ contract LeanSettlementTest is Test {
         assertEq(counted, 6 ether, "and a hundred epochs later: it never lapses");
         uint256 before = earned(contributor);
         _lines(ENTRY_A, 1, usd(10 ether));
+        // The entry's credit is final by now, so its share went to its royalty units, staked for the contributor.
+        Royalties roy = s.royalties();
+        vm.prank(contributor);
+        roy.claim(ENTRY_A);
         assertEq(earned(contributor) - before, usd(5.5 ether) * 7000 / 10_000, "the pool's share still goes to it");
         (,, uint256 still) = s.stakes().stakeOf(ROUTE_A, v);
         assertGt(still, owed, "and the pool keeps paying it");
