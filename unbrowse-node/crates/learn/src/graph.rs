@@ -161,39 +161,18 @@ pub enum GraphError {
 /// Builds the graph for the last request in `traces[0]` that `is_target` accepts. A second
 /// trace of the same flow, if given, settles which values are constant and which computed.
 pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, GraphError> {
-    build_with(traces, is_target, false)
-}
-
-/// The route as the browser actually walked it: every exchange, gate steps and
-/// pages included, in order. A site whose door lives in the flow (a challenge
-/// vendor's endpoints, a session handoff page) may only answer a client that
-/// makes the same calls in the same order — this is that client's route.
-pub fn build_full(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, GraphError> {
-    build_with(traces, is_target, true)
-}
-
-fn build_with(
-    traces: &[Trace],
-    is_target: impl Fn(&Exchange) -> bool,
-    full: bool,
-) -> Result<Graph, GraphError> {
     // A route is the site's own API surface: the front door (a waiting room,
     // a challenge and its probes, read from the walk by `Trace::door`) was
     // passed by the browser at mint time and must never be replayed. Dropping
     // those exchanges first lets their cookies classify as Minted — supplied
-    // by the session store. In `full` mode nothing is dropped: the walk's own
-    // sequence is the route.
-    let cleaned: Vec<Trace> = if full {
-        traces.to_vec()
-    } else {
-        traces.iter().map(|t| without_its_door(t, &is_target)).collect()
-    };
+    // by the session store.
+    let cleaned: Vec<Trace> = traces.iter().map(|t| without_its_door(t, &is_target)).collect();
     let first = cleaned.first().ok_or(GraphError::NoTrace)?;
     // Pages are the browser's job too: a route is the site's API calls. Keep
     // the goal page only when the goal itself is one (a server-rendered search
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(&is_target).ok_or(GraphError::NoTarget)?;
-    let read = if full { BTreeSet::new() } else { pages_read(first, goal) };
+    let read = pages_read(first, goal);
     // An upload is one step: its chunks, and the status probes and preflights to the same address among them, are
     // its parts, and its last chunk (the answer later steps read) stands for the whole. The ids the page made up for
     // the call are read from the whole walk, every page and answer in it, before anything is set aside.
@@ -201,19 +180,11 @@ fn build_with(
     let fresh = crate::fresh::ids(first, cleaned.get(1));
     let parts: BTreeSet<usize> = runs.iter().flat_map(|r| r.members.iter().copied().filter(|&m| m != r.last)).filter(|&m| m != goal).collect();
     let ends: BTreeSet<usize> = runs.iter().map(|r| r.last).collect();
-    let kept: Vec<usize> = if full {
-        // The browser's own sequence: everything it did, in order, up to and
-        // including the goal — assets aside. This is what "trace from the
-        // root" means: the same calls in the same order, not a dependency
-        // closure that discards the steps a door lives in.
-        (0..=goal).filter(|&i| !first.exchanges[i].is_asset() && !parts.contains(&i)).collect()
-    } else {
-        // An upload's answer may be a page's type (a finished upload answers with a little HTML); it is still a call.
-        (0..first.exchanges.len())
-            .filter(|&i| !parts.contains(&i))
-            .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i) || ends.contains(&i))
-            .collect()
-    };
+    // An upload's answer may be a page's type (a finished upload answers with a little HTML); it is still a call.
+    let kept: Vec<usize> = (0..first.exchanges.len())
+        .filter(|&i| !parts.contains(&i))
+        .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i) || ends.contains(&i))
+        .collect();
     let remap = |i: usize| kept.iter().position(|&k| k == i);
     let reduce = |t: &Trace| Trace {
         exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
@@ -232,11 +203,7 @@ fn build_with(
     let host = a.exchanges[target].url.host_str();
     let pairs = b.map(|b| align(a, b)).unwrap_or_default();
 
-    let mut needed: BTreeSet<usize> = if full {
-        (0..a.exchanges.len()).collect()
-    } else {
-        BTreeSet::from([target])
-    };
+    let mut needed: BTreeSet<usize> = BTreeSet::from([target]);
     let mut queue: Vec<usize> = needed.iter().copied().collect();
     let mut fields_by_step = HashMap::new();
     // What each step must run after: the steps its values come from, and the steps that sent first an id it sends.
@@ -376,9 +343,7 @@ fn build_with(
             }
         }
     }
-    if !full {
-        steps = order.iter().map(|&p| steps[p].clone()).collect();
-    }
+    steps = order.iter().map(|&p| steps[p].clone()).collect();
 
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional })
@@ -1048,50 +1013,6 @@ mod tests {
         assert!(matches!(&field.class, Class::Input { name, .. } if name == "search"));
     }
 
-    #[test]
-    fn full_route_keeps_guest_probe_login_and_protected_call_in_walk_order() {
-        use crate::replay::{replay, Fetch, ReplayError, Request};
-
-        let mut guest = call("GET", "https://shop.example/api/account", None, None, None);
-        guest.status = 401;
-        guest.response_body = Some(r#"{"error":"sign in"}"#.into());
-        let login = call("POST", "https://shop.example/login", None, None, Some("sid=fresh"));
-        let protected = call("GET", "https://shop.example/api/account", None, None, None);
-        let trace = Trace { exchanges: vec![guest, login, protected], inputs: vec![] };
-        let target = |e: &Exchange| e.url.path() == "/api/account" && e.status == 200;
-        let graph = build_full(&[trace.clone(), trace], target).unwrap();
-        assert_eq!(graph.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), vec![0, 1, 2]);
-        assert_eq!(graph.steps.iter().map(|s| s.status).collect::<Vec<_>>(), vec![401, 200, 200]);
-
-        struct Site { signed_in: bool, seen: Vec<String> }
-        impl Fetch for Site {
-            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-                let path = req.url.path();
-                let status = match (req.method.as_str(), path) {
-                    ("POST", "/login") => { self.signed_in = true; 200 }
-                    (_, "/api/account") if self.signed_in => 200,
-                    (_, "/api/account") => 401,
-                    _ => 404,
-                };
-                self.seen.push(format!("{} {} {status}", req.method, path));
-                Ok(Exchange {
-                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(),
-                    request_body: req.text().map(String::from), status, response_headers: vec![],
-                    response_body: Some(if status == 401 { r#"{"error":"sign in"}"# } else { r#"{"items":[{"id":1}]}"# }.into()),
-                    response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: Some(true),
-                })
-            }
-        }
-        let mut site = Site { signed_in: false, seen: vec![] };
-        let run = replay(&graph, &HashMap::new(), &mut site).unwrap();
-        assert_eq!(site.seen.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["GET /api/account 401", "POST /login 200", "GET /api/account 200"]);
-        assert_eq!(run.target.status, 200);
-    }
-
-    /// A step that sends what only the page's code can make (here a body plain HTTP cannot read) and issues the
-    /// cookie the goal carries is the door's, whoever runs it: the cookie is the jar's and the step stays out. No
-    /// host or path is named; the rule reads what the step sends.
     #[test]
     fn a_cookie_from_a_step_only_a_browser_makes_is_minted() {
         let trace = Trace {

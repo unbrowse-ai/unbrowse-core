@@ -38,7 +38,8 @@ cargo test -p unbrowse-learn
 ```
 
 `tests/` runs the learner against a local fake shop (`tests/common/shop.rs`): learn a flow, then replay it.
-`examples/` are probes against live sites, run by hand with a built browser (`cargo run --example site_probe`).
+`examples/` are probes run by hand with a built browser: `site_probe` (any site), `tls_probe`, `mint_probe`, and `shop`
+(the test shop, to record a flow).
 `assets/` holds the measurements behind the transport and the door: Chrome's ClientHello, challenge notes, probes.
 
 The TLS transport needs BoringSSL with Chrome's extensions: run `sh scripts/apply-tls-patch.sh` in `unbrowse-node`

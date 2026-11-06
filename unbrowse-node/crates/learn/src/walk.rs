@@ -6,19 +6,8 @@
 
 use std::path::Path;
 
-use crate::graph::{build, Graph, GraphError};
 use crate::identity::site_of;
-use crate::trace::{Exchange, Trace};
-
-/// The goal of a route: the site's own page. A document the main frame was
-/// served by a host that belongs to the site, and not refused: never the
-/// door's page, never a frame's.
-pub fn site_page(site: &str) -> impl Fn(&Exchange) -> bool + '_ {
-    move |e: &Exchange| {
-        let host = e.url.host_str().unwrap_or_default();
-        e.is_main_document() && crate::identity::on_site(host, site) && !e.is_refused()
-    }
-}
+use crate::trace::Trace;
 
 /// Where the walk actually landed: the site suffix of the last page the main
 /// frame was let through to. The walk's first document is its own navigation,
@@ -38,29 +27,6 @@ pub fn landed_site(trace: &Trace) -> Option<String> {
     through.or_else(|| pages().next()).and_then(|e| e.url.host_str()).map(site_of)
 }
 
-/// Build the route graph a walk produced: the capture's trace, rooted at the
-/// site's own page.
-pub fn graph_from_walk(
-    capture_dir: &Path,
-    session: &str,
-    is_target: impl Fn(&Exchange) -> bool,
-) -> Result<Graph, GraphError> {
-    let har = agent_browser_core::session::walk_har(capture_dir, session);
-    let trace = Trace::from_har(&har.to_string(), vec![]).map_err(|_| GraphError::NoTrace)?;
-    build(std::slice::from_ref(&trace), is_target)
-}
-
-/// The route as the browser walked it: every exchange, gate steps included.
-pub fn graph_from_walk_full(
-    capture_dir: &Path,
-    session: &str,
-    is_target: impl Fn(&Exchange) -> bool,
-) -> Result<Graph, GraphError> {
-    let har = agent_browser_core::session::walk_har(capture_dir, session);
-    let trace = Trace::from_har(&har.to_string(), vec![]).map_err(|_| GraphError::NoTrace)?;
-    crate::graph::build_full(std::slice::from_ref(&trace), is_target)
-}
-
 /// The walk's trace, for callers that want to inspect it first.
 pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     let har = agent_browser_core::session::walk_har(capture_dir, session);
@@ -70,6 +36,7 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::Exchange;
 
     fn ex(url: &str, kind: &str, status: u16, main_frame: Option<bool>) -> Exchange {
         Exchange {
@@ -105,7 +72,6 @@ mod tests {
         assert_eq!(trace.gates("shop.example"), vec!["shop.example", "widget.vendor.test"]);
         assert_eq!(trace.without_door("shop.example").exchanges.len(), 2);
         assert_eq!(landed_site(&trace).as_deref(), Some("shop.example"));
-        assert!(!site_page("shop.example")(&trace.exchanges[0]) && site_page("shop.example")(&trace.exchanges[4]));
     }
 
     /// A waiting room is another site's page in the main frame; the walk is through once the site's own answers.
@@ -166,7 +132,5 @@ mod tests {
             inputs: Vec::new(),
         };
         assert_eq!(landed_site(&trace).as_deref(), Some("shop.example"));
-        assert!(site_page("shop.example")(&trace.exchanges[0]));
-        assert!(!site_page("shop.example")(&trace.exchanges[1]), "a call is not the site's page");
     }
 }

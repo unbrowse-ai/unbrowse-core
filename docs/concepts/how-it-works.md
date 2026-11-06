@@ -57,8 +57,8 @@ relearning is the network's own redundancy (spec R7.17).
 
 **Built.**
 
-- The five steps: `mint()` and `walk_har()` in `unbrowse-browser/core/src/session.rs`, then `build()` /
-  `build_full()` (`graph.rs`) and `RouteClient` (`client.rs`) in `unbrowse-node/crates/learn`, driven by
+- The five steps: `mint()` and `walk_har()` in `unbrowse-browser/core/src/session.rs`, then `build()`
+  (`graph.rs`) and `RouteClient` (`client.rs`) in `unbrowse-node/crates/learn`, driven by
   `unbrowse-node/app/src/learn.rs`.
   [ARCHITECTURE.md §3](../ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever) walks them with a diagram, and
   [§4](../ARCHITECTURE.md#4-the-door) explains how a route gets past a site's bot-wall.
