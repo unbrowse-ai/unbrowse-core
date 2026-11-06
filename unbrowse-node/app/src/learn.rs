@@ -2139,6 +2139,22 @@ fn chosen_as_sent(session: &mut unbrowse_learn::session::Session) {
     }
 }
 
+/// What the call at `index` sent from a select nobody moved. A form sends every select it holds, so the account a transfer
+/// comes from reaches the site though the agent only chose where it goes, and a route that held it fixed could never send
+/// from another. A key the page offers as a select is the caller's to choose, with what the page had set as its default.
+/// Hidden fields and a page's own tokens are no selects, so they stay as the walk found them.
+fn left_as_set(trace: &Trace, index: usize, inputs: &[Input]) -> Vec<Input> {
+    let pages: Vec<&str> = trace.exchanges[..index].iter().rev().filter(|e| e.response_mime.contains("html")).filter_map(|e| e.response_body.as_deref()).collect();
+    unbrowse_learn::slots::slots(&trace.exchanges[index])
+        .into_iter()
+        .filter(|s| !matches!(s.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_)))
+        .filter_map(|s| Some((unbrowse_learn::graph::key_of(&s.loc)?, s.value)))
+        .filter(|(key, value)| !inputs.iter().any(|i| i.name == *key || i.value == *value))
+        .filter(|(key, _)| pages.iter().any(|p| unbrowse_learn::page::offers_a_choice(p, key)))
+        .map(|(key, value)| Input::new(&key, &value))
+        .collect()
+}
+
 /// What a flow of browsing comes to.
 enum Outcome {
     /// A route: the call that sent what was typed (`by` "what was typed", sent at `at`), or for a flow that only
@@ -2560,6 +2576,8 @@ fn learn_from_session(
                 inputs.push(unbrowse_learn::Input::new(&name, &value));
             }
         }
+        let left = left_as_set(trace, index, &inputs);
+        inputs.extend(left);
     }
     let opened = url::Url::parse(&page).ok();
     let landed = flow.iter().position(|&i| trace.exchanges[i].is_main_document());
@@ -2796,6 +2814,40 @@ mod tests {
         // A label no page offers stays as it was logged.
         let other = log.replace(r#""value":"SAVINGS""#, r#""value":"BONDS""#);
         assert_eq!(browsed_session(&other).unwrap().actions.iter().find(|a| a.kind == "select").and_then(|a| a.value.as_deref()), Some("BONDS"));
+    }
+
+    /// A transfer the agent only chose the destination of. The form still sends the account its first select was left on,
+    /// and the caller of the route has to be able to send from another (`Bank`'s check 3): the demo bank fills both selects
+    /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
+    #[test]
+    fn a_select_nobody_moved_is_still_the_callers_to_choose() {
+        let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
+        let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;
+        let done = r#"{"message":"Successfully transferred $1 from account #28329 to account #28440"}"#;
+        let call = "https://bank.example/services/transfer?fromAccountId=28329&toAccountId=28440&amount=1&token=abc123456";
+        let exchange = |t: f64, kind: &str, method: &str, url: &str, mime: &str, text: &str| {
+            serde_json::json!({"type":"exchange","t":t,"resourceType":kind,"entry":{"request":{"method":method,"url":url,"headers":[]},"response":{"status":200,"headers":[],"content":{"mimeType":mime,"text":text}}}}).to_string()
+        };
+        let action = |t: f64, action: &str, selector: &str, value: &str| {
+            serde_json::json!({"type":"action","t":t,"action":action,"selector":selector,"value":value,"secret":false}).to_string()
+        };
+        let log = [
+            serde_json::json!({"type":"action","t":1.0,"action":"navigate","value":"https://bank.example/transfer","secret":false}).to_string(),
+            exchange(1.5, "Document", "GET", "https://bank.example/transfer", "text/html", form),
+            exchange(1.6, "XHR", "GET", "https://bank.example/services/accounts", "application/json", accounts),
+            action(2.0, "fill", "@e5", "1"),
+            action(2.5, "select", "@e7", "28440"),
+            exchange(3.0, "XHR", "POST", call, "application/json", done),
+        ]
+        .join("\n");
+        store::scratch_home("left-as-set");
+        let session = browsed_session(&log).unwrap();
+        let Ok(Outcome::Route { route, .. }) = learn_from_session(&session, "bank.example", Some("transfer money"), 0.5, 0.5, 4.0, "w", &|_| {}, None) else { panic!("no route") };
+        let mut names: Vec<&str> = route.inputs.iter().map(|i| i.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["amount", "fromAccountId", "toAccountId"]);
+        let from = route.inputs.iter().find(|i| i.name == "fromAccountId").unwrap();
+        assert_eq!(from.default.as_deref(), Some("28329"));
     }
 
     /// A scrubbed cut of a walk the node recorded (`tests/fixtures/walks`), as a browsing session.
