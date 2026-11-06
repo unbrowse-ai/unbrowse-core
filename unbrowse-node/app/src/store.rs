@@ -220,7 +220,7 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
-    /// Changes state on the site, so it is labelled a write. See [`changes_state`].
+    /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
     /// Learned from one sighting; a value is unconfirmed until a second.
     pub provisional: bool,
@@ -407,7 +407,7 @@ impl Route {
             inputs,
             steps: graph.steps.len(),
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
-            write: changes_state(target),
+            write: unbrowse_learn::ledger::writes(target),
             provisional: graph.provisional,
             learned_at: now(),
             stats: RouteStats::default(),
@@ -447,12 +447,6 @@ pub fn load_route(id: &str) -> Option<Route> {
     read_json_opt(&routes_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
 }
 
-/// Whether a step changes state on the site: the ledger's own rule, so a route is labelled a write exactly when a
-/// call of it would be held to the write rules. One rule, in [`unbrowse_learn::ledger::writes`].
-pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
-    unbrowse_learn::ledger::writes(step)
-}
-
 /// Whether a call of `r` changes state on the site: its target does. A route made from another contributor's body is
 /// someone else's code, and every step of it runs on this node's session, so it writes when any step does: a body
 /// can't hide an account-changing request in front of a read target and run it for a goal that only reads. Nor do the
@@ -461,10 +455,9 @@ pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
 /// someone else's body other than GET or HEAD is a write.
 pub fn route_writes(r: &Route) -> bool {
     match r.fetched {
-        // Its steps are marked foreign (`recipe::into_route`), so the ledger's rule holds every POST of it a write; one
-        // kept before that mark existed is held to the same rule here.
-        Some(_) => r.graph.steps.iter().any(|s| changes_state(s) || !matches!(s.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")),
-        None => r.graph.steps.last().is_some_and(changes_state),
+        // Held to the foreign rule whether or not its steps carry the mark yet (one kept before the mark existed).
+        Some(_) => r.graph.steps.iter().any(|s| unbrowse_learn::ledger::writes_as(s, true)),
+        None => r.graph.steps.last().is_some_and(unbrowse_learn::ledger::writes),
     }
 }
 
@@ -1244,7 +1237,7 @@ mod private_tests {
 
 #[cfg(test)]
 mod label_tests {
-    use super::changes_state;
+    use unbrowse_learn::ledger::writes;
     use unbrowse_learn::Step;
 
     fn step(method: &str, url: &str, body: Option<serde_json::Value>) -> Step {
@@ -1257,13 +1250,13 @@ mod label_tests {
 
     #[test]
     fn asking_posts_are_reads() {
-        assert!(!changes_state(&step("GET", "https://crates.io/api/v1/crates?q={q}", None)));
-        assert!(!changes_state(&step("POST", "https://x-dsn.algolia.net/1/indexes/Item_dev/query?x-algolia-agent={a}", None)));
-        assert!(!changes_state(&step("POST", "https://api.example.com/v2/search", None)));
-        assert!(!changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "query Q { a }" })))));
-        assert!(changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
-        assert!(changes_state(&step("POST", "https://example.com/api/cart/items", None)));
-        assert!(changes_state(&step("DELETE", "https://example.com/api/search", None)));
+        assert!(!writes(&step("GET", "https://crates.io/api/v1/crates?q={q}", None)));
+        assert!(!writes(&step("POST", "https://x-dsn.algolia.net/1/indexes/Item_dev/query?x-algolia-agent={a}", None)));
+        assert!(!writes(&step("POST", "https://api.example.com/v2/search", None)));
+        assert!(!writes(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "query Q { a }" })))));
+        assert!(writes(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
+        assert!(writes(&step("POST", "https://example.com/api/cart/items", None)));
+        assert!(writes(&step("DELETE", "https://example.com/api/search", None)));
     }
 }
 
