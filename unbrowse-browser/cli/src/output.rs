@@ -3449,12 +3449,13 @@ Snapshot Diff:
   Usage: agent-browser diff snapshot [options]
 
   Options:
-    -b, --baseline <file>    Compare against a saved snapshot file
+    -b, --baseline <file>    Compare against a saved snapshot file, inside the file root
     -s, --selector <sel>     Scope snapshot to a CSS selector or @ref
     -c, --compact            Use compact snapshot format
     -d, --depth <n>          Limit snapshot tree depth
 
-  Without --baseline, compares against the last snapshot taken in this session.
+  Without --baseline, compares against the last snapshot taken of this page in this session,
+  a diff included, and is taken the same way. With none yet, it says so.
 
 Screenshot Diff:
 
