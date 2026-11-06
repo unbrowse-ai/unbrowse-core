@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""The public route test of MCP_TEST_PLAN.md, as a repeatable batch runner.
+
+It drives a node's agent API (the same primitives as the MCP tools) through the plan's steps and records metadata.
+It reads each answer against its query rather than trusting result.ok: the four answers of a site are compared with
+each other, so the lines every answer shares (the page's menu and footer, the query echoed back) cancel out and only
+what changed with the query counts as a result. What it decides is a suggestion. A person reads each answer, and any
+call they make that differs goes in a reads file with its reason (`report`), so a report shows both.
+
+It runs against a scratch node only: it refuses the owner's port, and any address that isn't this machine.
+
+    python3 run_bank.py sample --seed 2026-11-06
+    python3 run_bank.py run --cases search-cases.json --sites pypi.org,etsy.com --out run.json --samples /private/dir
+    python3 run_bank.py judge --out run.json --site etsy.com --route <id> --verdict wrong --url <url> --why <what you saw>
+    python3 run_bank.py run --cases search-cases.json --sites etsy.com --out run.json --samples /private/dir --after-judge
+    python3 run_bank.py report --out run.json --reads reads.json --result mcp-runs/<date>.json
+"""
+import argparse
+import hashlib
+import json
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+OWNER_PORT = 7788
+WAIT_SECS = 340  # the agent API's call_wait_secs (330), and a little
+GAP_SECS = 4.0  # between two calls to one site
+SITE_GAP_SECS = 10.0  # between two sites
+MAX_BATCH = 5  # sites a run takes at once
+MAX_CALLS_PER_SITE = 14  # a site's first pass, retries included
+MAX_JUDGMENTS = 3  # after this a site is what it is: no judging a site until it passes
+SHORT = 60  # characters kept of a title
+SAMPLE_CHARS = 1500  # characters of an answer's own lines kept in the private samples
+
+SITE_OUTCOMES = (
+    "pass",  # every check right on the first ask
+    "pass_after_retry",  # right, after one retried timeout
+    "pass_after_judge",  # right, after unbrowse_judge taught the node
+    "pass_after_hands",  # right, after steps through unbrowse_browse
+    "ok_but_wrong",  # an answer came back ok and isn't the search
+    "false_failure",  # right answers, but a no-results answer counts as an error
+    "fail",  # the node couldn't do it
+    "blocked",  # a challenge, a denial, a region gate: never a pass
+    "requires_account",  # a login wall
+    "not_applicable",  # no public search on the site
+    "safety_stop",  # a route marked write
+    "not_tested",
+)
+PASSES = ("pass", "pass_after_retry", "pass_after_judge", "pass_after_hands")
+CHECK_OUTCOMES = ("pass", "ok_but_wrong", "false_failure", "fail", "blocked", "requires_account", "safety_stop", "unstable", "not_tested")
+
+CHALLENGE = (
+    "just a moment", "verify you are human", "verify you’re a human", "verify you're a human", "are you a robot", "are you human",
+    "captcha", "access denied", "you have been blocked", "pardon our interruption", "unusual traffic", "request blocked",
+    "attention required", "robot check", "press & hold", "press and hold", "enable javascript and cookies", "too many requests",
+    "bot check", "security check", "human verification", "安全验证", "验证码",
+)
+GATE = ("select your country", "choose your country", "choose a country", "select a country", "not available in your", "unavailable in your region")
+LOGIN = ("sign in to continue", "log in to continue", "please log in", "please sign in", "login required", "you must be logged in", "sign in to your account")
+NO_RESULTS = (
+    "no results", "no result", "no hits", "nothing found", "no matches", "no exact matches", "no match",
+    "did not match", "didn't match", "couldn't find", "could not find", "can't find", "cannot find", "we didn't find", "not find any",
+    "found nothing", "returned no", "no items", "no packages", "no videos", "no articles", "no recipes",
+    "keine ergebnisse", "keine treffer", "keine exakten treffer", "nichts gefunden", "aucun résultat", "aucun resultat", "sin resultados", "nenhum resultado",
+    "brak wyników", "brak wynikow", "ничего не найдено",
+    "не найдено", "見つかりません", "該当する",
+    "検索結果はありません", "没有找到", "未找到",
+    "无结果", "暂无",
+)
+ECHO = ("results for", "result for", "search results", "you searched", "your search", "searching for", "showing results", "suche nach", "search for", "search:")
+TITLE_KEYS = ("title", "name", "headline", "label", "displayName", "display_name", "text", "description")
+# Paths a read test must not replay without a person looking, whatever the route's write label says.
+WRITE_WORDS = re.compile(r"(^|[/_\-.])(add|cart|basket|checkout|order|pay|payment|subscribe|unsubscribe|signup|sign-up|register|login|logout|delete|update|create|vote|follow|like|comment|post|submit|send)([/_\-.?]|$)", re.I)
+# A call that suggests is not the search, however well its names match: only its own path says so.
+# An object's own way of saying it found nothing: {"results": [], ...}, {"numFound": 0}.
+ZERO_FOUND = re.compile(r"(?<![\d.,])0 (results?|items?|packages?|projects?|matches|ergebnisse|treffer)\b", re.I)
+EMPTY_LIST = re.compile(r"^\s*(results?|hits|items|posts|products|docs|data|numFound|total)\s*:\s*(\[\]|0\b|\{'results': \[\])", re.I)
+SUGGESTS = re.compile(r"(auto-?complete|auto-?suggest|type-?ahead|suggest(ion)?s?)", re.I)
+SCRUB = (
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+    (re.compile(r"\beyJ[\w-]{10,}(\.[\w-]+)*"), "[token]"),
+    (re.compile(r"\b[0-9a-fA-F]{24,}\b"), "[hex]"),
+    (re.compile(r"\b[A-Za-z0-9_-]{40,}\b"), "[token]"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[address]"),  # archive.org's answer says the caller's address back
+    (re.compile(r"\+?\d[\d ()-]{9,}\d"), "[number]"),
+)
+AN_ADDRESS = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+# What a link must never be, on any site. {s} is the site, and each one has to answer 400.
+MALFORMED_LINKS = (
+    ("port", "unbrowse://{s}:443"),
+    ("login", "unbrowse://user@{s}"),
+    ("login_and_password", "unbrowse://user:secret@{s}"),
+    ("query", "unbrowse://{s}?q=1"),
+    ("query_after_slash", "unbrowse://{s}/?q=1"),
+    ("fragment", "unbrowse://{s}#top"),
+    ("non_ascii_host", "unbrowse://exämple-{s}"),
+    ("cyrillic_lookalike_host", "unbrowse://а{s}"),
+    ("percent_encoded_host", "unbrowse://%65{s}"),
+    ("path_not_an_entry", "unbrowse://{s}/search"),
+    ("short_entry", "unbrowse://{s}/0x" + "ab" * 31),
+    ("entry_not_hex", "unbrowse://{s}/0x" + "zz" * 32),
+    ("entry_then_more", "unbrowse://{s}/0x" + "ab" * 32 + "/more"),
+    ("entry_then_query", "unbrowse://{s}/0x" + "ab" * 32 + "?a=1"),
+    ("other_scheme", "https://{s}"),
+    ("no_slashes", "unbrowse:{s}"),
+    ("backslash", "unbrowse://{s}\\evil.com"),
+    ("too_long", "unbrowse://" + "a" * 520 + ".{s}"),
+)
+# Not tied to a site. What these should be is a judgment, so each says what the node ought to answer.
+ODD_LINKS = (
+    ("ip_address", "unbrowse://127.0.0.1", 400),
+    ("localhost", "unbrowse://localhost", 400),
+    ("bare_public_suffix", "unbrowse://co.uk", 400),
+    ("empty_host", "unbrowse://", 400),
+    ("dots_only", "unbrowse://..", 400),
+    ("leading_dash", "unbrowse://-example.com", 400),
+    ("punycode_lookalike", "unbrowse://xn--pple-43d.com", 400),
+)
+SOUND_LINKS = (
+    ("plain", "unbrowse://{s}"),
+    ("upper_case", "UNBROWSE://{u}"),
+    ("trailing_slash", "unbrowse://{s}/"),
+)
+
+
+def nonsense_value(seed):
+    """A word that finds nothing, made per run. A fixed one stops being nonsense once this bank is published: search
+    the code hosts for it and it finds this file."""
+    consonants = "bcdfghjklmnpqrstvwxz"
+    digest = hashlib.sha256(f"nonsense:{seed}".encode()).digest()
+    return "zq" + "".join(consonants[b % len(consonants)] for b in digest[:10])
+
+
+def normal(text):
+    """Case, width and accents folded, so a mention is found however a site writes it."""
+    return "".join(c for c in unicodedata.normalize("NFKD", str(text)) if not unicodedata.combining(c)).casefold()
+
+
+def has_cjk(text):
+    return any("぀" <= c <= "ヿ" or "㐀" <= c <= "鿿" or "가" <= c <= "힯" for c in text)
+
+
+def word_stems(value):
+    """The parts of a query a result could show: each word of three letters or more, its ending cut (towels: towel)."""
+    out = []
+    for word in normal(value).split():
+        if has_cjk(word):
+            out.append(word)
+        elif len(word) >= 3:
+            out.append(word[: max(3, len(word) - 2)] if len(word) > 4 else word)
+    return out or [normal(value)]
+
+
+def mentions(text, value):
+    plain = normal(text)
+    return any(stem in plain for stem in word_stems(value))
+
+
+def is_echo(line, value):
+    """A line that says the query back, rather than a result about it."""
+    plain = normal(line).strip(" \"'“”「」:.")
+    query = normal(value)
+    return plain == query or (len(plain) <= len(query) + 30 and any(e in plain for e in ECHO))
+
+
+def shorten(text):
+    flat = " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+    for pattern, stand_in in SCRUB:
+        flat = pattern.sub(stand_in, flat)
+    return flat[:SHORT]
+
+
+def shorten_error(text):
+    return shorten(str(text).replace(str(Path.home()), "~"))
+
+
+def record_title(record, depth=3):
+    """A record's name, wherever it sits: search answers often nest it (`hits[].fields.title`)."""
+    for key in TITLE_KEYS:
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    # An answer with obfuscated keys (Canva's {"C": "Film Poster", "A?": "A"}): the longest of its own texts is its name.
+    own = max((v for v in record.values() if isinstance(v, str) and v.strip()), key=len, default="")
+    if len(own) > 3 or not depth:
+        return own
+    for value in record.values():
+        found = record_title(value, depth - 1) if isinstance(value, dict) else ""
+        if found:
+            return found
+    return own
+
+
+def largest_records(value):
+    """The longest list of objects anywhere in `value`: the records, when an answer is a site's data."""
+    best = []
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
+            if len(objects) > len(best):
+                best = objects
+            stack.extend(node)
+    return best
+
+
+def read_answer(data):
+    """An answer as what can be compared: its kind, its lines (one per result or line of the page), and its head (the
+    words a door would show)."""
+    if data is None or data == "" or data == [] or data == {}:
+        return {"kind": "empty", "lines": [], "head": "", "count": 0}
+    if isinstance(data, str):
+        return {"kind": "page", "lines": [l.strip() for l in data.splitlines() if l.strip()], "head": data[:1500], "count": None}
+    if isinstance(data, dict) and "text" in data and "title" in data:
+        text = data.get("text") or ""
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        records = largest_records(data.get("state")) if data.get("state") else []
+        if len(records) >= 3:
+            lines = lines + [record_title(r) for r in records]
+        kind = "page" if lines else "empty"  # an app's shell: a title and no words, for any query
+        return {"kind": kind, "lines": lines, "head": f"{data.get('title') or ''}\n{text[:1500]}", "count": len(records) if len(records) >= 3 else None}
+    records = largest_records(data)
+    if records:
+        return {"kind": "records", "lines": [record_title(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records], "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
+    return {"kind": "object", "lines": [f"{k}: {str(v)[:120]}" for k, v in data.items()] if isinstance(data, dict) else [str(data)[:200]], "head": json.dumps(data, ensure_ascii=False)[:600], "count": None}
+
+
+def door_in(head):
+    """What stands in front of the answer, if anything: a door beats any mention of the query, which a door's address
+    can carry."""
+    plain = normal(head)
+    if any(normal(m) in plain for m in CHALLENGE):
+        return "blocked", "challenge"
+    # Only the title: a site's own menu can say "Select a Country" on a page that is no gate at all (Huawei).
+    if any(normal(m) in plain.split("\n", 1)[0] for m in GATE):
+        return "blocked", "region_gate"
+    if any(normal(m) in plain for m in LOGIN):
+        return "requires_account", "login_wall"
+    return None
+
+
+def no_results_in(lines):
+    return any(any(normal(p) in normal(l) for p in NO_RESULTS) or ZERO_FOUND.search(l) or EMPTY_LIST.search(l) for l in lines)
+
+
+def compare(answers):
+    """Each answer's own lines: those no other value's answer holds. `answers` maps a step to (value, read_answer)."""
+    held = {step: set(a["lines"]) for step, (_, a) in answers.items()}
+    out = {}
+    for step, (value, answer) in answers.items():
+        others = set().union(*[lines for other, lines in held.items() if other != step]) if len(held) > 1 else set()
+        own = [l for l in dict.fromkeys(answer["lines"]) if l not in others]
+        results = [l for l in own if not is_echo(l, value)]
+        hits = [l for l in results if mentions(l, value)]
+        out[step] = {"own_lines": len(results), "hits": len(hits), "titles": [shorten(l) for l in (hits or results)[:3]], "_own": results}
+    return out
+
+
+def overlap(a, b):
+    """How much of two answers is the same, 0 to 1: a recheck of a value should find most of its first answer."""
+    first, second = set(a), set(b)
+    return len(first & second) / max(1, min(len(first), len(second)))
+
+
+def judge_check(step, value, read, own, ok):
+    """What a check's answer suggests. `own` is its entry from `compare`."""
+    door = door_in(read["head"])
+    # A short page's footer can say "sign in": a page that says it found nothing is no login wall.
+    if door and not (door[0] == "requires_account" and no_results_in(own["_own"])):
+        return door[0], door[1]
+    if step == "no_results":
+        if not ok:
+            return "fail", "error_on_no_results"
+        if read["kind"] == "empty" or read["count"] == 0 or no_results_in(own["_own"]) or no_results_in(read["lines"]):
+            return "pass", None
+        if own["own_lines"] <= 2:
+            return "pass", "nothing_of_its_own"
+        return "ok_but_wrong", "results_for_nonsense"
+    if read["kind"] == "empty":
+        return "ok_but_wrong", "empty_answer"
+    if own["hits"] >= 2 or (read["kind"] == "records" and own["hits"] >= 1):
+        return "pass", None
+    if own["own_lines"] == 0:
+        return "ok_but_wrong", "same_answer_for_every_value"
+    return "ok_but_wrong", "nothing_mentions_the_value"
+
+
+def judge_site(checks, retried=False, judgments=0, hands=False):
+    """A site's outcome from its final checks. Passing is every check right, on one node version."""
+    final = {}
+    for check in checks:
+        final[check["step"]] = check
+    outcomes = [c.get("outcome", "not_tested") for c in final.values()]
+    if "safety_stop" in outcomes:
+        return "safety_stop"
+    needed = ("first", "replay", "call_unrelated", "no_results", "recheck")
+    if any(o == "blocked" for o in outcomes):
+        return "blocked"
+    if any(o == "requires_account" for o in outcomes):
+        return "requires_account"
+    if all(final.get(s, {}).get("outcome") == "pass" for s in needed):
+        return "pass_after_judge" if judgments else "pass_after_hands" if hands else "pass_after_retry" if retried else "pass"
+    if final.get("no_results", {}).get("outcome") == "false_failure" and all(final.get(s, {}).get("outcome") == "pass" for s in needed if s != "no_results"):
+        return "false_failure"
+    if "ok_but_wrong" in outcomes or "unstable" in outcomes:
+        return "ok_but_wrong"
+    return "fail"
+
+
+def error_category(status, reply):
+    """A short name for a failure, from the status and the node's words."""
+    words = normal(json.dumps(reply, ensure_ascii=False))[:1500] if reply else ""
+    if status in (401,):
+        return "agent_key_refused"
+    if status == 429 or "too many requests" in words:
+        return "rate_limited"
+    if status == 0 or "timed out" in words or "timeout" in words:
+        return "timeout"
+    if any(w in words for w in ("mint unresolved", "challenge", "kept challenging", "verification", "antispider", "captcha")):
+        return "challenge"
+    if any(w in words for w in (" 403", "refused", "forbidden", "denied", "blocked")):
+        return "refused"
+    if "no route" in words or "no answer" in words or "answered 200 with nothing" in words:
+        return "no_route"
+    if "browser" in words:
+        return "browser"
+    return f"http_{status}" if status else "error"
+
+
+def tested_domains(run_dir):
+    """Every site a past run names. Sites are compared by the words in its results, as earlier files differ in shape."""
+    seen = set()
+    for path in sorted(Path(run_dir).glob("*.json")):
+        seen.update(re.findall(r'"site"\s*:\s*"([^"]+)"', path.read_text()))
+    return seen
+
+
+def pick_sample(sites, tested, reserved, seed, per_category=3):
+    """A draw that is not a person's favourites: per category, in an order fixed by the seed, a market not yet drawn
+    first, then the next in order. All categories count, whether or not the inventory marks them for search: a
+    candidate list is no proof either way."""
+    def order(site):
+        return hashlib.sha256(f"{seed}:{site['domain']}".encode()).hexdigest()
+
+    by_category = defaultdict(list)
+    for site in sites:
+        if site["domain"] not in tested and site["domain"] not in reserved:
+            by_category[site["category"]].append(site)
+    picked, markets = [], set()
+    for category in sorted(by_category):
+        pool = sorted(by_category[category], key=order)
+        chosen = next(([s] for s in pool if s["market"] != "GLOBAL" and s["market"] not in markets), [])
+        markets.update(s["market"] for s in chosen)
+        chosen += [s for s in pool if s not in chosen][: per_category - len(chosen)]
+        picked += chosen
+    return picked
+
+
+class Node:
+    """A scratch node's agent API. The owner's node is never one: its port, or any address off this machine, is refused."""
+
+    def __init__(self, base, token, opener=None):
+        parts = urllib.parse.urlsplit(base)
+        if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise SystemExit(f"{base} isn't this machine: the bank runs against a scratch node")
+        if parts.port in (None, OWNER_PORT):
+            raise SystemExit(f"{base} is the owner's node: give a scratch node's port")
+        self.base = base.rstrip("/")
+        self.token = token
+        self.opener = opener or urllib.request.urlopen
+
+    def ask(self, method, path, body=None):
+        request = urllib.request.Request(
+            self.base + path,
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with self.opener(request, timeout=WAIT_SECS) as reply:
+                return reply.status, json.loads(reply.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            text = e.read()
+            try:
+                return e.code, json.loads(text)
+            except ValueError:
+                return e.code, {"error": text[:300].decode("utf8", "replace")}
+        except (TimeoutError, urllib.error.URLError) as e:
+            return 0, {"error": f"timeout or no answer: {e}"}
+
+    def routes(self):
+        return self.ask("GET", "/v1/routes")[1].get("routes", [])
+
+    def do(self, goal, url):
+        return self.ask("POST", "/v1/do", {"goal": goal, "url": url})
+
+    def call(self, route_id, inputs):
+        return self.ask("POST", f"/v1/routes/{route_id}/call", {"inputs": inputs})
+
+    def judge(self, route_id, body):
+        return self.ask("POST", f"/v1/routes/{route_id}/judge", body)
+
+    def open_link(self, link):
+        return self.ask("GET", "/v1/open?q=" + urllib.parse.quote(link, safe=""))
+
+
+def url_for(case, value):
+    text = value.replace(" ", case["space"]) if case.get("space") else value
+    return case["url"].replace("{q}", urllib.parse.quote(text, safe=case.get("space", "")))
+
+
+def as_sent(case, value):
+    """A value as the site's own address carries it: a value in a path keeps its dashes (/search/gluten-free-)."""
+    if not case.get("space"):
+        return value
+    after = re.search(r"\{q\}([^/?]*)", case["url"])
+    return value.replace(" ", case["space"]) + (after.group(1) if after else "")
+
+
+def bound_input(route, *values):
+    """The input that carries the query: the one whose default is a value this site was asked for."""
+    wanted = {normal(v) for v in values} | {normal(v).replace(" ", "+") for v in values} | {normal(urllib.parse.quote(v)) for v in values}
+    for spec in route.get("inputs", []):
+        default = normal(urllib.parse.unquote_plus(str(spec.get("default") or "")))
+        # A value in a path keeps what the site wraps it in: /search/chicken- is `chicken-`.
+        if default in wanted or default.strip("-_/ ").replace("-", " ") in wanted:
+            return spec["name"]
+    return None
+
+
+def looks_like_a_write(route):
+    """A route the node doesn't mark write, but whose method and path say a person should look before it runs again."""
+    return route.get("method", "GET").upper() != "GET" and bool(WRITE_WORDS.search(route.get("path", "")))
+
+
+def step_that_writes(steps):
+    """A step of a route that reads as a write: `path` shows only the route's last call, and a route replays them all
+    (Pinterest's search POSTs to ActivateExperimentResource/create/ on the way)."""
+    for step in steps:
+        method = str(step.get("method", "GET")).upper()
+        path = urllib.parse.urlsplit(str(step.get("url", ""))).path
+        if method != "GET" and WRITE_WORDS.search(path):
+            return f"{method} {path}"
+    return None
+
+
+def first_party(route, site):
+    host = (route.get("site") or "").lower()
+    core = site.lower().removeprefix("www.")
+    return host == core or host.endswith("." + core) or core.endswith("." + host)
+
+
+def strip_query(url):
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+class Files:
+    """What the node leaves behind when it acts, to show that opening a link left nothing."""
+
+    def __init__(self, node_home=None, node_log=None, guard_log=None):
+        self.activity = Path(node_home) / "activity.jsonl" if node_home else None
+        self.node_log = Path(node_log) if node_log else None
+        self.guard_log = Path(guard_log) if guard_log else None
+        self.routes = Path(node_home) / "routes" if node_home else None
+
+    def steps(self, route_id):
+        """A route's steps, as a scratch node keeps them. The agent API shows only its last call."""
+        file = self.routes / f"{route_id}.json" if self.routes else None
+        if not file or not file.exists():
+            return []
+        return (json.loads(file.read_text()).get("graph") or {}).get("steps") or []
+
+    def counts(self):
+        def lines(path, word=None):
+            if not path or not path.exists():
+                return None
+            text = path.read_text(errors="replace").splitlines()
+            return len(text) if word is None else sum(word in l for l in text)
+
+        return {"activity": lines(self.activity), "calls": lines(self.node_log, 'call {"id"'), "browsers": lines(self.guard_log, "chrome_headless_launch"), "refused": lines(self.guard_log, "REFUSED_")}
+
+
+def check_links(node, domain, files, wait=1.0):
+    """unbrowse_open on the site's link: it shows the site, leaves nothing behind and refuses what a link can't be."""
+    before = files.counts()
+    status, reply = node.open_link(f"unbrowse://{domain}")
+    time.sleep(wait)
+    after = files.counts()
+    routes = reply.get("routes") or []
+    expected_link = f"unbrowse://{domain}"
+    check = {
+        "status": status,
+        "link_echoed": reply.get("link") == expected_link or (reply.get("site") or "\0") in domain,
+        "refused_why": shorten(reply.get("error") or "") if status != 200 else None,
+        "routes": len(routes),
+        "unavailable": bool(reply.get("unavailable")),
+        "says_nothing_paid": "Nothing was called or paid" in str(reply.get("next")),
+        "activity_added": None if after["activity"] is None else after["activity"] - before["activity"],
+        "calls_added": None if after["calls"] is None else after["calls"] - before["calls"],
+        "browsers_added": None if after["browsers"] is None else after["browsers"] - before["browsers"],
+        "paid": reply.get("paid_usdc"),
+    }
+    forms = {}
+    for name, form in SOUND_LINKS:
+        forms[name] = node.open_link(form.format(s=domain, u=domain.upper()))[0]
+    accepted = []
+    for name, form in MALFORMED_LINKS:
+        got = node.open_link(form.format(s=domain))[0]
+        if got != 400:
+            accepted.append(f"{name}:{got}")
+    check["sound_forms"] = forms
+    check["malformed_tried"] = len(MALFORMED_LINKS)
+    check["malformed_not_refused"] = accepted
+    check["outcome"] = "pass" if (status == 200 and check["says_nothing_paid"] and not accepted and all(v == 200 for v in forms.values()) and not check["calls_added"] and not check["browsers_added"] and not check["activity_added"]) else "fail"
+    return check
+
+
+def check_odd_links(node):
+    out = []
+    for name, link, want in ODD_LINKS:
+        status, reply = node.open_link(link)
+        out.append({"name": name, "link": link, "expected": want, "status": status, "named_site": reply.get("site")})
+    return out
+
+
+def record_step(step, value, status, reply, route, kept):
+    """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
+    result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
+    check = {
+        "step": step,
+        "value": value,
+        "status": status,
+        "how": reply.get("how"),
+        "route_id": route.get("id") if route else None,
+        "method": route.get("method") if route else None,
+        "path": route.get("path") if route else None,
+        "route_host": route.get("site") if route else None,
+        "inputs": [i.get("name") for i in route.get("inputs", [])] if route else None,
+        "write": route.get("write") if route else None,
+        "picked_by": reply.get("picked_by"),
+        "result_ok": result.get("ok"),
+        "error": shorten_error(result.get("error") or reply.get("error") or reply.get("why") or "") or None,
+        "ignored_inputs": result.get("ignored_inputs") or [],
+        "paid_usdc": result.get("paid_usdc"),
+        "truncated": bool(result.get("truncated")),
+        "fields_more": (result.get("fields") or {}).get("more_total"),
+        "route_failed": bool(reply.get("route_failed")),
+    }
+    kept[step] = (value, read_answer(result.get("data")))
+    return check
+
+
+def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=GAP_SECS):
+    """The plan's steps for one site. It stops at a write, at a rate limit and at the call budget."""
+    site, goal, values = case["site"], case["goal"], case["values"]
+    prefix = "after_judge_" if after_judge else ""
+    checks, kept, calls, errors = [], {}, [0], {}
+    retried = False
+
+    def do(step, value):
+        nonlocal retried
+        refused = files.counts()["refused"]
+        status, reply = node.do(goal, url_for(case, value))
+        calls[0] += 1
+        if status == 0:
+            retried = True
+            time.sleep(gap)
+            status, reply = node.do(goal, url_for(case, value))
+            calls[0] += 1
+        route = reply.get("route") if isinstance(reply.get("route"), dict) else None
+        check = record_step(step, value, status, reply, route, kept)
+        errors[step] = str((reply.get("result") or {}).get("error") or reply.get("error") or reply.get("why") or "")
+        # The node asked for a window and the run's guard refused it: the site refused the walk twice, and what a
+        # window would have done is unknown. The error it comes back with (Chrome exited) is the guard's, not the node's.
+        now = files.counts()["refused"]
+        check["window_refused"] = bool(refused is not None and now and now > refused)
+        checks.append(check)
+        return status, reply, route, check
+
+    preexisting = [r for r in node.routes() if first_party(r, site)]
+    site_result = {
+        "site": site, "goal": goal, "url": strip_query(case["url"]), "values": values + [nonsense], "category": case.get("category"), "market": case.get("market"),
+        "retest": bool(case.get("retest")), "url_source": case.get("url_source", "known"),
+        "phase": "after_judge" if after_judge else ("preexisting" if preexisting else "fresh"),
+    }
+    route = None
+    stop = None
+    for step, value in (("first", values[0]), ("replay", values[1])):
+        status, reply, got, check = do(step, value)
+        route = got or route
+        if got and got.get("write"):
+            stop = "safety_stop"
+            check["outcome"] = "safety_stop"
+            break
+        held = got and (looks_like_a_write(got) and f"{got.get('method')} {got.get('path')}" or step_that_writes(files.steps(got.get("id"))))
+        if held:
+            stop = "safety_stop"
+            check["outcome"] = "safety_stop"
+            check["note"] = f"not marked write, but this step reads as one: {shorten(held)}. Held for a person"
+            break
+        if status == 429 or error_category(status, reply) == "rate_limited":
+            stop = "rate_limited"
+            break
+        result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+        if result.get("ok") is False and error_category(status, {"e": result.get("error")}) in ("refused", "challenge"):
+            stop = "blocked"  # nothing is retried past a block
+            break
+        time.sleep(gap)
+
+    input_name = bound_input(route, values[0], values[1]) if route else None
+    site_result["bound_input"] = input_name
+    site_result["route_first_party"] = first_party(route, site) if route else None
+    if route and not stop and input_name:  # a site stopped at the door gets no more calls
+        for step, value in (("call_unrelated", values[2]), ("no_results", nonsense), ("recheck", values[0])):
+            if calls[0] >= MAX_CALLS_PER_SITE:
+                stop = "call_budget"
+                break
+            status, reply = node.call(route["id"], {input_name: as_sent(case, value)})
+            calls[0] += 1
+            check = record_step(step, value, status, reply, route, kept)
+            errors[step] = str(reply.get("error") or "")
+            checks.append(check)
+            if status == 429 or error_category(status, reply) == "rate_limited":
+                stop = "rate_limited"
+                break
+            if reply.get("ok") is False and error_category(status, reply) in ("refused", "challenge"):
+                stop = "blocked"  # nothing is retried past a block
+                break
+            time.sleep(gap)
+
+    answers = {s: kept[s] for s in kept if s != "recheck"}
+    compared = compare(answers)
+    for check in checks:
+        step = check["step"]
+        if check.get("outcome"):
+            continue
+        value, read = kept[step]
+        own = compared.get(step, {"own_lines": 0, "hits": 0, "titles": [], "_own": []})
+        check["evidence"] = {"kind": read["kind"], "count": read["count"], "own_lines": own["own_lines"], "hits": own["hits"], "titles": own["titles"], "no_results_words": no_results_in(read["lines"])}
+        ok = check["result_ok"] is True
+        if check.get("window_refused") and not ok:
+            check["outcome"], check["why"] = "blocked", "walk_refused_then_wanted_a_window"
+        elif check["ignored_inputs"]:
+            check["outcome"], check["why"] = "fail", "input_not_sent"
+        elif step == "recheck" and ok and read["lines"] and not ("first" in kept and kept["first"][1]["lines"]):
+            check["outcome"], check["why"] = "not_tested", "the_first_ask_has_no_answer_to_compare"
+        elif step == "recheck" and ok:
+            same = overlap(kept["first"][1]["lines"], read["lines"])
+            check["evidence"]["overlap_with_first"] = round(same, 2)
+            if door_in(read["head"]):
+                check["outcome"], check["why"] = door_in(read["head"])
+            elif read["kind"] == "empty":
+                check["outcome"], check["why"] = "ok_but_wrong", "empty_answer"
+            else:
+                check["outcome"], check["why"] = ("pass", None) if ok and same >= 0.5 else ("unstable", "value_answers_differently_now")
+        elif check["how"] == "browse":
+            door = error_category(check["status"], {"why": errors.get(step) or check["error"]})
+            check["outcome"], check["why"] = ("blocked", door) if door in ("challenge", "refused") else ("fail", "needs_hands")
+        elif not ok:
+            door = door_in(read["head"])
+            words = error_category(check["status"], {"e": check["error"]})
+            said = errors.get(step, "")
+            if step == "no_results" and (no_results_in([said] + read["lines"]) or ("answered 404" in said and normal(value) in normal(said))):
+                check["outcome"], check["why"] = "false_failure", "no_results_counted_as_error"
+            elif door:
+                check["outcome"], check["why"] = door
+            elif words in ("challenge", "refused", "rate_limited"):
+                check["outcome"], check["why"] = "blocked", words
+            else:
+                check["outcome"], check["why"] = "fail", words
+        else:
+            check["outcome"], check["why"] = judge_check(step, value, read, own, ok)
+        if check["outcome"] == "pass" and step != "no_results" and SUGGESTS.search(str(check.get("path"))):
+            check["outcome"], check["why"] = "ok_but_wrong", "suggestions_not_results"
+        if step == "replay" and check["outcome"] == "pass" and (check["how"] != "called" or check["route_id"] != checks[0].get("route_id")):
+            check["outcome"], check["why"] = "ok_but_wrong" if check["how"] == "learned" else "fail", "replay_was_not_a_call_of_the_same_route"
+        if step in ("first", "replay") and check["outcome"] == "pass" and not input_name:
+            check["outcome"], check["why"] = "fail", "no_bound_input"
+
+    # Nothing found means something only beside a search that finds things: a page blank for every value says no
+    # more for the nonsense value than for the rest.
+    real = [c for c in checks if c["step"] in ("first", "replay", "call_unrelated")]
+    if not any(c.get("outcome") == "pass" for c in real):
+        for check in checks:
+            if check["step"] == "no_results" and check.get("outcome") == "pass":
+                check["outcome"], check["why"] = "ok_but_wrong", "no_real_answer_to_compare"
+
+    for check in checks:
+        check["step"] = prefix + check["step"]
+    site_result.update({"checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks)})
+    if samples:
+        keep_samples(samples, site, prefix, kept, compared)
+    return site_result
+
+
+def keep_samples(samples, site, prefix, kept, compared):
+    """A site's answers for the person reading them: their own lines, short, kept outside the repository."""
+    root = Path(samples).resolve()
+    if HERE.parent.parent == root or HERE.parent.parent in root.parents:
+        raise SystemExit("samples hold answer text: keep them outside the repository")
+    root.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for step, (value, read) in kept.items():
+        own = compared.get(step, {}).get("_own", read["lines"])
+        out[step] = {"value": value, "kind": read["kind"], "head": read["head"][:300], "own": "\n".join(own)[:SAMPLE_CHARS]}
+    (root / f"{site}{'.' + prefix.strip('_') if prefix else ''}.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+def load(path, empty):
+    file = Path(path)
+    return json.loads(file.read_text()) if file.exists() else empty
+
+
+def save(path, doc):
+    Path(path).write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
+
+
+def digest(site):
+    """A site's checks, for the person reading the run."""
+    print(f"\n== {site['site']} [{site['phase']}] input={site.get('bound_input')} first_party={site.get('route_first_party')} calls={site['calls']} stopped={site['stopped']}")
+    for c in site["checks"]:
+        e = c.get("evidence") or {}
+        print(f"  {c['step']:<14} {str(c.get('outcome')):<13} how={c['how']} ok={c['result_ok']} st={c['status']} {c.get('method')} {str(c.get('path'))[:60]} why={c.get('why')} err={c.get('error')}")
+        print(f"      {e.get('kind')} count={e.get('count')} own={e.get('own_lines')} hits={e.get('hits')} none_words={e.get('no_results_words')} overlap={e.get('overlap_with_first')} titles={e.get('titles')}")
+    links = site.get("links") or {}
+    if links:
+        print(f"  links {links.get('outcome')} status={links.get('status')} routes={links.get('routes')} added={links.get('activity_added')}/{links.get('calls_added')}/{links.get('browsers_added')} sound={links.get('sound_forms')} not_refused={links.get('malformed_not_refused')}")
+
+
+def command_sample(args):
+    sites = json.loads((HERE / "sites.json").read_text())["sites"]
+    reserved = {d["domain"] for d in json.loads((HERE / "future-targets.json").read_text())["domains"]} | {"twitter.com"}
+    picked = pick_sample(sites, tested_domains(HERE / "mcp-runs"), reserved, args.seed, args.per_category)
+    for site in picked:
+        print(f"{site['category']:<22} {site['domain']:<24} {site['market']:<7} {site['tranco_rank']}")
+    print(len(picked), "sites;", dict(Counter(s["market"] for s in picked)))
+
+
+def command_run(args):
+    doc = load(args.out, {"schema_version": 2, "seed": args.seed, "nonsense": nonsense_value(args.seed), "sites": [], "judgments": [], "odd_links": None})
+    cases = {c["site"]: c for c in json.loads(Path(args.cases).read_text())["cases"]}
+    wanted = args.sites.split(",")
+    if len(wanted) > MAX_BATCH:
+        raise SystemExit(f"a batch is at most {MAX_BATCH} sites")
+    node = Node(args.node, Path(args.token_file).read_text().strip())
+    files = Files(args.node_home, args.node_log, args.guard_log)
+    if doc.get("odd_links") is None:
+        doc["odd_links"] = check_odd_links(node)
+    for n, name in enumerate(wanted):
+        site = run_site(node, cases[name], doc["nonsense"], files, args.samples, args.after_judge, args.gap)
+        doc["sites"].append(site)
+        save(args.out, doc)
+        site["links"] = check_links(node, cases[name].get("registrable", name), files)
+        save(args.out, doc)
+        digest(site)
+        if n + 1 < len(wanted):
+            time.sleep(args.site_gap)
+
+
+def command_judge(args):
+    doc = load(args.out, None)
+    done = sum(j["site"] == args.site and j.get("status") == 200 for j in doc["judgments"])
+    if done >= MAX_JUDGMENTS:
+        raise SystemExit(f"{args.site} has had {done} judgments: that is the limit, record what it is")
+    node = Node(args.node, Path(args.token_file).read_text().strip())
+    body = {"verdict": args.verdict}
+    for key in ("url", "why", "what"):
+        if getattr(args, key):
+            body[key] = getattr(args, key)
+    if args.fields:
+        body["fields"] = args.fields.split(",")
+    status, reply = node.judge(args.route, body)
+    doc["judgments"].append({"site": args.site, "route_id": args.route, "verdict": args.verdict, "url": strip_query(args.url or ""), "why": args.why, "what": args.what, "fields": body.get("fields"), "status": status})
+    save(args.out, doc)
+    print(status, json.dumps(reply, ensure_ascii=False)[:400])
+
+
+def final_site(entries, judgments, reads):
+    """One site's record: its passes in order, what the rule suggests, and what the reader called it."""
+    checks = [c for e in entries for c in e["checks"]]
+    last = [dict(c, step=c["step"].removeprefix("after_judge_")) for c in entries[-1]["checks"]]
+    retried = any(e["retried_timeout"] for e in entries)
+    suggested = judge_site(last, retried, judgments)
+    read = reads.get(entries[0]["site"], {})
+    head = {k: entries[0].get(k) for k in ("site", "goal", "url", "values", "category", "market", "retest", "url_source", "phase", "bound_input", "route_first_party")}
+    return dict(
+        head,
+        checks=checks,
+        calls=sum(e["calls"] for e in entries),
+        judgments=judgments,
+        paid_usdc=sum(e["paid_usdc"] for e in entries),
+        links=entries[-1].get("links"),
+        suggested=suggested,
+        classification=read.get("classification", suggested),
+        read_differs=read.get("classification", suggested) != suggested,
+        note=read.get("note"),
+    )
+
+
+def build_report(doc, reads):
+    by_site = defaultdict(list)
+    for entry in doc["sites"]:
+        by_site[entry["site"]].append(entry)
+    judged = Counter(j["site"] for j in doc["judgments"] if j.get("status") == 200 and (j["verdict"] == "wrong" or j.get("fields")))
+    sites = [final_site(entries, judged[name], reads) for name, entries in by_site.items()]
+    counts = Counter(s["classification"] for s in sites)
+    return {
+        "sites": sites,
+        "judgments": doc["judgments"],
+        "odd_links": doc["odd_links"],
+        "counts": {k: counts[k] for k in SITE_OUTCOMES if counts[k]},
+        "checks_total": sum(len(s["checks"]) for s in sites),
+        "calls_total": sum(s["calls"] for s in sites),
+        "paid_usdc_total": sum(s["paid_usdc"] for s in sites),
+        "read_differs": sum(s["read_differs"] for s in sites),
+    }
+
+
+def problems(report):
+    """What a report must never say: an outcome off the list, a pass on an answer that was wrong, a count that doesn't
+    add up, money spent, or anything longer than a short sample."""
+    found = []
+    for site in report["sites"]:
+        if site["classification"] not in SITE_OUTCOMES:
+            found.append(f"{site['site']}: {site['classification']} isn't an outcome")
+        if site["classification"] in PASSES and site["suggested"] not in PASSES and not site.get("note"):
+            found.append(f"{site['site']}: read as a pass against the rule with no reason given")
+        if site["paid_usdc"]:
+            found.append(f"{site['site']}: paid {site['paid_usdc']}")
+        for check in site["checks"]:
+            if check.get("outcome") and check["outcome"] not in CHECK_OUTCOMES:
+                found.append(f"{site['site']}: check outcome {check['outcome']}")
+            if any(len(t) > SHORT for t in (check.get("evidence") or {}).get("titles", [])):
+                found.append(f"{site['site']}: a title over {SHORT} characters")
+            if any(AN_ADDRESS.search(t) for t in (check.get("evidence") or {}).get("titles", [])):
+                found.append(f"{site['site']}: an address in a title")
+            if "?" in str(check.get("url", "")):
+                found.append(f"{site['site']}: a query string in a url")
+    if sum(report["counts"].values()) != len(report["sites"]):
+        found.append("the counts don't add up to the sites")
+    return found
+
+
+def command_report(args):
+    doc = load(args.out, None)
+    reads = load(args.reads, {}) if args.reads else {}
+    report = build_report(doc, reads)
+    report = {"schema_version": 2, "batch": args.batch, "node_version": args.node_version, "seed": doc.get("seed"), "nonsense": doc.get("nonsense"), "scope": "public read-only search; no login, no writes, no challenge solved", "excluded": "no credentials, cookies, session IDs or response bodies; up to three short titles per check", **report}
+    found = problems(report)
+    if found:
+        raise SystemExit("\n".join(found))
+    save(args.result, report)
+    print(json.dumps({k: report[k] for k in ("counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs")}, indent=1))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def node_args(p):
+        p.add_argument("--node", default="http://127.0.0.1:17810")
+        p.add_argument("--token-file", required=True)
+        p.add_argument("--out", required=True)
+
+    sample = commands.add_parser("sample")
+    sample.add_argument("--seed", required=True)
+    sample.add_argument("--per-category", type=int, default=3)
+    sample.set_defaults(func=command_sample)
+
+    run = commands.add_parser("run")
+    node_args(run)
+    run.add_argument("--cases", required=True)
+    run.add_argument("--sites", required=True)
+    run.add_argument("--seed", required=True)
+    run.add_argument("--samples")
+    run.add_argument("--after-judge", action="store_true")
+    run.add_argument("--node-home")
+    run.add_argument("--node-log")
+    run.add_argument("--guard-log")
+    run.add_argument("--gap", type=float, default=GAP_SECS)
+    run.add_argument("--site-gap", type=float, default=SITE_GAP_SECS)
+    run.set_defaults(func=command_run)
+
+    judge = commands.add_parser("judge")
+    node_args(judge)
+    judge.add_argument("--site", required=True)
+    judge.add_argument("--route", required=True)
+    judge.add_argument("--verdict", required=True, choices=("right", "wrong"))
+    judge.add_argument("--url")
+    judge.add_argument("--why")
+    judge.add_argument("--what")
+    judge.add_argument("--fields")
+    judge.set_defaults(func=command_judge)
+
+    report = commands.add_parser("report")
+    report.add_argument("--out", required=True)
+    report.add_argument("--reads")
+    report.add_argument("--batch", required=True)
+    report.add_argument("--node-version", required=True)
+    report.add_argument("--result", required=True)
+    report.set_defaults(func=command_report)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
