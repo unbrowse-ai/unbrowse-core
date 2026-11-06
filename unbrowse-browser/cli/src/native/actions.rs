@@ -7213,7 +7213,17 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let timeout_ms = state.timeout_ms(cmd);
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        let wanted = serde_json::to_string(text).unwrap_or_default();
+        wait_in_active_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            &format!("(document.body.innerText || '').includes({wanted})"),
+            &format!("(doc.body.innerText || '').includes({wanted})"),
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "text", "text": text }));
     }
 
@@ -7254,7 +7264,18 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
+        let source = serde_json::to_string(fn_str).unwrap_or_default();
+        wait_in_active_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            &format!("!!({fn_str})"),
+            // A same-process frame has no session to evaluate in: its own window's `eval` is how to run there.
+            &format!("!!doc.defaultView.eval({source})"),
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -7566,6 +7587,26 @@ async fn wait_for_function(
     poll_until_true(client, session_id, &check_fn, timeout_ms).await
 }
 
+/// Waits for a condition where `frame <sel>` points, as element resolution does. `page_check` is the expression for a
+/// page or a frame with its own session, `doc_check` the same for a same-process frame, reached through `doc`.
+async fn wait_in_active_frame(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+    page_check: &str,
+    doc_check: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    match frame_id {
+        Some(frame_id) => match iframe_sessions.get(frame_id) {
+            Some(frame_session) => poll_until_true(client, frame_session, page_check, timeout_ms).await,
+            None => poll_frame_until_true(client, session_id, frame_id, doc_check, timeout_ms).await,
+        },
+        None => poll_until_true(client, session_id, page_check, timeout_ms).await,
+    }
+}
+
 /// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
 /// polls through the owner element's contentDocument, which stays correct
 /// even if the frame navigates (the getter re-resolves every poll).
@@ -7577,8 +7618,6 @@ async fn wait_for_selector_in_frame(
     state: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let owner_object_id =
-        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
     let sel = serde_json::to_string(selector).unwrap_or_default();
     let check = match state {
         "attached" => format!("!!doc.querySelector({sel})"),
@@ -7601,6 +7640,20 @@ async fn wait_for_selector_in_frame(
             }})()"#,
         ),
     };
+    poll_frame_until_true(client, session_id, frame_id, &check, timeout_ms).await
+}
+
+/// Polls `check`, an expression on `doc`, in a same-process frame. It goes through the owner element's contentDocument,
+/// which stays correct even if the frame navigates (the getter re-resolves every poll).
+async fn poll_frame_until_true(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    frame_id: &str,
+    check: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let owner_object_id =
+        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
     let function = format!(
         "function() {{ const doc = this.contentDocument; if (!doc) return false; return {check}; }}",
     );
@@ -9069,16 +9122,41 @@ async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "highlighted": selector }))
 }
 
+/// What a tap on the Appium backend is aimed at.
+#[derive(Debug, PartialEq)]
+enum AppiumTapAim<'a> {
+    Point(f64, f64),
+    Element(&'a str),
+}
+
+/// Upstream took any tap without coordinates as (200, 200), so `tap <selector>`, the only form the CLI sends, pressed
+/// whatever was there and reported success.
+fn appium_tap_aim(cmd: &Value) -> Result<AppiumTapAim<'_>, String> {
+    let at = |name: &str| cmd.get(name).and_then(Value::as_f64);
+    match (at("x"), at("y"), cmd.get("selector").and_then(Value::as_str)) {
+        (Some(x), Some(y), _) => Ok(AppiumTapAim::Point(x, y)),
+        (_, _, Some(selector)) => Ok(AppiumTapAim::Element(selector)),
+        _ => Err("Missing 'selector' parameter, or both 'x' and 'y'".to_string()),
+    }
+}
+
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
 
-    // Route through Appium for iOS/WebDriver using coordinate-based tap
+    // Route through Appium for iOS/WebDriver: by coordinates when given, else the element through the WebDriver session.
     if let Some(ref appium) = state.appium {
         if state.browser.is_none() {
-            let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            appium.tap(x, y).await?;
-            return Ok(json!({ "tapped": true, "x": x, "y": y }));
+            return match appium_tap_aim(cmd)? {
+                AppiumTapAim::Point(x, y) => {
+                    appium.tap(x, y).await?;
+                    Ok(json!({ "tapped": true, "x": x, "y": y }))
+                }
+                AppiumTapAim::Element(selector) => {
+                    let backend = state.webdriver_backend.as_ref().ok_or("No WebDriver session to find the element in")?;
+                    backend.click(selector).await?;
+                    Ok(json!({ "tapped": selector }))
+                }
+            };
         }
     }
 
@@ -18930,6 +19008,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         env.remove("AGENT_BROWSER_DEFAULT_TIMEOUT");
         let state = DaemonState::new();
         assert_eq!(state.default_timeout_ms, 25_000);
+    }
+
+    #[test]
+    fn a_tap_on_appium_goes_where_it_was_aimed() {
+        assert_eq!(appium_tap_aim(&json!({ "x": 10.0, "y": 20.0 })), Ok(AppiumTapAim::Point(10.0, 20.0)));
+        assert_eq!(appium_tap_aim(&json!({ "selector": "#buy" })), Ok(AppiumTapAim::Element("#buy")));
+        assert!(appium_tap_aim(&json!({})).is_err(), "nowhere is not (200, 200)");
+        assert!(appium_tap_aim(&json!({ "x": 10.0 })).is_err());
     }
 
     #[tokio::test]
