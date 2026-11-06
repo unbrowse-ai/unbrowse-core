@@ -77,7 +77,7 @@ const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const TABS_PER_SITE: usize = 8;
 
 /// How often the node looks over a site's tabs for ones gone idle, at most.
-const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The tab a browsing session has in each site's browser. A session is one agent's own run of commands
 /// (`api::browse_session`: the agent's key, and the MCP session or the session it names); it gets its own tab in the
