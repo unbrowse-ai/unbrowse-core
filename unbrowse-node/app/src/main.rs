@@ -1183,7 +1183,7 @@ async fn verify_pass(node: &Arc<Node>) {
         }
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
-        let Ok(mut book) = autostake::load() else { return };
+        let Ok(book) = autostake::load() else { return };
         // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
         let through = check_through(node, &book, key);
         // A check pays the fee, never under the listed price (R6.29).
@@ -1194,11 +1194,17 @@ async fn verify_pass(node: &Arc<Node>) {
         // A route the agent picked spends the check budget (§74.1 item 5).
         let rk = format!("{key:#x}");
         if book.picks.contains_key(&rk) {
-            if !book.check_fits(epoch, price, store::load_settings().check_budget()) {
+            let budget = store::load_settings().check_budget();
+            let fits = autostake::edit(|b| {
+                let fits = b.check_fits(epoch, price, budget);
+                if fits {
+                    *b.check_spent.entry(epoch).or_default() += price;
+                }
+                fits
+            });
+            if !fits.await.unwrap_or(false) {
                 continue;
             }
-            *book.check_spent.entry(epoch).or_default() += price;
-            let _ = store::write_json(&store::home().join("auto-stake.json"), &unbrowse_files::AUTO_STAKE, &book);
         }
         match run_check(node, &id).await {
             Ok(c) => store::log_activity(&store::Activity {
@@ -3628,14 +3634,15 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
-        // What became of the writes that must not go twice, and of a write holding back every one after it.
+        autostake::pass(n).await;
+        // What became of the writes that must not go twice, after the stake pass has taken the ones it counts, and of a
+        // write holding back every one after it.
         inflight::pass(&rpc::ProviderBuilder::new().connect_http(chain::url())).await;
         if let Ok(keys) = n.key() {
             if let Err(e) = chain::unstick(keys).await {
                 eprintln!("writes: {e}");
             }
         }
-        autostake::pass(n).await;
         verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
