@@ -113,6 +113,13 @@ A ref carries the loader of the document a snapshot numbered it in, and is refus
 
 `plugin remove <name>` takes a plugin out of the project's config, or `--global`'s. Upstream had no way but editing the JSON by hand.
 
+## A yes is for the command it was asked about (`native/actions.rs` `PendingConfirmation`, `native/policy.rs`)
+
+The daemon makes each confirmation's id (`c_<hex>`) and `confirm` and `deny` must name it, so an approval can't reach a later
+command that took the slot. A question lasts 60 s, as the help says. `confirm` and `deny` are checked with
+`ActionPolicy::check_answer`: an allow list can't strand a question, only a `deny` naming them refuses them. A policy file that
+stops reading or parsing denies everything until it is mended, instead of leaving the old policy in force.
+
 ## Long scripts, and a client that outlasts the daemon's own timeout
 
 - `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s
