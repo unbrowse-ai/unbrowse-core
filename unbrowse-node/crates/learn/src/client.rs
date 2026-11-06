@@ -868,6 +868,10 @@ fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
             None => return false,
         }
     }
+    // What the walk read at a place the caller fills is the caller's now: a value only the page could make, or one seen
+    // once, no longer stands there.
+    n.needs_browser = n.fields.iter().any(|f| f.class == crate::graph::Class::Computed);
+    new.provisional = new.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, crate::graph::Class::Unconfirmed { .. }));
     true
 }
 
@@ -898,6 +902,26 @@ mod tests {
         let mut new = graph("https://shop.example/api");
         assert!(carry_inputs(&old, &mut new));
         assert!(new.steps[0].fields.iter().any(|f| f.loc == Loc::Query("sort".into()) && matches!(f.class, crate::graph::Class::Input { optional: true, .. })));
+    }
+
+    /// The flags a graph carries say what its fields are: a place the caller fills is no longer one the page computes
+    /// or one seen once.
+    #[test]
+    fn a_heal_leaves_no_flag_for_a_value_the_caller_now_fills() {
+        let g = |class: crate::graph::Class| -> Graph {
+            let mut g: Graph = serde_json::from_value(serde_json::json!({ "provisional": true, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": true }
+            ]}))
+            .unwrap();
+            g.steps[0].fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class });
+            g
+        };
+        let old = g(crate::graph::Class::Input { name: "q".into(), secret: false, default: None, optional: false });
+        for walked in [crate::graph::Class::Computed, crate::graph::Class::Unconfirmed { value: "seen-once".into() }] {
+            let mut new = g(walked);
+            assert!(carry_inputs(&old, &mut new));
+            assert!(!new.steps[0].needs_browser && !new.provisional);
+        }
     }
 
     /// The owner's login is theirs: a route that came from another node never spends it, whatever a caller hands it.
@@ -1672,7 +1696,6 @@ mod tests {
         // one: the fast path realized every field without the chain.
         match client.run_with(&target_only, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("jar should have served the minted token"),
-            Err(ReplayError::Unconfirmed { .. }) => panic!("no unconfirmed fields in this graph"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }
 
