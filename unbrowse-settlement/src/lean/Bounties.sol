@@ -209,6 +209,7 @@ contract Bounties is ReentrancyGuard {
     error Failed();
     error LiveReport();
     error NoBreak();
+    error Frozen();
 
     /// @param settlement_ The Settlement to be deployed next by the same key, naming this contract (`bounties`).
     /// @param unb_ The UNB it settles in: the same token as that Settlement's.
@@ -468,13 +469,16 @@ contract Bounties is ReentrancyGuard {
     ///         same intent (R8.5). The failed (builder, route) pair is barred on this stake for good, and every report
     ///         filed on it so far is void: the next release needs a new report and a new named call, and is paid from
     ///         what remains as any release. What the poster already took off the route with `unstakeFrom` is its own;
-    ///         when nothing is left, the stake is closed as withdrawn.
+    ///         when nothing is left, the stake is closed as withdrawn. Bounty stake a proof has frozen is still the
+    ///         poster's and comes back on the route once judged (R8.30), so `reopen` reverts until then: reading it as
+    ///         taken off would close a live bounty, and anyone could do that with `register` and this.
     function reopen(uint256 id) external nonReentrant {
         Failure why = failureOf(id);
         if (why == Failure.None) revert NotFailed();
         Bounty storage d = _bounty[id];
         _failed[id][keccak256(abi.encode(d.builder, d.route))] = true;
         uint256 back = settlement.bounty(d.poster, 0, d.route, 0, false);
+        if (settlement.stakes().bountyStakeOf(d.route, d.poster) != 0) revert Frozen();
         if (back == 0) {
             d.state = State.Withdrawn;
             d.amount = 0;
