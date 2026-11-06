@@ -85,6 +85,10 @@ reach is stopped after 10 s (`settle_held_session`). Once a close has gone throu
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said. On Windows a session is ready only at the port its daemon wrote.
 
+## Stopping a session from the dashboard (`native/stream/dashboard.rs` `kill_session`, `stop_daemon`)
+
+A daemon gets 10 s on SIGTERM to save the session and close its browser; upstream forced it after 500 ms, which lost the autosave and left Chrome running. Only a daemon answering on the session's socket is signalled: a stale pidfile can name any process by now. The session list uses the same test, and cleanup removes everything a daemon writes.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
