@@ -46,10 +46,11 @@ async fn named_call_due(node: &Arc<Node>, a: &Agent, id: &str) -> bool {
 
 /// On route coins, re-checks each entry whose coin the owner's wallet stakes before its check lapses
 /// (`chain::checks_due`): one paid call through the entry, from the network as a first fetch is, with the kept route's
-/// own default inputs. A payer runs a kept body free (R3.12), so without this a staker's check would stand on its first
+/// own default inputs, else those of the wallet's last passed call of it. A payer runs a kept body free (R3.12), so without this a staker's check would stand on its first
 /// fetch for good; a check that lapses makes each staker show again that the route works, and a broken route's call
-/// can't pass, so its stakers stop counting in its security (R8.2). Write routes, and routes with an input that has no
-/// default, are never called here: the owner's own calls renew those. Each entry is tried at most once per
+/// can't pass, so its stakers stop counting in its security (R8.2). Write routes, routes with a secret or a file input,
+/// and routes this wallet never called with values for every input are never called here: the owner's own calls renew
+/// those. Each entry is tried at most once per
 /// `chain::RECHECK_LEAD` epochs, so a line not yet claimed isn't paid for twice.
 pub async fn recheck_pass(node: &Arc<Node>) {
     use std::sync::Mutex;
@@ -82,7 +83,12 @@ pub async fn recheck_pass(node: &Arc<Node>) {
         if route.write {
             continue;
         }
-        let Some(inputs) = route.inputs.iter().map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect::<Option<HashMap<_, _>>>() else { continue };
+        if route.inputs.iter().any(|i| i.secret || i.file) {
+            continue;
+        }
+        // The route's own defaults, else what this wallet's last passed call of it asked.
+        let asked = chain::coin_book(me).check_inputs.get(&hex).cloned().unwrap_or_default();
+        let Some(inputs) = route.inputs.iter().map(|i| i.default.clone().or_else(|| asked.get(&i.name).cloned()).map(|d| (i.name.clone(), d))).collect::<Option<HashMap<_, _>>>() else { continue };
         TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, epoch);
         let r = call_entry(node, &a, &hex, inputs, "", true, Vec::new()).await;
         store::log_activity(&store::Activity {
@@ -325,6 +331,8 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
     let (inputs, ignored) = bind_inputs(&route, inputs);
+    // The values asked for, before the vault fills any: what a re-check of a fetched route calls with (`recheck_pass`).
+    let asked = inputs.clone();
     // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
     // checked live on the way in.
     if paying.is_none() {
@@ -401,6 +409,16 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         }
     } else if route.fetched.is_some() && !r.ok {
         share::drop_cached(node, &route).await;
+    }
+    // A passed call of another contributor's route remembers what it asked, so the node can re-check the entry with it
+    // when its check is due (`recheck_pass`). A route that writes, or takes a secret or a file, is never re-checked.
+    if let (true, Some(f), Ok(keys)) = (r.ok, &route.fetched, node.key()) {
+        let coins = node.chain.deployed().is_ok_and(|d| d.is_coins());
+        if coins && !route.write && !route.inputs.iter().any(|i| i.secret || i.file) {
+            if let Ok(me) = chain::owner_address(keys) {
+                chain::keep_check_inputs(me, &f.entry_id, &asked);
+            }
+        }
     }
     if let (Some(u), Some(f)) = (&paying, &route.fetched) {
         store::log_activity(&store::Activity {
