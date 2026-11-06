@@ -1,9 +1,10 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
-import { OwnerCommands, type BountyDone } from "./generated.js";
+import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
+
+export { BOUNTY_UNIT };
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
-const DEFAULT_TIMEOUT_MS = 330_000;
 
 export type UnbrowseOwnerOptions = {
   /**
@@ -19,8 +20,6 @@ export type UnbrowseOwnerOptions = {
   fetch?: typeof globalThis.fetch;
 };
 
-/** `bounty.minimum`: a bounty stake is a whole number of this many UNB (spec §80, `Bounties.UNIT`). */
-export const BOUNTY_UNIT = 1000;
 
 /**
  * Throws a `BadRequestError` unless `amount` is a whole, positive number of `BOUNTY_UNIT` UNB (1,000, 2,000, …): the
@@ -167,7 +166,7 @@ export class UnbrowseOwner extends OwnerCommands {
     this.line = {
       baseUrl: this.baseUrl,
       token: opts.token ?? env("UNBROWSE_OWNER_TOKEN"),
-      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs: opts.timeoutMs ?? CALL_WAIT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     };
   }

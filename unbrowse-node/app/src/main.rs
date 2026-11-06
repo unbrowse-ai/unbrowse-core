@@ -297,17 +297,26 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
-    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?);
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
+    let kept = route.clone();
     let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()])).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
         Err(_) => started.failed(),
     });
+    // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
+    // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
+    if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
+        if let Some(why) = &res.refused {
+            node.share.set_aside(&f.content_id, why);
+            share::drop_cached(node, &kept).await;
+        }
+    }
     node.events.emit("activity", ());
     r
 }
@@ -897,7 +906,7 @@ async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
 
 async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
     let key = chain::route_key(id)?;
-    run_check_through_with(node, id, check_through(node, &autostake::load(), key), inputs).await
+    run_check_through_with(node, id, check_through(node, &autostake::load()?, key), inputs).await
 }
 
 /// The entry route `key` is checked through: the one the agent picked, else a body listed for the route whose signed
@@ -970,7 +979,7 @@ async fn verify_pass(node: &Arc<Node>) {
         let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
-        let mut book = autostake::load();
+        let Ok(mut book) = autostake::load() else { return };
         // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
         let through = check_through(node, &book, key);
         // A check pays the fee, never under the listed price (R6.29).

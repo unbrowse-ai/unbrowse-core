@@ -286,7 +286,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
     // The vault's passwords for the route's site, so an answer that shows one says its name (`run::call_with`).
-    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys);
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), keys).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty())
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let who = a.name.clone();

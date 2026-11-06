@@ -114,7 +114,7 @@ def answer(method, path, query, headers, body):
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
-    if route == "POST /v1/open":
+    if route == "GET /v1/open":
         return 200, {"link": "unbrowse://example.com", "site": "example.com", "routes": [{"id": "0xe", "remote": True, "contributor": "0xc", "fee": 0.5, "listed_as": {"site": "example.com", "what": "flights"}, "link": "unbrowse://example.com/0xe"}], "unavailable": "no chain", "next": "Nothing was called or paid."}
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
@@ -442,7 +442,7 @@ class ClientTest(unittest.TestCase):
 
     def test_opening_a_link_shows_what_it_names_and_calls_nothing(self):
         p = self.node().open("unbrowse://example.com")
-        self.assertEqual(last()["url"], "/v1/open")
+        self.assertEqual(last()["url"], "/v1/open?q=unbrowse%3A%2F%2Fexample.com")
         self.assertEqual((p.site, p.unavailable, p.routes[0].link, p.routes[0].listed_what), ("example.com", "no chain", "unbrowse://example.com/0xe", "flights"))
 
     def test_logins_are_references_only(self):

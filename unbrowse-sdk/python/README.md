@@ -363,7 +363,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
-| `open(link)` | `POST /v1/open` (what an `unbrowse://` link names; calls and pays nothing) |
+| `open(link)` | `GET /v1/open?q=` (what an `unbrowse://` link names; calls and pays nothing) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge(route_id, verdict, url=None, why=None, what=None, fields=None)` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |

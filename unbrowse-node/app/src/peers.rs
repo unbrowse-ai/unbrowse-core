@@ -281,7 +281,7 @@ fn peer_port() -> Result<u16, String> {
     let free = |p: u16| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok();
     let fresh = || {
         let mut b = [0u8; 2];
-        let _ = getrandom::fill(&mut b);
+        getrandom::fill(&mut b).expect("the OS gives no randomness");
         PORTS.start + u16::from_be_bytes(b) % (PORTS.end - PORTS.start)
     };
     let named = std::env::var("UNBROWSE_PEER_PORT").ok();

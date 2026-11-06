@@ -199,7 +199,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress);
+        let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir());
