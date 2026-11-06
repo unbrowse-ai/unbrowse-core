@@ -2521,3 +2521,42 @@ async fn a_line_whose_window_closed_is_said_once() {
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// What the node's lines can be drawn on is the deposit less a withdrawal asked for, the figure Money shows, so that is what
+/// a top-up fills. Read as the balance, a partial withdrawal leaves agents short with the USDC to pay them in the wallet.
+/// `cargo test -p unbrowse-node-app a_top_up_fills_what -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_top_up_fills_what_a_withdrawal_leaves_spendable() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("top-up-spendable");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    let node = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&node).unwrap();
+    let me = owner_address(&node).unwrap();
+    anvil.fund(me).await;
+    let chain = Chain::default();
+    chain.start().await.expect("the node on its live chain");
+    async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+        let p = as_signer(owner_signer(operator)?).await?;
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        Ok(())
+    }
+    send_usdc(&operator, &d, me, 2.0).await.unwrap();
+    assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(1.0));
+    request_withdraw(&chain, &node, 0.9).await.unwrap();
+    let topped = top_up(&chain, &node, 0.5, 0.25).await.unwrap().expect("0.1 spendable is under the floor, with USDC in the wallet");
+    assert!((topped - 0.4).abs() < 1e-9, "up to the floor: {topped}");
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    assert_eq!(LeanSettlement::new(d.settlement, &p).account(me).call().await.unwrap().pending, d.usdc_units(0.9), "the withdrawal stands");
+    forget_live();
+}
