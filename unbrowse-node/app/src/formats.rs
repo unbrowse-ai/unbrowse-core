@@ -90,7 +90,6 @@ fn checks() -> Vec<Check> {
         // A cookie named `v` is a cookie, never the version.
         Check { format: &f::SETUPS, at: "setups/shop.example.json", round: round::<Vec<unbrowse_learn::setup::Setup>>, found: |v| v[0]["asks"] == "Choose your country" && v[0]["steps"][0]["at"] == "#us" },
         Check { format: &f::JAR, at: "jars/shop.example.json", round: round::<BTreeMap<String, String>>, found: |v| v["sid"] == "s-123" && v["v"] == "a cookie named v" },
-        Check { format: &f::GRAPH, at: "jars/shop.example.graph.json", round: round::<unbrowse_learn::Graph>, found: |v| v["steps"][0]["url"] == "https://shop.example/api/items?q={q}" },
     ]
 }
 

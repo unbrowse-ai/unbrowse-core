@@ -186,6 +186,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
     let mut variant = None;
+    // The chain a heal found and a retry proved: the route from now on.
+    let mut healed = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
@@ -208,7 +210,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A route learned before graphs said their page goes out from the page it was learned on all the same.
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
-        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes);
+        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir());
@@ -257,6 +259,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
+        healed = client.healed().cloned();
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
             refused = Some(why.clone());
         }
@@ -322,7 +325,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
-    record(&route, socket_before, ok, ms, whole.clone(), learned_fields);
+    record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -351,12 +354,19 @@ fn writes(route: &store::Route) -> bool {
     route.write || unbrowse_learn::ledger::route_writes(&route.graph)
 }
 
-/// The call's mark on the route as it is on disk now, not as it was when the call began: its stats, and the socket
-/// a heal found unless the record's socket changed meanwhile. A route deleted while the call ran stays deleted, and
-/// a listing set or ended meanwhile stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>) {
+/// The call's mark on the route as it is on disk now, not as it was when the call began: its stats, the socket a heal
+/// found unless the record's socket changed meanwhile, and the chain a heal found (`chain`) on the same terms, so the
+/// next call starts from it rather than walking again. That goes through this record, not `store::keep_learned`, so
+/// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
+/// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
+/// stays as it was set.
+fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>) {
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
+    let graph_before = serde_json::to_value(&route.graph).ok();
     let kept = store::update_route(&route.id, |now| {
+        if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
+            now.graph = g;
+        }
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
             now.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
@@ -640,6 +650,37 @@ mod tests {
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
+    /// A heal is paid for once: the chain it found is the route the next call runs, listed or not, and the route's
+    /// place stays. A route someone relearned while the call ran keeps what they learned.
+    #[test]
+    fn a_healed_chain_becomes_the_route() {
+        store::scratch_home("run-healed-chain");
+        let chain = |url: &str| -> unbrowse_learn::Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }
+            ]}))
+            .unwrap()
+        };
+        let mut r = route();
+        r.id = "healed".into();
+        r.graph = chain("https://shop.example/old");
+        r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        let kept = store::load_route("healed").unwrap();
+        assert_eq!(kept.graph.steps[0].url, "https://shop.example/new");
+        assert!(kept.listing.is_some_and(|l| l.live), "the route keeps its place");
+
+        // The copy this call ran is older than what's on disk now.
+        record(&r, None, true, 1, None, None, Some(chain("https://shop.example/late")));
+        assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a route changed meanwhile keeps the change");
+
+        let now = store::load_route("healed").unwrap();
+        record(&now, None, false, 1, None, None, None);
+        assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a call with no proved heal changes nothing");
+    }
+
     #[test]
     fn a_call_ends_under_the_id_it_started_with() {
         let r = route();
@@ -819,12 +860,12 @@ mod tests {
         store::save_route(&r).unwrap();
         // The call began with `r`; meanwhile the owner delisted it.
         store::update_route("r1", |now| now.listing.as_mut().unwrap().live = false).unwrap();
-        record(&r, None, true, 10, None, None);
+        record(&r, None, true, 10, None, None, None);
         let now = store::load_route("r1").unwrap();
         assert!(!now.listing.unwrap().live);
         assert_eq!(now.stats.calls, 1);
         store::delete_route("r1").unwrap();
-        record(&r, None, true, 10, None, None);
+        record(&r, None, true, 10, None, None, None);
         assert!(store::load_route("r1").is_none());
     }
 
