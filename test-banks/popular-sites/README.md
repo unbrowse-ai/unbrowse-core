@@ -44,7 +44,10 @@ does not infer the visitor's location or the site's legal domicile.
   lookup tested with two one-word titles, not a search. The
   [15-site batches of 2026-11-02](mcp-runs/2026-11-02-public-batches-2-4.md)
   read every answer against its query, add an unrelated and a no-results value
-  per site, and judge wrong answers with `unbrowse_judge`.
+  per site, and judge wrong answers with `unbrowse_judge`. The
+  [reads and writes of 2026-11-06](mcp-runs/2026-11-06-reads-and-writes.md) add
+  write tasks on sites built to be written to (an order form, a demo login, a
+  demo bank checked to the cent) and rerun on a node with the fixes they found.
 - `mcp-auth.example.json`: an MCP auth fixture outline using a Vault reference,
   with no password or session material.
 - `mcp-runs/2026-10-28-newlife-wp-auth.md`: a separate, site-specific WordPress
