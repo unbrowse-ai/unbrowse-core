@@ -945,6 +945,12 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
     }
+    // A search's answer is its results: a list, a call that asks for what was searched by itself, or what says it
+    // back. One record from a call carrying the word only inside another value (the page's title), saying none of it
+    // back, is about the page the search ran on (its ad slot, its settings).
+    if !wants_one(goal) && !asked.is_empty() && h.records < 2 && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && !asked.iter().any(|v| says_back(e, v)) {
+        return Some(format!("its answer is {} records and never says back \"{}\"", h.records, asked.join("\" or \"")));
+    }
     if short_for_a_list(&h, goal, asked) && !e.is_main_document() {
         return Some(format!("its answer is {} records, not a list", h.records));
     }
@@ -2720,6 +2726,40 @@ mod tests {
         let view = view_of("t", page, "news.example", &trace, 0);
         let scores = rule_scores(&trace, &view, goal, &asked, &[]);
         assert_ne!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(1));
+    }
+
+    /// A search is answered by its results: a list, or an answer that says back what was searched. A call that
+    /// sends the searched word only inside the page's title (an ad request naming where it shows) and answers one
+    /// record about the page is never kept for the search; a goal for one thing is not held to this.
+    #[test]
+    fn a_search_is_never_answered_by_one_record_that_never_says_it_back() {
+        let ex = |url: &str, answer: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let page = "https://films.example/search?search=alien";
+        let asked = vec!["alien".to_string()];
+        let slot = ex(
+            "https://ads.example/request/page/json/?path=%2Fsearch&title=alien%20-%20Films&site=films-web",
+            r#"{"page":{"id":"7093279","site":"films-web","path":"/search","adid":"/5727/films/search/results","generated":"2026-11-02 05:09:20"}}"#,
+        );
+        assert!(sends_value(&slot, "alien"), "it carries the word, in the page's title");
+        assert!(fails_goal(&slot, "search titles", page, &asked, "").is_some());
+        let results = ex("https://films.example/api/search?q=alien", r#"{"items":[{"name":"Alien","year":"1979"},{"name":"Aliens","year":"1986"}]}"#);
+        assert_eq!(fails_goal(&results, "search titles", page, &asked, ""), None);
+        let one = ex("https://films.example/api/find?title=alien%20movies", r#"{"item":{"name":"Alien","year":"1979"}}"#);
+        assert_eq!(fails_goal(&one, "search titles", page, &asked, ""), None, "one result that says it back");
+        let asks = ex("https://films.example/api/search?q=alien", r#"{"item":{"name":"x"}}"#);
+        assert_eq!(fails_goal(&asks, "search titles", page, &asked, ""), None, "a call that asks for it by itself");
+        assert_eq!(fails_goal(&slot, "get the film's details", "https://films.example/film?id=alien", &asked, ""), None);
     }
 
     /// Without Clef the walk finds the caller's values in the path: a piece with a space, or one the page hands on to
