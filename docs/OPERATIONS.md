@@ -114,7 +114,7 @@ nothing is published.
 
 | Job | Runner | Does |
 |---|---|---|
-| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit |
+| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit, and that npm has every package a release publishes (`npm-preflight.mjs`), so a missing one stops the run before anything is built or tagged |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
@@ -593,16 +593,21 @@ Read from the live services on 30 October 2026.
   - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
 
   The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
-  couldn't authenticate, and says before publishing which package npm doesn't have (`npm-publish.sh`). What the owner
-  does, once, as a member of the npm org `unbrowse`:
+  couldn't authenticate, and says in one message, before anything is built or tagged, every package npm doesn't have
+  (`npm-preflight.mjs`, in the `version` job). **So no release runs past `version`, and no tag or GitHub release is made,
+  until these are done.** Read on 6 November 2026, npm has `unbrowse` and none of the other eleven. What the owner does,
+  once, as a member of the npm org `unbrowse`:
   1. Publish each of `@unbrowse/darwin-arm64`, `@unbrowse/darwin-x64`, `@unbrowse/linux-x64`, `@unbrowse/linux-arm64`,
-     `@unbrowse/win32-x64` and `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder
-     `0.0.0` with only a `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is
-     `1.0.1`).
+     `@unbrowse/win32-x64`, their browser add-ons `@unbrowse/browser-darwin-arm64`, `@unbrowse/browser-darwin-x64`,
+     `@unbrowse/browser-linux-x64`, `@unbrowse/browser-linux-arm64`, `@unbrowse/browser-win32-x64`, and
+     `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder `0.0.0` with only a
+     `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is `1.0.1`).
+     `node .github/scripts/npm-preflight.mjs` says what is left.
   2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
      repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
-  3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
+  3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
+     one left out shows only when `npm-publish.sh` is refused.
 - **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
   scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
   `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
