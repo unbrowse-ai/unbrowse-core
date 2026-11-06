@@ -148,6 +148,16 @@ pub struct Graph {
     pub steps: Vec<Step>,
     /// Some value is unconfirmed: the route can't be published until a second sighting.
     pub provisional: bool,
+    /// The origin (scheme and host) of the page the route was learned on. A call the page's script made goes out from
+    /// that page, as its Origin and Referer say: an API another host serves for the page checks them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_origin: Option<String>,
+}
+
+/// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
+pub fn origin_of(page: &str) -> Option<String> {
+    let u = url::Url::parse(page).ok()?;
+    matches!(u.scheme(), "http" | "https").then(|| u.origin().ascii_serialization())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -346,7 +356,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
     steps = order.iter().map(|&p| steps[p].clone()).collect();
 
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
-    Ok(Graph { steps, provisional })
+    Ok(Graph { steps, provisional, page_origin: None })
 }
 
 /// A page: the browser's material, not a call.
