@@ -184,7 +184,8 @@ rule refuses was never made, so it makes no line, and the entry is skipped.
 **Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
 serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
 passed line keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
-is reused with no new payment while it works (R3.12) and the node seeds it. A kept route that fails is let go, and the
+is reused with no new payment while it works (R3.12), and the node seeds it and serves its listing, so the route stays
+findable while its contributor is offline (spec §103). A kept route that fails is let go, and the
 next call fetches the entry afresh. This fetch is the only call a node pays for: a route it learned itself is free
 to its own agents, listed or not ([MONEY.md §3](MONEY.md#3-where-money-flows)). A passed line is also sent to the contributor's node to keep and claim
 (`network::send_receipt`); if it doesn't arrive, the payer's own claim pays it. When no provider serves the body, the
