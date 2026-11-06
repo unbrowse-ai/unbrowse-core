@@ -897,7 +897,7 @@ async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
 
 async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
     let key = chain::route_key(id)?;
-    run_check_through_with(node, id, check_through(node, &autostake::load(), key), inputs).await
+    run_check_through_with(node, id, check_through(node, &autostake::load()?, key), inputs).await
 }
 
 /// The entry route `key` is checked through: the one the agent picked, else a body listed for the route whose signed
@@ -970,7 +970,7 @@ async fn verify_pass(node: &Arc<Node>) {
         let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
         // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
         let Ok(key) = chain::route_key(&id) else { continue };
-        let mut book = autostake::load();
+        let Ok(mut book) = autostake::load() else { return };
         // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
         let through = check_through(node, &book, key);
         // A check pays the fee, never under the listed price (R6.29).
