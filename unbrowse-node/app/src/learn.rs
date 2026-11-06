@@ -669,6 +669,29 @@ fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     Ok(route)
 }
 
+/// Whether two requests to one address are the same operation, as a repeat of a call for the next page is: the same
+/// query keys, and the same value wherever both hold one that reads as a name (letters, no digits: `method=…`, a
+/// body's `operationName`), the caller's own values aside. A cursor or a page token carries digits and may differ;
+/// another method at the same address (`photos.search` beside `tags.getRelated`) is another call.
+fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, asked: &[&str]) -> bool {
+    let name = |v: &str| !v.is_empty() && v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit()) && !asked.contains(&v);
+    let query = |e: &unbrowse_learn::Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<std::collections::BTreeMap<_, _>>();
+    let (qa, qb) = (query(a), query(b));
+    if qa.keys().ne(qb.keys()) {
+        return false;
+    }
+    if qa.iter().any(|(k, va)| qb.get(k).is_some_and(|vb| name(va) && name(vb) && va != vb)) {
+        return false;
+    }
+    let json = |e: &unbrowse_learn::Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+    match (json(a), json(b)) {
+        (Some(serde_json::Value::Object(ja)), Some(serde_json::Value::Object(jb))) => {
+            !ja.iter().any(|(k, va)| matches!((va, jb.get(k)), (serde_json::Value::String(x), Some(serde_json::Value::String(y))) if name(x) && name(y) && x != y))
+        }
+        _ => true,
+    }
+}
+
 /// When the reader asked for more, the walk holds the same call several times, one per page. The route is the
 /// first of them that sends what the caller asked for (the same call made before it, as the page opened with
 /// nothing typed yet, asked for something else), and whatever changed between it and the ones after it while the
@@ -680,13 +703,14 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     // once) isn't the call, whatever it sent: the copy that answered is.
     let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
     let any_answered = answered(picked);
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
     let repeats: Vec<&unbrowse_learn::Exchange> = trace
         .exchanges
         .iter()
         .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
+        .filter(|e| same_operation(e, picked, &asked))
         .filter(|e| !any_answered || answered(e))
         .collect();
-    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
     let sends_asked = |e: &unbrowse_learn::Exchange| slots(e).iter().any(|s| asked.contains(&s.value.as_str()));
     let from = repeats.iter().position(|e| sends_asked(e)).unwrap_or(0);
     let repeats = &repeats[from.min(repeats.len())..];
@@ -843,8 +867,6 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
 }
 
-/// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
-/// `apollo%2011` are both "apollo 11"), and its body as sent and form-decoded.
 /// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole.
 fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
     let v = value.trim().to_lowercase();
@@ -873,6 +895,8 @@ fn carries_the_path(e: &Exchange, path: &str) -> bool {
     e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path)) || body.contains(path) || body.contains(&path.replace('/', "\\/"))
 }
 
+/// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
+/// `apollo%2011` are both "apollo 11"), and its body as sent and form-decoded.
 fn sends_value(e: &Exchange, value: &str) -> bool {
     let v = value.trim().to_lowercase();
     if v.is_empty() {
@@ -2120,11 +2144,17 @@ fn learn_from_session(
             let passes = |i: usize| {
                 goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values, &landed(trace)).is_none()) && shows_nothing(&trace.exchanges[i], &shown, site, &values).is_none()
             };
+            // With a goal, the rule picks as a walk's does (`rule_pick`): by what each answer holds of the goal (records
+            // that say back what was asked over a call that only scores higher), not by score alone.
+            let ruled = goal.and_then(|g| rule_pick(trace, &view, g, &values, scores.clone()).ok()).filter(|(i, _)| passes(*i));
             match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-                None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
-                    Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                    None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                None => match ruled {
+                    Some((i, reasons)) => (i, "the rule", reasons),
+                    None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
+                        Some((_, i, _, reasons)) => (i, "the rule", reasons),
+                        None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
+                    },
                 },
             }
         }
@@ -2486,6 +2516,21 @@ mod tests {
         let got = picked(url, "search the site's videos", vec![meta, search]);
         assert_eq!(got.as_deref(), Ok("POST /v1"), "{got:?}");
         assert!(got.is_ok_and(|_| true));
+    }
+
+    /// Another method at one address is another call, not a repeat of it: the photo search a page sent after its
+    /// related-tags call, both to `/services/rest`, is kept as itself. A repeat for the next page (a cursor with digits)
+    /// still is the same call.
+    #[test]
+    fn another_method_at_one_address_is_no_repeat() {
+        let tags = walked("GET", "https://api.photos.example/services/rest?tag=lighthouse&method=photos.tags.getRelated&format=json", r#"{"tags":{"source":"lighthouse","tag":[{"_content":"sea"}]}}"#, false);
+        let photos = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=1", r#"{"photos":{"photo":[{"title":"Lighthouse at dusk"}]}}"#, false);
+        let page2 = walked("GET", "https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=2", r#"{"photos":{"photo":[{"title":"Old lighthouse"}]}}"#, false);
+        let trace = Trace { exchanges: vec![tags.clone(), photos.clone(), page2.clone()], inputs: vec![unbrowse_learn::Input::new("text", "lighthouse")] };
+        let (first, cursors) = first_of_repeats(&trace, &photos);
+        assert!(first.url.query().unwrap_or_default().contains("photos.search"), "{}", first.url);
+        assert_eq!(cursors, vec![unbrowse_learn::Loc::Query("page".into())]);
+        assert!(!same_operation(&tags, &photos, &["lighthouse"]) && same_operation(&photos, &page2, &["lighthouse"]));
     }
 
     /// Two operations at one address are two routes: their ids differ by the body's naming values, and a body that
