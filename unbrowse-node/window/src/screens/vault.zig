@@ -26,6 +26,15 @@ const session_cols = [_]look.Col{
     .{ .name = "", .w = 220, .end = true },
 };
 
+const limit_cols = [_]look.Col{
+    .{ .name = "Card", .w = 150 },
+    .{ .name = "Site" },
+    .{ .name = "A payment", .w = 110, .end = true },
+    .{ .name = "A day", .w = 110, .end = true },
+    .{ .name = "Today", .w = 110, .end = true },
+    .{ .name = "", .w = 120, .end = true },
+};
+
 fn keyOf(c: *ui.Context, l: types.Login) []const u8 {
     return c.print("{s}|{s}", .{ l.site, l.account });
 }
@@ -111,6 +120,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
         }
     }
+    cardLimits(a, c);
     const sessions = a.store.list(.sessions);
     var import_clicked = false;
     const t = look.tableHeadAction(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols, "Import a site's session", &import_clicked);
@@ -147,8 +157,67 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
 }
 
+/// What agents may pay with a card without asking. A card with no limit here asks on every payment.
+fn cardLimits(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const limits = a.store.list(.card_limits);
+    var add = false;
+    const t = look.tableHeadAction(c, "Card limits", fmt.count(fa, @floatFromInt(limits.len)), &limit_cols, "Add card limit", &add);
+    defer t.end();
+    if (add) a.open(.card_limit);
+    if (limits.len == 0) {
+        look.rule(c);
+        look.empty(c, "No limits. Every card payment asks you first. Add a limit and only what costs more than it asks.");
+    }
+    for (limits) |l| {
+        const tr = look.tableRow(c, c.print("{s}|{s}", .{ l.card, l.site }), false);
+        defer tr.end();
+        inline for (.{ .{ 0, l.card }, .{ 1, l.site } }) |cell_of| {
+            const cell = look.cellBox(c, limit_cols[cell_of[0]]);
+            defer cell.end();
+            look.label(c, cell_of[1]);
+        }
+        inline for (.{ .{ 2, l.per_payment }, .{ 3, l.per_day }, .{ 4, l.spent } }) |cell_of| {
+            const cell = look.cellBox(c, limit_cols[cell_of[0]]);
+            defer cell.end();
+            look.label(c, c.print("{d}", .{cell_of[1]}));
+        }
+        const cell = look.cellBox(c, limit_cols[5]);
+        defer cell.end();
+        if (look.ghost(c, "Remove", .{})) a.store.actWith(.card_limit, "limit", "card_limit", .{ .card = l.card, .site = l.site, .per_payment = @as(f64, 0), .per_day = @as(f64, 0) });
+    }
+}
+
+fn cardLimit(a: *App, c: *ui.Context) void {
+    const d = kit.dialog(c, "cardlimit", &a.dialog_open, .{
+        .title = "Add a card limit",
+        .description = "Agents may pay up to this with the card on this site without asking you. The node can't see what a checkout really charges, so it goes by what the agent says: give a limit only to agents and sites you trust.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    inline for (.{ .{ 0, "Card", "visa" }, .{ 1, "Site", "shop.example" }, .{ 2, "Most for one payment", "20" }, .{ 3, "Most in a day", "50" } }) |f_of| {
+        const f = look.field(c, f_of[1], .{});
+        _ = ui.textField(c, &a.fields[f_of[0]], .{ .width = .fill, .placeholder = f_of[2] });
+        f.end();
+    }
+    const one = a.number(2) orelse 0;
+    const day = a.number(3) orelse one;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    look.small(c, "You'll be asked to confirm this. Past either amount, or when an agent doesn't say what it costs, the node asks you again.");
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const ready = a.field(0).len > 0 and a.field(1).len > 0 and one > 0 and day >= one;
+        if (look.primary(c, "Add limit", .{ .size = .md, .disabled = !ready, .loading = a.store.isBusy("limit") }))
+            a.store.actWith(.card_limit, "limit", "card_limit", .{ .card = a.field(0), .site = a.field(1), .per_payment = one, .per_day = day });
+    }
+    _ = d.end();
+}
+
 pub fn dialogs(a: *App, c: *ui.Context) void {
     switch (a.dialog) {
+        .card_limit => cardLimit(a, c),
         .add_login => addLogin(a, c),
         .remove_login => removeLogin(a, c),
         .code_key => codeKey(a, c),

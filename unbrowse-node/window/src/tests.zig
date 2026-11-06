@@ -771,6 +771,37 @@ test "a link shows what it names in its lister's words, and offers nothing but C
     a.close();
 }
 
+test "card limits show what went out, and a new limit goes to the node to confirm" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1280, 1500, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Add card limit"));
+    try std.testing.expect(t.containsText("Every card payment asks you first"));
+    a.store.put(.card_limits, "[{\"card\":\"visa\",\"site\":\"shop.example\",\"per_payment\":20,\"per_day\":50,\"day\":1,\"spent\":12.5}]");
+    t.settle(1);
+    try std.testing.expect(t.hasText("shop.example"));
+    try std.testing.expect(t.hasText("12.5"));
+    try std.testing.expect(!t.hasText("No limits. Every card payment asks you first. Add a limit and only what costs more than it asks."));
+
+    a.open(.card_limit);
+    t.settle(1);
+    try std.testing.expect(t.containsText("can't see what a checkout really charges"));
+    a.fields[0].set("visa");
+    a.fields[1].set("other.example");
+    a.fields[2].set("10");
+    a.fields[3].set("30");
+    t.settle(1);
+    try t.clickText("Add limit");
+    t.settle(1);
+    const line = a.store.lastLog();
+    try std.testing.expect(std.mem.indexOf(u8, line, "card_limit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "other.example") != null);
+    a.close();
+}
+
 test "a payment ask shows the card and the site it goes to, and Approve answers it" {
     var t: ui.Tester = undefined;
     const a = try liveApp(1180, 860, &t);
