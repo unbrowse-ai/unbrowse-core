@@ -604,7 +604,13 @@ async fn handle_connection<S>(
                             Err(guard) => guard,
                             Ok(_) => state.lock().await,
                         };
-                        let response = execute_command(&cmd, &mut s).await;
+                        let response = if s.closing {
+                            closing_refusal(&cmd)
+                        } else {
+                            execute_command(&cmd, &mut s).await
+                        };
+                        // Before the lock goes: a command waiting on it comes next, and the daemon is leaving.
+                        s.closing |= close_completed_response(&action, &response);
                         while_busy.publish(&s);
                         // Refresh while the state lock is still held. An idle
                         // timer waiting on this command will observe the updated
@@ -642,6 +648,17 @@ fn looks_like_http(line: &str) -> bool {
         "GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ", "CONNECT ", "TRACE ",
     ];
     prefixes.iter().any(|p| line.starts_with(p))
+}
+
+/// The answer to a command that came in behind a close. It is plain that nothing ran, so a caller can ask again: the next
+/// daemon takes it.
+fn closing_refusal(cmd: &Value) -> Value {
+    serde_json::json!({
+        "id": cmd.get("id").cloned().unwrap_or(Value::Null),
+        "success": false,
+        "error": "This session is closing: the command did not run. Run it again to start a new session.",
+        "code": "session_closing",
+    })
 }
 
 fn close_completed_response(action: &str, response: &Value) -> bool {
@@ -769,6 +786,36 @@ mod tests {
 
         state.backend_type = crate::native::actions::BackendType::WebDriver;
         assert!(state.blocks_default_idle_shutdown());
+    }
+
+    /// Once a close has gone through, this daemon is on its way out, and what comes in then has a moment to get in: its
+    /// socket is still there. A command run now would launch a browser for a process about to exit, which leaves it
+    /// running with nobody holding it.
+    #[tokio::test]
+    async fn a_command_after_a_close_is_refused_not_run() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let while_busy = state.lock().await.while_busy.clone();
+        let activity = Arc::new(IdleActivity::new());
+        let notify = Arc::new(Notify::new());
+        let ask = |line: &'static str| {
+            let (state, while_busy, activity, notify) = (state.clone(), while_busy.clone(), activity.clone(), notify.clone());
+            async move {
+                let (mut ours, theirs) = tokio::io::duplex(4096);
+                tokio::spawn(handle_connection(theirs, state, while_busy, activity, None, notify));
+                ours.write_all(line.as_bytes()).await.unwrap();
+                let mut answer = String::new();
+                BufReader::new(ours).read_line(&mut answer).await.unwrap();
+                serde_json::from_str::<Value>(&answer).unwrap()
+            }
+        };
+
+        let closed = ask("{\"id\":\"1\",\"action\":\"close\"}\n").await;
+        assert_eq!(closed["success"], true, "{closed}");
+        let late = ask("{\"id\":\"2\",\"action\":\"state_list\"}\n").await;
+        assert_eq!(late["success"], false, "{late}");
+        assert_eq!(late["code"], "session_closing", "{late}");
+        assert_eq!(late["id"], "2", "{late}");
     }
 
     #[tokio::test]
