@@ -155,6 +155,31 @@ test "overview shows the node, its routes and what needs a look" {
     snap(&t, "test-overview");
 }
 
+test "Rotate says what it does and moves nothing until the owner confirms" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.vault_list, "[{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":0,\"created\":1,\"code\":false}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Rotate");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try std.testing.expect(t.containsText("The site isn't told"));
+    try t.clickText("Keep this password");
+    t.settle(1);
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Rotate");
+    t.settle(1);
+    try t.clickText("Rotate password");
+    try std.testing.expectEqualStrings("vault_rotate {\"site\":\"shop.example\",\"account\":\"me\"}", a.store.lastLog());
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
