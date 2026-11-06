@@ -142,18 +142,30 @@ pub fn headings(body: &str) -> Vec<String> {
 /// (`__NEXT_DATA__`) when that state holds what the page shows, else the page read (`read`). `true` beside it says
 /// it is the page read.
 pub fn answer(body: &str, base: &url::Url) -> (Value, bool) {
-    answer_like(body, base, None)
+    answer_like(body, base, None, &[])
+}
+
+/// The same, knowing what the page was asked (`asked`, the caller's values). A page whose text never says a value it
+/// was asked while its state does draws its answer from that state with its script (the results arrive as data, and
+/// the page as served is their frame): the state answers, however little of the frame's text it holds.
+pub fn answer_asked(body: &str, base: &url::Url, asked: &[&str]) -> (Value, bool) {
+    answer_like(body, base, None, asked)
 }
 
 /// The same, for a route that recorded its answer's shape (`like`): the state blob shaped like it, which stands as
 /// the answer even when it holds little of the page (a search with no results is still that search's state).
-pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>) -> (Value, bool) {
+pub fn answer_like(body: &str, base: &url::Url, like: Option<&Value>, asked: &[&str]) -> (Value, bool) {
     let page = read(body, base);
     let shaped = like.filter(|l| l.as_object().is_some_and(|o| !o.is_empty()));
     let embedded = crate::trace::embedded_json_like(body, shaped).and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let like_it = |state: &Value| shaped.is_some_and(|l| crate::trace::shares_top_keys(state, l));
+    let said = format!("{}\n{}", page["title"].as_str().unwrap_or_default(), page["text"].as_str().unwrap_or_default());
+    let drawn_from = |state: &Value| {
+        let state = state.to_string();
+        asked.iter().filter(|v| v.trim().chars().count() >= 3 && !crate::slots::is_flag(v)).any(|v| crate::trace::carries_text(&state, v) && !crate::trace::carries_text(&said, v))
+    };
     match embedded {
-        Some(state) if like_it(&state) || holds_the_page(&state, page["text"].as_str().unwrap_or_default()) => (state, false),
+        Some(state) if like_it(&state) || holds_the_page(&state, page["text"].as_str().unwrap_or_default()) || drawn_from(&state) => (state, false),
         _ => (page, true),
     }
 }
