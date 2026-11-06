@@ -157,8 +157,23 @@ fn worth(lines: &[PaidLine], price: u128, usdc: impl Fn(U256) -> f64) -> bool {
     cost <= lines.iter().map(|o| usdc(o.amount)).sum::<f64>()
 }
 
+/// `lines` split at epoch `now` into those whose window is open and the keys of those it closed on: no claim pays one of
+/// the second, so it is let go, and never counted as paying for a claim's gas.
+fn by_window(lines: Vec<PaidLine>, now: u64) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
+    let (open, closed): (Vec<_>, Vec<_>) = lines.into_iter().partition(|o| o.epoch.saturating_add(1) >= now);
+    (open, closed.iter().map(chain::owed_key).collect())
+}
+
+/// Whether someone has claimed line `o` already, which pays this tower nothing to do again.
+async fn spent(d: &chain::Deployment, o: &PaidLine) -> Result<bool, String> {
+    let p = ProviderBuilder::new().connect_http(chain::url());
+    let key = chain::spent_key(&o.voucher(), chain::line_leaf(&o.line()));
+    chain::LeanSettlement::new(d.settlement, &p).spentLine(key).call().await.map_err(|e| e.to_string())
+}
+
 /// Claims the lines this node holds for others whose window is in its last stretch (`due`), or all of them when the
-/// owner asks. Lines already claimed, or past their window, are let go.
+/// owner asks. Lines already claimed, or past their window, are let go, and neither counts toward what a claim is
+/// worth: the tower pays the gas, and only an unclaimed line in its window pays anyone for it.
 pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option<String>, String> {
     let all = held()?;
     if all.is_empty() {
@@ -166,13 +181,24 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
     }
     let d = node.chain.deployed()?;
     let at = chain::chain_time(&node.chain).await?;
-    let due: Vec<PaidLine> = all.into_iter().filter(|o| when == chain::ClaimWhen::Now || due(o.epoch, at)).collect();
+    let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?);
+    if !closed.is_empty() {
+        forget(&closed)?;
+    }
+    let due: Vec<PaidLine> = open.into_iter().filter(|o| when == chain::ClaimWhen::Now || due(o.epoch, at)).collect();
     if due.is_empty() {
         return Ok(None);
     }
     if let chain::ClaimWhen::Worth(_) = when {
+        // With none left to pay, the pass below sends nothing and lets the claimed lines go.
+        let mut unclaimed = Vec::new();
+        for o in &due {
+            if !spent(&d, o).await? {
+                unclaimed.push(o.clone());
+            }
+        }
         let price = crate::chain::gas_price(&ProviderBuilder::new().connect_http(chain::url())).await?;
-        if !worth(&due, price, |x| d.usdc_f(x)) {
+        if !unclaimed.is_empty() && !worth(&unclaimed, price, |x| d.usdc_f(x)) {
             return Ok(None);
         }
     }
@@ -218,7 +244,8 @@ pub async fn hand_over(node: &Node) {
             if handed.contains(&mark) {
                 continue;
             }
-            if hand(node, &lines).await > 0 {
+            let (took, asked) = hand(node, &lines).await;
+            if handed_to_all(took, asked) {
                 handed.retain(|m| (m.0, m.1) != (a.index, e));
                 handed.push(mark);
                 changed = true;
@@ -230,11 +257,19 @@ pub async fn hand_over(node: &Node) {
     }
 }
 
-/// Hands one stream to every tower, in parts of `PART` lines. How many towers took all of it.
-async fn hand(node: &Node, lines: &[PaidLine]) -> usize {
+/// Whether a stream is handed for good: every tower asked took it. A node has towers so that one being away doesn't lose
+/// the lines, so one taking them isn't enough, and a stream some tower missed goes again on the next pass (a tower that
+/// took it already keeps it once).
+fn handed_to_all(took: usize, asked: usize) -> bool {
+    asked > 0 && took == asked
+}
+
+/// Hands one stream to every tower, in parts of `PART` lines. How many towers took all of it, and how many were asked.
+async fn hand(node: &Node, lines: &[PaidLine]) -> (usize, usize) {
     let parts: Vec<Vec<u8>> = lines.chunks(PART).filter_map(|p| serde_json::to_vec(p).ok()).collect();
-    let mut took = 0;
+    let (mut took, mut asked) = (0, 0);
     if let Some(url) = site_tower() {
+        asked += 1;
         let client = reqwest::Client::new();
         let mut all = true;
         for p in &parts {
@@ -245,6 +280,7 @@ async fn hand(node: &Node, lines: &[PaidLine]) -> usize {
     }
     if let Some(net) = node.net.get() {
         for peer in towers(net).await {
+            asked += 1;
             let mut all = true;
             for p in &parts {
                 all &= net.hand_over(peer, p.clone()).await.is_ok();
@@ -252,7 +288,7 @@ async fn hand(node: &Node, lines: &[PaidLine]) -> usize {
             took += usize::from(all);
         }
     }
-    took
+    (took, asked)
 }
 
 /// The peers a node hands its streams to: the first `TOWERS` in its routing table, nearest first, that count, one per
@@ -278,6 +314,22 @@ mod tests {
     use super::*;
     use alloy::providers::Provider;
     use alloy::primitives::{Address, Bytes, FixedBytes};
+
+    /// A line whose window closed pays nothing, so it is let go and never counted towards a claim's worth.
+    #[test]
+    fn a_line_past_its_window_is_let_go_and_counts_for_nothing() {
+        let (open, closed) = by_window(vec![line(1, 5, 0, 10), line(1, 6, 0, 10), line(1, 7, 0, 10)], 7);
+        assert_eq!(open.iter().map(|o| o.epoch).collect::<Vec<_>>(), [6, 7], "the last epoch's and this one's");
+        assert_eq!(closed.iter().map(|k| k.2).collect::<Vec<_>>(), [5]);
+    }
+
+    /// One tower taking a stream doesn't settle it: the other, away this pass, is asked again on the next.
+    #[test]
+    fn a_stream_is_handed_only_once_every_tower_took_it() {
+        assert!(handed_to_all(2, 2));
+        assert!(!handed_to_all(1, 2), "the second tower has none of it");
+        assert!(!handed_to_all(0, 0), "no tower was there to take it");
+    }
 
     fn line(payer: u8, epoch: u64, index: u64, cumulative: u64) -> PaidLine {
         PaidLine {
