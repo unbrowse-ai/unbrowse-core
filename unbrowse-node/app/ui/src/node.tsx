@@ -1,24 +1,27 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, on, type ChainStatus, type Identity, type NodeInfo, type Settings } from "./core";
 import { settingsPatcher } from "./lib/settings";
+import { latestOnly, nodeUp } from "./lib/live";
 
 // Live data from the node. A screen asks for a command's answer with useLive; it reloads when the node reports
-// something changed (activity, the chain coming up, the key handed over), when the line to it comes back (open: what
-// it said while the line was down is gone), and on a slow tick for the chain's clock.
+// something changed (activity, the chain coming up, the key handed over, an update), when the line to it comes back
+// (open: what it said while the line was down is gone), and on a slow tick for the chain's clock.
 
 export type Live<T> = { data: T | null; error: string | null; loading: boolean; reload: () => void };
 
-const EVENTS = ["activity", "chain", "identity", "browser", "open"] as const;
+const EVENTS = ["activity", "chain", "identity", "browser", "update", "open"] as const;
 
 export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
   const key = JSON.stringify(args ?? {});
   const argsRef = useRef(args);
   argsRef.current = args;
+  const order = useRef(latestOnly());
   const reload = useCallback(() => {
+    const ticket = order.current.ask();
     call<T>(cmd, argsRef.current)
-      .then((data) => setState({ data, error: null, loading: false }))
-      .catch((e) => setState((s) => ({ data: s.data, error: String(e), loading: false })));
+      .then((data) => order.current.isLatest(ticket) && setState({ data, error: null, loading: false }))
+      .catch((e) => order.current.isLatest(ticket) && setState((s) => ({ data: s.data, error: String(e), loading: false })));
   }, [cmd, key]);
   useEffect(() => {
     reload();
@@ -66,7 +69,7 @@ type NodeState = {
 };
 
 const Ctx = createContext<NodeState | null>(null);
-const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: true, terms_version: "" };
+const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: false, terms_version: "" };
 
 export function NodeProvider({ children }: { children: ReactNode }) {
   const info = useLive<NodeInfo>("node_info");
@@ -92,8 +95,8 @@ export function NodeProvider({ children }: { children: ReactNode }) {
     [settings.reload],
   );
   const value = useMemo(
-    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, saveSettings, acceptTerms }),
-    [info.data, info.error, info.loading, identity, settings, chain, saveSettings, acceptTerms],
+    () => ({ live: nodeUp(info, chain), info: info.data ?? unknownInfo, identity, settings, chain, saveSettings, acceptTerms }),
+    [info, identity, settings, chain, saveSettings, acceptTerms],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
