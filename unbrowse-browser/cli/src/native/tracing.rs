@@ -29,6 +29,12 @@ pub struct TracingState {
     pub events_dropped: bool,
 }
 
+impl Default for TracingState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TracingState {
     pub fn new() -> Self {
         Self {

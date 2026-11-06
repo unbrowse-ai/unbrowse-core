@@ -212,6 +212,12 @@ impl Node {
         matches!(*self.identity.reading(), Some(Ok(_)))
     }
 
+    /// The peer network, while the node is on it. `net` stays set once it has joined, and a restart that couldn't go
+    /// through leaves it set and stopped: nothing asked of a stopped network says anything about the peers it reached.
+    pub fn peers(&self) -> Option<&unbrowse_net::Net> {
+        self.net.get().filter(|n| !n.stopped())
+    }
+
     /// The key store, once reading it can't stop on a dialog.
     pub fn key(&self) -> Result<&(dyn KeyStore + Send + Sync), String> {
         if self.unlocked() { Ok(self.keys.as_ref()) } else { Err(WAITING_FOR_KEY.into()) }
@@ -293,7 +299,10 @@ fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
-    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())
+    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())?;
+    // What was forgotten is forgotten whole: how far the jar's cookies went goes with them.
+    let _ = std::fs::remove_file(store::jar_scope_path(&host));
+    Ok(())
 }
 
 // ---- settings ----

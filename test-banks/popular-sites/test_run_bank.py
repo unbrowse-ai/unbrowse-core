@@ -411,6 +411,21 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(got["regressed"], [])
         self.assertEqual(len(got["passed"]), 1)
 
+    def test_a_wall_says_nothing_of_what_follows_it(self):
+        """The run that exposed it: a challenge refused the first ask, and the replay that followed read as a regression."""
+        steps = ["replay", "call_unrelated", "no_results"]
+        got = compare_to_baseline({"walled.example": steps}, [self.entry("walled.example", first="blocked", replay="ok_but_wrong")])
+        self.assertEqual(got["regressed"], [])
+        self.assertEqual(got["cant_tell"], [{"site": "walled.example", "outcome": "blocked"}])
+
+    def test_a_live_list_moving_on_is_no_regression(self):
+        """The run that exposed it: two sites whose results changed between two asks, on the same route, with every other
+        check passing. A wrong answer beside it still counts."""
+        got = compare_to_baseline({"live.example": self.STEPS}, [self.entry("live.example", recheck="unstable")])
+        self.assertEqual((got["regressed"], [r["outcome"] for r in got["cant_tell"]]), ([], ["unstable"]))
+        got = compare_to_baseline({"live.example": self.STEPS}, [self.entry("live.example", recheck="unstable", replay="ok_but_wrong")])
+        self.assertEqual(got["regressed"], [{"site": "live.example", "outcome": "replay: ok_but_wrong"}])
+
     def test_the_latest_run_of_a_site_stands(self):
         got = compare_to_baseline({"a.example": self.STEPS}, [self.entry("a.example", first="fail"), self.entry("a.example")])
         self.assertEqual(len(got["passed"]), 1)

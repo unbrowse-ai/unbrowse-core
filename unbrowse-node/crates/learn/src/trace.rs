@@ -139,12 +139,20 @@ impl Exchange {
     /// What the response did to each cookie it named, in order: its new value, or None for one taken out (set empty,
     /// or set to expire, whatever value the line leaves).
     pub fn cookie_changes(&self) -> Vec<(String, Option<String>)> {
+        self.cookie_changes_scoped().into_iter().map(|(name, value, _)| (name, value)).collect()
+    }
+
+    /// The same, with the `Domain` the site set each cookie for when it said one (`None`: for this host alone): the
+    /// jar keeps the reach beside the value, so a later call sends the cookie where a browser would — a cookie set
+    /// for the site's whole domain rides every host of the site under it, and a host-only one stays on its host.
+    pub fn cookie_changes_scoped(&self) -> Vec<(String, Option<String>, Option<String>)> {
         self.response_headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
             .filter_map(|(_, line)| {
                 let (k, v) = line.split(';').next()?.trim().split_once('=')?;
-                Some((k.to_string(), (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string())))
+                let value = (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string());
+                Some((k.to_string(), value, agent_browser_core::session::set_cookie_domain(line)))
             })
             .collect()
     }
