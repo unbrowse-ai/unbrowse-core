@@ -1916,6 +1916,8 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert_eq!((kept.site.as_str(), kept.account.as_str(), kept.how), ("localhost", "me@demo.example", How::Auto));
         let disk = std::fs::read_to_string(file(&dir)).unwrap();
         assert!(!disk.contains(&registered), "the credential id is sealed");
+        // The audit line goes down after the vault holds the passkey: a loaded runner reads between the two.
+        wait_for("the audit line", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Enrolled a passkey the site offered after signing in"));
         let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
         let line = log.lines().find(|l| l.contains("Enrolled a passkey the site offered after signing in")).expect("an audit line");
         let line: Value = serde_json::from_str(line).unwrap();
