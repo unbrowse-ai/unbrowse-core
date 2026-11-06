@@ -53,6 +53,8 @@ export function Money() {
     <>
       <Header />
       {m.error && <p className="type-body text-fail-text">{m.error}</p>}
+      {/* Above the fold: past that date agents quietly pay from this node's own balance instead. */}
+      <RenewBanner />
       <Balance money={d} arrived={arrived} test={state === "test"} />
       <Agents money={d} />
       <EarningsSummary money={d} />
@@ -62,7 +64,6 @@ export function Money() {
         <PricePanel wallet={w.data} />
         <WithdrawPanel wallet={w.data} onDone={() => { m.reload(); w.reload(); }} />
         <BondPanel wallet={w.data} />
-        <RenewBanner />
         <WalletNodes />
         <IdentityPanel settlement={w.data?.settlement ?? null} meta={w.data ? `Chain ${w.data.chain_id}, block ${count(w.data.block)}` : null} />
       </Advanced>
@@ -753,6 +754,8 @@ export function RenewBanner() {
   const act = useAction();
   const [sent, setSent] = useState<WalletRenew | null>(null);
   const by = link.data?.owner ? nodes.data?.renew_by : null;
+  // A new date is a renewal done: the next one starts from the button again.
+  useEffect(() => setSent(null), [by]);
   if (!by) return null;
   return (
     <Status status="warn">

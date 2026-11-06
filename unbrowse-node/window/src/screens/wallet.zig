@@ -78,11 +78,12 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.mono(c, if (me.len > 0) me else "Reading the address…", null);
         copyButton(a, c, "Copy", me, "Copied the node's address");
     }
+    // Above the fold: past that date agents quietly pay from this node's own balance instead.
+    renewBanner(a, c);
     keys(a, c, m);
     earningsSummary(a, c, m);
     advancedFold(a, c);
     if (!a.money_advanced) return;
-    renewBanner(a, c);
     details(a, c, m, w);
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
