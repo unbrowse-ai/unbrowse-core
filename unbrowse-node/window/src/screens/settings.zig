@@ -29,10 +29,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         toggle(a, c, "Answer bounties for me", "Your agent judges each bounty; the node reports your routes for them, releases yours when your agent uses a reported route, says it works and you allow it, and declines unanswered reports before a stake can burn.", s.bounty_auto, "bounty_auto");
-        if (!a.port_seeded) {
-            a.port_field.set(c.print("{d}", .{s.api_port}));
-            a.port_seeded = true;
-        }
+        App.seed(&a.port_field, &a.port_seen, c.print("{d}", .{s.api_port}));
         const f = kit.field(c, "Agent API port", .{ .hint = "Takes effect the next time the node starts." });
         const r = ui.div(c).row().gap(8).itemsCenter();
         const res = ui.textField(c, &a.port_field, .{ .width = .{ .px = 120 } });
@@ -159,10 +156,7 @@ fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
 fn paying(a: *App, c: *ui.Context, max: f64) void {
     const sec = section(c, "Paying for routes", "Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.");
     defer sec.end();
-    if (!a.max_fetch_seeded) {
-        a.max_fetch_field.set(c.print("{d}", .{max}));
-        a.max_fetch_seeded = true;
-    }
+    App.seed(&a.max_fetch_field, &a.max_fetch_seen, c.print("{d}", .{max}));
     const f = kit.field(c, "Most the node pays to fetch one route, $", .{ .hint = "The most your node pays to fetch one route; 0 uses only free and your own routes" });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
@@ -179,10 +173,7 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
 fn earning(a: *App, c: *ui.Context, budget: f64, check_budget: f64) void {
     const sec = section(c, "Earn from routes I use", "Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your security hold on the line.");
     defer sec.end();
-    if (!a.auto_stake_seeded) {
-        a.auto_stake_field.set(c.print("{d}", .{budget}));
-        a.auto_stake_seeded = true;
-    }
+    App.seed(&a.auto_stake_field, &a.auto_stake_seen, c.print("{d}", .{budget}));
     {
         const col = ui.div(c).column().wFull().gap(4);
         defer col.end();

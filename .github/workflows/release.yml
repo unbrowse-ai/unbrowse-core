@@ -2,8 +2,8 @@
 # it from the commits' `Release:` trailers), the programs for every machine (the Mac app on Apple silicon and Intel,
 # Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
 # machine's `@unbrowse/<platform>` go to npm, then `@unbrowse/updates`, the signed metadata nodes update from
-# (.github/scripts/updates.mjs): each release goes to canary first, and updates.yml promotes, halts and refreshes it. Run
-# it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
+# (.github/scripts/updates.mjs): a release takes canary when canary is free, and updates.yml promotes, halts and refreshes
+# it. Run it by hand to force a major, minor or patch release of main's head. No pull request runs it: this workflow holds the
 # signing keys, so it runs only for main, in the `release` environment (release-check.yml tests a pull request's
 # changes to the release scripts, with no secret in reach).
 name: Release
@@ -62,6 +62,11 @@ jobs:
             echo "${version:+Releasing v$version}${version:-Nothing to release: every commit since the last release says Release: none}"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # Before anything is built or tagged: one message naming every package npm doesn't have, where the publish would
+      # stop at the first after the tag is made. No key and no token, it only reads.
+      - name: Npm has every package
+        if: steps.next.outputs.version != ''
+        run: node .github/scripts/npm-preflight.mjs
 
   # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app
   # (with the web window's build inside); Linux's and Windows' the four programs in one folder.
@@ -454,8 +459,9 @@ jobs:
   # to them. Published by trusted publishing: npm takes this workflow's GitHub identity (OIDC) for each package, set on
   # npmjs.com, so no npm token is kept anywhere. That works from GitHub's own runners only, and only for a package npm
   # already has: a trusted publisher is set in a package's settings, so each package is published once by hand first
-  # (docs/OPERATIONS.md §10). A version npm already has is left as it is, so a rerun finishes what an earlier run
-  # started. The job runs in the `release` environment, and npm's trusted publisher names it, so only a run of main
+  # (docs/OPERATIONS.md §10). A version npm already has with the same bytes is left as it is, so a rerun finishes what
+  # an earlier run started; one it has with other bytes fails the job. The job runs in the `release` environment, and
+  # npm's trusted publisher names it, so only a run of main
   # GitHub lets into that environment can publish.
   npm:
     name: Publish to npm

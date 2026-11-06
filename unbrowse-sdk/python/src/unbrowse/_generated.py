@@ -1691,6 +1691,7 @@ OWNER_WEB: Dict[str, str] = {
     "sessions": "sent",
     "set_pricing": "sent",
     "settings": "sent",
+    "share_approve": "sent",
     "share_route": "sent",
     "share_status": "sent",
     "sites": "sent",
@@ -2059,6 +2060,10 @@ class OwnerCommands:
     def settings(self) -> Settings:
         """The owner's settings."""
         return self.command("settings")
+
+    def share_approve(self) -> None:
+        """The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8)."""
+        return self.command("share_approve")
 
     def share_route(self, id: str, on: bool) -> KeptRoute:
         """Shares one route, even one delisted before, or keeps it off the network from now on. Turning it off delists nothing: what is listed stays listed until delist_route."""

@@ -180,6 +180,20 @@ test "Rotate says what it does and moves nothing until the owner confirms" {
     try std.testing.expectEqualStrings("vault_rotate {\"site\":\"shop.example\",\"account\":\"me\"}", a.store.lastLog());
 }
 
+test "a field follows the node until the owner types in it" {
+    var field: ui.TextBuffer = .{};
+    var seen: @import("app.zig").Text = .{};
+    App.seed(&field, &seen, "0.05");
+    try std.testing.expectEqualStrings("0.05", field.text());
+    // Changed in a shell: the field shows it, and Save stays off.
+    App.seed(&field, &seen, "0.1");
+    try std.testing.expectEqualStrings("0.1", field.text());
+    // What the owner is typing stays.
+    field.set("0.7");
+    App.seed(&field, &seen, "0.2");
+    try std.testing.expectEqualStrings("0.7", field.text());
+}
+
 test "the agent's eye follows a walk and the calls" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
@@ -756,7 +770,51 @@ test "routes say whether each is shared and why one waits; a route can be kept o
     try std.testing.expect(t.hasText("Not yet"));
     try std.testing.expect(t.containsText("Shared once used on 3 days or 5 times"));
     try t.clickText("Keep off the network");
-    try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
+    try std.testing.expectEqualStrings("share_route {\"id\":\"r2\",\"on\":false}", a.store.lastLog());
+}
+
+test "a listed route offers its delist and promises no other way off the network" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // A route of the owner's own browsing, listed by the node by itself.
+    a.store.put(.routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/q\",\"root\":\"crates.io\",\"inputs\":[],\"steps\":1,\"yours\":true,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}]");
+    a.store.put(.routes_on_chain, "[{\"id\":\"r1\",\"listed\":true,\"live\":true,\"fee\":0.02}]");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null}");
+    a.store.put(.share_status, "{\"mode\":\"used\",\"routes\":[{\"id\":\"r1\",\"share\":false,\"why\":\"listed\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Keep off the network"));
+    try std.testing.expect(t.containsText("until you delist it"));
+    try t.clickText("Manage");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Delist"));
+}
+
+test "routes waiting to be shared say so, and only pressing lets them go" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.share_status, "{\"mode\":\"used\",\"routes\":[{\"id\":\"r1\",\"why\":\"preview\"},{\"id\":\"r2\",\"why\":\"local\"}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Will be shared"));
+    try std.testing.expect(t.hasText("On this computer"));
+    try std.testing.expect(!t.containsText("Can't be shared"));
+    try std.testing.expect(t.containsText("1 route will be shared within a day"));
+    try std.testing.expectEqualStrings("", a.store.lastLog());
+    try t.clickText("Share them now");
+    try std.testing.expectEqualStrings("share_approve {}", a.store.lastLog());
 }
 
 test "a node that can't start yet says the one amount that starts it; sharing is announced once" {
@@ -1025,6 +1083,7 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
     // On, 0 turns it off, with no budget sent.
     a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
+    t.settle(1);
     a.auto_stake_field.set("0");
     t.settle(1);
     try t.clickText("Turn off");

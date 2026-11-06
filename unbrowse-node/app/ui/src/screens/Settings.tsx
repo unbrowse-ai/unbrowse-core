@@ -23,7 +23,7 @@ export function Settings() {
   async function save(patch: Partial<SettingsData>) {
     setError(null);
     try {
-      await node.saveSettings({ ...s!, ...patch });
+      await node.saveSettings(patch);
     } catch (e) {
       setError(String(e));
     }

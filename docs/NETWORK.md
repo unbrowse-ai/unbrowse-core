@@ -110,8 +110,9 @@ ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
 
 **One owner is one source.** Several nodes of one identity answering a lookup count once (`Net::find`, `counted`).
 
-**The version gate.** Each release's signed update targets carry `min_version`, from
-[`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (13.0.0 now). A released node takes it as the network's
+**The version gate.** The signed update targets carry `min_version`, from
+[`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (13.0.0 now), once stable runs that version
+([OPERATIONS.md §2](OPERATIONS.md#2-cutting-a-release)). A released node takes it as the network's
 minimum (`update::network_minimum`). Identify tells each peer the other's release; one older than the minimum, or one
 that doesn't say, is refused and disconnected, whatever its admission said, until Identify says it is new enough
 (`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`main.rs`

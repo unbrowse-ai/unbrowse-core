@@ -98,7 +98,8 @@ So to cut a release:
 
 1. Set the repository variables (§1) for the network the release is for.
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in the same change if older nodes
-   must leave the network: it goes into the signed manifest and the update targets as `min_version`.
+   must leave the network: it goes into the signed manifest and, once stable runs that version, into the update
+   targets as `min_version` (below).
 3. Merge to `main` with the right `Release:` trailer on the commits. When CI on that push passes, Release runs.
 4. Or force one of `main`'s head:
 
@@ -113,11 +114,17 @@ nothing is published.
 
 | Job | Runner | Does |
 |---|---|---|
-| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit |
+| `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit, and that npm has every package a release publishes (`npm-preflight.mjs`), so a missing one stops the run before anything is built or tagged |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
 | `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
-| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has is skipped, so a rerun finishes the job |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
+
+**When `@unbrowse/updates` was taken.** Its version is the timestamp npm had plus one, so a release that fails after
+signing and a refresh that follows sign the same number. A rerun of the release's `npm` job then says `npm has
+@unbrowse/updates@… with other bytes`, where it used to go green with the release dropped from the metadata. Rerun the
+`Sign the update metadata` job instead (`gh run rerun <run> --job <job>`, or Re-run on the run's page, which reruns what
+depends on it): it signs on top of what npm has now.
 
 **How a release reaches nodes.** Through the update metadata in `@unbrowse/updates` on npm, shaped after TUF
 ([`update.rs`](../unbrowse-node/app/src/update.rs), [`updates.mjs`](../.github/scripts/updates.mjs)):
@@ -125,7 +132,7 @@ nothing is published.
 | File | Says | Signed by | Lasts |
 |---|---|---|---|
 | `root/<N>.root.json` | the keys of each role and how many must sign | enough keys of root N-1 and of its own; offline | a year, or what the owner sets |
-| `targets.json` | each release a channel names (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
+| `targets.json` | each release a channel names or will (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
 | `timestamp.json` | the targets current now, by version and sha256 | the timestamp key | a week, signed again daily |
 
 A released node reads `{UNBROWSE_REGISTRY or https://registry.npmjs.org}/@unbrowse%2fupdates/latest` at start, every 6
@@ -136,11 +143,17 @@ channel runs, checks its sha512 against the targets, unpacks it under `~/.unbrow
 into it once nothing is in flight. It never moves to an older release. A node older than `min_version` stays off the
 peer network.
 
-**Channels and the rollout.** Each release goes to canary; stable keeps the release it ran. A node runs the channel its
-owner picks (`unbrowse update channel stable|canary|auto`), else canary when a hash of its identity and the release
-falls within the canary share (10% to start), so the same nodes stay on one release's canary at every check and no
-server decides. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and canary promoted to
-stable once it has run two days unhalted. By hand:
+**Channels and the rollout.** A node runs the channel its owner picks (`unbrowse update channel stable|canary|auto`),
+else canary when a hash of its identity and the release falls within the canary share (10% to start), so the same nodes
+stay on one release's canary at every check and no server decides.
+
+Canary runs one release at a time. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and
+once canary's release has run two days unhalted it goes to stable. A release made while canary soaks doesn't restart
+that clock: it waits (`waiting` in the targets, the newest only), takes canary when stable takes the one before it, and
+starts a clock of its own. So stable moves every two or three days however often `main` releases, the releases between
+are skipped, and whatever reaches stable ran on canary for two unhalted days. Replaying the first 52 tags
+(`.github/scripts/test/fixtures/release-tags.txt`) that way gives four promotions in nine days, where restarting the
+clock gave none. By hand:
 
 ```sh
 gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=halt -f value="13.6.0 loses calls"
@@ -149,10 +162,19 @@ gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f actio
 gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=share -f value=50
 ```
 
-A halt stops every node fetching a release, on both channels, until it is lifted; a release made meanwhile stays
-halted. `npm install -g unbrowse` always installs the newest release: the rollout governs nodes updating themselves.
+A halt stops every node fetching a release, on both channels, until it is lifted, and it stops the two-day clock: the
+time halted doesn't count, so a release halted after an hour has an hour run when it is resumed. While halted, the
+newest release takes canary at once (one waiting when the halt came, or one made during it) with its clock at zero,
+and the release it replaces never reaches stable: that is how a fix goes out. To put a waiting release on canary
+when nothing is wrong, halt and resume: `promote` takes only what canary runs. `npm install -g unbrowse` always
+installs the newest release: the rollout governs nodes updating themselves.
 The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
 the metadata update into one that reads it.
+
+**`min_version` follows stable.** The minimum holds for every node, and most run stable, so a minimum above stable's
+release would hold them off the network with nothing to update to. A release's `MIN_VERSION` above what stable runs
+waits in the targets (`min_wanted`) and applies when stable reaches it, by the daily refresh or by `promote`. Until
+then nodes on canary still meet older nodes.
 
 **Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
 <name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
@@ -210,9 +232,12 @@ The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` 
 Each is required and fixed for the deployment's life; none has a default, and zero is refused.
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
-`UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `platform` (the 5% share's recipient, with no other
-power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy). It
-needs no running node. It refuses:
+`UNBROWSE_RPC` names another), signed by the node's own root key. Settlement's `platform` (the 5% share's recipient, with
+no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy) is the address
+`UNBROWSE_<NETWORK>_PLATFORM` names, or `existing.platform` in the owner's network file, else that key. **It can never be
+changed**, and the key is a node's, online, so on mainnet it must be named: use a multisig. The platform is also the
+disclosed canary operator (R1.10, R5.9): a node counts canary sets only from that address, so a multisig has to send
+them too. It needs no running node. It refuses:
 
 - on the devnet;
 - when the RPC's chain id isn't the network's (`check_rpc`);
@@ -513,7 +538,8 @@ systemctl --user status unbrowse-node
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
-| Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| Deployer | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| Settlement's `platform` | `UNBROWSE_<NETWORK>_PLATFORM`, else the deployer; must be named on mainnet (§3) | nothing | receives the 5% platform share, for good, and has no other power |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals and vested earnings |
@@ -543,8 +569,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
 3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
-   machine (§3), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
-   pool or USDC, or to seed a pool (`chain::mainnet_guard`, §3).
+   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   pool or USDC, to seed a pool, or to go without a named platform (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.
 6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.
@@ -567,16 +593,21 @@ Read from the live services on 30 October 2026.
   - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
 
   The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
-  couldn't authenticate, and says before publishing which package npm doesn't have (`npm-publish.sh`). What the owner
-  does, once, as a member of the npm org `unbrowse`:
+  couldn't authenticate, and says in one message, before anything is built or tagged, every package npm doesn't have
+  (`npm-preflight.mjs`, in the `version` job). **So no release runs past `version`, and no tag or GitHub release is made,
+  until these are done.** Read on 6 November 2026, npm has `unbrowse` and none of the other eleven. What the owner does,
+  once, as a member of the npm org `unbrowse`:
   1. Publish each of `@unbrowse/darwin-arm64`, `@unbrowse/darwin-x64`, `@unbrowse/linux-x64`, `@unbrowse/linux-arm64`,
-     `@unbrowse/win32-x64` and `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder
-     `0.0.0` with only a `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is
-     `1.0.1`).
+     `@unbrowse/win32-x64`, their browser add-ons `@unbrowse/browser-darwin-arm64`, `@unbrowse/browser-darwin-x64`,
+     `@unbrowse/browser-linux-x64`, `@unbrowse/browser-linux-arm64`, `@unbrowse/browser-win32-x64`, and
+     `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder `0.0.0` with only a
+     `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is `1.0.1`).
+     `node .github/scripts/npm-preflight.mjs` says what is left.
   2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
      repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
      one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
-  3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
+  3. Run the Release workflow by hand, or let the next release run. A trusted publisher can't be read from outside, so
+     one left out shows only when `npm-publish.sh` is refused.
 - **The `release` environment protects nothing yet.** `release.yml` no longer runs for pull requests (their release
   scripts are tested by `release-check.yml`, which reaches no secret), every job that reads a signing key runs in the
   `release` environment, and the signing job refuses any branch but main. Since the external security review round 3,
