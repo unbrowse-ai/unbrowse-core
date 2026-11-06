@@ -904,7 +904,8 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
                     total += part.iter().map(|&i| lines[i].amount).sum::<f64>();
                     tx = Some(t);
                 }
-                Err(e) if part.len() == 1 => {
+                // A claim that left the node and may still land says nothing about the line: the next pass reads it.
+                Err(e) if part.len() == 1 && !crate::rpc::unsettled(&e) => {
                     tell_unpayable(agent, epoch, &[&lines[part[0]]]);
                     failed.get_or_insert(e);
                 }

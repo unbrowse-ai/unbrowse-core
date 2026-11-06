@@ -22,6 +22,7 @@ mod frames;
 mod hands;
 mod health;
 mod import;
+mod inflight;
 mod leak;
 mod learn;
 mod listing;
@@ -106,8 +107,27 @@ pub struct Node {
 
 type St<'a> = &'a Arc<Node>;
 
+/// Holds the first run's lock on this home while the key is made: `first-key.lock`, dropped with the file. Without it,
+/// two programs starting for the first time (the node and `unb`, say) each find no key and each make one, and their
+/// writes can interleave: the key of one beside the seed words of the other, and one of them running on a key the store
+/// no longer holds. A lock that can't be had is no reason to refuse a key, so it is passed over.
+fn first_run_lock() -> Option<std::fs::File> {
+    let path = store::home().join("first-key.lock");
+    std::fs::create_dir_all(store::home()).ok()?;
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// The root key's identity, making the key on a first run. `load_or_create` looks in the store again once it has the
+/// lock, so whoever waited on another's first run takes that key. A key already there needs no lock.
+fn first_key(store: &dyn KeyStore) -> Result<unbrowse_core::Identity, String> {
+    let _first = matches!(store.get(), Ok(None)).then(first_run_lock);
+    load_or_create(store).map_err(|e| e.to_string())
+}
+
 fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
-    let id = load_or_create(store).map_err(|e| e.to_string())?;
+    let id = first_key(store)?;
     link::set_node(&id.address.to_checksum());
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
@@ -744,7 +764,7 @@ fn root_address(keys: &dyn KeyStore) -> Result<Option<String>, String> {
     if keys.get().map_err(|e| e.to_string())?.is_none() {
         return Ok(None);
     }
-    let id = load_or_create(keys).map_err(|e| e.to_string())?;
+    let id = first_key(keys)?;
     Ok(Some(id.address.to_checksum()))
 }
 
@@ -2178,16 +2198,23 @@ fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Resu
             }
             a
         }
-        None => new_agent_key(keys.as_ref(), &format!("agents (OS user {})", agent_user::NAME), agents::AUTO_CAP_USDC, 365)?.0,
+        None => {
+            let exposed: Vec<u32> = found.iter().map(|(_, a)| a.index).collect();
+            match agent_user::own_key(live.iter().map(|a| (a.index, a.name.as_str())), &exposed).and_then(|i| live.iter().find(|a| a.index == i)) {
+                Some(a) => a.clone(),
+                None => new_agent_key(keys.as_ref(), &agent_user::key_name(), agents::AUTO_CAP_USDC, 365)?.0,
+            }
+        }
     };
     let env = agent_user::env_file(store::api_port(), &agents::token_of(&root, &agent));
+    let there = agent_user_exists();
     let mac_id = if os == agent_user::Os::Mac {
         let list = |what: &[&str]| std::process::Command::new("dscl").args(what).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-        agent_user::free_mac_id(&list(&[".", "-list", "/Users", "UniqueID"]), &list(&[".", "-list", "/Groups", "PrimaryGroupID"]))
+        let existing = there.then(|| std::process::Command::new("id").args(["-u", agent_user::NAME]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default());
+        agent_user::mac_id(existing.as_deref(), &list(&[".", "-list", "/Users", "UniqueID"]), &list(&[".", "-list", "/Groups", "PrimaryGroupID"]))
     } else {
         None
     };
-    let there = agent_user_exists();
     let mut steps: Vec<agent_user::Step> = agent_user::install_steps(os, &owner, &env, mac_id)?.into_iter().filter(|s| !(there && s.make)).collect();
     if os == agent_user::Os::Windows && !there {
         let mut raw = [0u8; 24];
@@ -3084,7 +3111,7 @@ fn passkey_cli(args: &[String]) -> i32 {
             Ok(())
         }),
         "enrol" | "enroll" if args.len() >= 2 => {
-            let wait: u64 = opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600);
+            let wait = passkey::enrol_wait_secs(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
             let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": wait.div_ceil(60).max(1) });
             owner_call("passkey_enrol", body).and_then(|armed| {
@@ -3321,6 +3348,13 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
+        // What became of the writes that must not go twice, and of a write holding back every one after it.
+        inflight::pass(&rpc::ProviderBuilder::new().connect_http(chain::url())).await;
+        if let Ok(keys) = n.key() {
+            if let Err(e) = chain::unstick(keys).await {
+                eprintln!("writes: {e}");
+            }
+        }
         autostake::pass(n).await;
         verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
@@ -3673,6 +3707,31 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
+    #[test]
+    fn two_first_runs_make_one_key_with_its_words() {
+        let home = store::scratch_home("first-key");
+        for round in 0..64 {
+            let key = home.join(format!("root-{round}.key"));
+            let both = std::sync::Barrier::new(2);
+            let ids: Vec<String> = std::thread::scope(|s| {
+                let run = || {
+                    store::use_home(&home);
+                    let keys = FileStore::new(key.clone(), None);
+                    both.wait();
+                    first_key(&keys).unwrap().address.to_checksum()
+                };
+                let (a, b) = (s.spawn(run), s.spawn(run));
+                vec![a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_eq!(ids[0], ids[1], "round {round}: each run took another key");
+            let keys = FileStore::new(key, None);
+            let words = keys.seed().unwrap().expect("its seed words");
+            let made = unbrowse_core::seed::key_of(&words).unwrap();
+            assert_eq!(made.as_slice(), keys.get().unwrap().unwrap().as_slice(), "round {round}: the words make the key beside them");
+        }
+    }
+
     use super::*;
 
     #[test]

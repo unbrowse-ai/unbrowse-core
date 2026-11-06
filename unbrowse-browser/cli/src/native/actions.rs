@@ -619,6 +619,8 @@ pub struct PerBrowser {
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
+    /// A close has gone through: the daemon is leaving, and runs nothing more.
+    pub closing: bool,
     pub safari_driver: Option<safari::SafariDriverProcess>,
     pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
     pub backend_type: BackendType,
@@ -848,6 +850,7 @@ impl DaemonState {
         Self {
             browser: None,
             appium: None,
+            closing: false,
             safari_driver: None,
             webdriver_backend: None,
             backend_type: BackendType::Cdp,
@@ -2187,6 +2190,8 @@ impl DaemonState {
                                 if frame.get("parentId").is_none() {
                                     if session_matches {
                                         self.webmcp.clear_page_scope(session_id);
+                                        // The frames of the document just replaced went with it, whoever replaced it.
+                                        self.per_browser.active_frame_id = None;
                                     } else {
                                         self.webmcp.clear_page_tools(session_id);
                                     }
@@ -2206,6 +2211,9 @@ impl DaemonState {
                             {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 self.webmcp.clear_frame_scope(session_id, frame_id);
+                                if session_matches && self.per_browser.active_frame_id.as_deref() == Some(frame_id) {
+                                    self.per_browser.active_frame_id = None;
+                                }
                             }
                         }
                         "Runtime.consoleAPICalled" => {
@@ -4659,7 +4667,7 @@ async fn auto_launch_inner(
         install_network_controls_or_close(state, has_proxy_auth).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
-        try_load_storage_state(state, &storage_state_path).await;
+        load_storage_state_or_rollback(state, &storage_state_path).await?;
         return Ok(());
     }
 
@@ -4701,7 +4709,7 @@ async fn auto_launch_inner(
         install_network_controls_or_close(state, has_proxy_auth).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
-        try_load_storage_state(state, &storage_state_path).await;
+        load_storage_state_or_rollback(state, &storage_state_path).await?;
         return Ok(());
     }
 
@@ -4759,7 +4767,7 @@ async fn auto_launch_inner(
                     install_network_controls_or_close(state, has_proxy_auth).await?;
                     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
                     try_auto_restore_state(state).await;
-                    try_load_storage_state(state, &storage_state_path).await;
+                    load_storage_state_or_rollback(state, &storage_state_path).await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -4826,7 +4834,7 @@ async fn auto_launch_inner(
 
     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
     try_auto_restore_state(state).await;
-    try_load_storage_state(state, &storage_state_path).await;
+    load_storage_state_or_rollback(state, &storage_state_path).await?;
     Ok(())
 }
 
@@ -5366,11 +5374,6 @@ async fn load_storage_state_or_rollback(
     }
 
     Ok(())
-}
-
-/// Load storage state from AGENT_BROWSER_STATE if set.
-async fn try_load_storage_state(state: &mut DaemonState, path: &Option<String>) {
-    let _ = load_storage_state(state, path).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -6021,10 +6024,21 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     navigate_active_page(state, url, wait_until).await
 }
 
-/// Navigate the active page and drop element refs and frame scope. Every
-/// command that replaces the active document must go through here, or a
-/// stale `@e3` from the previous page keeps resolving. WebMCP page state is
-/// invalidated by `Page.frameNavigated` only when the document is replaced.
+/// What was numbered and selected on a document that has been replaced: its refs and the frame in use.
+fn forget_document(state: &mut DaemonState, page_session: Option<&str>) {
+    match page_session {
+        Some(session_id) => state.ref_map.invalidate_page(session_id),
+        None => state.ref_map.begin_snapshot(),
+    }
+    state.active_frame_id = None;
+    super::element::set_active_frame(None);
+}
+
+/// Navigate the active page and drop element refs and frame scope. A ref
+/// refuses itself once its document has gone
+/// ([`super::element::ref_still_in_its_document`]); this says so sooner.
+/// WebMCP page state is invalidated by `Page.frameNavigated` only when the
+/// document is replaced.
 async fn navigate_active_page(
     state: &mut DaemonState,
     url: &str,
@@ -6051,21 +6065,20 @@ async fn navigate_active_page(
         state.iframe_sessions.clear();
     }
 
-    if let Some(session_id) = page_session.as_deref() {
-        state.ref_map.invalidate_page(session_id);
-    } else {
-        state.ref_map.begin_snapshot();
-    }
     state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
     state
         .blocked_documents
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let result = mgr.navigate(url, wait_until).await?;
+    // A navigation that fails left the page where it was, and its refs and frame with it.
+    let result = mgr.navigate(url, wait_until).await;
+    if result.is_ok() {
+        forget_document(state, page_session.as_deref());
+    }
     state.refresh_active_iframe_sessions().await;
+    let result = result?;
 
     // The domain filter answers a blocked document with a 403 page, so a
     // redirect to a disallowed host still completes as a navigation.
@@ -6808,16 +6821,17 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         // `tab new`, so it must use the same pre-navigation setup path.
         let defer_url = defer_url_until_controls || session_setup_pending(state).await;
 
-        state.ref_map.begin_snapshot();
-        state.active_iframe_sessions.clear();
-        state.active_frame_id = None;
-        state.webmcp.clear_invocations();
         let new_session_id = {
             let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
             mgr.tab_new(if defer_url { None } else { Some(&href) }, None)
                 .await?;
             mgr.active_session_id()?.to_string()
         };
+        // Only now: a tab that never opened left the caller on the page its refs and frame describe.
+        state.ref_map.begin_snapshot();
+        state.active_iframe_sessions.clear();
+        state.active_frame_id = None;
+        state.webmcp.clear_invocations();
 
         apply_session_setup(state, &new_session_id).await?;
         install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -7374,13 +7388,7 @@ async fn handle_back(state: &mut DaemonState) -> Result<Value, String> {
             return Ok(json!({ "url": url }));
         }
     }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.back()", None).await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
-    Ok(json!({ "url": url }))
+    step_through_history(state, -1).await
 }
 
 async fn handle_forward(state: &mut DaemonState) -> Result<Value, String> {
@@ -7393,13 +7401,62 @@ async fn handle_forward(state: &mut DaemonState) -> Result<Value, String> {
             return Ok(json!({ "url": url }));
         }
     }
+    step_through_history(state, 1).await
+}
+
+/// Whether there is a history entry `step` away from `index`, of `entries`: with none, nothing will happen to wait for.
+fn history_has_step(index: i64, entries: usize, step: i64) -> bool {
+    (0..entries as i64).contains(&(index + step))
+}
+
+/// How long a history step or reload is given to finish. Past this the command answers with the page as it stands.
+const PAGE_SETTLE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+/// Takes the active page `step` through its history, waits for it to get there, and answers where it is. A fixed pause
+/// outlasted a page from cache and not one from the network: the command answered with the old address and the next one
+/// landed mid-navigation.
+async fn step_through_history(state: &mut DaemonState, step: i64) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.forward()", None).await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    let history = mgr.client.send_command_no_params("Page.getNavigationHistory", Some(&session_id)).await?;
+    let entries = history["entries"].as_array().map_or(0, Vec::len);
+    let index = history["currentIndex"].as_i64().unwrap_or_default();
+    if !history_has_step(index, entries, step) {
+        let url = mgr.get_url().await.unwrap_or_default();
+        return Ok(json!({ "url": url }));
+    }
+    let mut rx = mgr.client.subscribe();
+    let script = if step < 0 { "history.back()" } else { "history.forward()" };
+    mgr.evaluate(script, None).await?;
+    let replaced = wait_for_page_to_settle(&mut rx, &session_id).await;
     let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
+    if replaced {
+        forget_document(state, Some(&session_id));
+        state.refresh_active_iframe_sessions().await;
+    }
     Ok(json!({ "url": url }))
+}
+
+/// Waits until a page has gone where it was sent: a load, or a move inside the document. True when the document was
+/// replaced, false when it stayed (its refs still hold) or nothing came in time.
+async fn wait_for_page_to_settle(rx: &mut broadcast::Receiver<CdpEvent>, session_id: &str) -> bool {
+    let mut replaced = false;
+    let _ = tokio::time::timeout(PAGE_SETTLE_TIMEOUT, async {
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.session_id.as_deref() == Some(session_id) => match event.method.as_str() {
+                    "Page.navigatedWithinDocument" if !replaced => return,
+                    "Page.frameNavigated" if event.params["frame"].get("parentId").is_none() => replaced = true,
+                    "Page.loadEventFired" if replaced => return,
+                    _ => {}
+                },
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            }
+        }
+    })
+    .await;
+    replaced
 }
 
 async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
@@ -7415,30 +7472,16 @@ async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
+    // Subscribed first: a page from cache can finish loading before the answer to the reload arrives.
+    let mut rx = mgr.client.subscribe();
     mgr.client
         .send_command_no_params("Page.reload", Some(&session_id))
         .await?;
-
-    let mut rx = mgr.client.subscribe();
-    let _ = tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    if event.method == "Page.loadEventFired"
-                        && event.session_id.as_deref() == Some(&session_id)
-                    {
-                        return;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            }
-        }
-    })
-    .await;
+    wait_for_page_to_settle(&mut rx, &session_id).await;
 
     let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
+    forget_document(state, Some(&session_id));
+    state.refresh_active_iframe_sessions().await;
     Ok(json!({ "url": url }))
 }
 
@@ -7719,7 +7762,7 @@ async fn handle_storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value,
     Ok(json!({ "cleared": true }))
 }
 
-async fn handle_setcontent(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_setcontent(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let html = cmd
@@ -7727,6 +7770,8 @@ async fn handle_setcontent(cmd: &Value, state: &DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'html' parameter")?;
     network::set_content(&mgr.client, &session_id, html).await?;
+    // Every node is replaced under the same loader, so a ref can't tell by itself.
+    forget_document(state, Some(&session_id));
     Ok(json!({ "set": true }))
 }
 
@@ -7934,6 +7979,7 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // Each navigation can replace the document, so invalidate refs before it starts.
     let first_session_id = mgr.active_session_id()?.to_string();
     state.per_browser.ref_map.invalidate_page(&first_session_id);
+    state.per_browser.active_frame_id = None;
 
     // Navigate to URL1 and snapshot
     mgr.navigate(url1, wait_until).await?;
@@ -8138,11 +8184,6 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let defer_url =
         defer_url_until_controls || (url.is_some() && session_setup_pending(state).await);
 
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
-    state.refs_target = None;
-    state.webmcp.clear_invocations();
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let result = mgr
@@ -8150,6 +8191,12 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
             .await?;
         (result, mgr.active_session_id()?.to_string())
     };
+    // Only now: a tab that never opened left the caller on the page its refs and frame describe.
+    state.ref_map.begin_snapshot();
+    state.active_iframe_sessions.clear();
+    state.active_frame_id = None;
+    state.refs_target = None;
+    state.webmcp.clear_invocations();
 
     apply_session_setup(state, &new_session_id).await?;
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -8287,7 +8334,9 @@ async fn enter_tab(state: &mut DaemonState, label: &str) -> Result<(), String> {
 /// frame that session parked on it, else none; and drops what was parked for tabs that have closed.
 fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
     let back = state.parked_tabs.remove(label).filter(|p| Some(&p.target) == now.as_ref());
-    let (refs, frame) = back.map_or_else(|| (RefMap::new(), None), |p| (p.refs, p.frame));
+    let (mut refs, frame) = back.map_or_else(|| (RefMap::new(), None), |p| (p.refs, p.frame));
+    // Numbers go on from wherever the browser has reached: a session's old `@e3` must never come to name a new element.
+    refs.set_next_ref_num(refs.next_ref_num().max(state.ref_map.next_ref_num()));
     state.ref_map = refs;
     state.active_frame_id = frame;
     state.refs_target = now;
@@ -9598,8 +9647,7 @@ async fn handle_vitals(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     // full page load the observers can capture.
     let target = cmd.get("url").and_then(|v| v.as_str()).map(String::from);
     if let Some(url) = target {
-        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        let _ = mgr.navigate(&url, WaitUntil::Load).await?;
+        navigate_active_page(state, &url, WaitUntil::Load).await?;
     } else {
         handle_reload(state).await?;
     }
@@ -10586,6 +10634,7 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
                 .per_browser.ref_map
                 .get(&ref_id)
                 .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+            super::element::ref_still_in_its_document(&mgr.client, &session_id, &ref_id, entry, &state.per_browser.iframe_sessions).await?;
             let backend_node_id = entry
                 .backend_node_id
                 .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
@@ -13501,6 +13550,9 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     } = cred;
 
     let auth_timeout_ms = state.timeout_ms(cmd);
+    if !no_navigate {
+        navigate_active_page(state, &url, AUTH_LOGIN_WAIT_UNTIL).await?;
+    }
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
     let expected_origin = if no_navigate {
         let origin = auth_login_origin(&url, "credential")?;
@@ -13518,7 +13570,6 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         super::element::set_active_frame(None);
         Some(origin)
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
         if url_override.is_some() {
             // A caller-chosen page on the credential's origin may redirect
             // elsewhere; the secret is typed only where it was stored for.
@@ -15367,6 +15418,16 @@ mod tests {
         assert_eq!(auth_challenge_answer(Some("Server"), Some(&credentials)), json!({ "response": "CancelAuth" }));
         assert_eq!(auth_challenge_answer(None, Some(&credentials))["response"], "CancelAuth", "unknown is not the proxy");
         assert_eq!(auth_challenge_answer(Some("Proxy"), None)["response"], "CancelAuth");
+    }
+
+    /// With nowhere to go a history step changes nothing, so a command that waited for it would only run out its time.
+    #[test]
+    fn a_history_step_past_either_end_is_nothing_to_wait_for() {
+        assert!(history_has_step(1, 2, -1));
+        assert!(!history_has_step(0, 2, -1));
+        assert!(history_has_step(0, 2, 1));
+        assert!(!history_has_step(1, 2, 1));
+        assert!(!history_has_step(0, 0, 1));
     }
 
     #[test]

@@ -722,7 +722,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
 /// a page's `?ascending=false`) it is that call's own setting.
 /// The key a value sits under in a call: a query's or a form's name, a JSON body's last key. None for a path piece or
 /// a whole address, which name no field.
-fn key_of(loc: &Loc) -> Option<String> {
+pub fn key_of(loc: &Loc) -> Option<String> {
     match loc {
         Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
         Loc::Part(k, p) if p.is_empty() => Some(k.clone()),
