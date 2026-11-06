@@ -44,6 +44,8 @@ pub struct RouteClient {
     target: Option<(String, String)>,
     /// Whether the route writes: a read may be healed and retried, a write only when it sent nothing.
     writes: bool,
+    /// Someone saw a call of the route change the site, whatever the rule reads of its requests ([`Ledger::of_route`]).
+    judged_write: bool,
     /// Whose rule every request of the call is held to: whose route this is.
     egress: crate::egress::Egress,
 }
@@ -51,7 +53,15 @@ pub struct RouteClient {
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, egress: Default::default() }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
+    }
+
+    /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
+    /// though the rule reads its requests as reads: its target is a commit, never sent twice by a retry or a heal.
+    pub fn with_judged_write(mut self, judged: bool) -> Self {
+        self.judged_write = judged;
+        self.writes |= judged;
+        self
     }
 
     /// Holds every request the call makes to `egress`: its steps, their redirects and the addresses they resolve to.
@@ -205,12 +215,12 @@ impl RouteClient {
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
-        self.writes = route_writes(&self.graph);
+        self.writes = self.judged_write || route_writes(&self.graph);
         // Every step the route says enough about is checked against the call's rule before any is sent: a step the
         // rule refuses fails the call with nothing sent, not after the steps before it ran.
         for (n, s) in self.graph.steps.iter().enumerate() {
             if let Err(e) = self.egress.template(&s.url) {
-                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of(&self.graph));
+                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of_route(&self.graph, self.judged_write));
             }
         }
         // Target-first: the chain's job is to mint the session, and a warm jar
@@ -349,7 +359,7 @@ impl RouteClient {
                 session_steps.insert(step.exchange, serves);
             }
         }
-        let mut ledger = Ledger::of(graph);
+        let mut ledger = Ledger::of_route(graph, self.judged_write);
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to(self.egress) {
                 Ok(t) => Box::new(t),

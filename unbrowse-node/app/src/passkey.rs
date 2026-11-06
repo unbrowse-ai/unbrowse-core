@@ -687,7 +687,7 @@ fn holds_scripts_in(dir: &Path, site: &str) -> bool {
 /// Refuses the node's authenticator to `site`'s browser while a tab an agent's script ran in is open there: what the
 /// script left behind (a timer, a listener) could ask the authenticator once it holds a passkey.
 fn no_script_left_behind(site: &str, browser: &Browser) -> Result<(), String> {
-    if matches!(browser, Browser::Node) && crate::browse::scripted_sites().iter().any(|s| fits(s, site)) {
+    if matches!(browser, Browser::Node) && crate::browse::script_may_have_run_on_any(|s| fits(s, site)) {
         return Err(format!(
             "an agent's script ran in a tab of {}'s browser, and what it left there could ask for a passkey: the node brings no passkey to it until those tabs are closed",
             site_of(site)
