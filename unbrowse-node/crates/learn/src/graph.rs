@@ -12,7 +12,9 @@
 //! | Computed | no                 | no: made by page code, so the step needs a browser |
 //!
 //! From a single trace, a value with no source can't yet be told apart as constant or
-//! computed: it is `Unconfirmed`, and the graph is provisional until a second sighting.
+//! computed: it is `Unconfirmed`, and the graph is provisional: built from two traces, it settles. The node walks a
+//! page once, so its routes settle the mark another way: the site taking the value on a second day
+//! (`store::RouteStats::sighted`), which says the route works and leaves the value's class as it is.
 //!
 //! Two kinds of value are read from the walk as a whole rather than one slot at a time. An id the
 //! page's own code made up for the call (an upload's id read off the clock) is `Fresh`: made anew on
