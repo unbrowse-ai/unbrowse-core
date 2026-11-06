@@ -25,6 +25,20 @@ use crate::sync::Locked;
 pub struct Walk {
     pub url: String,
     pub trace: Trace,
+    /// When it was walked: the oldest go first (`keep_walk`).
+    pub at: std::time::Instant,
+}
+
+/// How many walks are held for the owner to choose from: each is a whole trace, bodies and all, and nothing else lets one go.
+const WALKS_KEPT: usize = 16;
+
+/// Keeps `walk`, and only the newest `WALKS_KEPT`. A choice made from one let go says it has expired.
+fn keep_walk(walks: &mut HashMap<String, Walk>, id: String, walk: Walk) {
+    walks.insert(id, walk);
+    while walks.len() > WALKS_KEPT {
+        let Some(oldest) = walks.iter().min_by_key(|(_, w)| w.at).map(|(id, _)| id.clone()) else { return };
+        walks.remove(&oldest);
+    }
 }
 
 /// The walks the owner is choosing from, and the last pictures of the walks (`frames`).
@@ -280,7 +294,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         tx: None,
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
-    walks.0.locked().insert(id.clone(), Walk { url: url.to_string(), trace });
+    keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, at: std::time::Instant::now() });
     Ok(view)
 }
 
@@ -3048,6 +3062,18 @@ mod tests {
         assert_eq!((now.flow, now.sent, now.at), (90.0, 90.0, 50));
         Marks { sent: 95.0, ..now }.write(site);
         assert_eq!(Marks::read(site).sent, 95.0, "and marks still move on");
+    }
+
+    /// A node up for months walks thousands of pages: only the newest are held, each a whole trace in memory.
+    #[test]
+    fn only_the_newest_walks_stay_in_memory() {
+        let mut walks = HashMap::new();
+        for n in 0..(WALKS_KEPT + 5) {
+            let trace = Trace { exchanges: Vec::new(), inputs: Vec::new() };
+            keep_walk(&mut walks, format!("w{n}"), Walk { url: String::new(), trace, at: std::time::Instant::now() + std::time::Duration::from_secs(n as u64) });
+        }
+        assert_eq!(walks.len(), WALKS_KEPT);
+        assert!(!walks.contains_key("w0") && walks.contains_key(&format!("w{}", WALKS_KEPT + 4)));
     }
 
     use super::*;
