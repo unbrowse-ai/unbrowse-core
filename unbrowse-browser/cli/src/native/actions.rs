@@ -266,6 +266,17 @@ impl HarContentMode {
 const HAR_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 const HAR_MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Requests `network requests` can list. Tracking never switches off once on, and a stream keeps it on for the daemon's
+/// life, so what it keeps has to have an end: each entry holds its headers and POST body.
+const MAX_TRACKED_REQUESTS: usize = 5_000;
+
+/// Add a request, dropping the oldest tenth when full so the list isn't shifted for every request.
+fn track_request(requests: &mut Vec<TrackedRequest>, request: TrackedRequest) {
+    if requests.len() >= MAX_TRACKED_REQUESTS {
+        requests.drain(..MAX_TRACKED_REQUESTS / 10);
+    }
+    requests.push(request);
+}
 
 pub struct RouteEntry {
     pub url_pattern: String,
@@ -2548,7 +2559,7 @@ impl DaemonState {
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_millis() as u64)
                                         .unwrap_or(0);
-                                    self.tracked_requests.push(TrackedRequest {
+                                    track_request(&mut self.tracked_requests, TrackedRequest {
                                         url,
                                         method,
                                         headers,
@@ -18287,6 +18298,32 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(state.mouse_state.x, 0.0);
         assert_eq!(state.mouse_state.y, 0.0);
         assert_eq!(state.mouse_state.buttons, 0);
+    }
+
+    /// A daemon with a stream tracks requests for as long as it runs. What it keeps stays bounded, and the newest stay.
+    #[test]
+    fn tracked_requests_stay_bounded_and_keep_the_newest() {
+        let mut requests = Vec::new();
+        for n in 0..super::MAX_TRACKED_REQUESTS * 3 {
+            super::track_request(
+                &mut requests,
+                super::TrackedRequest {
+                    url: String::new(),
+                    method: "GET".to_string(),
+                    headers: serde_json::Value::Null,
+                    timestamp: 0,
+                    resource_type: "Fetch".to_string(),
+                    request_id: n.to_string(),
+                    post_data: None,
+                    status: None,
+                    response_headers: None,
+                    mime_type: None,
+                },
+            );
+        }
+        assert!(requests.len() <= super::MAX_TRACKED_REQUESTS);
+        let newest = (super::MAX_TRACKED_REQUESTS * 3 - 1).to_string();
+        assert_eq!(requests.last().unwrap().request_id, newest);
     }
 
     #[test]
