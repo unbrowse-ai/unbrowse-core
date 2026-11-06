@@ -849,6 +849,12 @@ fn sends_value(e: &Exchange, value: &str) -> bool {
         || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
 }
 
+/// Whether a call's answer says `value` back.
+fn says_back(e: &Exchange, value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    !v.is_empty() && e.response_body.as_deref().is_some_and(|b| b.to_lowercase().contains(&v))
+}
+
 /// The words of a call's path: each piece split at its punctuation and its case changes (`/api/v1/getMarket_v2` is
 /// api, v1, get, market, v2).
 fn path_words(path: &str) -> Vec<String> {
@@ -927,6 +933,12 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str) -> Option<String> {
+    // A page asked for something is answered by a call that asks the site for it or says it back. One that does
+    // neither (a config, a set of flags, an ad slot) answers the same whatever the page was asked, so it answers
+    // none of it. The page itself is held to what it shows, below.
+    if !asked.is_empty() && !e.is_main_document() && !asked.iter().any(|v| sends_value(e, v) || says_back(e, v)) {
+        return Some(format!("it never sends or says back \"{}\"", asked.join("\" or \"")));
+    }
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
     if !h.has_shapes() {
@@ -2671,6 +2683,43 @@ mod tests {
         let asked = vec![v.to_string()];
         let scores = rule_scores(&trace, &view, goal, &asked, &[]);
         assert_eq!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(2));
+    }
+
+    /// A page asked for a value is answered by a call that sends it or says it back. A call that does neither (a
+    /// config, a set of flags, an ad slot) answers the same whatever the page asked, so it is never kept for it, even
+    /// when its name is the goal's and it answers with a list. The page itself is held to what it shows.
+    #[test]
+    fn a_call_that_never_carries_the_asked_value_never_answers_the_page() {
+        let ex = |url: &str, answer: &str, doc: bool| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), if doc { "text/html" } else { "application/json" }.into())],
+            response_body: Some(answer.into()),
+            response_mime: if doc { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let page = "https://news.example/search?q=climate";
+        let goal = "search articles";
+        let asked = vec!["climate".to_string()];
+        let flags: String = (0..8).map(|i| format!(r#"{{"name":"SearchBeta{i}","article":"on","enabled":true}}"#)).collect::<Vec<_>>().join(",");
+        let config = ex("https://news.example/api/search-articles/flags", &format!(r#"{{"articles":[{flags}]}}"#), false);
+        assert!(fails_goal(&config, goal, page, &asked, "").is_some_and(|why| why.contains("never sends or says back")));
+        // The call that asks for it, and one that says it back (results fetched by a token the page was handed).
+        let asks = ex("https://news.example/api/search?q=climate", r#"{"articles":[{"title":"x"}]}"#, false);
+        let says = ex("https://news.example/api/results/af93", r#"{"articles":[{"title":"Climate talks"}]}"#, false);
+        assert_eq!(fails_goal(&asks, goal, page, &asked, ""), None);
+        assert_eq!(fails_goal(&says, goal, page, &asked, ""), None);
+        // Nothing asked: the rule says nothing.
+        assert_eq!(fails_goal(&config, goal, "https://news.example/search", &[], ""), None);
+        // Of a walk holding only the config and the page, the config is never the pick.
+        let trace = Trace { exchanges: vec![ex(page, "<html><body>results load here</body></html>", true), config.clone()], inputs: Vec::new() };
+        let view = view_of("t", page, "news.example", &trace, 0);
+        let scores = rule_scores(&trace, &view, goal, &asked, &[]);
+        assert_ne!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(1));
     }
 
     /// Without Clef the walk finds the caller's values in the path: a piece with a space, or one the page hands on to
