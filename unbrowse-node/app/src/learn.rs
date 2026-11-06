@@ -480,7 +480,10 @@ fn said_back(segs: &[String], answering: &[&Exchange]) -> std::collections::BTre
             continue;
         }
         let sent: Vec<String> = unbrowse_learn::slots::slots(e).into_iter().filter(|s| !matches!(s.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_))).map(|s| s.value.to_lowercase()).collect();
-        let carried = |v: &str| sent.iter().any(|s| s == v || s.split('/').any(|p| p == v));
+        // The page's whole path handed on as one value (`path=/search`, an ad slot naming where it shows) is the
+        // page's address, not a value read off it: its pieces are carried only by values of their own.
+        let address = segs.iter().filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect::<Vec<_>>().join("/");
+        let carried = |v: &str| sent.iter().filter(|s| !(s.contains('/') && s.trim_matches('/') == address)).any(|s| s == v || s.split('/').any(|p| p == v));
         let is_leaf = |v: &str| leaves.iter().any(|l| l == v);
         for (i, seg) in segs.iter().enumerate() {
             let piece = seg.to_lowercase();
@@ -2726,6 +2729,31 @@ mod tests {
         let view = view_of("t", page, "news.example", &trace, 0);
         let scores = rule_scores(&trace, &view, goal, &asked, &[]);
         assert_ne!(rule_pick(&trace, &view, goal, &asked, scores).map(|(i, _)| i), Ok(1));
+    }
+
+    /// A call that hands on the page's whole path as one value (`path=/search`: an ad slot saying where it shows) and
+    /// answers with the same word reports the page's address: the site's route word stays a route word, never an input
+    /// the page was asked for.
+    #[test]
+    fn the_page_path_handed_on_whole_is_no_input() {
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            return;
+        }
+        let call = |url: &str, answer: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let slot = call("https://ads.example/request/page/json/?path=%2Fsearch&site=films-web", r#"{"page":{"path":"/search","type":"search","slots":[{"kind":"search"},{"kind":"top"}]}}"#);
+        let trace = Trace { exchanges: vec![slot.clone()], inputs: Vec::new() };
+        assert!(path_inputs("https://films.example/search?search=alien", "search titles", &trace).0.is_empty());
     }
 
     /// A search is answered by its results: a list, or an answer that says back what was searched. A call that
