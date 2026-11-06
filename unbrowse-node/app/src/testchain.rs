@@ -61,7 +61,7 @@ impl Anvil {
 
     async fn started(chain_id: u64, fork: Option<&str>) -> Anvil {
         let port = free_port();
-        let bin = store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX));
+        let bin = unbrowse_files::private::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX));
         let mut cmd = Command::new(bin);
         if let Some(rpc) = fork {
             cmd.args(["--fork-url", rpc]);

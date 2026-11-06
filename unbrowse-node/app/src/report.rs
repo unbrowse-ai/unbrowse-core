@@ -723,7 +723,7 @@ impl Known {
 
     /// This machine's: `node_name` is the name the node goes by (the machine's).
     pub fn here(node_name: &str) -> Self {
-        let home = store::user_home();
+        let home = unbrowse_files::private::user_home();
         let mut k = vec![(home.to_string_lossy().to_string(), "~")];
         if let Some(user) = home.file_name().map(|u| u.to_string_lossy().to_string()) {
             k.push((user, "[user]"));

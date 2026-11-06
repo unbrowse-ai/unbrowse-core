@@ -39,8 +39,8 @@ pub const Settings = struct {
     auto_stake_unb: f64 = 0,
     /// The most USDC the node spends a day on checks of routes its agent picked to verify but doesn't use.
     check_budget_usdc: f64 = 0.10,
-    /// The node takes the bounty steps for the owner as its agent judges (spec §88): on unless turned off.
-    bounty_auto: bool = true,
+    /// The node takes the bounty steps for the owner as its agent judges (spec §88): off until the owner turns them on.
+    bounty_auto: bool = false,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -366,6 +366,25 @@ pub const Res = enum {
     pub fn body(r: Res) []const u8 {
         return if (r == .activity) "{\"limit\":500}" else "{}";
     }
+};
+
+/// One route an `unbrowse://` link names: this node's own, or another's (`listed_as`, in its lister's words).
+pub const LinkRoute = struct {
+    pub const Listed = struct { site: []const u8 = "", what: []const u8 = "" };
+    id: []const u8 = "",
+    what: []const u8 = "",
+    remote: bool = false,
+    fee: f64 = 0,
+    contributor: []const u8 = "",
+    listed_as: Listed = .{},
+};
+
+/// What the node answers for a link.
+pub const LinkPreview = struct {
+    link: []const u8 = "",
+    site: []const u8 = "",
+    routes: []const LinkRoute = &.{},
+    unavailable: ?[]const u8 = null,
 };
 
 pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };

@@ -147,9 +147,15 @@ sol!(
 /// program changes, and checked against the prover's own answer in the prover's tests.
 pub const LEAK_PROGRAM: &str = include_str!("../../prover/program.vkey");
 
-/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one.
+/// Whether the operator asked for SP1's mock leak verifier (`UNBROWSE_LEAK_VERIFIER=mock`).
+fn leak_mock_asked() -> bool {
+    std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
+}
+
+/// Whether this devnet proves leaks with SP1's mock verifier rather than its Groth16 one: when asked, and in the node's
+/// own tests. Only a devnet's deploy reads it; a shared network's refuses the mock (`deploy::shared_leak_verifier`).
 fn leak_mock() -> bool {
-    cfg!(test) || std::env::var("UNBROWSE_LEAK_VERIFIER").is_ok_and(|v| v.trim() == "mock")
+    cfg!(test) || leak_mock_asked()
 }
 
 sol!(
@@ -454,6 +460,7 @@ pub struct Deployment {
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
+    /// A live network is never judged by it: the node reads what runs there (`conform`).
     #[serde(default)]
     pub code: String,
 }
@@ -505,6 +512,10 @@ fn code_hash() -> String {
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
+    // Every contract a deployment makes: `deploy_as` deploys Bounties with every Settlement, and V4UnbPool where a v4
+    // pool backs it, so a change to either is a new devnet too.
+    all.extend_from_slice(&Bounties::BYTECODE);
+    all.extend_from_slice(&V4UnbPool::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 
@@ -628,7 +639,7 @@ async fn answers(n: &arc::Network) -> bool {
 }
 
 fn anvil_bin() -> PathBuf {
-    crate::store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
+    unbrowse_files::private::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub(crate) fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
@@ -767,7 +778,8 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN).await?;
+        let verifier = if leak_mock() { LeakVerifier::Mock } else { LeakVerifier::Groth16 };
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, &DEVNET_OPEN, verifier).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.locked() = Some(d.clone());
         Ok(d)
@@ -825,6 +837,7 @@ macro_rules! send {
 }
 
 mod network;
+mod conform;
 mod amounts;
 mod deploy;
 mod gas;

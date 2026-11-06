@@ -44,6 +44,8 @@ pub struct RouteClient {
     target: Option<(String, String)>,
     /// Whether the route writes: a read may be healed and retried, a write only when it sent nothing.
     writes: bool,
+    /// Someone saw a call of the route change the site, whatever the rule reads of its requests ([`Ledger::of_route`]).
+    judged_write: bool,
     /// Whose rule every request of the call is held to: whose route this is.
     egress: crate::egress::Egress,
 }
@@ -51,7 +53,15 @@ pub struct RouteClient {
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, egress: Default::default() }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default() }
+    }
+
+    /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
+    /// though the rule reads its requests as reads: its target is a commit, never sent twice by a retry or a heal.
+    pub fn with_judged_write(mut self, judged: bool) -> Self {
+        self.judged_write = judged;
+        self.writes |= judged;
+        self
     }
 
     /// Holds every request the call makes to `egress`: its steps, their redirects and the addresses they resolve to.
@@ -121,16 +131,6 @@ impl RouteClient {
         self
     }
 
-    /// Keeps the browser's per-site profiles under `dir` rather than the node's own, so a heal walks in a profile no
-    /// one else's browsing has touched.
-    pub fn with_profiles(mut self, dir: impl Into<PathBuf>) -> Self {
-        let dir = dir.into();
-        if let Some(b) = self.browser.as_mut() {
-            b.profile = Some(dir.join(&b._host).to_string_lossy().into_owned());
-        }
-        self
-    }
-
     /// Walks in a browser already running, at its DevTools address, rather than launching one: the site's profile
     /// can only be open in one browser at a time.
     pub fn with_cdp(mut self, endpoint: Option<String>) -> Self {
@@ -158,7 +158,7 @@ impl RouteClient {
         // A graph a newer node saved is left for it.
         if unbrowse_files::GRAPH.writable(&path).is_ok() {
             if let Ok(json) = unbrowse_files::GRAPH.to_vec(&self.graph) {
-                let _ = write_private(&path, &json);
+                let _ = unbrowse_files::private::write(&path, &json);
             }
         }
     }
@@ -186,8 +186,8 @@ impl RouteClient {
                 return;
             }
             if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&self.jar) {
-                let _ = write_private(&path, &json);
-                let _ = narrow(dir);
+                let _ = unbrowse_files::private::write(&path, &json);
+                let _ = unbrowse_files::private::narrow(dir);
             }
         }
     }
@@ -215,12 +215,12 @@ impl RouteClient {
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
-        self.writes = route_writes(&self.graph);
+        self.writes = self.judged_write || route_writes(&self.graph);
         // Every step the route says enough about is checked against the call's rule before any is sent: a step the
         // rule refuses fails the call with nothing sent, not after the steps before it ran.
         for (n, s) in self.graph.steps.iter().enumerate() {
             if let Err(e) = self.egress.template(&s.url) {
-                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of(&self.graph));
+                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of_route(&self.graph, self.judged_write));
             }
         }
         // Target-first: the chain's job is to mint the session, and a warm jar
@@ -359,7 +359,7 @@ impl RouteClient {
                 session_steps.insert(step.exchange, serves);
             }
         }
-        let mut ledger = Ledger::of(graph);
+        let mut ledger = Ledger::of_route(graph, self.judged_write);
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to(self.egress) {
                 Ok(t) => Box::new(t),
@@ -616,71 +616,6 @@ pub fn secure_context(url: &url::Url) -> bool {
     }
 }
 
-/// Writes a file only its owner can read or change (0600), in a folder only its owner can enter (0700) when the
-/// folder is made here: session jars, routes and the activity record hold the owner's sessions and what was done with
-/// them. Written beside the file and moved over it, so a reader never sees half of it, and each write has its own
-/// temporary file: two writers of one record never write into the same one, so whichever renames last leaves a whole
-/// record, never a torn one.
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        private_dir(dir)?;
-    }
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-    let mut f = private_file(&tmp, false)?;
-    f.write_all(bytes)?;
-    drop(f);
-    std::fs::rename(&tmp, path)
-}
-
-/// A folder only its owner may enter, made if it isn't there (a folder already there keeps its mode; [`narrow`]
-/// narrows one the caller owns).
-pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(dir)
-}
-
-/// Narrows a folder the node keeps its own state in to its owner alone (0700): one made before the node made its
-/// folders private.
-pub fn narrow(dir: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-/// Opens a file only its owner may read or change: emptied first, or appended to when `append`.
-pub fn private_file(path: &std::path::Path, append: bool) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true);
-    if append {
-        o.append(true);
-    } else {
-        o.write(true).truncate(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        o.mode(0o600);
-        let f = o.open(path)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(f)
-    }
-    #[cfg(not(unix))]
-    o.open(path)
-}
-
 /// Whether a call in a heal's fresh walk is the route's target again: the same method, on the route's own origin,
 /// at a path that still holds the route's distinctive fragment. A call on another host the page also made is never
 /// it, however its path reads.
@@ -884,9 +819,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[allow(dead_code)]
-    fn loc_is_public(_: Loc) {}
-
     fn runner(home: &str) -> Runner {
         Runner {
             transport: Box::new(HttpFetch::new().unwrap()),
@@ -1010,7 +942,7 @@ mod tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join("shop.example.json")), 0o600);
         assert_eq!(mode(&dir), 0o700, "a folder kept before is narrowed");
-        write_private(&dir.join("new/inner.json"), b"{}").unwrap();
+        unbrowse_files::private::write(&dir.join("new/inner.json"), b"{}").unwrap();
         assert_eq!(mode(&dir.join("new")), 0o700);
         let _ = std::fs::remove_dir_all(&dir);
     }

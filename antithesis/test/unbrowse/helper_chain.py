@@ -61,6 +61,22 @@ def _type(i):
     return i["type"]
 
 
+class Out(tuple):
+    """A call's results, by the names the ABI gives them: a contract that adds, drops or reorders a result then breaks
+    the read that names it (AttributeError), instead of shifting every later value into the wrong name."""
+
+    def __new__(cls, outputs, values):
+        out = super().__new__(cls, values)
+        out._names = {o["name"]: v for o, v in zip(outputs, values) if o.get("name")}
+        return out
+
+    def __getattr__(self, name):
+        try:
+            return self.__dict__["_names"][name]
+        except KeyError:
+            raise AttributeError(f"no result named {name!r}; the call gives {sorted(self.__dict__['_names'])}") from None
+
+
 class Contract:
     def __init__(self, name, address):
         self.address = address
@@ -78,7 +94,7 @@ class Contract:
         item = self.fns[fn]
         data = "0x" + keccak256(_sig(item).encode())[:4].hex() + "".join(_word(a) for a in args)
         out = rpc("eth_call", [{"to": self.address, "data": data}, block])
-        return _decode([o["type"] for o in item["outputs"]], bytes.fromhex(out[2:]))
+        return Out(item["outputs"], _decode([o["type"] for o in item["outputs"]], bytes.fromhex(out[2:])))
 
     def estimate(self, fn, sender, *args):
         """The gas `fn` takes from `sender`, or the error the node would get sending it."""

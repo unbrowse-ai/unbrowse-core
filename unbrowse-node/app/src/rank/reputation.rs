@@ -332,9 +332,9 @@ fn mass((p, f): (f64, f64)) -> Vec<f64> {
 }
 
 /// The route an entry is an entry of: its site and the words of what it does, in any order and case, as a goal
-/// finds it (`api::goal_words`).
+/// finds it (`unbrowse_learn::goal::words`).
 fn route_key(site: &str, what: &str) -> (String, BTreeSet<String>) {
-    (site.to_lowercase(), crate::api::goal_words(what))
+    (site.to_lowercase(), unbrowse_learn::goal::words(what))
 }
 
 /// The payment graph: who each wallet reaches in one edge.
@@ -736,7 +736,7 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
 /// Two numbers in [0, 1) for a pick: whether it explores, and which unverified entry.
 pub fn draws() -> (f64, f64) {
     let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
+    getrandom::fill(&mut b).expect("the OS gives no randomness");
     let unit = |x: [u8; 8]| (u64::from_le_bytes(x) >> 11) as f64 / (1u64 << 53) as f64;
     (unit(b[..8].try_into().unwrap()), unit(b[8..].try_into().unwrap()))
 }

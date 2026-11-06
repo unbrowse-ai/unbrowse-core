@@ -287,7 +287,11 @@ the sender. Each fee splits:
    own, cooling included, from zero, with no price, floor or target (spec §85). Half of every claim of a wallet
    that lists is swapped for UNB through the pool and staked on the routes the claim's lines came from, pro rata to
    what each paid (R6.8, R6.9). A wallet that never lists (a host or seeder) is never withheld from.
-   A swap that would move the pool more than 1% isn't made; the claim is then paid in full and an event says why.
+   A swap that would move the pool more than 1% isn't made. The withheld half is then never paid out: it waits in
+   Settlement as USDC for the claim's routes (`heldOn`) until the wallet swaps it with `stakeHeld`, 0.5% of the
+   pool's USDC at a time, and a fraud proof forfeits it like a claim still vesting. Batching claims past the impact
+   limit therefore withholds exactly half all the same. The node runs `stakeHeld` from its claim loop
+   (`chain::stake_held`).
 2. **Vesting.** The rest vests for 14 epochs (`VEST_EPOCHS`). Until then a fraud proof could claw it back.
 3. **Withdrawing.** `withdrawVested` pays every vested claim out in Settlement USDC.
 

@@ -115,6 +115,22 @@ fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
 /// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
 /// together with an `IUnbPool` or a seed.
 #[test]
+fn a_shared_network_never_gets_the_mock_leak_verifier() {
+    // The mock takes empty proofs: on a network others share, anyone could forfeit any bond with it (audit H2, #178).
+    let e = shared_leak_verifier(true).unwrap_err();
+    assert!(e.contains("UNBROWSE_LEAK_VERIFIER=mock") && e.contains("Groth16"), "{e}");
+    assert_eq!(shared_leak_verifier(false).unwrap(), LeakVerifier::Groth16);
+    // And a deploy makes the mock only on a chain at this machine's loopback, whatever chain id it answers with: a
+    // devnet forked from a live network answers with that network's.
+    for local in ["http://127.0.0.1:8546", "http://localhost:8545", "http://LOCALHOST:1", "http://[::1]:8545", "http://127.0.0.2:8545"] {
+        assert!(loopback(&local.parse().unwrap()), "{local}");
+    }
+    for shared in ["https://rpc.testnet.arc.network", "http://10.0.0.1:8545", "http://0.0.0.0:8545", "http://127.0.0.1.example.com", "http://localhost.example.com"] {
+        assert!(!loopback(&shared.parse().unwrap()), "{shared}");
+    }
+}
+
+#[test]
 fn a_v4_pool_is_named_by_all_its_variables_or_none() {
     let net = &arc::ARC_MAINNET;
     let all: std::collections::HashMap<String, String> = [
@@ -267,6 +283,111 @@ async fn a_live_chain_refuses_what_only_a_devnet_does() {
     assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
     *chain.deployment.locked() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
     assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
+}
+
+/// A live network is judged by what runs on it, not by what its file records. A real deployment passes whatever its
+/// file says of its code; one byte of any contract it is made of, right code behind the wrong link, or the mock leak
+/// verifier, is refused. `cargo test -p unbrowse-node-app live_network_is_judged -- --ignored` (needs Anvil).
+#[tokio::test]
+#[ignore = "needs Anvil"]
+async fn a_live_network_is_judged_by_the_code_on_it() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("conform");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+
+    let refused = |r: Result<Deployment, Missing>, says: &str, what: &str| match r {
+        Err(Missing::Absent(why)) => assert!(why.contains(says), "{what}: {why}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    usable(&p, net, &d).await.expect("the deployment as made");
+    usable(&p, net, &Deployment { code: String::new(), ..d.clone() }).await.expect("a file that records no code");
+    usable(&p, net, &Deployment { code: "0xabcd".into(), ..d.clone() }).await.expect("what a file records of the code is no one's word");
+
+    // A file that names another contract as Settlement, recording the right code.
+    refused(usable(&p, net, &Deployment { settlement: d.domains, ..d.clone() }).await, "other contracts", "the wrong address");
+    // A file that names money elsewhere than Settlement does.
+    refused(usable(&p, net, &Deployment { pool: Address::repeat_byte(9), ..d.clone() }).await, "Settlement's pool", "another pool");
+    refused(usable(&p, net, &Deployment { usdc: Address::repeat_byte(9), ..d.clone() }).await, "Settlement's USDC", "another USDC");
+
+    let set_code = async |at: Address, code: &[u8]| {
+        let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (at, format!("0x{}", hex::encode(code)))).await.unwrap();
+    };
+    let s = LeanSettlement::new(d.settlement, &p);
+    let books = RouteStakes::new(s.stakes().call().await.unwrap(), &p);
+    let court = books.court().call().await.unwrap();
+    let verifier = FraudCourt::new(court, &p).verifier().call().await.unwrap();
+    let bounties = s.bounties().call().await.unwrap();
+    let breaks = conform::BountiesLinks::new(bounties, &p).breaks().call().await.unwrap();
+    let every = [
+        ("LeanSettlement", d.settlement),
+        ("Listings", s.listings().call().await.unwrap()),
+        ("FailureCap", s.failures().call().await.unwrap()),
+        ("RouteStakes", *books.address()),
+        ("FraudCourt", court),
+        ("SP1VerifierGroth16", verifier),
+        ("Domains", d.domains),
+        ("FixedDNSSEC", d.dnssec),
+        ("Bounties", bounties),
+        ("Breaks", breaks),
+        ("UnbPool", d.pool),
+    ];
+    for (name, at) in every {
+        let good = p.get_code_at(at).await.unwrap().to_vec();
+        assert!(conform::built_from(name, &good), "{name} as deployed");
+        // A comment changes the metadata and nothing else: not a different contract.
+        let mut comment = good.clone();
+        let (start, _) = *conform::expected(name).blank.last().unwrap();
+        comment[start + 8] ^= 1;
+        set_code(at, &comment).await;
+        usable(&p, net, &d).await.unwrap_or_else(|e| panic!("{name}, its metadata changed: {e:?}"));
+        // One byte of code.
+        let blank = &conform::expected(name).blank;
+        let open = (0..good.len()).find(|i| !blank.iter().any(|(s, l)| (*s..s + l).contains(i))).unwrap();
+        let mut changed = good.clone();
+        changed[open] ^= 1;
+        set_code(at, &changed).await;
+        refused(usable(&p, net, &d).await, "other contracts", name);
+        set_code(at, &good).await;
+    }
+
+    // The mock verifier, which takes empty proofs, behind the right court.
+    let good = p.get_code_at(verifier).await.unwrap().to_vec();
+    set_code(verifier, &SP1MockVerifier::DEPLOYED_BYTECODE).await;
+    refused(usable(&p, net, &d).await, "leak verifier", "the mock");
+    set_code(verifier, &good).await;
+
+    // The right code behind the wrong link: Settlement's immutable names books made for another Settlement. Its code
+    // is unchanged once blanked, and so are the books', so only the link can tell.
+    let signer = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
+    let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().unwrap();
+    let (juror_stake, ..) = DEVNET_OPEN.units(d.usdc_decimals).unwrap();
+    let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), EPOCH, verifier, program, juror_stake).send().await.unwrap().get_receipt().await.unwrap();
+    let other = r.contract_address.unwrap();
+    let good = p.get_code_at(d.settlement).await.unwrap().to_vec();
+    let at = books.address().to_vec();
+    let mut rewired = good.clone();
+    let mut swapped = 0;
+    for i in 0..good.len() - 20 {
+        if good[i..i + 20] == at[..] {
+            rewired[i..i + 20].copy_from_slice(other.as_slice());
+            swapped += 1;
+        }
+    }
+    assert!(swapped > 0, "Settlement holds the books' address in its code");
+    set_code(d.settlement, &rewired).await;
+    refused(usable(&p, net, &d).await, "route stakes' Settlement", "books made for another Settlement");
+    set_code(d.settlement, &good).await;
+    usable(&p, net, &d).await.expect("put back");
 }
 
 /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
@@ -745,6 +866,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let w = wallet(&chain, &keys).await.unwrap();
     assert_eq!((w.chain_id, w.deposit, w.bond, w.held), (net.chain_id, 1_000.0, STAKE, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
+    assert!(!leak_verifier_is_mock(&chain).await.unwrap(), "a shared network's court checks Groth16 proofs, even in the node's own tests");
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
     assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5);

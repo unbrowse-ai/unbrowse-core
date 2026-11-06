@@ -7,24 +7,16 @@
 //! - [`BrowserMint`]: the fork's browser loads the page, challenge included, and
 //!   the jar that came out is the session. Honest (spec §12): a real browser,
 //!   no stealth.
-//! - [`SolverMint`]: a paid solver service passes a Turnstile widget for the page
-//!   (spec §12 amended: allowed when no human is present).
 //! - A human handoff (the PRD's approval pattern) is the third backend an app
 //!   adds; it needs UI, so it lives above this crate.
 
-use std::collections::HashMap;
 use std::process::Command;
 
-use serde_json::json;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MintError {
     #[error("running the browser: {0}")]
     Browser(String),
-    #[error("the solver service: {0}")]
-    Solver(String),
-    #[error("request failed: {0}")]
-    Http(#[from] reqwest::Error),
 }
 
 /// A minted session: the cookie values a site's front door issued, and the
@@ -120,14 +112,40 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
     agent_browser_core::paths::find_installed_chrome()
 }
 
+/// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
+/// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
+/// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
+/// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
+/// folder of the node's.
+pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), String> {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
+            cmd.env_remove(&key);
+        }
+    }
+    let _ = std::fs::create_dir_all(home);
+    let config = home.join("browser-config.json");
+    if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
+        let fresh = home.join(format!("browser-config.json.{}", std::process::id()));
+        std::fs::write(&fresh, "{}").and_then(|_| std::fs::rename(&fresh, &config)).map_err(|e| format!("the node's browser has no settings: {e}"))?;
+    }
+    cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
+    Ok(())
+}
+
 /// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
 /// profile) goes with every command alike: a command that names a launch the browser isn't running, its profile left
 /// out included, relaunches it, and the page it had open is gone.
+/// It runs on the node's settings alone ([`on_its_own`]): its `close --all` and its sessions are the node's, never those
+/// of an agent-browser the user runs with their own settings.
 fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
     if let Some(p) = profile {
         cmd.args(["--profile", p]);
+    }
+    if let Err(e) = on_its_own(&mut cmd, &unbrowse_files::private::home()) {
+        eprintln!("   [mint] {e}");
     }
     if let Some(p) = chromium() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
@@ -496,6 +514,13 @@ impl BrowserMint {
                 if let Some(ua) = &self.user_agent {
                     args.push(format!("--user-agent={ua}"));
                 }
+                // Every name the browser resolves goes through the node's egress rule, so a page can't point a public
+                // name at the owner's loopback, intranet or metadata address (`learn::proxy`). The tunnel carries the
+                // browser's own TLS untouched, so the door still reads the handshake the identity above claims.
+                match crate::proxy::flags() {
+                    Some(flags) => args.extend(flags),
+                    None => eprintln!("[mint] the browser's egress proxy didn't start: pages resolve in the browser"),
+                }
                 args
             },
             settle_ms: 6_000,
@@ -572,7 +597,7 @@ impl Mint for BrowserMint {
             let snapshot = ab(&["snapshot"])?;
             let page = format!("{title}\n{snapshot}");
             if !title.trim().is_empty()
-                && !crate::solver::ChallengeSolver::is_challenge(200, &page)
+                && !is_challenge(200, &page)
                 && !page.contains("Verify you are human")
                 && !page.contains("Human Verification")
                 && !page.contains("Access Denied")
@@ -600,124 +625,26 @@ impl Mint for BrowserMint {
     }
 }
 
-/// A paid solver service as the door-passer for Cloudflare Turnstile widgets
-/// (spec §12 amended: allowed when no human is present). Solves the widget for
-/// the page and returns its token as the session's `cf-turnstile-response` —
-/// the form submission carries it.
-pub struct SolverMint {
-    /// CapSolver API key.
-    pub api_key: String,
-    /// The page's Turnstile sitekey (the `data-sitekey` of its widget).
-    pub site_key: String,
-    /// The service's base URL: `https://api.capsolver.com` in production.
-    pub api_base: String,
-    pub client: reqwest::blocking::Client,
-}
-
-impl SolverMint {
-    pub fn new(api_key: &str, site_key: &str) -> Self {
-        Self {
-            api_key: api_key.to_string(),
-            site_key: site_key.to_string(),
-            api_base: "https://api.capsolver.com".into(),
-            client: crate::tls::blocking().build().expect("a client"),
-        }
-    }
-}
-
-impl Mint for SolverMint {
-    fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
-        let created: serde_json::Value = self
-            .client
-            .post(format!("{}/createTask", self.api_base))
-            .json(&json!({
-                "clientKey": self.api_key,
-                "task": { "type": "AntiTurnstileTaskProxyLess", "websiteURL": url.as_str(), "websiteKey": self.site_key }
-            }))
-            .send()?
-            .error_for_status()?
-            .json()?;
-        let task_id = created
-            .pointer("/taskId")
-            .and_then(|t| t.as_u64())
-            .ok_or_else(|| MintError::Solver(format!("no taskId: {created}")))?;
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let result: serde_json::Value = self
-                .client
-                .post(format!("{}/getTaskResult", self.api_base))
-                .json(&json!({ "clientKey": self.api_key, "taskId": task_id }))
-                .send()?
-                .error_for_status()?
-                .json()?;
-            match result.pointer("/status").and_then(|s| s.as_str()) {
-                Some("ready") => {
-                    let token = result
-                        .pointer("/solution/token")
-                        .and_then(|t| t.as_str())
-                        .ok_or_else(|| MintError::Solver(format!("solved but no token: {result}")))?;
-                    let mut tokens = HashMap::new();
-                    tokens.insert("cf-turnstile-response".to_string(), token.to_string());
-                    return Ok(MintedSession { cookies: HashMap::new(), tokens });
-                }
-                Some("failed") => return Err(MintError::Solver(format!("task failed: {result}"))),
-                _ => {}
-            }
-        }
-        Err(MintError::Solver("timed out waiting for the solution".into()))
-    }
+/// Is this response the site's answer or a door? The two telltales: the
+/// Cloudflare interstitial title and the challenge page's own marker.
+fn is_challenge(status: u16, body: &str) -> bool {
+    status == 403
+        || status == 503
+        || body.contains("Just a moment")
+        || body.contains("Performing security verification")
+        || body.contains("_cf_chl_opt")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
-    /// A fake CapSolver: one task, ready on the second poll, whose token is the
-    /// widget's answer.
     #[test]
-    fn solver_mint_polls_until_the_token_is_ready() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let polls_get = polls.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async move {
-                let app = axum::Router::new()
-                    .route(
-                        "/createTask",
-                        axum::routing::post(|| async { axum::Json(json!({ "taskId": 42, "status": "processing" })) }),
-                    )
-                    .route(
-                        "/getTaskResult",
-                        axum::routing::post(move || {
-                            let polls = polls_get.clone();
-                            async move {
-                                if polls.fetch_add(1, Ordering::SeqCst) == 0 {
-                                    axum::Json(json!({ "status": "processing" }))
-                                } else {
-                                    axum::Json(json!({ "status": "ready", "solution": { "token": "tok_0123456789" } }))
-                                }
-                            }
-                        }),
-                    );
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                tx.send(addr).unwrap();
-                axum::serve(listener, app).await.unwrap();
-            });
-        });
-        let addr = rx.recv().unwrap();
-
-        let mut mint = SolverMint::new("test-key", "site-key");
-        mint.api_base = format!("http://{addr}");
-        let url: url::Url = "https://www.example.com/checkout".parse().unwrap();
-        let minted = mint.mint(&url).expect("the fake service solves it");
-        assert_eq!(
-            minted.tokens.get("cf-turnstile-response").map(String::as_str),
-            Some("tok_0123456789")
-        );
+    fn challenge_pages_are_detected() {
+        assert!(is_challenge(403, "<html>"));
+        assert!(is_challenge(200, "Just a moment..."));
+        assert!(is_challenge(200, "window._cf_chl_opt = {cType: 'managed'}"));
+        assert!(!is_challenge(200, "{\"items\":[]}"));
     }
 
     /// The capture log of a passing visit: the site sets a cookie, and the

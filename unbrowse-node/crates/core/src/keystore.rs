@@ -240,21 +240,8 @@ fn made_file_owner() -> Option<u32> {
 
 /// Writes `secret` as hex to `path`, through a temporary file only its owner can read.
 fn write_file(path: &std::path::Path, secret: &[u8]) -> Result<(), KeystoreError> {
-    use std::io::Write;
-    let err = |e: std::io::Error| KeystoreError::Unavailable(format!("{}: {e}", path.display()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    // Windows keeps a file in the user's profile to that user already.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let mut f = open.open(&tmp).map_err(err)?;
-    f.write_all(Zeroizing::new(hex::encode(secret)).as_bytes()).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    unbrowse_files::private::write(path, Zeroizing::new(hex::encode(secret)).as_bytes())
+        .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", path.display())))
 }
 
 /// In-memory store for tests.

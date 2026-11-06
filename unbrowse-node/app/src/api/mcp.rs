@@ -31,7 +31,7 @@ pub(super) fn in_mcp_session(headers: &HeaderMap, mut args: Value) -> Value {
 /// A fresh MCP session id: what each client that connects is told at `initialize` and sends on every request after.
 pub(super) fn new_mcp_session() -> String {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS gives no randomness");
     hex::encode(bytes)
 }
 
