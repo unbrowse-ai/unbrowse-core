@@ -627,7 +627,7 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
     let id: String = format!("{}-{}", listing.route_id, &digest[..digest.len().min(12)]).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let what = format!("{} {}", recipe.method, recipe.endpoint);
-    let mut route = store::Route::from_graph(id, what, recipe.root.clone(), Graph { steps, provisional: false }).ok_or("the body has no target step")?;
+    let mut route = store::Route::from_graph(id, what, recipe.root.clone(), Graph { steps, provisional: false, page_origin: unbrowse_learn::graph::origin_of(&recipe.root) }).ok_or("the body has no target step")?;
     if route.site != recipe.site || route.site != listing.site {
         return Err("the body calls another site than its listing names".into());
     }

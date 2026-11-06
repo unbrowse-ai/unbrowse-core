@@ -269,14 +269,25 @@ pub fn replay_reseeded(
 }
 
 /// A step the browser made from the page's script (it answered with data) goes out the way a script's call does:
-/// asking for JSON, as a CORS fetch, with the page's origin on anything but a GET. The transport's defaults describe a
-/// navigation, and an API that checks the request's shape refuses a navigation-shaped POST. Headers the route itself
-/// sets win.
-fn script_shape(step: &Step, url: &url::Url, headers: &mut Vec<(String, String)>) {
+/// asking for JSON, as a CORS fetch, from the page it was learned on (`page`, its origin; the call's own when the
+/// graph doesn't say), with that origin on anything but a GET. The transport's defaults describe a navigation, an API
+/// that checks the request's shape refuses a navigation-shaped POST, and an API another host serves for the page
+/// (`search.site.example` for `www.site.example`) answers a call that says it comes from itself with nothing.
+/// Headers the route itself sets win.
+fn script_shape(step: &Step, url: &url::Url, page: Option<&str>, headers: &mut Vec<(String, String)>) {
     if step.response_shape.is_none() {
         return;
     }
-    let origin = url.origin().ascii_serialization();
+    let own = url.origin().ascii_serialization();
+    let origin = page.map(String::from).unwrap_or_else(|| own.clone());
+    let site = |o: &str| url::Url::parse(o).ok().and_then(|u| u.host_str().map(crate::identity::site_of));
+    let fetch_site = if origin == own {
+        "same-origin"
+    } else if site(&origin).is_some() && site(&origin) == site(&own) {
+        "same-site"
+    } else {
+        "cross-site"
+    };
     let mut add = |k: &str, v: String| {
         if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
             headers.push((k.to_string(), v));
@@ -285,7 +296,7 @@ fn script_shape(step: &Step, url: &url::Url, headers: &mut Vec<(String, String)>
     add("accept", "application/json, text/plain, */*".into());
     add("sec-fetch-dest", "empty".into());
     add("sec-fetch-mode", "cors".into());
-    add("sec-fetch-site", "same-origin".into());
+    add("sec-fetch-site", fetch_site.into());
     add("referer", format!("{origin}/"));
     if step.method != "GET" {
         add("origin", origin);
@@ -348,7 +359,7 @@ pub fn replay_ledgered(
         if !cookies.is_empty() {
             headers.push(("cookie".into(), cookies.join("; ")));
         }
-        script_shape(step, &url, &mut headers);
+        script_shape(step, &url, graph.page_origin.as_deref(), &mut headers);
         if let Some(Body::Upload { input, protocol, .. }) = &step.body {
             let raw = inputs.get(input).ok_or_else(|| ReplayError::MissingInput(input.clone()))?;
             let base = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body: None };
@@ -1014,4 +1025,23 @@ mod rekey_tests {
         assert_eq!(rekeyed(&at, &graph, &inputs), At::Json { pointer: "/items/88002/uuid".into() });
         assert_eq!(rekeyed(&at, &graph, &HashMap::new()), at, "with the recorded value it reads where it read");
     }
+    /// A script's call to an API another host serves for the page says it comes from the page: its Origin and Referer
+    /// are the page's, and the fetch is same-site. The API that exposed it: a video site's search host answered an
+    /// empty list to a call saying it came from the search host itself (2026-11-06).
+    #[test]
+    fn a_scripts_call_goes_out_from_the_page_it_was_learned_on() {
+        let step: Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false, "response_shape": {}, "fields": [] })).unwrap();
+        let url = url::Url::parse("https://search.video.example/v1").unwrap();
+        let mut h = Vec::new();
+        script_shape(&step, &url, Some("https://www.video.example"), &mut h);
+        let get = |k: &str| h.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("origin"), Some("https://www.video.example"));
+        assert_eq!(get("referer"), Some("https://www.video.example/"));
+        assert_eq!(get("sec-fetch-site"), Some("same-site"));
+        let mut own = Vec::new();
+        script_shape(&step, &url, None, &mut own);
+        assert!(own.iter().any(|(a, v)| a == "origin" && v == "https://search.video.example"));
+        assert!(own.iter().any(|(a, v)| a == "sec-fetch-site" && v == "same-origin"));
+    }
+
 }
