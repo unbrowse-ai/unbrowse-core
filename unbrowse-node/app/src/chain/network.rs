@@ -198,15 +198,13 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     if code.is_empty() {
         return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));
     }
-    // A deployment that records no code was written by hand; one that records other code talks another ABI.
-    if !d.code.is_empty() && d.code != code_hash() {
-        return Err(Missing::Absent(format!("Settlement on {} was deployed from other contracts than this node's; update the node", net.name)));
-    }
+    // The chain's word, not the file's: what the file records of the code says nothing of what runs there.
+    conform::check(p, net, d).await?;
     // Every amount on it is counted in its USDC's decimals, so they are the token's own word, not the file's: a file
     // written by hand, or before they were recorded, may say none or other ones.
     let usdc_decimals = USDC::new(d.usdc, p).decimals().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's USDC on {}: {e}", net.name)))?;
-    // The code hash covers the verifier's code, which Settlement's constructor makes, but not the trust anchors it was
-    // given: a Settlement on any root but the DNS's own would let whoever signs that root decide every site's escrow.
+    // The code covers the verifier, but not the trust anchors it was given: a Settlement on any root but the DNS's own
+    // would let whoever signs that root decide every site's escrow.
     let s = LeanSettlement::new(d.settlement, p);
     let dnssec = s.dnssec().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's DNSSEC verifier on {}: {e}", net.name)))?;
     let anchors = DnssecVerifier::new(dnssec, p).anchors().call().await.map_err(|e| Missing::Unreachable(format!("reading its trust anchors on {}: {e}", net.name)))?;
