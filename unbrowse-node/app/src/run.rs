@@ -202,7 +202,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
-        let client = client.with_session_store(store::home().join("jars"));
+        let client = client.with_session_store(store::jars_dir());
         // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
         // it with, and the engine left to pick one would find a browser the owner kept the node off.
         crate::browsers::apply();
@@ -527,10 +527,10 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
 fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
     const KEPT: usize = 20;
     let dir = store::home().join("answers");
-    unbrowse_learn::client::private_dir(&dir).ok()?;
+    unbrowse_files::private::dir_at(&dir).ok()?;
     let name: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
     let path = dir.join(format!("{}-{name}.json", now_ms()));
-    unbrowse_learn::client::write_private(&path, &serde_json::to_vec(v).ok()?).ok()?;
+    unbrowse_files::private::write(&path, &serde_json::to_vec(v).ok()?).ok()?;
     let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     old.sort();
     for p in old.iter().take(old.len().saturating_sub(KEPT)) {
