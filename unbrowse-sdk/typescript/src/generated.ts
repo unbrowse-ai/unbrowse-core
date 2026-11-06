@@ -646,6 +646,7 @@ export type Settings = {
   light: boolean;
   auto_update: boolean;
   fetch_browser: boolean;
+  headless_only: boolean;
   update_channel: "stable" | "canary" | null;
   passkeys: boolean;
   passkeys_never: string[];
@@ -1267,6 +1268,7 @@ export interface OwnerCommandTypes {
         light?: boolean;
         auto_update?: boolean;
         fetch_browser?: boolean;
+        headless_only?: boolean;
         update_channel?: "stable" | "canary" | null;
         passkeys?: boolean;
         passkeys_never?: string[];

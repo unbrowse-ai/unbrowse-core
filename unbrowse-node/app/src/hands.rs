@@ -192,6 +192,9 @@ pub fn open_window() -> Result<(), String> {
     if cfg!(test) {
         return Err("a test opens no window".into());
     }
+    if crate::browsers::headless_only() {
+        return Err("the owner keeps windows off this node".into());
+    }
     let name = if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" };
     let beside = std::env::current_exe().ok().map(|e| e.with_file_name(name)).filter(|p| p.exists());
     let program = beside.unwrap_or_else(|| std::path::PathBuf::from(name));

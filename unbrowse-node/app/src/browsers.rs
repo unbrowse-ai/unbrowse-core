@@ -261,9 +261,25 @@ fn has_renderer_helper(frameworks: &Path) -> bool {
     walk(frameworks, 5)
 }
 
-/// Gives the walks and the browsing the browser in use now.
+/// Gives the walks and the browsing the browser in use now, and whether they may show a window.
 pub fn apply() {
     unbrowse_learn::mint::set_chromium(current());
+    unbrowse_learn::mint::set_windows(!headless_only());
+}
+
+/// What `UNBROWSE_HEADLESS` says, when it says: 1, true or on keeps the browser headless, 0, false or off lets it show a
+/// window, and anything else leaves the owner's setting to decide.
+fn headless_said(env: Option<&str>) -> Option<bool> {
+    match env?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the node keeps its browser headless: `UNBROWSE_HEADLESS` when it says, else the owner's `headless_only`.
+pub fn headless_only() -> bool {
+    headless_said(std::env::var("UNBROWSE_HEADLESS").ok().as_deref()).unwrap_or_else(|| store::load_settings().headless_only)
 }
 
 /// The owner picks a browser from those found, or None to let the node pick. Browsers already running keep theirs;
@@ -785,6 +801,17 @@ mod addon_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The variable wins in both directions, and a word it doesn't know leaves the setting to decide.
+    #[test]
+    fn what_the_environment_says_of_windows_wins_over_the_setting() {
+        assert_eq!(headless_said(Some("1")), Some(true));
+        assert_eq!(headless_said(Some(" ON ")), Some(true));
+        assert_eq!(headless_said(Some("0")), Some(false));
+        assert_eq!(headless_said(Some("off")), Some(false));
+        assert_eq!(headless_said(Some("maybe")), None);
+        assert_eq!(headless_said(None), None);
+    }
 
     #[cfg(target_os = "macos")]
     fn app(dir: &Path, name: &str, schemes: &[&str], helper: Option<&str>) -> PathBuf {

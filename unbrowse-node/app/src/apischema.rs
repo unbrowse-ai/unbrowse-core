@@ -476,7 +476,7 @@ pub fn settings(taking: bool) -> Value {
         "share_previewed": yes,
         "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
-        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes,
+        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes
