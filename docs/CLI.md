@@ -443,6 +443,12 @@ its own.
 | `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
 | `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
 | `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
+
+After `fraud_commit` and `vote_commit` the node needs no more commands: each pass (`chain::cases_pass`) reveals the proof
+once its delay is over, registers the route's backers while the vote runs, closes the case and settles the backers, and
+reveals the vote in its one epoch. It keeps what those steps need in `court.json`, written before the transaction is sent.
+It also settles this wallet's own frozen stake once a vote is over, closing the case if nobody has. The commands above
+stay for doing a step by hand, and `fraud_close` can be called again to take up backers it couldn't settle.
 | `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
 | `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
 | `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |

@@ -3580,6 +3580,12 @@ async fn claim_loop(n: &Arc<Node>) {
                 eprintln!("bond: {e}");
             }
         }
+        // What a fraud case needs after its commit: reveals, backers, the close, and this wallet's own frozen stake.
+        if let Ok(keys) = n.key() {
+            if let Err(e) = chain::cases_pass(&n.chain, keys).await {
+                eprintln!("court: {e}");
+            }
+        }
         // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
         if let Ok(keys) = n.key() {
             match chain::unbond_due(&n.chain, keys).await {
