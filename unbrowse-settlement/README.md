@@ -922,11 +922,11 @@ After changing a contract, rebuild and copy the artifacts:
 
 ```sh
 cd unbrowse-settlement && forge build
-for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/Domains.sol:Domains \
-         lean/UNB.sol:UNB lean/USDC.sol:USDC lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool lean/Bounties.sol:Bounties; do
-  cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
-done
+python3 script/artifacts.py          # copies every artifact the node embeds (its list is the one place they're named)
+python3 script/runtime-manifest.py   # and what their deployed code must be
 ```
+
+CI runs `script/artifacts.py --check`: an embedded artifact whose ABI or code isn't this build's fails it.
 
 On 3 November 2026 `Bounties`, `Domains`, `LeanSettlement` and `RouteStakes` were copied again for the audit fixes,
 and again for spec §87 and the open values' constructor checks (`Domains`, `RouteStakes`; `Bounties` and
