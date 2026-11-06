@@ -10796,6 +10796,10 @@ async fn execute_subaction(
         ));
     }
 
+    if let ("fill", Some(value)) = (subaction, cmd.get("value").and_then(|v| v.as_str())) {
+        super::capture::name_if_secret(state, selector, value).await;
+    }
+
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -13548,6 +13552,8 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         submit_selector: stored_submit_selector,
         ..
     } = cred;
+    // The password came from the store, not the command, and leaves in the form's own request: the log names it here.
+    super::capture::name_secret(state, &password, &format!("secret:auth:{name}"));
 
     let auth_timeout_ms = state.timeout_ms(cmd);
     if !no_navigate {
