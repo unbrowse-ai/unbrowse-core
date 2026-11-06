@@ -143,6 +143,12 @@ impl Ledger {
     /// answer set no cookie is one too — a write that answered with a cookie is the site's session bookkeeping (a
     /// sign-in), not the route's state change. The target is always marked, whatever else the route holds.
     pub fn of(graph: &Graph) -> Self {
+        Self::of_route(graph, false)
+    }
+
+    /// [`Ledger::of`], for a route someone saw change the site whatever the rule reads of its requests (`judged`, an
+    /// agent's word, R1.25): its target is a commit too, so a call that sent it is never retried as it was.
+    pub fn of_route(graph: &Graph, judged: bool) -> Self {
         let mut marks: Vec<CommitMark> = graph
             .steps
             .iter()
@@ -163,6 +169,12 @@ impl Ledger {
                     url: step.url.clone(),
                     state: MarkState::NotSent,
                 });
+            }
+        }
+        if let Some(target) = graph.steps.last().filter(|_| judged) {
+            let n = graph.steps.len();
+            if !marks.iter().any(|m| m.step == n) {
+                marks.push(CommitMark { step: n, method: target.method.clone(), url: target.url.clone(), state: MarkState::NotSent });
             }
         }
         marks.sort_by_key(|m| m.step);
@@ -344,6 +356,22 @@ mod tests {
         ledger.answered(2, 500);
         assert_eq!(ledger.effect(false), Effect::ReadOnly);
         assert_eq!(ledger.retry(false), Retry::AsIs);
+    }
+
+    /// A route an agent saw change the site is held to the write rules though the rule reads its request as a read: a
+    /// call that sent its target is never advised to run again as it was, so a retry or a heal can't send it twice.
+    #[test]
+    fn a_target_someone_saw_write_is_a_commit_whatever_its_request_reads() {
+        let g = graph(vec![step(0, "GET", "https://shop.example/api/unsubscribe?id={id}", false)]);
+        let mut read = Ledger::of(&g);
+        read.sending(1);
+        assert_eq!(read.retry(true), Retry::AsIs, "the rule alone sees no commit");
+        let mut judged = Ledger::of_route(&g, true);
+        assert_eq!(judged.retry(true), Retry::AsIs, "nothing sent yet");
+        judged.sending(1);
+        assert!(judged.possible_commit());
+        assert_eq!(judged.retry(true), Retry::CheckFirst);
+        assert_eq!(Ledger::of_route(&g, false).marks.len(), 0, "unjudged, nothing changes");
     }
 
     /// The marks are read from the route's own shape: the target is a commit, a write answering with a cookie is the

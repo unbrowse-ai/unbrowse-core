@@ -71,7 +71,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         if let Ok(keys) = n.key() {
             crate::passkey::on_browse(&on, keys);
             // A page may show a vault password before any is filled: the reply hides it all the same.
-            crate::browse::know_vault(&on, keys);
+            crate::browse::know_vault(&on, keys)?;
         }
         // What the tab showed before a click, to tell after it whether the click did anything (`browse::came_to`).
         let tab = crate::browse::tab_of(&session);
@@ -297,7 +297,7 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
         crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
         // A script the agent ran there could hear what the owner types: such a page never goes to the owner.
-        if crate::browse::scripted(&on, &crate::browse::tab_of(&session2)) {
+        if crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&crate::browse::tab_of(&session2))) {
             return Err(crate::browse::SCRIPTED_FOR_THE_OWNER.to_string());
         }
         // The owner's window shows the page of the session asking, not whichever tab acted last.

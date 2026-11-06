@@ -609,7 +609,7 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
     // page an agent's script ran in. Looking, scrolling and clicking still work.
     if matches!(ev["kind"].as_str(), Some("text" | "key")) {
         let (s, target) = (site.to_string(), w.target.clone());
-        if tokio::task::spawn_blocking(move || crate::browse::page_scripted(&s, &target)).await.unwrap_or(true) {
+        if tokio::task::spawn_blocking(move || crate::browse::script_may_have_run(&s, crate::browse::Scope::Page(&target))).await.unwrap_or(true) {
             return Err(format!("nothing was typed: {}", crate::browse::SCRIPTED_FOR_THE_OWNER));
         }
     }

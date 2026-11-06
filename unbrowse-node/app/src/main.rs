@@ -297,17 +297,26 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
-    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?);
+    crate::browse::know_vault(&unbrowse_learn::identity::site_of(&route.site), node.key()?)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
+    let kept = route.clone();
     let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()])).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
         Err(_) => started.failed(),
     });
+    // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
+    // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
+    if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
+        if let Some(why) = &res.refused {
+            node.share.set_aside(&f.content_id, why);
+            share::drop_cached(node, &kept).await;
+        }
+    }
     node.events.emit("activity", ());
     r
 }
