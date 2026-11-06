@@ -3085,7 +3085,7 @@ fn passkey_cli(args: &[String]) -> i32 {
             Ok(())
         }),
         "enrol" | "enroll" if args.len() >= 2 => {
-            let wait: u64 = opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600);
+            let wait = passkey::enrol_wait_secs(opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600));
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
             let body = serde_json::json!({ "site": a(1), "cdp": opt("--cdp"), "minutes": wait.div_ceil(60).max(1) });
             owner_call("passkey_enrol", body).and_then(|armed| {

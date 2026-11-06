@@ -826,11 +826,20 @@ fn after_sign_in(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBu
     Ok(arm(&g, &site, AFTER_SIGN_IN_MINUTES, How::Auto))
 }
 
+/// The longest a site stays armed, whatever was asked.
+const MOST_ARMED_MINUTES: u64 = 30;
+
+/// How long `passkey enrol --wait` has anything to wait for: past this, nothing is armed and nothing can be kept, and the
+/// command would sit out the rest of what it was asked before saying so.
+pub fn enrol_wait_secs(asked: u64) -> u64 {
+    asked.min(MOST_ARMED_MINUTES * 60)
+}
+
 /// Has `g` keep the next passkey its site makes, for `minutes`. A wait already longer stays; one the owner asked for
 /// stays the owner's.
 fn arm(g: &Guard, site: &str, minutes: u64, how: How) -> Armed {
     let mut armed = g.armed.locked();
-    let mut until = now_ms() + minutes.clamp(1, 30) * 60_000;
+    let mut until = now_ms() + minutes.clamp(1, MOST_ARMED_MINUTES) * 60_000;
     let mut how = how;
     if let Some((was, was_how)) = *armed {
         if was > now_ms() {
@@ -1397,6 +1406,14 @@ mod tests {
     /// could call `navigator.credentials.get` with a challenge of its own (through the prototype, past any wrapper) and
     /// hand the assertion out: no agent script runs there, nor while the owner enrols one. A sign-in's automatic
     /// enrolment window is closed by the script instead, so nothing the script makes is kept.
+    /// Past what a site stays armed, a wait has nothing left to wait for.
+    #[test]
+    fn a_wait_past_what_a_site_stays_armed_is_cut_to_it() {
+        assert_eq!(enrol_wait_secs(600), 600);
+        assert_eq!(enrol_wait_secs(MOST_ARMED_MINUTES * 60), MOST_ARMED_MINUTES * 60);
+        assert_eq!(enrol_wait_secs(7_200), MOST_ARMED_MINUTES * 60);
+    }
+
     #[test]
     fn no_agent_script_runs_where_a_passkey_is_in_reach() {
         let (dir, keys) = (temp("scripts"), root());
