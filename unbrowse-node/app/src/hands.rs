@@ -654,6 +654,7 @@ pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, Str
                 return Err("text is up to 4096 printable characters; send keys such as Enter by name".into());
             }
             let page = w.url.locked().clone();
+            crate::browse::owner_typing(site, &page);
             RUN.locked().push(site, &page, text);
             send("Input.insertText", json!({ "text": text })).await?;
         }
@@ -708,6 +709,11 @@ fn take(site: &str, events: &Events) {
 /// field holds a secret, it leaves the walk record before anything sends it, and every reply says it as
 /// `[typed by the owner]`.
 async fn end_typing(w: &Watch) {
+    read_what_was_typed(w).await;
+    crate::browse::owner_done_typing(&w.site);
+}
+
+async fn read_what_was_typed(w: &Watch) {
     let run = std::mem::take(&mut *RUN.locked());
     let field = match w.client.send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS_JS, "returnByValue": true })), Some(&w.session)).await {
         Ok(v) => field_of(&v),
