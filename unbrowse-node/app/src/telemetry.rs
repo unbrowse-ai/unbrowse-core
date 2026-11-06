@@ -202,7 +202,7 @@ fn path() -> std::path::PathBuf {
 
 fn new_install_id() -> String {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS gives no randomness");
     hex::encode(bytes)
 }
 
