@@ -87,7 +87,7 @@ class AgentSpend(TypedDict):
 
 class _AnswerFieldRequired(TypedDict):
     path: str
-    kind: Literal["text", "long text", "number", "true/false", "money", "link", "date", "list", "object", "empty"]
+    kind: Literal["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]
 
 
 class AnswerField(_AnswerFieldRequired, total=False):
