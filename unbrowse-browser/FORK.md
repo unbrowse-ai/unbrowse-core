@@ -158,6 +158,11 @@ stops reading or parsing denies everything until it is mended, instead of leavin
 - A read that runs out of time says so (`connection.rs` `read_failed`): "the browser gave no answer within N s: it is
   still busy with this command or one ahead of it, or the page has hung". It is not retried.
 
+## What ends with a session (`cli/src/main.rs` `nothing_to_close`, `send_command_with_respawn`, `native/daemon.rs`)
+
+`close` with no daemon and no holder answers without starting one. The saved CA choice goes after a close that happened,
+not before the close is sent.
+
 ## A close returns once the daemon is gone (`main.rs` `send_command_with_respawn`, `connection.rs` `wait_for_daemon_exit`)
 
 Upstream's daemon answers `close` and then exits. In that gap its socket still takes a connection and drops it, so the
