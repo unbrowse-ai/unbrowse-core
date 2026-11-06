@@ -40,4 +40,31 @@ contract BountyAfterFreezeTest is BountiesBase {
         assertEq(b.held(), heldBefore + 5 * K, "the stake is back in the bounty");
         assertEq(_staked(ROUTE_A, poster), 0);
     }
+
+    /// Frozen stake isn't stake taken off. With the poster's bounty stake registered under a proof, `reopen` reads nothing
+    /// to bring back; it must wait for the judgment rather than close the bounty as withdrawn, which `register` and
+    /// `reopen`, both open to anyone, would otherwise do. Once judged the stake reopens and the bounty stands.
+    function test_aBountyStakeFrozenByAProofIsNeverClosedAsWithdrawn() public {
+        uint256 id = _post(poster, 10 * K);
+        uint256 rid = _report(builder, id, ENTRY_A);
+        _release(id, rid, ENTRY_A);
+        _checkPay(poster, POSTER_AGENT, ENTRY_A, builder, DOMAIN);
+        uint64 e = s.epoch();
+        vm.prank(address(st.court()));
+        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
+        st.register(ROUTE_A, poster, k);
+        assertEq(_staked(ROUTE_A, poster), 0, "all of it is frozen");
+
+        vm.expectRevert(Bounties.Frozen.selector);
+        b.reopen(id);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Released), "the bounty stands");
+
+        _warp(8);
+        vm.prank(address(st.court()));
+        st.decide(ROUTE_A, k, false);
+        st.unfreeze(ROUTE_A, k, poster);
+        b.reopen(id);
+        assertEq(uint8(b.bountyOf(id).state), uint8(Bounties.State.Open), "open again once judged");
+        assertEq(b.bountyOf(id).amount, 5 * K, "with all of the spared stake");
+    }
 }

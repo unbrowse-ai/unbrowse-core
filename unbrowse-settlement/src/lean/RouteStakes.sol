@@ -468,6 +468,12 @@ contract RouteStakes {
         return _book.stakeOf(route, wallet, epoch());
     }
 
+    /// @notice `wallet`'s bounty stake on `route` (R8.27) not yet taken off it or back to its bounty: on the route, or
+    ///         frozen by a proof until that is judged. A void record has none: the proof against the wallet took it.
+    function bountyStakeOf(bytes32 route, address wallet) external view returns (uint256) {
+        return _book.isVoid(route, wallet) ? 0 : bountyOn[route][wallet];
+    }
+
     /// @notice `wallet`'s checks on `route`: the epoch of its first check there (zero: never checked), the epoch of its
     ///         latest, and stake taken off and cooling until `coolUntil`. `lapse` keeps its name for the deployments and
     ///         clients before spec §91; it is now the epoch its stake began counting, and stake does not lapse.
