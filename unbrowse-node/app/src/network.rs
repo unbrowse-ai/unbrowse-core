@@ -400,6 +400,10 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     if l.amount > v.cumulative {
         return Err("the line pays more than its voucher's total".into());
     }
+    // A line no claim can pay is no payment: one naming more servers than a claim pays, or one the voucher's total
+    // can't cover beside the lines of the same stream this node keeps already.
+    let kept = chain::owed_of(v.payer).iter().filter(|o| o.agent == v.agent && o.epoch == v.epoch).fold(U256::ZERO, |sum, o| sum.saturating_add(o.amount));
+    claimable_line(l.holders.len(), l.amount, v.cumulative, kept)?;
     chain::check_agent(chain, v.payer, v.agent).await?;
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
@@ -426,6 +430,23 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
         return Err(format!("the line pays {} USDC, under the fee of {fee}", d.usdc_f(l.amount)));
     }
     chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId))
+}
+
+/// The most servers a claim pays on one line (`LeanSettlement.MAX_SERVERS`). The line's leaf hashes every holder it
+/// names, so each one past these costs its claimer and earns nobody, and a long enough list can't be claimed at all.
+pub const MAX_SERVERS: usize = 16;
+
+/// Whether a claim can pay a line naming `holders` servers and paying `amount`, under a voucher whose total is
+/// `cumulative`, beside the `kept` its stream's other lines this node keeps already pay (external security review
+/// round 3, 2026-11-04: the server took lines a claim could never pay, so it served for nothing).
+pub(crate) fn claimable_line(holders: usize, amount: U256, cumulative: U256, kept: U256) -> Result<(), String> {
+    if holders > MAX_SERVERS {
+        return Err(format!("the line names {holders} servers, more than the {MAX_SERVERS} a claim pays: no claim of it would be worth its gas"));
+    }
+    if kept.saturating_add(amount) > cumulative {
+        return Err("the line and the others of its stream this node keeps come to more than the voucher's total, so a claim can't pay them all".into());
+    }
+    Ok(())
 }
 
 /// How long a server refuses a payer it caught (`refuse`): the free-failure window, `refund.window`.
@@ -530,6 +551,21 @@ pub async fn hand_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// External security review round 3, 2026-11-04. A server takes no line a claim can never pay: one naming more
+    /// servers than a claim pays (the contract's own bound), nor one the voucher's total can't cover beside the
+    /// stream's lines it keeps already.
+    #[test]
+    fn a_server_takes_no_line_a_claim_could_never_pay() {
+        let (one, ten) = (U256::from(1u64), U256::from(10u64));
+        assert!(claimable_line(MAX_SERVERS, one, ten, U256::ZERO).is_ok());
+        assert!(claimable_line(MAX_SERVERS + 1, one, ten, U256::ZERO).unwrap_err().contains("servers"));
+        assert!(claimable_line(4_000, one, ten, U256::ZERO).is_err(), "a list no block could carry");
+        assert!(claimable_line(1, one, ten, U256::from(9u64)).is_ok(), "exactly the total");
+        assert!(claimable_line(1, one, ten, ten).unwrap_err().contains("voucher's total"));
+        let contract = include_str!("../../../unbrowse-settlement/src/lean/LeanSettlement.sol");
+        assert!(contract.contains(&format!("MAX_SERVERS = {MAX_SERVERS};")), "the node's bound is the contract's");
+    }
 
     /// A deployment on `chain_id` at `settlement`, its USDC of 18 decimals.
     fn domain(chain_id: u64, settlement: Address) -> chain::Deployment {
