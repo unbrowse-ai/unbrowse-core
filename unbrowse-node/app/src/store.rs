@@ -315,12 +315,6 @@ impl Judged {
     pub fn is_empty(&self) -> bool {
         *self == Judged::default()
     }
-
-    /// The verdict that the route doesn't do `url`'s page, if an agent gave one.
-    pub fn wrong_for(&self, url: &str) -> Option<&WrongPage> {
-        let page = page_key(url)?;
-        self.wrong.iter().find(|w| w.page == page)
-    }
 }
 
 /// A page an agent said the route doesn't do, and why, in its words.
@@ -391,6 +385,42 @@ impl Route {
     /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
     pub fn local_since(&self, since: Option<u64>) -> bool {
         self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+    }
+
+    /// `url`'s page as a verdict on this route reads it: `page_key`, without the values the route takes as inputs. What
+    /// was searched is the caller's, and the route is the same call whatever it is: `?q=rust` and `?q=sourdough` are one
+    /// page to a route that takes `q`. A piece of the path is read the same way, where the page the route was learned on
+    /// has an input's value in that place.
+    fn verdict_key(&self, url: &str) -> Option<String> {
+        let mut u = url::Url::parse(url.trim()).ok()?;
+        let takes = |k: &str| self.inputs.iter().any(|i| i.name == k);
+        let query: Vec<(String, String)> = u.query_pairs().filter(|(k, _)| !takes(k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        u.query_pairs_mut().clear().extend_pairs(query);
+        if u.query() == Some("") {
+            u.set_query(None);
+        }
+        let pieces = |x: &url::Url| -> Vec<String> { x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(String::from).collect()).unwrap_or_default() };
+        let mine = pieces(&u);
+        let learned = url::Url::parse(&self.root).ok().filter(|r| r.host_str() == u.host_str()).map(|r| pieces(&r)).unwrap_or_default();
+        if learned.len() == mine.len() {
+            let is_input = |piece: &str| {
+                let piece = percent_encoding::percent_decode_str(piece).decode_utf8_lossy();
+                self.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&piece)))
+            };
+            let path: Vec<&str> = mine.iter().zip(&learned).map(|(now, was)| if is_input(was) { "-" } else { now.as_str() }).collect();
+            u.set_path(&path.join("/"));
+        }
+        page_key(u.as_str())
+    }
+
+    /// Whether two addresses are one page to a verdict on this route.
+    pub fn same_page(&self, a: &str, b: &str) -> bool {
+        self.verdict_key(a).is_some_and(|k| Some(k) == self.verdict_key(b))
+    }
+
+    /// The verdict that the route doesn't do `url`'s page, if an agent gave one.
+    pub fn wrong_for(&self, url: &str) -> Option<&WrongPage> {
+        self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
     }
 
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
@@ -573,9 +603,47 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
 pub fn retire_route(id: &str) -> Result<bool, String> {
     let _held = routes_held();
     match load_route(id) {
-        Some(r) if r.listing.is_none() && !r.yours => fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string()),
+        Some(r) if r.listing.is_none() && !r.yours => {
+            // Kept aside a while: the agent that was answered by it may still judge what it read (`restore_retired`).
+            let aside = retired_dir();
+            let _ = fs::create_dir_all(&aside);
+            let file = format!("{id}.json");
+            fs::rename(routes_dir().join(&file), aside.join(&file)).map_err(|e| e.to_string())?;
+            trim_retired(&aside);
+            Ok(true)
+        }
         _ => Ok(false),
     }
+}
+
+/// How many retired routes are kept aside for an agent to judge.
+const RETIRED_KEPT: usize = 200;
+
+fn retired_dir() -> PathBuf {
+    home().join("routes-retired")
+}
+
+/// The oldest go once more than `RETIRED_KEPT` are kept.
+fn trim_retired(aside: &Path) {
+    let Ok(files) = fs::read_dir(aside) else { return };
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = files.flatten().filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path()))).collect();
+    kept.sort();
+    let over = kept.len().saturating_sub(RETIRED_KEPT);
+    for (_, path) in kept.into_iter().take(over) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Brings back a route a newer one replaced, for a verdict on what it answered: the agent read that answer, and its
+/// word on it is what keeps the next learn from coming back to the same call.
+pub fn restore_retired(id: &str) -> Option<Route> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let _held = routes_held();
+    let file = format!("{id}.json");
+    fs::rename(retired_dir().join(&file), routes_dir().join(&file)).ok()?;
+    load_route(id)
 }
 
 pub fn delete_route(id: &str) -> Result<(), String> {
