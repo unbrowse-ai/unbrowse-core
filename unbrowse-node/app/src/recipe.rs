@@ -669,6 +669,8 @@ fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result
             on_load: false,
             foreign: true,
             held: Vec::new(),
+            // A body says nothing of how its page reads, so a fetched route follows its shape, as it always has.
+            reads_page: false,
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
