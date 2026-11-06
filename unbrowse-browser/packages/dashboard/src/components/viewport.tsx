@@ -5,6 +5,7 @@ import { useAtomValue, useSetAtom } from "jotai/react";
 import { ArrowLeft, ArrowRight, Camera, Circle, FileCode, Maximize, Moon, RotateCw, Smartphone, Square, Sun, Wifi, WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { execCommand, sessionArgs } from "@/lib/exec";
+import { viewportNotice } from "@/lib/stream-link";
 import { getSessionStreamUrl } from "@/lib/dashboard-routes";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -35,6 +36,7 @@ import {
   viewportWidthAtom,
   viewportHeightAtom,
   browserConnectedAtom,
+  streamConnectedAtom,
   screencastingAtom,
   recordingAtom,
   streamEngineAtom,
@@ -126,6 +128,7 @@ export function Viewport() {
   const viewportWidth = useAtomValue(viewportWidthAtom);
   const viewportHeight = useAtomValue(viewportHeightAtom);
   const browserConnected = useAtomValue(browserConnectedAtom);
+  const streamOpen = useAtomValue(streamConnectedAtom);
   const screencasting = useAtomValue(screencastingAtom);
   const recording = useAtomValue(recordingAtom);
   const engine = useAtomValue(streamEngineAtom);
@@ -525,11 +528,12 @@ export function Viewport() {
           />
         ) : (
           <div className="text-center text-sm text-muted-foreground">
-            {browserConnected
-              ? SCREENCAST_ENGINES.has(engine)
-                ? "Waiting for frames..."
-                : `Screencast not available for ${engine}`
-              : "No browser connected"}
+            {viewportNotice({
+              streamOpen: streamOpen || streamPort <= 0,
+              browserConnected,
+              canCast: SCREENCAST_ENGINES.has(engine),
+              engine,
+            })}
           </div>
         )}
       </div>
