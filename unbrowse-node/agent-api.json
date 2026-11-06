@@ -2382,6 +2382,9 @@
             },
             "last_pass_day": {
               "type": "integer"
+            },
+            "fields_rule": {
+              "type": "integer"
             }
           },
           "required": [
@@ -2391,7 +2394,8 @@
             "last_at",
             "last_error",
             "pass_days",
-            "last_pass_day"
+            "last_pass_day",
+            "fields_rule"
           ],
           "additionalProperties": false
         },
