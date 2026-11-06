@@ -81,7 +81,7 @@ Upstream took a session's files by their presence: any daemon could replace them
 daemon holds an operating-system lock on `<session>.lock` from before it touches anything until it dies, however it
 dies. A second daemon leaves without touching a file, a cleanup takes the same lock first, and a process is signalled
 only while it holds the lock (`owned_daemon_pid`), so a reused pid can't be hit. A session held by something nobody can
-reach is stopped after 10 s (`settle_held_session`). The `.lock` file stays behind on purpose: removing it would let two
+reach is stopped after 10 s (`settle_held_session`). Once a close has gone through, the daemon refuses what comes in behind it (`session_closing`, nothing ran) instead of launching a browser for a process about to exit. The `.lock` file stays behind on purpose: removing it would let two
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
 it starting is said. On Windows a session is ready only at the port its daemon wrote.
 
