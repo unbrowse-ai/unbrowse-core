@@ -231,6 +231,21 @@ class RunTests(unittest.TestCase):
         self.assertEqual(judge_site(site["checks"]), "pass")
         self.assertEqual(site["phase"], "fresh")
 
+    def test_no_list_for_the_nonsense_where_every_value_had_one_is_nothing_found(self):
+        def found(word, *titles):
+            return {"cursor": {"resultCount": str(len(titles))}, "results": [{"title": f"{t} {word}", "url": f"https://docs.test/{t}"} for t in titles]}
+
+        nothing = {"cursor": {"currentPageIndex": 0, "moreResultsUrl": "https://find.test/?q=zqnonsense"}, "findMoreOnGoogle": {"url": "https://find.test/search?q=zqnonsense"}, "context": {"title": "docs"}}
+        answers = {"kettle": found("kettle", "Steel", "Glass", "Travel"), "teapot": found("teapot", "Clay", "Iron", "Glass"),
+                   "garden": found("garden hose reel", "Long", "Short", "Wall"), "zqnonsense": nothing}
+        site = run(FakeNode(answers, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "no_results")
+        self.assertEqual((check["outcome"], check["why"]), ("pass", "no_records_where_the_others_had_them"), site["checks"])
+        # A nonsense answer that is still a list of records stays wrong: the search found something.
+        answers["zqnonsense"] = found("", "Fallback", "Popular", "Trending")
+        check = next(c for c in run(FakeNode(answers, ROUTE))["checks"] if c["step"] == "no_results")
+        self.assertEqual(check["outcome"], "ok_but_wrong")
+
     def test_a_site_with_a_route_already_is_preexisting(self):
         self.assertEqual(run(FakeNode(GOOD, ROUTE, routes=[ROUTE]))["phase"], "preexisting")
 
