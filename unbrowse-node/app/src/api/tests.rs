@@ -534,6 +534,97 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     assert_eq!(gone, ["plain"]);
 }
 
+/// A learn lands on the record already under its call. When a read goal then turns out to have found a write, the
+/// record goes only if nothing stands on it: a verdict that the call changes the site outlives the read that found it,
+/// or the next learn of the call would read it as harmless and a read goal could run it.
+#[test]
+fn a_read_goal_that_finds_a_judged_write_leaves_the_verdict() {
+    use std::io::{BufRead, Write};
+    let home = store::scratch_home("read-found-a-write");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{"queued":true,"items":[{"id":1,"name":"desk lamp"}]}"#;
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/api/queue");
+    let crate::learn::Plain::Route(learned) = crate::learn::learn_plain(&url, "get the queue", "You") else { panic!("a JSON url is its own route") };
+    // An agent saw that calling it changes the site.
+    store::update_route(&learned.id, |r| r.judged.writes = true).unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let body = DoBody { goal: "read the waiting list".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "browse", "a read is never answered by a write: {r}");
+    let kept = store::load_route(&learned.id).expect("the record stands");
+    assert!(kept.judged.writes && kept.write, "and so does the verdict");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A verdict the node refuses changes nothing: a retired route stays retired, out of what `unbrowse_do` finds.
+#[test]
+fn a_refused_verdict_leaves_a_retired_route_retired() {
+    let home = store::scratch_home("refused-verdict");
+    store::use_home(&home);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    store::save_route(&route("aside", "shop.example", "list items", &[])).unwrap();
+    assert!(store::retire_route("aside").unwrap());
+    let (status, _) = judge::do_judge(&a, &json!({ "route_id": "aside", "verdict": "wrong" })).unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(store::load_route("aside").is_none(), "a refusal brought it back live");
+    judge::do_judge(&a, &json!({ "route_id": "aside", "verdict": "wrong", "url": "https://shop.example/", "why": "the header" })).unwrap();
+    assert!(store::load_route("aside").is_some(), "a verdict kept still does");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two goals that land on one call share one record. Each finds it, so neither walks the page again because the other
+/// was asked last; once an agent names the route, the old words no longer find it.
+#[test]
+fn two_goals_for_one_call_both_find_it() {
+    let home = store::scratch_home("two-goals");
+    store::use_home(&home);
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    store::keep_learned(route("one-call", "shop.example", "list items", &[])).unwrap();
+    store::keep_learned(route("one-call", "shop.example", "show the catalogue", &[])).unwrap();
+    store::keep_learned(route("one-call", "shop.example", "list items", &[])).unwrap();
+    let finds = |goal: &str| !routes_for(&store::load_routes(), goal, "https://shop.example/").is_empty();
+    assert!(finds("list items") && finds("show the catalogue"));
+    assert_eq!(store::load_route("one-call").unwrap().asked, ["show the catalogue"], "said once, and never its own name");
+    judge::do_judge(&a, &json!({ "route_id": "one-call", "verdict": "wrong", "what": "the shop's opening hours" })).unwrap();
+    assert!(!finds("show the catalogue") && !finds("list items") && finds("the shop's opening hours"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// What a lister wrote reaches an agent marked as the lister's, bounded, on one line, and never as this node's
 /// own description of a route.
 #[test]

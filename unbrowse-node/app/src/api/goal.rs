@@ -173,7 +173,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
         Ok((route, _)) if route.write && unbrowse_learn::goal::only_reads(&goal) => {
-            let _ = store::delete_route(&route.id);
+            let _ = store::drop_learned(&route.id);
             Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
         }
         // Loading the page found the very call an agent judged wrong for it: what the agent wants takes clicks or
@@ -408,7 +408,7 @@ pub(super) fn route_matches_site(route: &store::Route, site: &str) -> bool {
 /// page it doesn't do, which the next learn of that page must still pass over): an agent's learn adds to those, it
 /// never removes them.
 pub(super) fn superseded<'a>(routes: &'a [store::Route], goal: &str, url: &str, new: &store::Route) -> Vec<&'a store::Route> {
-    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && r.listing.is_none() && !r.yours && r.judged.is_empty()).collect()
+    routes_for(routes, goal, url).into_iter().filter(|r| r.id != new.id && fits(new, &r.root) && !r.stands()).collect()
 }
 
 /// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
@@ -420,7 +420,7 @@ pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) 
     routes
         .iter()
         // A route made from another contributor's body is said by its call; the goal finds it by its listing's words.
-        .filter(|r| !said.is_empty() && (unbrowse_learn::goal::words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| unbrowse_learn::goal::words(&f.listed_as) == said)))
+        .filter(|r| !said.is_empty() && (unbrowse_learn::goal::words(&r.what) == said || r.asked.iter().any(|a| unbrowse_learn::goal::words(a) == said) || r.fetched.as_ref().is_some_and(|f| unbrowse_learn::goal::words(&f.listed_as) == said)))
         .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
 }
