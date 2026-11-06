@@ -210,9 +210,12 @@ The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` 
 Each is required and fixed for the deployment's life; none has a default, and zero is refused.
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
-`UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `platform` (the 5% share's recipient, with no other
-power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy). It
-needs no running node. It refuses:
+`UNBROWSE_RPC` names another), signed by the node's own root key. Settlement's `platform` (the 5% share's recipient, with
+no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy) is the address
+`UNBROWSE_<NETWORK>_PLATFORM` names, or `existing.platform` in the owner's network file, else that key. **It can never be
+changed**, and the key is a node's, online, so on mainnet it must be named: use a multisig. The platform is also the
+disclosed canary operator (R1.10, R5.9): a node counts canary sets only from that address, so a multisig has to send
+them too. It needs no running node. It refuses:
 
 - on the devnet;
 - when the RPC's chain id isn't the network's (`check_rpc`);
@@ -513,7 +516,8 @@ systemctl --user status unbrowse-node
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
-| Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| Deployer | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| Settlement's `platform` | `UNBROWSE_<NETWORK>_PLATFORM`, else the deployer; must be named on mainnet (§3) | nothing | receives the 5% platform share, for good, and has no other power |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals and vested earnings |
@@ -543,8 +547,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
 3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
-   machine (§3), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
-   pool or USDC, or to seed a pool (`chain::mainnet_guard`, §3).
+   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   pool or USDC, to seed a pool, or to go without a named platform (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.
 6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.
