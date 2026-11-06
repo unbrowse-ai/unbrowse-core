@@ -1681,12 +1681,37 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
 /// The copy is best-effort: individual file failures (e.g., `SingletonLock`)
 /// are skipped with a warning. If the source profile directory is missing or
 /// the temp dir cannot be created, returns an error after cleaning up.
+/// How a copy of the owner's Chrome profile is named, before the pid of the process that made it. The copy holds their
+/// sign-ins, and only `Drop` removes it, so a process that crashes leaves it behind; the pid says when nobody is left to.
+const COPY_PREFIX: &str = "agent-browser-profile-p";
+
+/// Removes copies whose maker is gone and that no browser still has open: a browser can outlive the daemon that started
+/// it. Older copies carry no pid, and are left.
+fn sweep_left_copies(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let maker = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(COPY_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if maker.is_some_and(|pid| !runtime_pid_alive(pid)) && !profile_held(&entry.path()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub fn copy_chrome_profile(
     user_data_dir: &Path,
     profile_directory: &str,
 ) -> Result<PathBuf, String> {
-    let temp_dir =
-        std::env::temp_dir().join(format!("agent-browser-profile-{}", uuid::Uuid::new_v4()));
+    sweep_left_copies(&std::env::temp_dir());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "{COPY_PREFIX}{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
 
@@ -2148,6 +2173,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A copy of the owner's profile holds their sign-ins, so one a crash left goes at the next copy. One whose maker
+    /// lives stays, and so does one from before copies said who made them.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_a_profile_outlives_its_maker_only_until_the_next_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        let left = dir.path().join(format!("{COPY_PREFIX}{gone_pid}-a"));
+        let live = dir.path().join(format!("{COPY_PREFIX}{}-b", std::process::id()));
+        let older = dir.path().join("agent-browser-profile-6f1c2a44-0000");
+        let other = dir.path().join("something-else");
+        for path in [&left, &live, &older, &other] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        sweep_left_copies(dir.path());
+        assert!(!left.exists());
+        assert!(live.exists() && older.exists() && other.exists());
+    }
 
     /// The marks a dead browser leaves in a profile say it was there, not that it is.
     #[cfg(unix)]

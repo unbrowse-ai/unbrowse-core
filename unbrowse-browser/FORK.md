@@ -168,3 +168,7 @@ Everything else passes: 1,459 passed and 150 ignored (most need a live browser).
 ## Licences
 
 agent-browser is Apache-2.0. Lightpanda is AGPL-3.0: ship its unmodified binary as a separate process with its licence and source offer, and never link it into the node.
+
+## A left copy of a Chrome profile goes at the next copy (`core/src/cdp/chrome.rs` `sweep_left_copies`)
+
+Copies are named with their maker's pid, and one whose maker is gone and that no browser holds is removed.
