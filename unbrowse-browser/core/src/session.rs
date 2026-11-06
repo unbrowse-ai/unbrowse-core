@@ -151,7 +151,8 @@ mod tests {
         let warm = MintOptions { profile: Some("/tmp/site-profile".into()), ..Default::default() };
         // A browser that remembers is asked again with no memory, whether the
         // refusal was a door to pass or the site's plain answer.
-        assert_eq!(next_after_refusal(&warm), Next::Clean);
+        assert_eq!(next_after_refusal(&warm, "refused"), Next::Clean);
+        assert_eq!(next_after_refusal(&warm, "challenge"), Next::Clean);
         let clean = MintOptions {
             profile: Some("/tmp/profiles/6f1c".into()),
             adopt: Some("/tmp/profiles/site.example".into()),
@@ -159,10 +160,22 @@ mod tests {
         };
         // A clean browser has already answered for its memory, and what is left
         // to change is the window.
-        assert_eq!(next_after_refusal(&clean), Next::Person);
+        assert_eq!(next_after_refusal(&clean, "refused"), Next::Person);
         // No profile at all: there is no memory to blame, so the window is the
         // first thing left to change.
-        assert_eq!(next_after_refusal(&MintOptions::default()), Next::Person);
+        assert_eq!(next_after_refusal(&MintOptions::default(), "refused"), Next::Person);
+    }
+
+    /// The clean browser is asked only of a site that refused: what it finds decides who keeps the profile, and a page
+    /// that never answered (slow, unreachable, a browser that stopped talking) says nothing about the profile.
+    #[test]
+    fn a_page_that_never_answered_is_not_asked_of_a_clean_browser() {
+        let warm = MintOptions { profile: Some("/tmp/site-profile".into()), ..Default::default() };
+        assert_eq!(next_after_refusal(&warm, "loading"), Next::Window);
+        assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..warm.clone() }, "loading"), Next::Stop);
+        // Past a real refusal the clean browser stands in for the remembered one, and it is that refusal it answers.
+        let clean = MintOptions { adopt: Some("/tmp/site-profile".into()), ..warm };
+        assert_eq!(next_after_refusal(&clean, "loading"), Next::Person);
     }
 
     /// An owner who keeps windows off keeps every ask that needs none: the clean browser is still tried, and only the
@@ -170,15 +183,15 @@ mod tests {
     #[test]
     fn a_refusal_never_reaches_a_window_the_owner_keeps_off() {
         let warm = MintOptions { profile: Some("/tmp/site-profile".into()), windowless: true, ..Default::default() };
-        assert_eq!(next_after_refusal(&warm), Next::Clean);
+        assert_eq!(next_after_refusal(&warm, "refused"), Next::Clean);
         let clean = MintOptions {
             profile: Some("/tmp/profiles/6f1c".into()),
             adopt: Some("/tmp/profiles/site.example".into()),
             windowless: true,
             ..Default::default()
         };
-        assert_eq!(next_after_refusal(&clean), Next::Stop);
-        assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..Default::default() }), Next::Stop);
+        assert_eq!(next_after_refusal(&clean, "refused"), Next::Stop);
+        assert_eq!(next_after_refusal(&MintOptions { windowless: true, ..Default::default() }, "refused"), Next::Stop);
     }
 
     /// A site accepts a browser with no past, so that browser is what the next
@@ -227,6 +240,78 @@ mod tests {
         assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old", "the old profile is kept");
         assert!(std::path::Path::new(&accepted).exists(), "the clean browser is left beside it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that dies between the two renames leaves the profile's name empty. Each place it can stop has one way
+    /// on, read from what stands on disk.
+    #[test]
+    fn a_replacement_that_stopped_part_way_has_one_way_on() {
+        // Stopped before anything moved, or after everything did.
+        assert_eq!(interrupted(true, false, true), Interrupted::Settled);
+        assert_eq!(interrupted(true, true, false), Interrupted::Settled);
+        // Stopped between the renames.
+        assert_eq!(interrupted(false, true, true), Interrupted::Finish);
+        // The clean browser went missing while it waited: the one set aside comes back.
+        assert_eq!(interrupted(false, true, false), Interrupted::Restore);
+        assert_eq!(interrupted(false, false, false), Interrupted::Settled);
+    }
+
+    /// The name a replacement emptied is filled from its record, by whoever opens that profile next.
+    #[test]
+    fn a_replacement_a_process_died_in_is_finished_by_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        let accepted = dir.path().join("clean");
+        let aside = dir.path().join("refused").join("site.example.1");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(accepted.join("marker"), "new").unwrap();
+        let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
+        std::fs::write(replacing_record(&remembered), &moves).unwrap();
+
+        finish_replacing(&remembered);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
+        assert!(!replacing_record(&remembered).exists());
+
+        // The accepted browser gone with the process: what was set aside is the profile again.
+        std::fs::remove_dir_all(&remembered).unwrap();
+        std::fs::write(replacing_record(&remembered), &moves).unwrap();
+        finish_replacing(&remembered);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+
+        // A record cut short was written before anything moved: it goes, and the profile is left alone.
+        std::fs::write(replacing_record(&remembered), "{\"aside").unwrap();
+        finish_replacing(&remembered);
+        assert!(!replacing_record(&remembered).exists());
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+    }
+
+    /// The accepted browser that can't take the name leaves the owner's profile at it, not out of sight under `refused/`.
+    #[test]
+    fn a_clean_browser_that_cant_take_the_name_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let remembered = dir.path().join("site.example");
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        let gone = dir.path().join("never-there");
+
+        replace_profile(&remembered.to_string_lossy(), &gone.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "old");
+        assert!(!replacing_record(&remembered).exists());
+    }
+
+    /// A throwaway goes when its walk's future is dropped: the only thing that still runs then is a destructor.
+    #[test]
+    fn a_throwaway_goes_with_a_walk_dropped_mid_way_and_stays_when_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dropped, kept) = (dir.path().join("dropped"), dir.path().join("kept"));
+        std::fs::create_dir_all(&dropped).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        drop(Throwaway(Some(dropped.to_string_lossy().into_owned())));
+        Throwaway(Some(kept.to_string_lossy().into_owned())).keep();
+        assert!(!dropped.exists());
+        assert!(kept.exists());
     }
 
     #[test]
@@ -323,8 +408,8 @@ pub struct MintOptions {
     /// A persistent profile dir: it accumulates the site's cookies and
     /// reputation, so later walks open easier. A site can also refuse what the
     /// profile remembers (a clearance it has since revoked, a history it holds
-    /// against the browser), so a walk that does not land here is tried once
-    /// more in a browser that remembers nothing.
+    /// against the browser), so a walk the site refuses here is tried once more
+    /// in a browser that remembers nothing.
     pub profile: Option<String>,
     /// The profile this walk's browser should take the place of once the site
     /// accepts it. Set when `profile` is a throwaway opened to ask whether the
@@ -503,7 +588,14 @@ async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> St
         .unwrap_or_else(|| "loading".to_string())
 }
 
-/// What a walk that was refused headless does next.
+/// Whether the page gave the site's answer against this browser. `loading` is every way of not getting one: a page
+/// still coming, a document the browser never received, a browser that stopped answering. None of those says anything
+/// about what the browser holds, so none may cost it what it holds.
+fn site_refused(state: &str) -> bool {
+    matches!(state, "refused" | "challenge")
+}
+
+/// What a walk that didn't land headless does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     /// Try again in a browser that remembers nothing: a profile the site refused
@@ -512,11 +604,14 @@ enum Next {
     Clean,
     /// Ask in a browser with a window: the last browser the walk can be.
     Person,
+    /// Ask with a window in this same profile. The page never answered, so what the browser remembers isn't in
+    /// question and no other browser is owed its place; only the lack of a window is left to change.
+    Window,
     /// Nothing is left that may be asked: the last browser the walk can be has a window, and the owner keeps windows off.
     Stop,
 }
 
-/// How a refused walk continues. A refusal is the site's answer only once the
+/// How a walk that didn't land continues. A refusal is the site's answer only once the
 /// page has been asked in every browser the walk can be: the one that remembers
 /// (it may hold a past the site is judging), one that remembers nothing (with
 /// nothing to blame, the refusal must be about something else), and one with a
@@ -528,12 +623,36 @@ enum Next {
 /// change the answer to. Only a browser the walk launched gets here: one it
 /// attached to is its owner's, and is left for them untouched. An owner who keeps windows off (`windowless`) keeps the
 /// clean browser, which needs none, and goes without the last.
-fn next_after_refusal(opts: &MintOptions) -> Next {
+///
+/// A page that never answered (`state` is not a refusal) has refused nothing. The clean browser is the question "was
+/// it what you remember?", and what it finds decides who keeps the profile: a network that came back for it would
+/// sign the owner out over nothing, so that question is only asked of a site that refused.
+fn next_after_refusal(opts: &MintOptions, state: &str) -> Next {
     let remembers = matches!(&opts.profile, Some(_)) && opts.adopt.is_none();
-    match (remembers, opts.windowless) {
-        (true, _) => Next::Clean,
-        (false, false) => Next::Person,
-        (false, true) => Next::Stop,
+    match (remembers, site_refused(state), opts.windowless) {
+        (true, true, _) => Next::Clean,
+        (true, false, false) => Next::Window,
+        (false, _, false) => Next::Person,
+        (_, _, true) => Next::Stop,
+    }
+}
+
+/// A profile opened only to ask the site a question. It goes when the asking ends, however it ends: a walk's caller can
+/// drop it mid-walk, and nothing after that await would run.
+struct Throwaway(Option<String>);
+
+impl Throwaway {
+    /// The walk ended leaving this profile with a use: what the site accepted, or a window a person is finishing in.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Throwaway {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -548,10 +667,61 @@ fn fresh_beside(remembered: &str) -> String {
     parent.join(uuid::Uuid::new_v4().to_string()).to_string_lossy().into_owned()
 }
 
+/// Where a replacement in progress is recorded, beside the profile it replaces.
+fn replacing_record(remembered: &std::path::Path) -> std::path::PathBuf {
+    let name = remembered.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    remembered.with_file_name(format!(".{name}.replacing"))
+}
+
+/// What is left to do for a replacement that stopped part way, from what stands on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupted {
+    /// The profile stands at its name: the replacement never started, or it finished. Only the record is left to go.
+    Settled,
+    /// The profile went aside and the accepted browser still waits: it takes the name, as it was going to.
+    Finish,
+    /// The profile went aside and the accepted browser is gone: the one set aside is all there is, so it comes back.
+    Restore,
+}
+
+fn interrupted(remembered: bool, aside: bool, accepted: bool) -> Interrupted {
+    match (remembered, accepted, aside) {
+        (false, true, _) => Interrupted::Finish,
+        (false, false, true) => Interrupted::Restore,
+        _ => Interrupted::Settled,
+    }
+}
+
+/// Finishes a replacement a process died in the middle of, so a walk never opens an empty profile at a name whose
+/// browser is one rename away. A record that can't be read was never finished being written, and it is written before
+/// anything moves, so nothing moved.
+pub(crate) fn finish_replacing(remembered: &std::path::Path) {
+    let record = replacing_record(remembered);
+    let Ok(text) = std::fs::read_to_string(&record) else { return };
+    let moves = serde_json::from_str::<serde_json::Value>(&text).ok();
+    let path = |key: &str| moves.as_ref().and_then(|m| m.get(key)).and_then(|v| v.as_str()).map(std::path::PathBuf::from);
+    if let (Some(aside), Some(accepted)) = (path("aside"), path("accepted")) {
+        let moved = match interrupted(remembered.exists(), aside.exists(), accepted.exists()) {
+            Interrupted::Finish => std::fs::rename(&accepted, remembered),
+            Interrupted::Restore => std::fs::rename(&aside, remembered),
+            Interrupted::Settled => Ok(()),
+        };
+        // The record stays while the move can't be made: it is all that says where the profile went.
+        if let Err(e) = moved {
+            eprintln!("   [mint] a replacement of {} that stopped part way can't be finished ({e})", remembered.display());
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&record);
+}
+
 /// What the site accepted takes the refused profile's place, so the next walk
 /// opens from a browser the site agreed with. The refused one is kept, moved
 /// under `refused/` in the same directory: it may hold a sign-in its owner wants
 /// back, and a folder that is not a profile name keeps it out of the way.
+///
+/// Two renames can't be one, so what they will do is written down first: a process that dies between them leaves the
+/// profile's name empty, and the next launch reads the record and finishes (`finish_replacing`).
 fn replace_profile(remembered: &str, accepted: &str) {
     let path = std::path::Path::new(remembered);
     let parent = path
@@ -564,23 +734,44 @@ fn replace_profile(remembered: &str, accepted: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let aside = parent.join("refused").join(format!("{name}.{stamp}"));
+    let record = replacing_record(path);
     // Nothing to set aside (a first walk, or the profile already gone): the accepted browser simply takes the name. A
     // profile that is there and can't be moved aside is kept as it is, with the clean browser left beside it: it may
     // hold a sign-in its owner wants back, so it is never deleted to make room.
-    if path.exists() {
-        if let Err(e) = std::fs::create_dir_all(aside.parent().unwrap_or(parent)).and_then(|()| std::fs::rename(remembered, &aside)) {
+    let there = path.exists();
+    if there {
+        let moves = serde_json::json!({ "aside": aside, "accepted": accepted }).to_string();
+        let set_aside = std::fs::create_dir_all(aside.parent().unwrap_or(parent))
+            .and_then(|()| write_synced(&record, &moves))
+            .and_then(|()| std::fs::rename(remembered, &aside));
+        if let Err(e) = set_aside {
+            let _ = std::fs::remove_file(&record);
             eprintln!("   [mint] the site refused this browser's memory, but {remembered} couldn't be set aside ({e}): it is kept, and the clean browser stays at {accepted}");
             return;
         }
     }
     if let Err(e) = std::fs::rename(accepted, remembered) {
+        // The name must not stay empty: the next walk would open a new profile there, with the owner's out of sight.
+        if there {
+            let _ = std::fs::rename(&aside, remembered);
+            let _ = std::fs::remove_file(&record);
+        }
         eprintln!("   [mint] the clean browser at {accepted} couldn't take {remembered}'s place ({e})");
         return;
     }
+    let _ = std::fs::remove_file(&record);
     eprintln!(
         "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
         aside.display()
     );
+}
+
+/// Writes `text` to `path` and waits for the disk, so nothing that follows can reach it first.
+fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
@@ -1025,7 +1216,7 @@ async fn walk_tab(
                 format!("browser left open for verification; reconnect at {endpoint}")
             } else {
                 drop(c);
-                match next_after_refusal(opts) {
+                match next_after_refusal(opts, &state) {
                     // The site refused a browser that remembers. What it
                     // remembers may be the refusal itself: a clearance it has
                     // since revoked, a history it holds against this browser. A
@@ -1040,14 +1231,15 @@ async fn walk_tab(
                         let mut retry = opts.clone();
                         retry.profile = Some(clean.clone());
                         retry.adopt = Some(remembered);
+                        let throwaway = Throwaway(Some(clean));
                         let walked = Box::pin(mint(retry)).await;
                         // This browser was refused and closed. Even when the
                         // walk goes on to leave a *headed* browser open for a
                         // person, that is another browser and another profile:
                         // this one remembers nothing the site wants, and no
                         // walk will open from it.
-                        if walked.is_err() {
-                            let _ = std::fs::remove_dir_all(&clean);
+                        if walked.is_ok() {
+                            throwaway.keep();
                         }
                         return walked;
                     }
@@ -1061,21 +1253,31 @@ async fn walk_tab(
                         let mut retry = opts.clone();
                         retry.headed = true;
                         if let Some(remembered) = opts.adopt.clone().or_else(|| opts.profile.clone()) {
+                            // The clean browser that brought the walk here was refused too, and the window is a new
+                            // browser: no walk opens from this one, whatever the window finds.
+                            if opts.adopt.is_some() {
+                                if let Some(refused) = &opts.profile {
+                                    let _ = std::fs::remove_dir_all(refused);
+                                }
+                            }
                             let clean = fresh_beside(&remembered);
                             retry.profile = Some(clean.clone());
                             retry.adopt = Some(remembered);
+                            let throwaway = Throwaway(Some(clean));
                             let walked = Box::pin(mint(retry)).await;
                             // A refusal that ends the walk left no memory worth
                             // keeping; one left open for a person keeps its
                             // profile for whatever they finish there.
-                            if walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
-                                let _ = std::fs::remove_dir_all(&clean);
+                            if !walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
+                                throwaway.keep();
                             }
                             return walked;
                         }
                         return Box::pin(mint(retry)).await;
                     }
-                    Next::Stop => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
+                    Next::Window => return Box::pin(mint(MintOptions { headed: true, ..opts.clone() })).await,
+                    Next::Stop if site_refused(&state) => "the browser is closed: only a window could ask again, and the owner keeps windows off".to_string(),
+                    Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
                 }
             }
         } else {

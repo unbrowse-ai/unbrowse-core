@@ -20,13 +20,15 @@ fork ships only Chrome's own settings, never third-party stealth engines.
 
 ## Headless by default, headed when a person is needed
 
-The node runs Chrome headless. When the engine's `mint()` detects an
-unresolved challenge (a door it cannot pass), it escalates automatically:
-the headless browser closes and a headed instance launches in the same
-profile, so the person sees the challenge and the session values the
-headless walk earned carry over. A window appears only when a check
-genuinely needs a person; no window appears for sites whose door the
-headless browser clears.
+The node runs Chrome headless. When the engine's `mint()` meets a page that
+refuses it, it asks again in a browser that remembers nothing, then with a
+window, and what the site accepts takes the profile's place (the old one is
+kept under `refused/`). Only a refusal does that: a page that never answered
+(slow, unreachable, a browser that stopped talking) refused nothing, so it is
+asked again with a window in the same profile, and the profile stays. No window
+appears for sites whose door the headless browser clears. The swap's two renames
+are recorded first (`.<profile>.replacing`), and the next launch of that profile
+finishes one a process died in (`core/src/session.rs` `finish_replacing`).
 
 ## What the fork adds
 
