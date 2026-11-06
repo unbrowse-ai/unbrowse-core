@@ -420,31 +420,7 @@ impl RouteClient {
     /// One replay of the given graph: the fast path's single-step graph and
     /// the full chain share this.
     fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
-        // A step exists only to carry the session when everything downstream
-        // takes from its response is a cookie: then the store serves those
-        // values (fresh from the last mint) and the step never touches the
-        // network — an ads endpoint whose body the capture lost can't break
-        // the route.
-        let mut session_steps: HashMap<usize, Vec<String>> = HashMap::new();
-        for (n, step) in graph.steps.iter().enumerate() {
-            let mut serves: Vec<String> = Vec::new();
-            let mut only_session = true;
-            for later in graph.steps.iter().skip(n + 1) {
-                for f in &later.fields {
-                    if let crate::graph::Class::Derived { origin } = &f.class {
-                        if origin.exchange == step.exchange {
-                            match (&f.loc, &origin.at) {
-                                (crate::slots::Loc::Cookie(name), crate::provenance::At::SetCookie { .. }) => serves.push(name.clone()),
-                                _ => only_session = false,
-                            }
-                        }
-                    }
-                }
-            }
-            if only_session && !serves.is_empty() {
-                session_steps.insert(step.exchange, serves);
-            }
-        }
+        let session_steps = session_steps(graph, self.judged_write);
         let mut ledger = Ledger::of_route(graph, self.judged_write);
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to(self.egress) {
@@ -659,41 +635,16 @@ impl Fetch for Runner {
         self.transport.allows(req)
     }
 
+    /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
+    /// run for real, and earn them: there is nothing to serve, and nothing to say the step answered.
     fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
         let names = self.session_steps.get(&exchange)?;
-        let headers: Vec<(String, String)> = names
-            .iter()
-            .filter_map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/"))))
-            .collect();
-        if headers.is_empty() {
-            return None;
-        }
-        Some(headers)
+        names.iter().map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/")))).collect()
     }
 
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         if let Some(ex) = self.cache.get(&req.exchange) {
             return Ok(ex.clone());
-        }
-        if let Some(names) = self.session_steps.get(&req.exchange) {
-            // A session step: the values it issues are the store's, fresh from
-            // the last mint, so no request is made at all.
-            let headers: Vec<(String, String)> = names
-                .iter()
-                .filter_map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/"))))
-                .collect();
-            return Ok(Exchange {
-                method: req.method.clone(),
-                url: req.url.clone(),
-                request_headers: vec![],
-                request_body: None,
-                status: 200,
-                response_headers: headers,
-                response_body: Some(String::new()),
-                response_mime: "application/octet-stream".into(),
-                resource_type: Some("XHR".into()),
-                main_frame: None,
-            });
         }
         let with_cookies = self.with_session_cookies(req);
         let req = &with_cookies;
@@ -734,6 +685,39 @@ impl Fetch for Runner {
         }
         self.jar.get(name).cloned()
     }
+}
+
+/// The steps that exist only to carry the session, by exchange, with the cookies they serve: everything downstream
+/// takes from their answer is a cookie, so the store serves those values (fresh from the last mint) and the step never
+/// touches the network, and an ads endpoint whose body the capture lost can't break the route. A step that carries the
+/// caller's own value does more than that (`graph::reaches_the_answer`): skipped, the value would never reach the site.
+/// So does a step the ledger marks, which is a write the route exists to make: `judged` as [`Ledger::of_route`].
+fn session_steps(graph: &Graph, judged: bool) -> HashMap<usize, Vec<String>> {
+    let marked = Ledger::of_route(graph, judged);
+    let mut steps: HashMap<usize, Vec<String>> = HashMap::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        if crate::graph::carries_the_caller(step) || marked.marks.iter().any(|m| m.step == n + 1) {
+            continue;
+        }
+        let mut serves: Vec<String> = Vec::new();
+        let mut only_session = true;
+        for later in graph.steps.iter().skip(n + 1) {
+            for f in &later.fields {
+                if let crate::graph::Class::Derived { origin } = &f.class {
+                    if origin.exchange == step.exchange {
+                        match (&f.loc, &origin.at) {
+                            (crate::slots::Loc::Cookie(name), crate::provenance::At::SetCookie { .. }) => serves.push(name.clone()),
+                            _ => only_session = false,
+                        }
+                    }
+                }
+            }
+        }
+        if only_session && !serves.is_empty() {
+            steps.insert(step.exchange, serves);
+        }
+    }
+    steps
 }
 
 /// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
@@ -1450,6 +1434,94 @@ mod tests {
         };
         assert_eq!(sent_to_sibling(true), None, "someone else's step on a sibling host");
         assert_eq!(sent_to_sibling(false).as_deref(), Some("sid=host-only-secret"), "the node's own walk of the site");
+    }
+
+    fn session_step_route(step: impl FnOnce(&mut crate::graph::Step)) -> Graph {
+        let plain = |exchange: usize, method: &str, url: &str| crate::graph::Step {
+            exchange,
+            method: method.into(),
+            status: 200,
+            url: url.into(),
+            fields: vec![],
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign: false,
+            held: vec![],
+        };
+        let mut first = plain(0, "POST", "https://shop.example/api/visitor");
+        first.sets_cookie = true;
+        step(&mut first);
+        let mut target = plain(1, "GET", "https://shop.example/api/me");
+        target.fields.push(crate::graph::Field {
+            loc: Loc::Cookie("sid".into()),
+            class: crate::graph::Class::Derived {
+                origin: crate::provenance::Origin { exchange: 0, url: first.url.clone(), at: crate::provenance::At::SetCookie { name: "sid".into() }, wrap: None },
+            },
+        });
+        Graph { steps: vec![first, plain(2, "POST", "https://shop.example/api/note"), target], provisional: false, page_origin: None }
+    }
+
+    /// A step that only carries the session is the store's to answer, but only when the store holds what it carries. A
+    /// fetched route starts on an empty jar: the step goes out and earns the cookie, and the ledger hears the site's
+    /// own answer, never one the node made up.
+    #[test]
+    fn a_session_step_the_jar_cant_answer_goes_out() {
+        struct Answers(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl Fetch for Answers {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.url.path().to_string());
+                let visitor = req.url.path().ends_with("visitor");
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: if visitor { 500 } else { 200 },
+                    response_headers: if visitor { vec![("set-cookie".into(), "sid=earned; Path=/".into())] } else { vec![] },
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let mut g = session_step_route(|_| {});
+        g.steps.remove(1);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r = runner("https://shop.example/");
+        r.jar.clear();
+        r.transport = Box::new(Answers(sent.clone()));
+        r.session_steps = HashMap::from([(0, vec!["sid".to_string()])]);
+        let mut ledger = Ledger::of(&g);
+        let run = crate::replay::replay_ledgered(&g, &HashMap::new(), &mut r, &mut ledger);
+        assert_eq!(sent.lock().unwrap().first().map(String::as_str), Some("/api/visitor"), "the step reached the site");
+        assert!(run.is_err(), "the site's own 500 fails the call: {run:?}");
+        assert!(ledger.marks.iter().all(|m| m.state != crate::ledger::MarkState::Confirmed), "nothing the site didn't say: {:?}", ledger.marks);
+    }
+
+    /// Half a session is no session: the step runs, and earns what the jar lacks.
+    #[test]
+    fn a_jar_holding_part_of_a_session_steps_cookies_doesnt_answer_it() {
+        let mut r = runner("https://shop.example/");
+        r.session_steps = HashMap::from([(0, vec!["sid".to_string(), "other".to_string()])]);
+        assert_eq!(r.session_values(0), None);
+        r.jar.insert("other".into(), "x".into());
+        assert_eq!(r.session_values(0).map(|h| h.len()), Some(2));
+    }
+
+    /// A step does more than carry the session when it takes the caller's value, or when it is a write the route
+    /// exists to make: the store can't stand in for either.
+    #[test]
+    fn a_step_with_the_callers_value_or_a_commit_is_never_the_stores_to_answer() {
+        assert!(session_steps(&session_step_route(|_| {}), false).contains_key(&0), "a step that only sets the cookie");
+        let word = session_step_route(|s| s.fields.push(crate::graph::Field { loc: Loc::Json("/name".into()), class: crate::graph::Class::Input { name: "name".into(), secret: false, default: None, optional: false } }));
+        assert!(session_steps(&word, false).is_empty(), "the caller's word has to reach the site");
+        let mut commit = session_step_route(|s| s.sets_cookie = true);
+        commit.steps.remove(1);
+        assert!(session_steps(&commit, false).is_empty(), "the route's only write is its commit, cookie or no");
     }
 
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
