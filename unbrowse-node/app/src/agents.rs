@@ -170,6 +170,12 @@ pub fn token_of(root: &RootKey, a: &Agent) -> String {
 
 /// Creates the next agent key and returns it with its one-time setup string.
 pub fn create(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16) -> Result<(Agent, String), String> {
+    make(keys, name, cap_usdc, days, port, false)
+}
+
+/// The next agent key, `auto` when the node makes it for itself. Written whole in one go: a crash can't leave the node's
+/// own key marked as the owner's, which nothing renews, so the only key lapses after its first 30 days.
+fn make(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u16, auto: bool) -> Result<(Agent, String), String> {
     if name.trim().is_empty() {
         return Err("give the agent a name".into());
     }
@@ -194,7 +200,7 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_usdc: f64, days: u64, port: u
         revoked: false,
         tx: None,
         salt: Some(hex::encode(salt)),
-        auto: false,
+        auto,
         cap_set: false,
         payers: vec![],
     };
@@ -227,14 +233,43 @@ pub fn ensure_first(keys: &dyn KeyStore, port: u16) -> Result<Option<Agent>, Str
     if !list_strict()?.is_empty() {
         return Ok(None);
     }
-    let (agent, _) = create(keys, FIRST, AUTO_CAP_USDC, AUTO_DAYS, port)?;
-    let _held = Held::take()?;
-    let mut all = list_strict()?;
-    if let Some(a) = all.iter_mut().find(|a| a.index == agent.index) {
-        a.auto = true;
+    make(keys, FIRST, AUTO_CAP_USDC, AUTO_DAYS, port, true).map(|(agent, _)| Some(agent))
+}
+
+fn owed_path() -> std::path::PathBuf {
+    store::home().join("revokes-owed.json")
+}
+
+/// The keys revoked here that the chain hasn't taken the revoke of. A key the chain still grants goes on being able to
+/// spend what a voucher signed before can claim, so a revoke the chain didn't take is tried again until it does.
+pub fn revokes_owed() -> Vec<u32> {
+    std::fs::read(owed_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn keep_owed(owed: &[u32]) {
+    let part = owed_path().with_extension("json.part");
+    let written = serde_json::to_vec(owed).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&part, b).map_err(|e| e.to_string())).and_then(|_| std::fs::rename(&part, owed_path()).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        eprintln!("agent keys: couldn't keep which revokes the chain still owes: {e}");
     }
-    save(&all)?;
-    Ok(Some(Agent { auto: true, ..agent }))
+}
+
+/// The chain didn't take the revoke of key `index`.
+pub fn owe_revoke(index: u32) {
+    let Ok(_held) = Held::take() else { return };
+    let mut owed = revokes_owed();
+    if !owed.contains(&index) {
+        owed.push(index);
+        keep_owed(&owed);
+    }
+}
+
+/// The chain took the revoke of key `index`.
+fn revoke_paid(index: u32) {
+    let Ok(_held) = Held::take() else { return };
+    let mut owed = revokes_owed();
+    owed.retain(|i| *i != index);
+    keep_owed(&owed);
 }
 
 /// What `keep_granted` does for each live key, given its grant as the chain has it (`chain`: `Some(None)` where it has
@@ -296,6 +331,12 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
     // Which payer each key names: the owner's wallet while it grants the key itself (spec §76.1 item 1.7).
     if online {
         crate::owner_nodes::follow(node).await;
+        for index in revokes_owed() {
+            match crate::chain::revoke(&node.chain, keys, index).await {
+                Ok(_) => revoke_paid(index),
+                Err(e) => eprintln!("agent keys: revoking key {index} on the chain: {e}"),
+            }
+        }
     }
 }
 
@@ -397,6 +438,31 @@ pub fn by_token(keys: &dyn KeyStore, token: &str) -> Option<Agent> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A revoke the chain didn't take is kept until it does: it used to be said once in the log, and the key stayed
+    /// granted on the chain for good.
+    #[test]
+    fn a_revoke_the_chain_refused_stays_owed_until_it_is_paid() {
+        let _home = store::scratch_home("revokes-owed");
+        assert!(revokes_owed().is_empty());
+        owe_revoke(3);
+        owe_revoke(5);
+        owe_revoke(3);
+        assert_eq!(revokes_owed(), [3, 5], "kept on disk, once each");
+        revoke_paid(3);
+        assert_eq!(revokes_owed(), [5]);
+    }
+
+    /// The node's first key is its own in the one write that makes it.
+    #[test]
+    fn the_first_key_is_the_nodes_own_in_its_first_write() {
+        let _home = store::scratch_home("first-one-write");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = make(&keys, FIRST, AUTO_CAP_USDC, AUTO_DAYS, 7788, true).unwrap();
+        assert!(a.auto && list_strict().unwrap().iter().all(|k| k.auto));
+    }
+
     use super::*;
 
     /// A key's cap reads under its name and under its old one (`cap_unb`, from before fees were USDC), and is written
