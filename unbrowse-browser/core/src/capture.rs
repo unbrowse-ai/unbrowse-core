@@ -63,8 +63,12 @@ impl CaptureLog {
         let (secrets, named) = match std::fs::read_to_string(&count).ok().and_then(|n| n.trim().parse().ok()) {
             Some(n) => (Vec::new(), n),
             None => {
-                let (secrets, n) = settle_past(&path);
-                let _ = std::fs::write(&count, n.to_string());
+                let (secrets, n, settled) = settle_past(&path);
+                // The count says this log is settled, so it goes down only once it is: a rewrite that failed leaves a
+                // password in the file, and the next open must try again.
+                if settled {
+                    let _ = std::fs::write(&count, n.to_string());
+                }
                 (secrets, n)
             }
         };
@@ -151,13 +155,13 @@ impl CaptureLog {
 
 /// Brings a log written before now up to date as it opens: a secret an action marked but the log still holds as
 /// typed (written by an older engine) is named, in that action and in the requests that sent it, and the file is
-/// rewritten. Returns the secrets it named, to keep naming them this session, and how many names the log has used,
-/// so a new one never repeats an old one. A log can run to
+/// rewritten. Returns the secrets it named, to keep naming them this session, how many names the log has used,
+/// so a new one never repeats an old one, and whether the file now holds none as typed. A log can run to
 /// gigabytes, so it is read a line at a time, and only a line that can hold a secret is parsed.
-fn settle_past(path: &Path) -> (Vec<(String, String)>, usize) {
+fn settle_past(path: &Path) -> (Vec<(String, String)>, usize, bool) {
     use std::io::{BufRead, BufReader};
     let lines = || File::open(path).ok().map(|f| BufReader::new(f).lines().map_while(Result::ok));
-    let Some(all) = lines() else { return (Vec::new(), 0) };
+    let Some(all) = lines() else { return (Vec::new(), 0, true) };
     let (mut named, mut secrets) = (0, Vec::<(String, String)>::new());
     for line in all {
         named = named.max(used_names(&line));
@@ -172,14 +176,33 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize) {
         }
     }
     if secrets.is_empty() {
-        return (secrets, named);
+        return (secrets, named, true);
     }
     for (_, name) in secrets.iter_mut() {
         named += 1;
         *name = format!("secret:{named}");
     }
-    let _ = rewrite(path, &secrets);
-    (secrets, named)
+    let settled = rewrite(path, &secrets).is_ok();
+    (secrets, named, settled)
+}
+
+/// A file only this user can read from its first byte: what is written to it is a copy of the log.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut open = OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let file = open.open(path)?;
+    // A file an earlier try left keeps the mode it had through an open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Rewrites the log with each of `secrets` said as its name, a line at a time, and replaces the file.
@@ -188,7 +211,7 @@ fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
     let forms: Vec<String> = secrets.iter().flat_map(|(s, n)| forms(s, n)).map(|(f, _)| f).collect();
     let tmp = path.with_extension("jsonl.settling");
     let written = (|| -> std::io::Result<()> {
-        let mut out = BufWriter::new(File::create(&tmp)?);
+        let mut out = BufWriter::new(create_private(&tmp)?);
         for line in BufReader::new(File::open(path)?).lines() {
             let line = line?;
             let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()));
@@ -206,11 +229,6 @@ fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
     std::fs::rename(&tmp, path)
 }
 
@@ -222,8 +240,9 @@ fn used_names(text: &str) -> usize {
 impl CaptureLog {
     /// Names `value` from now on and in everything the log already holds: for a value found to be secret after it
     /// was written (the learner sees a site only checks a code that was typed into a plain field). Returns its name.
+    /// Whoever asks has said this value is a secret, so a short one is replaced too, where it stands on its own.
     pub fn forget(&mut self, value: &str) -> String {
-        let name = self.keep_secret(value, None);
+        let name = self.keep_secret(value, Some(&format!("secret:{}", self.named + 1)));
         let Some((_, named)) = self.secrets.iter().find(|(v, _)| v == value).cloned() else { return name };
         let _ = self.file.flush();
         if rewrite(&self.path, &[(value.to_string(), named)]).is_ok() {
@@ -400,6 +419,52 @@ mod tests {
     }
 
     /// A short value is named, but too short to replace without hiding what else a page sends.
+    /// A password the first open couldn't rewrite out of a log stays a job to do: the next open tries again.
+    #[test]
+    fn a_log_that_couldnt_be_settled_is_settled_by_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "{\"type\":\"action\",\"secret\":true,\"value\":\"hunter22\"}\n").unwrap();
+        // A folder where the rewrite's temporary file goes: the rewrite can't start.
+        let blocked = path.with_extension("jsonl.settling");
+        std::fs::create_dir(&blocked).unwrap();
+        drop(CaptureLog::open_in(dir.path(), "s").unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("hunter22"));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        drop(CaptureLog::open_in(dir.path(), "s").unwrap());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("hunter22"), "the password stayed in the log");
+    }
+
+    /// The copy a rewrite makes is the whole log, so it is this user's alone before anything is written to it, even
+    /// over a file an earlier try left readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrites_copy_is_private_from_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("s.jsonl.settling");
+        std::fs::write(&tmp, "left by an earlier try").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = create_private(&tmp).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    /// A short value found to be secret later is replaced, not only given a name that nothing in the log says.
+    #[test]
+    fn a_short_value_found_secret_later_leaves_the_log() {
+        let (mut log, path) = log();
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "735" }));
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "order 17350" }));
+        let name = log.forget("735");
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "735" }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"735\""), "{text}");
+        assert_eq!(text.matches(&name).count(), 2, "{text}");
+        assert!(text.contains("order 17350"), "the same digits inside a longer number stay: {text}");
+    }
+
     #[test]
     fn a_short_value_is_named_but_not_replaced() {
         let (mut log, path) = log();
