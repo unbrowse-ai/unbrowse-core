@@ -484,6 +484,30 @@ pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers:
     reply(run_primitive(p, &node, &a, Value::Object(args), p.path).await)
 }
 
+/// What a failed call means, as every client names it: the code (from the answer's status, or the code its body names),
+/// the status, the error class both SDKs raise for it, and what it says. Status 0 is the client's own: nothing answered.
+/// Written to `agent-api.json`, from which the SDKs' error tables are made.
+// Read by the manifest test, which writes agent-api.json; nothing in the running node needs it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ERRORS: &[(&str, u16, &str, &str)] = &[
+    ("bad_request", 400, "BadRequestError", "a call the node couldn't run with these inputs; an owner command that failed"),
+    ("unauthorized", 401, "AuthenticationError", "no token, or a key that is unknown, revoked or expired"),
+    ("payment_required", 402, "PaymentRequiredError", "a paid route this key isn't authorised for, past its cap, or costing more to fetch than the owner's per-fetch maximum (the message names both)"),
+    ("forbidden", 403, "PermissionDeniedError", "the owner declined (or didn't answer in time), turned learning off, or excluded the site"),
+    ("not_found", 404, "NotFoundError", "no such route, owner command or walk picture; or nothing does the goal yet and no url was given"),
+    ("conflict", 409, "ConflictError", "routes on more than one site do the goal: give url to say which"),
+    ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
+    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
+    ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
+    ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
+];
+
+/// How long a client waits for one call: `do` may walk a page, and a call may heal by walking it again, which take
+/// minutes. The SDKs, the MCP configs and `unb` wait this long.
+pub(crate) const CALL_WAIT_SECS: u64 = 330;
+
 /// The node's whole API as a file: each agent primitive's tool, its description as MCP lists it, route, arguments and
 /// answer, and the SDK methods and `unb` command that reach it; each owner command's arguments, answer, whether the web
 /// window may send it, and its SDK methods; and the named types those answers are made of. Written to `agent-api.json`,
@@ -497,6 +521,8 @@ pub(crate) fn manifest() -> Value {
     json!({
         "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
         "version": 2,
+        "local": { "default_port": crate::store::DEFAULT_API_PORT, "call_wait_secs": CALL_WAIT_SECS, "bounty_unit_unb": crate::chain::BOUNTY_UNIT },
+        "errors": ERRORS.iter().map(|(code, status, class, means)| json!({ "code": code, "status": status, "class": class, "means": means })).collect::<Vec<_>>(),
         "types": crate::apischema::types(),
         "primitives": PRIMITIVES.iter().map(|p| {
             let schema = (p.schema)();
