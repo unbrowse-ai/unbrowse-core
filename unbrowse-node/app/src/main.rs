@@ -1288,15 +1288,27 @@ struct LeftNetwork {
 /// wallet leaves (R6.14): the stake cools `claims.unbond` epochs off its routes, and the node pays it back then.
 async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
     let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
-    for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
-        store::update_route(&r.id, |r| {
+    let listed: Vec<store::Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).collect();
+    for r in &listed {
+        // The wallet has left whatever one record does: the rest still stop, and the answer still names the transaction.
+        let marked = store::update_route(&r.id, |r| {
             r.share = Some(false);
             if let Some(l) = r.listing.as_mut() {
                 l.live = false;
             }
-        })?;
+        });
+        if let Err(e) = marked {
+            eprintln!("leaving: {}: {e}", r.id);
+        }
     }
     peers::listings_changed().await;
+    // The nodes that keep a copy hear of it in seconds, as they do of a delist.
+    for r in &listed {
+        share::stop_serving_own(node, &r.id).await;
+        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
+            share::announce_delist(node, &r.site, e).await;
+        }
+    }
     node.events.emit("activity", ());
     Ok(LeftNetwork { tx, back_at })
 }
@@ -1344,12 +1356,18 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
     let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?;
     let content = listing::load_book(&node.chain).latest(&id).map(|k| k.listing.content_id.clone()).ok_or("the listing wasn't kept")?;
-    // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16).
+    // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16). One the chain
+    // takes only from the owner's wallet, or one another contributor holds, isn't listed by saying so here: nothing
+    // would spread it (`peers::ServedListings`).
     let entry = chain::content_entry_id(&content);
     let me = chain::owner_address(node.key()?)?;
-    let tx = match chain::entry_by_hash(&node.chain, entry).await? {
-        Some((by, e)) if by == me && !e.live => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
-        _ => String::new(),
+    let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
+    let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
+    let tx = match listing::entry_step(on_chain, true, me, wallet) {
+        listing::EntryStep::Nothing => String::new(),
+        listing::EntryStep::Node => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
+        listing::EntryStep::Wallet(by) => return Err(wallet_sends(node, by, entry, true)?),
+        listing::EntryStep::Theirs => return Err("this body's entry on the chain is another contributor's, so it stays theirs to list".into()),
     };
     // Set on the record as it is now: a call that ran meanwhile keeps its stats.
     let listing = store::Listing { entry_id: format!("{entry:#x}"), tx, listed_at: store::now(), live: true };
@@ -1433,19 +1451,39 @@ async fn reprice(node: &Node) -> Result<(), String> {
     Ok(())
 }
 
+/// What the owner's wallet has to send for `entry` to leave the chain's live set, or with `back` to rejoin it, said as a
+/// failure of the command that needed it and kept in the activity log: this node can't write it, and no one else will.
+fn wallet_sends(node: St<'_>, by: alloy::primitives::Address, entry: alloy::primitives::FixedBytes<32>, back: bool) -> Result<String, String> {
+    let (to, data) = chain::entry_call(&node.chain, entry, back)?;
+    let what = if back { "This entry is delisted on the chain, and only your wallet can list it again" } else { "This node stopped serving and spreading the route, but its entry stays live on the chain until your wallet delists it" };
+    let call = format!("Send from {by:#x} to {to:#x} with data {data}");
+    store::log_activity(&store::Activity { at: store::now(), who: "This node".into(), site: String::new(), what: what.into(), kind: "list".into(), result: "asked".into(), ms: None, unb: None, tx: None, note: Some(call.clone()) });
+    Ok(format!("{what}. {call}"))
+}
+
 /// Delists the route, and keeps it off the network: the node never lists it again by itself until the owner shares
-/// it again (`autolist::share_route`).
+/// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
+/// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
     // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
     let entry = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
     let me = chain::owner_address(node.key()?)?;
+    let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
+    let mut left_to = None;
     let tx = match entry {
-        Some(e) => match chain::entry_by_hash(&node.chain, e).await? {
-            Some((by, v)) if by == me && v.live => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,
-            _ => String::new(),
-        },
+        Some(e) => {
+            let on_chain = chain::entry_by_hash(&node.chain, e).await?.map(|(by, v)| (by, v.live));
+            match listing::entry_step(on_chain, false, me, wallet) {
+                listing::EntryStep::Node => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,
+                listing::EntryStep::Wallet(by) => {
+                    left_to = Some((by, e));
+                    String::new()
+                }
+                _ => String::new(),
+            }
+        }
         None => String::new(),
     };
     let route = store::update_route(&id, |r| {
@@ -1457,12 +1495,65 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     peers::listings_changed().await;
+    share::stop_serving_own(node, &route.id).await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
     if let Some(e) = entry {
         share::announce_delist(node, &route.site, e).await;
     }
     node.events.emit("activity", ());
-    Ok(route)
+    match left_to {
+        Some((by, e)) => Err(wallet_sends(node, by, e, false)?),
+        None => Ok(route),
+    }
+}
+
+/// How often the routes' marks are read against the chain (`mend_listings`): one read for each listed route.
+const MEND_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// When `mend_listings` last looked.
+static MENDED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Brings each route's listing mark and its entry on the chain back together (`listing::mend`), from the background
+/// pass: nothing else looks once a write has gone by.
+async fn mend_listings(node: St<'_>) {
+    {
+        let mut last = MENDED.locked();
+        if last.is_some_and(|t| t.elapsed() < MEND_EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let Ok(keys) = node.key() else { return };
+    let (Ok(me), Ok(wallet)) = (chain::owner_address(keys), listing::lister_wallet(&node.chain, keys).await) else { return };
+    for r in store::load_routes() {
+        let Some(l) = &r.listing else { continue };
+        let Ok(entry) = l.entry_id.parse::<alloy::primitives::FixedBytes<32>>() else { continue };
+        // A chain that didn't answer: the next look reads it again.
+        let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { continue };
+        match listing::mend(l.live, on_chain.map(|(by, e)| (by, e.live)), me, wallet) {
+            listing::Mend::Nothing => {}
+            listing::Mend::Delist => match chain::delist_entry(&node.chain, keys, entry, &r.what).await {
+                Ok(tx) => {
+                    let _ = store::update_route(&r.id, |r| {
+                        if let Some(l) = r.listing.as_mut() {
+                            l.tx = tx;
+                        }
+                    });
+                }
+                Err(e) => eprintln!("listings: delisting {} again: {e}", r.id),
+            },
+            listing::Mend::MarkDelisted => {
+                let _ = store::update_route(&r.id, |r| {
+                    if let Some(l) = r.listing.as_mut() {
+                        l.live = false;
+                    }
+                });
+                peers::listings_changed().await;
+                share::stop_serving_own(node, &r.id).await;
+                node.events.emit("activity", ());
+            }
+        }
+    }
 }
 
 async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
@@ -3599,6 +3690,7 @@ async fn claim_loop(n: &Arc<Node>) {
         share::watch(n).await;
         share::trim(n).await;
         autolist::tick(n).await;
+        mend_listings(n).await;
         // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
@@ -4188,6 +4280,24 @@ mod tests {
         for part in ["2 logins", "1 secret", "3 passkeys", "4 routes"] {
             assert!(said.contains(part), "{said}");
         }
+    }
+
+    #[test]
+    fn a_route_listed_live_is_delisted_before_it_is_deleted() {
+        store::scratch_home("delete-listed");
+        let mut r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "listed-1", "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+        }))
+        .unwrap();
+        r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        store::save_route(&r).unwrap();
+        assert!(delete_route("listed-1".into()).unwrap_err().contains("delist it first"));
+        assert!(store::load_route("listed-1").is_some(), "the record its entry needs is kept");
+        store::update_route("listed-1", |r| r.listing.as_mut().unwrap().live = false).unwrap();
+        delete_route("listed-1".into()).unwrap();
+        assert!(store::load_route("listed-1").is_none());
     }
 
     #[test]
