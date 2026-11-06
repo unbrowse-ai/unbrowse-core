@@ -196,6 +196,20 @@ pub(crate) fn find_safe_split(messages: &[Value], keep_recent: usize) -> usize {
     desired.max(1)
 }
 
+/// `text` cut to at most `limit` bytes, on a character's edge. Slicing at a byte
+/// offset panics inside a character, and the conversation being summarized is
+/// whatever the person and the pages wrote.
+fn cut_at_char(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn build_summary_text(messages: &[Value]) -> String {
     let mut text = String::new();
     for msg in messages {
@@ -206,7 +220,7 @@ fn build_summary_text(messages: &[Value]) -> String {
         if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
             if !content.is_empty() {
                 let truncated = if content.len() > 2000 {
-                    format!("{}...[truncated]", &content[..2000])
+                    format!("{}...[truncated]", cut_at_char(content, 2000))
                 } else {
                     content.to_string()
                 };
@@ -1214,6 +1228,17 @@ mod tests {
             chat_command_args_with("s", "--session mine-new open example.com", &started).unwrap(),
             ["--session", "mine-new", "open", "example.com"]
         );
+    }
+
+    #[test]
+    fn a_long_message_is_summarized_whatever_character_sits_at_the_cut() {
+        for filler in ["\u{00E9}", "\u{4E2D}", "\u{1F600}"] {
+            for pad in 0..4 {
+                let content = format!("{}{}", "a".repeat(pad), filler.repeat(1500));
+                let text = build_summary_text(&[json!({"role": "user", "content": content})]);
+                assert!(text.contains("...[truncated]"), "{filler:?} {pad}");
+            }
+        }
     }
 
     #[test]
