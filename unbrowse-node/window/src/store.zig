@@ -295,6 +295,7 @@ pub const Store = struct {
                     if (h) |hk| hk.opened(hk.ctx);
                 } else if (std.mem.eql(u8, job.cmd, "closed")) {
                     s.conn = .down;
+                    if (h) |hk| hk.event(hk.ctx, job.cmd, job.body, job.arena.allocator());
                 } else if (h) |hk| hk.event(hk.ctx, job.cmd, job.body, job.arena.allocator());
             },
             .fetch => |r| {
