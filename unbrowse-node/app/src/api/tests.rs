@@ -1674,3 +1674,109 @@ fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
     assert!(said.contains("username"), "{said}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A node with an agent, for a goal run straight through `do_goal`, and a site on this machine that answers each
+/// request with the next of `answers` (status and body), the last one from then on.
+fn node_and_site(name: &str, answers: Vec<(u16, &'static str)>) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>, agents::Agent, u16) {
+    use std::io::{BufRead, Write};
+    let home = store::scratch_home(name);
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (n, stream) in site.incoming().flatten().enumerate() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = answers[n.min(answers.len() - 1)];
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    (home, rt, node, a, port)
+}
+
+/// A route just learned that fails when it is called hasn't done the goal, whatever the walk saw: the agent hears what
+/// failed and gets the page, as for a stored route that failed, not "learned" with an error inside.
+#[test]
+fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
+    let (home, rt, node, a, port) = node_and_site("learned-is-checked", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#), (500, r#"{"error":"the shelf is down"}"#)]);
+    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!(r["how"], "browse", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("doesn't answer"), "{r}");
+    assert!(r["route_failed"]["route_id"].is_string(), "the agent hears which route failed: {r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A read that came back an error changed nothing: the goal goes on, whether it was the first route tried or the second,
+/// and says what failed. Here the call is refused for a value only the agent's ask holds.
+#[test]
+fn a_read_that_errors_goes_on_wherever_it_stood_in_the_order() {
+    let (home, rt, node, a, port) = node_and_site("first-read-errs", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    assert!(!route.write && route.inputs.iter().any(|i| i.name == "q"), "{:?}", route.inputs);
+    let inputs = HashMap::from([("q".to_string(), "vault:shop.example:me".to_string())]);
+    let body = DoBody { goal: "search the items".into(), url, inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") });
+    let r = r.expect("the goal went on past the route");
+    assert_eq!(r["route_failed"]["route_id"], json!(route.id), "{r}");
+    assert!(r["route_failed"]["error"].as_str().unwrap().contains("isn't a secret input"), "{r}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What ends a goal is what the route is, never its place in the order: a write may have landed, and with no page
+/// there is nothing to go on to.
+#[test]
+fn only_a_write_or_a_goal_with_no_page_ends_on_an_error() {
+    let mut route = store::Route::from_graph("r".into(), "list items".into(), "https://shop.example/".into(), serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "fields": [], "needs_browser": false }], "provisional": false })).unwrap()).unwrap();
+    assert!(!ends_the_goal(&route, "https://shop.example/"));
+    assert!(ends_the_goal(&route, ""));
+    route.write = true;
+    assert!(ends_the_goal(&route, "https://shop.example/"));
+}
+
+/// The rule both a stored route and a learned one are read by. A write's answer stands however it went; a read's has to
+/// be there, and be this page's.
+#[test]
+fn an_answer_is_read_the_same_way_whichever_route_gave_it() {
+    let mut route = store::Route::from_graph("r".into(), "list items".into(), "https://shop.example/".into(), serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "fields": [], "needs_browser": false }], "provisional": false })).unwrap()).unwrap();
+    let subject = vec!["bitcoin".to_string()];
+    let ask = |subject| Asked { url: "https://shop.example/coins/bitcoin", goal: "list items", subject, reworded: false, sibling: false };
+    let failed = json!({ "ok": false, "error": "the site answered 500" });
+    let empty = json!({ "ok": true, "data": { "items": [] } });
+    let others = json!({ "ok": true, "data": [{ "name": "ether" }, { "name": "dogecoin" }] });
+    let own = json!({ "ok": true, "data": [{ "name": "bitcoin" }, { "name": "ether" }] });
+    let page = json!({ "ok": true, "data": { "title": "Ether price", "text": "ether is up" } });
+    assert_eq!(unanswered(&failed, &route, &ask(&[])), Some(json!("the site answered 500")));
+    assert!(unanswered(&empty, &route, &ask(&[])).is_some());
+    assert!(unanswered(&others, &route, &ask(&subject)).is_some());
+    assert!(unanswered(&page, &route, &ask(&subject)).is_some());
+    assert_eq!(unanswered(&own, &route, &ask(&subject)), None);
+    assert_eq!(unanswered(&failed, &route, &Asked { url: "", ..ask(&[]) }), None, "no page: the answer is what there is");
+    route.write = true;
+    assert_eq!(unanswered(&failed, &route, &ask(&[])), None, "a write may have landed");
+    assert_eq!(unanswered(&page, &route, &ask(&subject)), None, "and is never tried another way for what it answered");
+}
