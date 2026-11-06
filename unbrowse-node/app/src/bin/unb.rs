@@ -13,6 +13,7 @@
 //!                                           its one-time code with `vault:code:<site>:<account>`. Each session
 //!                                           (`--session`, else `UNB_SESSION`) has its own tab of a site's browser;
 //!                                           commands naming none share the key's own
+//!   unb open <unbrowse://link>              what a link names, from the network and the chain: calls nothing, pays nothing
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
 //!   unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>]
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -99,6 +100,7 @@ fn request(args: &[String]) -> Option<Req> {
             Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
+        Some("open") if args.len() >= 2 => Req::Post("/v1/open".into(), json!({ "link": args[1] })),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs, fields) = parts(&args[1..]);
             Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session(), "fields": fields }))

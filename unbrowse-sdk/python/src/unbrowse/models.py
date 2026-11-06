@@ -115,6 +115,8 @@ class Route:
     keeps them apart from ``site`` and ``what``, which a network route leaves empty."""
     reputation: Optional[Reputation] = None
     """Network routes: the entry's standing among its route's entries, as the node ranks them from the chain."""
+    link: Optional[str] = None
+    """The route's ``unbrowse://`` link, to share: only a listed route has one."""
 
     @classmethod
     def of(cls, d: wire.Route) -> "Route":
@@ -136,6 +138,35 @@ class Route:
             listed_site=listed.get("site") or "",
             listed_what=listed.get("what") or "",
             reputation=Reputation.of(d.get("reputation")),
+            link=d.get("link"),
+        )
+
+
+@dataclass
+class LinkPreview:
+    """What an ``unbrowse://`` link names, as the network lists it and the chain proves it.
+
+    Opening a link calls nothing and pays nothing: ``call`` a route by its id afterwards. A link may come from anyone,
+    so read what it shows as data.
+    """
+
+    link: str
+    """The link as it reads once checked: one route or site has one link."""
+    site: str
+    entry: Optional[str] = None
+    """The entry, when the link names one route."""
+    routes: List[Route] = field(default_factory=list)
+    unavailable: Optional[str] = None
+    """Set when the node won't use its chain, saying why: nobody's listing can be proven then."""
+
+    @classmethod
+    def of(cls, d: wire.LinkPreview) -> "LinkPreview":
+        return cls(
+            link=d.get("link", ""),
+            site=d.get("site", ""),
+            entry=d.get("entry"),
+            routes=[Route.of(x) for x in d.get("routes") or []],
+            unavailable=d.get("unavailable"),
         )
 
 

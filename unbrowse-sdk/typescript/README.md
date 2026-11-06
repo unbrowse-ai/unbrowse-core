@@ -416,6 +416,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
+| `open(link)` | `POST /v1/open` (what an `unbrowse://` link names; calls and pays nothing) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `judge({ routeId, verdict, url?, why?, what?, fields? })` | `POST /v1/routes/{id}/judge` (what you saw in a route's answer: wrong for a page, its real name, its default fields) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
