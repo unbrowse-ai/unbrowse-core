@@ -634,7 +634,7 @@ async fn answers(n: &arc::Network) -> bool {
 }
 
 fn anvil_bin() -> PathBuf {
-    crate::store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
+    unbrowse_files::private::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub(crate) fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
