@@ -1139,6 +1139,7 @@ mod rekey_tests {
             body: None,
             response_shape: None,
             needs_browser: false,
+            reads_page: false,
             sets_cookie: false,
             on_load: false,
             foreign: false,
@@ -1165,7 +1166,7 @@ mod rekey_tests {
         let optional = |loc: Loc, name: &str| Field { loc, class: Class::Input { name: name.into(), secret: false, default: None, optional: true } };
         let step = |body: Option<Body>, fields: Vec<Field>| Step {
             exchange: 0, method: "POST".into(), status: 200, url: "https://shop.example/api".into(), fields, body,
-            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
         };
         let json = step(
             Some(Body::Json { template: serde_json::json!({"q": "lamp", "after": null}), types: [("/after".to_string(), "string".to_string())].into() }),
