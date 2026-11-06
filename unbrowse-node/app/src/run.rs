@@ -808,7 +808,7 @@ mod tests {
         let mut r = read_route("once", url);
         r.provisional = true;
         store::save_route(&r).unwrap();
-        let mark = |ok: bool| record(&r, None, ok, 1, None, None);
+        let mark = |ok: bool| record(&r, None, ok, 1, None, None, None);
         let provisional = || store::load_route("once").unwrap().provisional;
         mark(true);
         mark(true);
