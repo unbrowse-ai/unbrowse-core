@@ -1783,17 +1783,17 @@ pub fn note_setups(site: &str) {
 /// answered with the page's own inputs, or that answers the goal the agent gave for it, and typing that left by no recorded call is noted. What the node already
 /// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command. With the
 /// route comes the time the call it was learned from went out, so the node can tell whose step set it off.
-pub fn learn_auto(site: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<(Route, f64)> {
-    learn_with(site, until, who, eye, false)
+pub fn learn_auto(site: &str, session: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<(Route, f64)> {
+    learn_with(site, session, until, who, eye, false)
 }
 
 /// Learns what the command just done sent, for the command's own reply: it waits its turn behind a learn already
 /// running (a few seconds at most) instead of leaving it to the next one.
-pub fn learn_now(site: &str, who: &str, eye: Sink) -> Option<(Route, f64)> {
-    learn_with(site, None, who, eye, true)
+pub fn learn_now(site: &str, session: &str, who: &str, eye: Sink) -> Option<(Route, f64)> {
+    learn_with(site, session, None, who, eye, true)
 }
 
-fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
+fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<(Route, f64)> {
     static RUNNING: Mutex<()> = Mutex::new(());
     let since = std::time::Instant::now();
     let _one = loop {
@@ -1808,10 +1808,11 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
             }
         }
     };
+    // Goals are kept under the site as the browsing named it.
+    let goal = crate::browse::goal_of(site, browsing);
     let site = site_of(site);
     let marks = Marks::read(&site);
     let id = walk_id(&site);
-    let goal = crate::browse::goal_of(&site);
     // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
     let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
     let outcome = from_log(&site, marks.at, |session| {

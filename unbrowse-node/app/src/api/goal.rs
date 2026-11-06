@@ -64,6 +64,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         if n > 0 && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
             break;
         }
+        // A route that needs a value this ask doesn't give can't be called for it. With a page to go to, the page is what
+        // the agent gets: a sign-in learned once takes a username and a password, and asking for it again names neither.
+        if let Some(name) = lacks_value(&route, &inputs_for(&route, &url, body.inputs.clone())).filter(|_| !url.is_empty()) {
+            let why = format!("it needs a value for {name}, which this ask doesn't give: give it in inputs, or drive the page");
+            failed = failed.or(Some(json!({ "route_id": route.id, "error": why })));
+            continue;
+        }
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let fail = |e: Value| Some(json!({ "route_id": route.id, "error": e }));
@@ -712,6 +719,12 @@ pub(super) fn bind_inputs(route: &store::Route, given: HashMap<String, String>) 
     }
     ignored.sort();
     (bound, ignored)
+}
+
+/// The first input `route` must have that neither `given` nor the route itself holds a value for.
+pub(super) fn lacks_value(route: &store::Route, given: &HashMap<String, String>) -> Option<String> {
+    let (bound, _) = bind_inputs(route, given.clone());
+    route.inputs.iter().find(|i| !i.optional && i.default.is_none() && !bound.contains_key(&i.name)).map(|i| i.name.clone())
 }
 
 /// The routes in `found` that take every input in `given`, by name or by the name one of their calls sends it under;
