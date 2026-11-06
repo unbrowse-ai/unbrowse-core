@@ -25,8 +25,9 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
     // an earlier mark. A call the node's own rule counts as a write stays one either way.
     let writes = args.get("writes").and_then(Value::as_bool);
     // A route a newer one replaced answered the agent all the same, so it can still be judged.
+    // It comes back only once the verdict is one the node keeps: a refused one leaves it retired.
     let route = store::load_route(&id)
-        .or_else(|| store::restore_retired(&id))
+        .or_else(|| store::load_retired(&id))
         .ok_or((StatusCode::NOT_FOUND, "no such route on this node: judge a route by the id an unbrowse_do or unbrowse_call reply named".to_string()))?;
     let page = match url.is_empty() {
         true => None,
@@ -62,6 +63,9 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         return Err((StatusCode::CONFLICT, "this route is named by its listing on the network, so it isn't renamed here: judge the page wrong (url) instead, or report it with unbrowse_report".into()));
     }
     let by = a.name.clone();
+    if store::load_route(&id).is_none() {
+        let _ = store::restore_retired(&id);
+    }
     let judged = store::update_route(&id, |r| {
         if let Some(page) = &page {
             let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, page)).cloned().collect();
@@ -74,6 +78,7 @@ pub(super) fn do_judge(a: &Agent, args: &Value) -> Result<Value, Fail> {
         }
         if !what.is_empty() {
             r.what = what.clone();
+            r.asked.clear();
             r.judged.named = true;
         }
         if !fields.is_empty() {
