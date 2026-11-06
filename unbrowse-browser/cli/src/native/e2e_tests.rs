@@ -13909,6 +13909,100 @@ fn load_binding(session: &str, expect: &str) -> super::tab_binding::TabBinding {
         .expect(expect)
 }
 
+/// `--pin-tab` holds on a browser the daemon launched, as on one it attached to: the bound tab closing is `tab_gone`,
+/// never a quiet move to the tab beside it.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_pin_holds_on_a_browser_the_daemon_launched() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-pin-launched");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "pinTab": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,pinned-page" }),
+            &mut state,
+        )
+        .await,
+    );
+    let binding = load_binding("e2e-pin-launched", "the launched page should be bound");
+    assert!(binding.pinned);
+
+    let client = state.browser.as_ref().unwrap().client.clone();
+    client
+        .send_command("Target.createTarget", Some(json!({ "url": "data:text/html,neighbour" })), None)
+        .await
+        .unwrap();
+    client
+        .send_command("Target.closeTarget", Some(json!({ "targetId": binding.target_id })), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let resp = current_url(&mut state, "3").await;
+    assert_eq!(resp["code"], "tab_gone", "got: {resp}");
+
+    let _ = execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await;
+}
+
+/// A crashed renderer says so at the next command instead of taking that command's whole timeout, and `reload` is a way
+/// back.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_crashed_tab_says_so_and_a_reload_brings_it_back() {
+    let (guard, _dir) = binding_test_env();
+    guard.set("AGENT_BROWSER_SESSION", "e2e-crashed");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "headless": true,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"]
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>alive</title>" }),
+            &mut state,
+        )
+        .await,
+    );
+    let (client, session) = {
+        let mgr = state.browser.as_ref().unwrap();
+        (mgr.client.clone(), mgr.active_session_id().unwrap().to_string())
+    };
+    let _ = client.send_command_no_wait("Page.crash", None, Some(&session)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+
+    let asked = std::time::Instant::now();
+    let resp = execute_command(&json!({ "id": "3", "action": "evaluate", "script": "1" }), &mut state).await;
+    assert_eq!(resp["code"], "tab_crashed", "got: {resp}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2), "took {:?}", asked.elapsed());
+
+    assert_success(&execute_command(&json!({ "id": "4", "action": "tab_list" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "5", "action": "reload" }), &mut state).await);
+    assert_evaluate(&mut state, "6", "document.title", json!("alive")).await;
+
+    let _ = execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_pin_tab_rebinds_after_daemon_restart() {
