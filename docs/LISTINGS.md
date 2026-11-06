@@ -245,8 +245,9 @@ and the old deployment keeps running for peers that don't move.
   little: a `listEntry` on a gossiped content id is paid by a plain `claimBatch` until a listing is shown. Both end
   when `listEntry` is retired.
 - **Moved identities.** The signer is checked against the identity's owner when the listing is shown. A credit already
-  recorded keeps paying the wallet it was recorded for when the identity moves; R6.21 (leaving on a moved identity) is
-  not built.
+  recorded keeps paying the wallet it was recorded for when the identity moves, and a fraud proof judges what that
+  wallet signed, whoever holds the identity by then (`FraudCourt.reveal`); R6.21 (leaving on a moved identity) is not
+  built.
 - **Old roots.** Roots the node posted before this change are sorted-pair trees; their listings can't be credited and
   must be posted again under a positional root, at a later block. Before any of them is first claimed this costs
   nothing but the post; a copy can't have reached the chain earlier, since copies need a root too.
