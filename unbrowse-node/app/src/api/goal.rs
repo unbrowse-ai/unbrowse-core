@@ -351,7 +351,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
         Err(_) => false,
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), rank::reputation::demoted);
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), |e| node.share.demoted(e));
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
@@ -367,7 +367,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
         match call_entry(node, a, &entry, body.inputs.clone(), url, !unbrowse_learn::goal::asks_a_change(goal), body.fields.clone()).await {
-            Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
+            Ok(r) if !use_failed(&r) => {
                 let reputation = reputation_json(&ranking, &entry);
                 let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
                 if pick.explored == Some(id) {
@@ -378,7 +378,7 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             // A use that ran and failed demotes the entry in this node only (R5.4): a failure reaches shared
             // reputation only from a verified person.
             Ok(r) => {
-                rank::reputation::demote(id);
+                node.share.demote(id);
                 failures.push(json!({ "entry_id": entry, "error": r["error"] }))
             }
             // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
@@ -639,12 +639,23 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
         if !fits {
             continue;
         }
-        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), segments[*k].clone())).collect();
+        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]))).collect();
         if !read.is_empty() {
             return read;
         }
     }
     page_inputs(route, url, &segments)
+}
+
+/// A piece of the url's path, `now`, as the value of input `name`, whose piece on the route's own page was `was`: read
+/// as a form writes it (`ramen+tokyo` is "ramen tokyo") where the route learned that piece so, its value the piece
+/// with spaces for its pluses (`slots::plus_spaced`). Else as it is.
+fn as_value(route: &store::Route, name: &str, was: Option<&String>, now: &str) -> String {
+    let default = route.inputs.iter().find(|i| i.name == name).and_then(|i| i.default.as_deref());
+    match (was, default) {
+        (Some(w), Some(d)) if !w.eq_ignore_ascii_case(d) && unbrowse_learn::slots::piece_holds(w, d) => unbrowse_learn::slots::plus_spaced(now).unwrap_or_else(|| now.to_string()),
+        _ => now.to_string(),
+    }
 }
 
 /// The inputs `url`'s path sets on the route's own page: the same host, as many pieces, and every piece the page's
@@ -658,17 +669,20 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
         return HashMap::new();
     }
     let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
-    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(v))).collect::<Vec<_>>();
+    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| unbrowse_learn::slots::piece_holds(v, d))).collect::<Vec<_>>();
     let mut read: HashMap<String, String> = HashMap::new();
     for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
         let before = mine[..k].iter().filter(|p| p.eq_ignore_ascii_case(was)).count();
         match holding(was).get(before) {
-            Some(i) => match read.get(&i.name) {
-                Some(v) if v != now => return HashMap::new(),
-                _ => {
-                    read.insert(i.name.clone(), now.clone());
+            Some(i) => {
+                let now = as_value(route, &i.name, Some(was), now);
+                match read.get(&i.name) {
+                    Some(v) if *v != now => return HashMap::new(),
+                    _ => {
+                        read.insert(i.name.clone(), now);
+                    }
                 }
-            },
+            }
             None if was != now => return HashMap::new(),
             None => {}
         }

@@ -20,11 +20,33 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     if route.is_none() && !is_network_entry(&id) {
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
-    match route {
+    let entry = entry_called(&id, route.as_ref());
+    let called = match route {
         // A body this node keeps runs free, unless the owner gave its word to release a bounty on a report of this
         // entry: then the call is paid again, so its line can be the named call that releases it (R8.26, spec §88).
         Some(route) if !named_call_due(node, a, &id).await => run_route(node, a, route, inputs, None, fields).await,
         _ => call_entry(node, a, &id, inputs, "", false, fields).await,
+    };
+    // A use that ran and failed demotes the entry in this node only (R5.4), as one a goal picked does.
+    if let (Some(entry), Ok(answer)) = (entry, &called) {
+        if use_failed(answer) {
+            node.share.demote(entry);
+        }
+    }
+    called
+}
+
+/// Whether a use that came back ran and failed: neither passed, nor possibly committed.
+pub(super) fn use_failed(answer: &Value) -> bool {
+    answer["ok"].as_bool() != Some(true) && answer["possible_commit"].as_bool() != Some(true)
+}
+
+/// The network entry a call to `id` uses: the one a kept copy was fetched from, or `id` itself when it names one. A
+/// route this node learned has none.
+fn entry_called(id: &str, route: Option<&store::Route>) -> Option<alloy::primitives::FixedBytes<32>> {
+    match route {
+        Some(r) => r.fetched.as_ref().and_then(|f| f.entry_id.parse().ok()),
+        None => is_network_entry(id).then(|| id.parse().ok()).flatten(),
     }
 }
 
