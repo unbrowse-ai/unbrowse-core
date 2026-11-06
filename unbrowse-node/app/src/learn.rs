@@ -844,6 +844,34 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
 
 /// Whether a call sends `value`, read as the site reads it: its address as sent and decoded (`apollo+11` and
 /// `apollo%2011` are both "apollo 11"), and its body as sent and form-decoded.
+/// Whether a call sends `value` as a value of its own: a query's, a form's, or a JSON body's string, whole.
+fn sends_as_its_own(e: &Exchange, value: &str) -> bool {
+    let v = value.trim().to_lowercase();
+    if v.chars().count() < 2 {
+        return false;
+    }
+    let same = |s: &str| s.trim().to_lowercase() == v;
+    let body = e.request_body.as_deref().unwrap_or_default();
+    fn walk<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
+    let mut strings = Vec::new();
+    walk(&json, &mut strings);
+    e.url.query_pairs().any(|(_, q)| same(&q)) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| same(&b)) || strings.iter().any(|s| same(s))
+}
+
+/// Whether a call carries the page's own path (`/search/cats/videos`) in its query or its body.
+fn carries_the_path(e: &Exchange, path: &str) -> bool {
+    let body = e.request_body.as_deref().unwrap_or_default().to_lowercase();
+    e.url.query_pairs().any(|(_, q)| q.to_lowercase().contains(path)) || body.contains(path) || body.contains(&path.replace('/', "\\/"))
+}
+
 fn sends_value(e: &Exchange, value: &str) -> bool {
     let v = value.trim().to_lowercase();
     if v.is_empty() {
@@ -1067,6 +1095,15 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             && shows_nothing(e, &shown, &view.site, query_values).is_none()
         {
             held.push((h, score, i, reasons));
+        }
+    }
+    // A call that sends what the page was asked as a value of its own (`query: "cats"`) asks the site for it; one that
+    // carries it only inside the page's own address (`uri: "/search/cats/videos"`) asks about the page. Where the walk
+    // holds the first, the second answers nothing asked.
+    if let Some(path) = url::Url::parse(&view.url).ok().map(|u| percent_encoding::percent_decode_str(u.path()).decode_utf8_lossy().to_lowercase()).filter(|p| p.matches('/').count() >= 2) {
+        let own = |i: usize| query_values.iter().any(|v| sends_as_its_own(&trace.exchanges[i], v));
+        if held.iter().any(|h| own(h.2)) {
+            held.retain(|h| own(h.2) || !carries_the_path(&trace.exchanges[h.2], &path));
         }
     }
     // A goal for one thing on a page that names it (`/price/btc`, `/crates/serde`) is answered by the call that asks
@@ -2432,6 +2469,22 @@ mod tests {
         assert!(same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=IA&visitor=1"), None));
         assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/s?term=lego&state=CA"), None), "another fixed value is another call");
         assert!(!same_call(&flags, "GET", &at("https://shop.example/api/v1/raw/x9f/t?term=lego"), None), "another path is another call");
+    }
+
+    /// Of two calls to one GraphQL address, the one that sends the search as its own value answers the search page, not
+    /// the one that sends the page's address for its metadata. The walk that exposed it: a video site's search page,
+    /// whose metadata call (`uri: "/search/cats/videos"`) says "cats" back in the page's title.
+    #[test]
+    fn a_call_sending_the_value_beats_one_sending_the_pages_address() {
+        let url = "https://www.video.example/search/cats/videos";
+        let mut meta = walked("POST", "https://api.video.example/v1/graphql", r#"{"data":{"metadata":{"title":"cats videos - Video Site","description":"Watch cats videos"}}}"#, false);
+        meta.request_body = Some(r#"{"operationName":"METADATA_QUERY","variables":{"uri":"/search/cats/videos"}}"#.into());
+        let hits: String = (0..10).map(|i| format!(r#"{{"node":{{"title":"Funny cats {i}","xid":"x{i}"}}}}"#)).collect::<Vec<_>>().join(",");
+        let mut search = walked("POST", "https://search.video.example/v1", &format!(r#"{{"data":{{"search":{{"videos":{{"edges":[{hits}]}}}}}}}}"#), false);
+        search.request_body = Some(r#"{"operationName":"SEARCH_QUERY","variables":{"query":"cats","shouldIncludeVideos":true}}"#.into());
+        let got = picked(url, "search the site's videos", vec![meta, search]);
+        assert_eq!(got.as_deref(), Ok("POST /v1"), "{got:?}");
+        assert!(got.is_ok_and(|_| true));
     }
 
     /// Two operations at one address are two routes: their ids differ by the body's naming values, and a body that
