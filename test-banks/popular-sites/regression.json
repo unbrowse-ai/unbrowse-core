@@ -1,0 +1,19 @@
+{
+  "note": "The sites that passed every check on their first ask on 2026-11-06 (mcp-runs/2026-11-06-popular-sites-expanded.json). `run_bank.py compare` holds a nightly run to them. A site joins when a read run shows it passing, and leaves only with a reason.",
+  "from": "mcp-runs/2026-11-06-popular-sites-expanded.json",
+  "sites": [
+    "pypi.org",
+    "ebay.de",
+    "nasa.gov",
+    "mayoclinic.org",
+    "pexels.com",
+    "usatoday.com",
+    "canva.com",
+    "substack.com",
+    "wordpress.com",
+    "foodnetwork.com",
+    "accuweather.com",
+    "postgresql.org",
+    "mastodon.social"
+  ]
+}
