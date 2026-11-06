@@ -1197,6 +1197,57 @@ mod tests {
         assert_eq!(jar, jar_of(&[("sid", "new"), ("x-csrf-token", "t")]), "a walk with no cookies takes nothing out");
     }
 
+    /// A body someone else listed names the cookies it wants and the owner's jar fills them. The jar doesn't know which
+    /// of them were host-only, so such a step draws one only on the jar's own host: a sibling the site check lets
+    /// through gets none. The node's own walk saw the browser send it there, so its step still does.
+    #[test]
+    fn a_session_cookie_a_listed_body_names_goes_only_to_the_jars_host() {
+        struct Sent(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+        impl Fetch for Sent {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![],
+                    response_body: Some(r#"{"ok":true}"#.into()),
+                    response_mime: "application/json".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            }
+        }
+        let step = |exchange: usize, url: &str, foreign: bool| crate::graph::Step {
+            exchange,
+            method: "GET".into(),
+            status: 200,
+            url: url.into(),
+            fields: vec![crate::graph::Field { loc: Loc::Cookie("sid".into()), class: crate::graph::Class::Minted { name: "sid".into() } }],
+            body: None,
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie: false,
+            on_load: false,
+            foreign,
+            held: vec![],
+        };
+        let sent_to_sibling = |foreign: bool| {
+            let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None };
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut r = runner("https://www.shop.example/");
+            r.transport = Box::new(Sent(log.clone()));
+            crate::replay::replay(&graph, &HashMap::new(), &mut r).unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(cookie(&log[1]), Some("sid=host-only-secret"), "the jar's own host");
+            cookie(&log[0]).map(String::from)
+        };
+        assert_eq!(sent_to_sibling(true), None, "someone else's step on a sibling host");
+        assert_eq!(sent_to_sibling(false).as_deref(), Some("sid=host-only-secret"), "the node's own walk of the site");
+    }
+
     /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
     /// walked root are another host's when the root is on another host, and stay out.
     #[test]
