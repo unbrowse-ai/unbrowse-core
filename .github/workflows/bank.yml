@@ -1,7 +1,7 @@
 # Nightly regression on Lundy's bank, on a scratch node built from main. Live sites go down and change on their own, so it
 # never gates a pull request: it fails here, where someone reads why.
 #
-# Reads: the sites in regression.json, through the agent API (run_bank.py), against the run they passed on. A site that
+# Reads: the sites in regression.json, through the agent API (run_bank.py), held to the checks each passed. A check that now
 # answers wrong has regressed; a wall or an outage says nothing either way. Writes: Claude works through
 # .github/qa/writes.md on sites built to be written to.
 #
@@ -79,7 +79,7 @@ jobs:
       - name: Reads
         run: |
           cd test-banks/popular-sites
-          jq -r '.sites[]' regression.json | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
+          jq -r '.sites | keys[]' regression.json | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
             python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$SCRATCH/token" --cases search-cases.json \
               --sites "$batch" --seed "$(date -u +%F)" --out "$RUNNER_TEMP/reads.json" --node-home "$SCRATCH/home/node" \
               --node-log "$SCRATCH/node.log" --guard-log "$SCRATCH/guard.log" || echo "::warning::a batch stopped short: $batch"
@@ -136,6 +136,6 @@ jobs:
         env:
           READS: ${{ steps.reads.outcome }}
         run: |
-          [ "$READS" = success ] || { echo "::error::A site that passed now answers wrong: see the summary"; failed=1; }
+          [ "$READS" = success ] || { echo "::error::A check that passed now answers wrong: see the summary"; failed=1; }
           jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
           exit "${failed:-0}"

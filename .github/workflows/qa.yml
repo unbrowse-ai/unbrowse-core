@@ -123,7 +123,8 @@ jobs:
 
       # Whether an agent reaches for the node when nothing tells it to: the QA below turns every other web tool off, so it
       # can't show this. Before QA, so its verdict is out of the agent's reach. It has no shell and no file tools, and a
-      # failure here doesn't stop QA: the verdict step at the end reads it.
+      # failure here doesn't stop QA: the verdict step at the end reads it. On a scratch node of its own: what its sessions
+      # learn (a signed-in session teaches a sign-in route) would otherwise answer the checklist's first asks.
       - name: Tool choice
         id: choice
         if: steps.auth.outputs.ok == 'true'
@@ -135,7 +136,16 @@ jobs:
           (cd .github/qa && python3 -m unittest test_tool_choice)
           npm install --silent --prefix "$RUNNER_TEMP/claude-cli" @anthropic-ai/claude-code@2.1.318
           if [ -n "$API_KEY" ]; then export ANTHROPIC_API_KEY="$API_KEY"; else export CLAUDE_CODE_OAUTH_TOKEN="$OAUTH_TOKEN"; fi
-          python3 .github/qa/tool_choice.py --mcp-config "$RUNNER_TEMP/mcp.json" --out "$RUNNER_TEMP/tool-choice" \
+          scratch="$RUNNER_TEMP/tc"
+          PORT=17820 sh test-banks/popular-sites/scratch-node.sh "$scratch"
+          trap 'kill "$(cat "$scratch/node.pid")" 2>/dev/null || true' EXIT
+          echo "::add-mask::$(cat "$scratch/token")"
+          printf 'SuperSecretPassword!\n' | env -i HOME="$scratch/home" UNBROWSE_HOME="$scratch/home/node" PATH=/usr/bin:/bin \
+            unbrowse-node/target/debug/unbrowse-node vault add the-internet.herokuapp.com tomsmith --stored
+          jq -n --arg auth "Bearer $(cat "$scratch/token")" \
+            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:17820/mcp", headers: {Authorization: $auth}}}}' \
+            > "$scratch/mcp.json"
+          python3 .github/qa/tool_choice.py --mcp-config "$scratch/mcp.json" --out "$RUNNER_TEMP/tool-choice" \
             --claude "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude"
           echo "pass=$(jq -r .pass "$RUNNER_TEMP/tool-choice/tool-choice.json")" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/tool-choice/tool-choice.md" >> "$GITHUB_STEP_SUMMARY"
