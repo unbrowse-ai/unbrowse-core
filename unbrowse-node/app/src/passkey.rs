@@ -904,6 +904,10 @@ struct Page {
 /// The page function the page script reports each passkey request through.
 const BINDING: &str = "__unbrowsePasskey";
 
+/// Test only: drops the next guard sent into a page, as a navigation can.
+#[cfg(test)]
+static LOSE_NEXT_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs in every page that has the authenticator, before the site's own scripts. Chrome's virtual authenticator never
 /// answers a passkey sign-in it holds no credential for: with no UI there is no one to pick another way, so the
 /// site's "Verifying it's you" waits for good and its "Try another way" never comes. With none held, such a request
@@ -977,6 +981,7 @@ async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, 
                 if w.reconcile().await.is_err() {
                     break;
                 }
+                w.reassert().await;
             }
         }
     }
@@ -1033,8 +1038,26 @@ impl Watcher<'_> {
         if let Ok(r) = self.cdp.send_command("Page.addScriptToEvaluateOnNewDocument", Some(json!({ "source": source })), Some(&page.session)).await {
             page.script = r["identifier"].as_str().map(String::from);
         }
-        let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
+        #[cfg(test)]
+        let lost = LOSE_NEXT_GUARD.swap(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let lost = false;
+        if !lost {
+            let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
+        }
         page.held = Some(held);
+    }
+
+    /// Puts the guard in every page again. Neither send in `tell` is answered for: a page in the middle of a navigation can
+    /// lose both, and nothing else would send it again, so that document has no guard and a site's sign-in waits for good.
+    /// The guard does nothing in a page that has it, so this is safe on every tick, and it keeps the count it reads fresh.
+    async fn reassert(&self) {
+        for page in self.pages.values() {
+            if let Some(held) = page.held {
+                let source = PAGE_GUARD.replace("HELD", &held.to_string());
+                let _ = self.cdp.send_command("Runtime.evaluate", Some(json!({ "expression": source })), Some(&page.session)).await;
+            }
+        }
     }
 
     /// A passkey request a page reported: its shape and how it ended, for the owner to read when a site refuses one.
@@ -1666,6 +1689,50 @@ const signin = (n = 5) => tries(n, async (signal) => {
         wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
         assert_eq!(list_in(&dir).len(), 1);
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guard lost on its way into a page comes back: nothing answers for the first send, so a page mid-navigation could
+    /// otherwise stay without one for good. The script is added for the next document, not this one, so this page has only
+    /// the send that was lost.
+    #[test]
+    fn a_page_that_lost_its_guard_gets_it_back() {
+        let (dir, keys) = (temp("e2e-lost-guard"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("e2e-lost-guard");
+        // A page already open when the node arrives has no document to come, so only a send can reach it.
+        let opened = rt.block_on(async {
+            let cdp = CdpClient::connect(&chrome.ws).await.unwrap();
+            let t = cdp.send_command("Target.createTarget", Some(json!({ "url": page.clone() })), None).await.unwrap();
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": t["targetId"], "flatten": true })), None).await.unwrap();
+            let session = s["sessionId"].as_str().unwrap_or_default().to_string();
+            for _ in 0..100 {
+                let r = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "document.readyState === 'complete'", "returnByValue": true })), Some(&session)).await.unwrap();
+                if r["result"]["value"] == json!(true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (cdp, session)
+        });
+        LOSE_NEXT_GUARD.store(true, std::sync::atomic::Ordering::SeqCst);
+        enrol_in("localhost", &Browser::At(chrome.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        let (cdp, session) = opened;
+        let guarded = rt.block_on(async {
+            for _ in 0..80 {
+                let r = cdp.send_command("Runtime.evaluate", Some(json!({ "expression": "navigator.credentials.__unbrowse === true", "returnByValue": true })), Some(&session)).await.unwrap();
+                if r["result"]["value"] == json!(true) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        });
+        assert!(!LOSE_NEXT_GUARD.load(std::sync::atomic::Ordering::SeqCst), "the first send was lost");
+        assert!(guarded, "the node puts the guard back");
+        rt.block_on(cdp.close());
+        drop(chrome);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
