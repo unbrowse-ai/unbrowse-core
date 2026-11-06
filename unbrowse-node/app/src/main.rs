@@ -3381,8 +3381,6 @@ async fn claim_loop(n: &Arc<Node>) {
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;
-        // Pages agents left open: closing one waits on the site's browser, so it stays off the runtime's threads.
-        let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
         autolist::tick(n).await;
         // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
         autobounty::pass(n).await;
@@ -3637,6 +3635,14 @@ fn main() {
                     }
                 })
                 .await;
+            }
+        });
+        // Pages agents left open close once they go idle, whatever the chain is doing: a node whose chain doesn't answer
+        // still runs browsers. Closing one waits on the site's browser, so it stays off the runtime's threads.
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(browse::SWEEP_EVERY).await;
+                let _ = tokio::task::spawn_blocking(browse::sweep_idle).await;
             }
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
