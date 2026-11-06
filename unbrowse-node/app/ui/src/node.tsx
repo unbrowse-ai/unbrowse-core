@@ -59,10 +59,12 @@ type NodeState = {
   settings: Live<Settings>;
   chain: Live<ChainStatus>;
   saveSettings: (s: Settings) => Promise<void>;
+  /** Records that the owner was shown the node's current terms, and whether they keep it off the network. */
+  acceptTerms: (keepOff: boolean) => Promise<void>;
 };
 
 const Ctx = createContext<NodeState | null>(null);
-const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: true };
+const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: true, terms_version: "" };
 
 export function NodeProvider({ children }: { children: ReactNode }) {
   const info = useLive<NodeInfo>("node_info");
@@ -76,9 +78,16 @@ export function NodeProvider({ children }: { children: ReactNode }) {
     },
     [settings.reload],
   );
+  const acceptTerms = useCallback(
+    async (keepOff: boolean) => {
+      await call("accept_terms", { keep_off: keepOff });
+      settings.reload();
+    },
+    [settings.reload],
+  );
   const value = useMemo(
-    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, saveSettings }),
-    [info.data, info.error, info.loading, identity, settings, chain, saveSettings],
+    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, saveSettings, acceptTerms }),
+    [info.data, info.error, info.loading, identity, settings, chain, saveSettings, acceptTerms],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
