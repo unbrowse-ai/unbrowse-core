@@ -1587,7 +1587,7 @@ fn refresh_jar(host: &str, site: &str) {
     if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
         return;
     }
-    let jar_path = store::jar_path(&host);
+    let jar_path = store::jar_path(host);
     let tokens = store::load_routes()
         .into_iter()
         .filter(|r| r.site == host)
