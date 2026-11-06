@@ -368,6 +368,7 @@ fn settings() -> store::Settings {
 }
 
 fn save_settings(mut settings: store::Settings) -> Result<store::Settings, String> {
+    let _held = store::settings_held();
     // A window saves the whole object from its last read, which can predate an acknowledgement made from a shell.
     settings.terms_accepted = store::load_settings().terms_accepted;
     store::check_max_fetch(settings.max_fetch_usdc)?;
@@ -386,6 +387,7 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
 
 /// The owner answers the first-run screen. Only here and in `unbrowse-node terms accept` is an acknowledgement made.
 fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
+    let _held = store::settings_held();
     let s = terms::acknowledged(store::load_settings(), keep_off);
     store::save_settings(&s)?;
     Ok(s)
@@ -1677,6 +1679,7 @@ fn browser_cli(args: &[String]) -> i32 {
             0
         }
         ["fetch", on @ ("on" | "off")] => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.fetch_browser = *on == "on";
             match store::save_settings(&s) {
@@ -1695,6 +1698,7 @@ fn browser_cli(args: &[String]) -> i32 {
             0
         }
         ["headless", on @ ("on" | "off")] => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.headless_only = *on == "on";
             match store::save_settings(&s) {
@@ -1881,6 +1885,7 @@ fn update_cli(args: &[String]) -> i32 {
             return 0;
         }
         [c, which] if c == "channel" && (which == "auto" || update::Channel::parse(which).is_some()) => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string());
             return match store::save_settings(&s) {
@@ -2375,6 +2380,7 @@ fn agent_user_remove(yes: bool) -> Result<String, String> {
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
 fn network_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let said = match args.first().map(String::as_str) {
         None => {
@@ -2446,6 +2452,7 @@ fn earn_from_use(on: bool, budget_unb: Option<f64>) -> Result<Earning, String> {
         (true, Some(b)) if b.is_finite() && b > 0.0 => b,
         (true, _) => return Err(NEEDS_BUDGET.into()),
     };
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let was = s.auto_stake();
     s.auto_stake_unb = budget;
@@ -2521,6 +2528,7 @@ fn auto_stake_cli(args: &[String]) -> i32 {
 /// it. Agents spend up to it on their own, with nothing to approve; an entry over it is passed over. The running node
 /// reads it at every call, so a change holds at once.
 fn max_fetch_cli(args: &[String]) -> i32 {
+    let _held = store::settings_held();
     let mut s = store::load_settings();
     let said = match args {
         [] => {
@@ -2578,6 +2586,7 @@ fn share_cli(args: &[String]) -> i32 {
         [] | ["status"] => share_show(),
         [mode] if build_config::share_mode(Some(mode)).is_some() => {
             let mode = build_config::share_mode(Some(mode)).expect("checked");
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.share_routes = mode;
             // Choosing a mode is the notice's point made: it needn't be shown again.
@@ -2594,6 +2603,7 @@ fn share_cli(args: &[String]) -> i32 {
         ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
         ["per-day", n] => match n.trim().parse::<u32>() {
             Ok(n) => {
+                let _held = store::settings_held();
                 let mut s = store::load_settings();
                 s.list_per_day = Some(n);
                 store::save_settings(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
@@ -2751,6 +2761,7 @@ fn chain_cli(args: &[String]) -> i32 {
         None => chain_show(),
         Some("deploy") => deploy_args(&args[1..]).and_then(|(seed, open)| chain_deploy(seed, &open)),
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.chain = name.into();
             store::save_settings(&s).map(|_| {
