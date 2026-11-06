@@ -381,7 +381,8 @@ fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
     let _ = store::save_settings(&s);
 }
 
-/// The owner has seen which routes the node will share (`share_status`): the first listing may go (R2.8).
+/// The owner has looked at which routes the node will share and said go (`share_approve`): the first listing needn't
+/// wait out the day it told them (R2.8). Only a press of theirs comes here, never a window reading `share_status`.
 pub fn previewed() {
     let mut s = store::load_settings();
     if !s.share_previewed {

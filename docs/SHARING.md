@@ -239,7 +239,8 @@ A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT
 A route is listed only when all of these hold (`autolist::plan`, `blocked`):
 
 - the owner has signed in, and the route was learned after (a route learned before stays on the node, `Route::local`),
-  and the owner has been shown which routes the node will share (`share_status`, `share_previewed`);
+  and the owner has let the node share (Share them now in My routes, `share_approve`), or a day has passed since it told
+  them which routes (`share_preview_told`). Reading `share_status` is neither;
 - it has run successfully through this node: a recording that never worked is never published;
 - in `used` mode it has earned it, unless the owner shared it by hand;
 - the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner

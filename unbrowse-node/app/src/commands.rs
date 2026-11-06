@@ -317,15 +317,20 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "shareStatus",
         sdk_py: "share_status",
-        // Reading it is how the owner sees which routes the node will share; the first listing waits for that (R2.8).
-        // It counts only once the owner has signed in and a route is waiting to be shared: before sign-in every route
-        // reads as local, which shows nothing about what will be shared.
-        run: |node, _| Box::pin(async move {
-            let v = autolist::view_on(&node.chain);
-            if crate::link::on_network_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
-                autolist::previewed();
-            }
-            out(v)
+        // Reading it says nothing of what the owner wants: a window reads it on opening My routes, whoever is looking.
+        run: |node, _| Box::pin(async move { out(autolist::view_on(&node.chain)) }),
+    },
+    OwnerCommand {
+        name: "share_approve",
+        description: "The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8).",
+        input: none,
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "shareApprove",
+        sdk_py: "share_approve",
+        run: |_, _| Box::pin(async move {
+            autolist::previewed();
+            out(())
         }),
     },
     OwnerCommand {
@@ -1581,6 +1586,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reading_what_the_node_would_share_is_not_consent_to_share_it() {
+        // A node on the network is a process-wide address (`link::set_node`): no other test may see it.
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let home = store::scratch_home("share-consent");
+        let (rt, node) = scratch_node(&home);
+        crate::testchain::sign_in(&node);
+        let route = json!({
+            "id": "r", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/",
+            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "local": false, "share": true, "stats": { "calls": 3, "passed": 3 },
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }] }
+        });
+        store::save_route(&serde_json::from_value(route).unwrap()).unwrap();
+        let waiting = |v: &Value| v["routes"].as_array().unwrap().iter().any(|r| r["why"] == "preview");
+        let read = || rt.block_on(owner(&node, "share_status", json!({}))).unwrap_or_else(|_| panic!("share_status answers"));
+        assert!(waiting(&read()), "a route waits on the owner");
+        assert!(!store::load_settings().share_previewed, "opening My routes is no answer");
+        assert!(waiting(&read()), "and it still waits");
+        assert!(rt.block_on(owner(&node, "share_approve", json!({}))).is_ok());
+        assert!(store::load_settings().share_previewed, "pressing the button is");
+        assert!(!waiting(&read()));
+        *link::NODE.writing() = None;
+    }
+
     /// The commands that needn't reach a chain, a browser or the network, run on a scratch node, answer what their
     /// `returns` says. The rest are named in `UNEXERCISED`, with why, so a new command is put in one list or the other.
     #[test]
@@ -1699,6 +1729,7 @@ mod tests {
             ("sessions", json!({})),
             ("forget_session", json!({ "host": "b.example" })),
             ("settings", json!({})),
+            ("share_approve", json!({})),
             ("bounty_auto", json!({ "on": false })),
             ("bounty_auto", json!({ "on": null })),
             ("save_settings", json!({ "settings": serde_json::to_value(store::load_settings()).unwrap() })),
@@ -1860,6 +1891,7 @@ mod tests {
     /// changed. Settings that raise no limit are kept with no question.
     #[test]
     fn the_owners_token_alone_never_makes_an_agent_key_raises_a_limit_or_links_a_wallet() {
+        let _one = crate::testchain::one_at_a_time_blocking();
         use alloy::signers::SignerSync;
         let home = store::scratch_home("owner-token-no-spend");
         let (rt, node) = scratch_node(&home);
