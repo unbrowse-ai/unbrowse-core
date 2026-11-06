@@ -1230,6 +1230,9 @@
         },
         "settlement_missing": {
           "type": "boolean"
+        },
+        "payments": {
+          "type": "string"
         }
       },
       "required": [
@@ -1238,7 +1241,8 @@
         "rpc",
         "network",
         "deployment",
-        "settlement_missing"
+        "settlement_missing",
+        "payments"
       ],
       "additionalProperties": false
     },

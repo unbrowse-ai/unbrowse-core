@@ -229,6 +229,7 @@ export type ChainStatus = {
   network: string;
   deployment: Deployment | null;
   settlement_missing: boolean;
+  payments: string;
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };

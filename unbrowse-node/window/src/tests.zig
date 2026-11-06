@@ -25,7 +25,7 @@ test {
 const canned = .{
     .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true,\"terms_version\":\"2026-11-01\"}" },
     .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"terms_accepted\":\"2026-11-01\"}" },
-    .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null}" },
+    .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null,\"payments\":\"test\"}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
     .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
@@ -1091,7 +1091,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     a.store.put(.identity, "{\"address\":\"" ++ me ++ "\",\"created\":false}");
     // A live network with no Settlement: the chain's wallet reply has nothing, and the funding step asks for gas.
     a.store.put(.wallet, "{}");
-    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null}");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null,\"payments\":\"open\"}");
     a.store.put(.money, money_empty);
     a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
@@ -1114,7 +1114,7 @@ test "the node's address shows and copies with no Settlement deployed, from Mone
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
     // With the chain down the identity still shows.
-    a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null}");
+    a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null,\"payments\":\"offline\"}");
     t.settle(1);
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("This node's wallet"));
