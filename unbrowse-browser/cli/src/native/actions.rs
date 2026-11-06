@@ -546,67 +546,21 @@ impl SessionSetup {
     }
 }
 
-pub struct DaemonState {
-    pub browser: Option<BrowserManager>,
-    pub appium: Option<AppiumManager>,
-    pub safari_driver: Option<safari::SafariDriverProcess>,
-    pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
-    pub backend_type: BackendType,
+/// What the daemon knows that holds only for the browser it has open. It is one value so a close can't miss any of it: the
+/// close replaces it whole. A field that describes the open browser, its pages or its input belongs here, not on
+/// [`DaemonState`], which reads through to it so the upstream code that uses these fields stays as it is.
+#[derive(Default)]
+pub struct PerBrowser {
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
     screenshot_observations: HashMap<(String, String), ScreenshotObservation>,
-    pub domain_filter: Arc<RwLock<Option<DomainFilter>>>,
-    pub event_tracker: EventTracker,
-    pub session_name: Option<String>,
-    pub restore_save: String,
-    pub restore_check_url: Option<String>,
-    pub restore_check_text: Option<String>,
-    pub restore_check_fn: Option<String>,
-    pub restore_status: String,
-    pub restore_status_detail: Option<String>,
-    pub restore_loaded_path: Option<String>,
-    pub restore_load_failed: bool,
-    pub restore_validation_pending: bool,
-    pub restore_save_status: String,
-    pub restore_saved_path: Option<String>,
-    /// When the most recent browser-touching command finished. Periodic
-    /// autosaves wait for a quiet period after this so a multi-second save
-    /// never lands in the middle of an active command burst.
-    pub last_command_finished: Option<std::time::Instant>,
-    /// When session state was last saved or a periodic autosave last failed,
-    /// used to enforce the minimum interval between periodic saves.
-    pub last_autosave_attempt: Option<std::time::Instant>,
-    pub session_id: String,
     pub tracing_state: TracingState,
-    pub recording_state: RecordingState,
     event_rx: Option<broadcast::Receiver<CdpEvent>>,
-    pub webmcp: webmcp::RuntimeState,
     /// Whether the active launch opted into Chrome's experimental WebMCP features.
     pub webmcp_enabled: bool,
     pub screencasting: bool,
-    pub policy: Option<ActionPolicy>,
-    pub pending_confirmation: Option<PendingConfirmation>,
-    pub har_recording: bool,
-    pub har_entries: Vec<HarEntry>,
-    /// Unbrowse fork: headers from `Network.*ExtraInfo` events that arrived before their
-    /// main event. These carry the `Cookie` and `Set-Cookie` headers the main events omit.
-    pub har_request_extra: HashMap<String, Vec<(String, String)>>,
-    pub har_response_extra: HashMap<String, Vec<(String, String)>>,
-    /// Unbrowse fork: a HAR recording the user started, as opposed to capture keeping
-    /// recording on.
-    pub har_explicit: bool,
-    /// Unbrowse fork: the passive capture log, when `UNBROWSE_CAPTURE_DIR` is set.
-    pub capture: Option<super::capture::CaptureLog>,
-    pub har_content_mode: HarContentMode,
-    /// Bytes of response bodies embedded so far this recording; enforces
-    /// [`HAR_MAX_TOTAL_BODY_BYTES`].
-    pub har_body_total_bytes: usize,
-    pub confirm_actions: Option<ConfirmActions>,
-    pub inspect_server: Option<InspectServer>,
     pub routes: Arc<RwLock<Vec<RouteEntry>>>,
-    pub tracked_requests: Vec<TrackedRequest>,
-    pub request_tracking: bool,
     pub active_frame_id: Option<String>,
     /// Cross-origin iframe frame_id → dedicated CDP session_id.
     /// Populated by Target.attachedToTarget events from Target.setAutoAttach.
@@ -636,13 +590,84 @@ pub struct DaemonState {
     /// so they never block the agent.
     dialog_handler_task: Option<tokio::task::JoinHandle<()>>,
     pub mouse_state: MouseState,
-    /// Session-wide pointer behavior, configured by `--input-mode`.
-    pub input_mode: String,
     /// Tracks the currently open JavaScript dialog (alert/confirm/prompt), if any.
     pub pending_dialog: Option<PendingDialog>,
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
+    /// Hash of launch options used for the current browser, for relaunch detection.
+    launch_hash: Option<u64>,
+    /// Whether browser-level auto-attach has been enabled for the current
+    /// browser so top-level popups pause before their first request.
+    network_auto_attach_installed: bool,
+    /// Unbrowse fork: what each labelled tab's last snapshot named (its `@e` refs) and the frame it
+    /// worked in, kept while another tab's command runs, so a session's refs survive another
+    /// session's commands in the same browser ([`enter_tab`]).
+    parked_tabs: HashMap<String, Parked>,
+    /// Unbrowse fork: the page the refs in `ref_map` were numbered on, when a session's command
+    /// last entered one ([`enter_tab`]); none means the active page's.
+    refs_target: Option<String>,
+    /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
+    /// a popup is its session's ([`session_page`]).
+    opened_from: HashMap<String, String>,
+    /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
+    /// page found by event no longer becomes the active one by itself.
+    tabs_by_session: bool,
+}
+
+pub struct DaemonState {
+    pub browser: Option<BrowserManager>,
+    pub appium: Option<AppiumManager>,
+    pub safari_driver: Option<safari::SafariDriverProcess>,
+    pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
+    pub backend_type: BackendType,
+    pub domain_filter: Arc<RwLock<Option<DomainFilter>>>,
+    pub event_tracker: EventTracker,
+    pub session_name: Option<String>,
+    pub restore_save: String,
+    pub restore_check_url: Option<String>,
+    pub restore_check_text: Option<String>,
+    pub restore_check_fn: Option<String>,
+    pub restore_status: String,
+    pub restore_status_detail: Option<String>,
+    pub restore_loaded_path: Option<String>,
+    pub restore_load_failed: bool,
+    pub restore_validation_pending: bool,
+    pub restore_save_status: String,
+    pub restore_saved_path: Option<String>,
+    /// When the most recent browser-touching command finished. Periodic
+    /// autosaves wait for a quiet period after this so a multi-second save
+    /// never lands in the middle of an active command burst.
+    pub last_command_finished: Option<std::time::Instant>,
+    /// When session state was last saved or a periodic autosave last failed,
+    /// used to enforce the minimum interval between periodic saves.
+    pub last_autosave_attempt: Option<std::time::Instant>,
+    pub session_id: String,
+    pub recording_state: RecordingState,
+    pub webmcp: webmcp::RuntimeState,
+    pub policy: Option<ActionPolicy>,
+    pub pending_confirmation: Option<PendingConfirmation>,
+    pub har_recording: bool,
+    pub har_entries: Vec<HarEntry>,
+    /// Unbrowse fork: headers from `Network.*ExtraInfo` events that arrived before their
+    /// main event. These carry the `Cookie` and `Set-Cookie` headers the main events omit.
+    pub har_request_extra: HashMap<String, Vec<(String, String)>>,
+    pub har_response_extra: HashMap<String, Vec<(String, String)>>,
+    /// Unbrowse fork: a HAR recording the user started, as opposed to capture keeping
+    /// recording on.
+    pub har_explicit: bool,
+    /// Unbrowse fork: the passive capture log, when `UNBROWSE_CAPTURE_DIR` is set.
+    pub capture: Option<super::capture::CaptureLog>,
+    pub har_content_mode: HarContentMode,
+    /// Bytes of response bodies embedded so far this recording; enforces
+    /// [`HAR_MAX_TOTAL_BODY_BYTES`].
+    pub har_body_total_bytes: usize,
+    pub confirm_actions: Option<ConfirmActions>,
+    pub inspect_server: Option<InspectServer>,
+    pub tracked_requests: Vec<TrackedRequest>,
+    pub request_tracking: bool,
+    /// Session-wide pointer behavior, configured by `--input-mode`.
+    pub input_mode: String,
     /// When true, automatically dismiss `beforeunload` dialogs and accept `alert`
     /// dialogs so they never block the agent.  Enabled by default.
     pub auto_dialog: bool,
@@ -652,12 +677,7 @@ pub struct DaemonState {
     pub stream_server: Option<Arc<StreamServer>>,
     /// Daemon-owned activity clock shared by commands and stream servers.
     pub idle_activity: Arc<IdleActivity>,
-    /// Hash of launch options used for the current browser, for relaunch detection.
-    launch_hash: Option<u64>,
     effective_ca_cert: Option<EffectiveCaCert>,
-    /// Whether browser-level auto-attach has been enabled for the current
-    /// browser so top-level popups pause before their first request.
-    network_auto_attach_installed: bool,
     /// Browser engine name (e.g. "chrome", "lightpanda") for observability.
     pub engine: String,
     /// Default timeout for wait operations, from AGENT_BROWSER_DEFAULT_TIMEOUT env var.
@@ -685,21 +705,13 @@ pub struct DaemonState {
     pub pin_tab: bool,
     /// Last binding written to disk, so persistence is write-on-change.
     last_persisted_binding: Option<tab_binding::TabBinding>,
-    /// Unbrowse fork: what each labelled tab's last snapshot named (its `@e` refs) and the frame it
-    /// worked in, kept while another tab's command runs, so a session's refs survive another
-    /// session's commands in the same browser ([`enter_tab`]).
-    parked_tabs: HashMap<String, Parked>,
-    /// Unbrowse fork: the page the refs in `ref_map` were numbered on, when a session's command
-    /// last entered one ([`enter_tab`]); none means the active page's.
-    refs_target: Option<String>,
-    /// Unbrowse fork: the page that opened each page found by event (target id to its opener's), so
-    /// a popup is its session's ([`session_page`]).
-    opened_from: HashMap<String, String>,
-    /// Unbrowse fork: set once a command names its tab: the browser is shared by sessions, and a
-    /// page found by event no longer becomes the active one by itself.
-    tabs_by_session: bool,
     /// Unbrowse fork: what the daemon answers while another command holds its state ([`WhileBusy`]).
     pub while_busy: Arc<WhileBusy>,
+    /// What belongs to the browser now open. See [`PerBrowser`].
+    pub per_browser: PerBrowser,
+    /// Unbrowse fork: the `launch` command the open browser came from. A browser that dies comes back from it, not from
+    /// the environment; `close` clears it, and from then on the environment decides again.
+    launched_with: Option<Value>,
 }
 
 /// Unbrowse fork: what a labelled tab's session had numbered, parked while another session's command
@@ -771,6 +783,28 @@ fn default_idle_shutdown_is_blocked(
     is_webdriver || (!provider_owned && browser_blocks_shutdown)
 }
 
+/// A task watching a browser that is gone has nothing left to do, and would hold what it watches.
+impl Drop for PerBrowser {
+    fn drop(&mut self) {
+        for task in [self.fetch_handler_task.take(), self.dialog_handler_task.take()].into_iter().flatten() {
+            task.abort();
+        }
+    }
+}
+
+impl std::ops::Deref for DaemonState {
+    type Target = PerBrowser;
+    fn deref(&self) -> &PerBrowser {
+        &self.per_browser
+    }
+}
+
+impl std::ops::DerefMut for DaemonState {
+    fn deref_mut(&mut self) -> &mut PerBrowser {
+        &mut self.per_browser
+    }
+}
+
 impl DaemonState {
     pub fn new() -> Self {
         let session_id =
@@ -790,9 +824,6 @@ impl DaemonState {
             safari_driver: None,
             webdriver_backend: None,
             backend_type: BackendType::Cdp,
-            ref_map: RefMap::new(),
-            snapshot_revisions: HashMap::new(),
-            screenshot_observations: HashMap::new(),
             domain_filter: Arc::new(RwLock::new(
                 env::var("AGENT_BROWSER_ALLOWED_DOMAINS")
                     .ok()
@@ -817,12 +848,8 @@ impl DaemonState {
             last_command_finished: None,
             last_autosave_attempt: None,
             session_id,
-            tracing_state: TracingState::new(),
             recording_state: RecordingState::new(),
-            event_rx: None,
             webmcp: webmcp::RuntimeState::default(),
-            webmcp_enabled: false,
-            screencasting: false,
             policy: ActionPolicy::load_if_exists(),
             pending_confirmation: None,
             har_recording: false,
@@ -835,21 +862,9 @@ impl DaemonState {
             har_body_total_bytes: 0,
             confirm_actions: ConfirmActions::from_env(),
             inspect_server: None,
-            routes: Arc::new(RwLock::new(Vec::new())),
             tracked_requests: Vec::new(),
             request_tracking: false,
-            active_frame_id: None,
-            iframe_sessions: HashMap::new(),
-            active_iframe_sessions: HashSet::new(),
-            origin_headers: Arc::new(RwLock::new(HashMap::new())),
-            blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            proxy_credentials: Arc::new(RwLock::new(None)),
-            fetch_handler_task: None,
-            dialog_handler_task: None,
-            mouse_state: MouseState::default(),
             input_mode: "instant".to_string(),
-            pending_dialog: None,
-            pending_pointer_release: None,
             auto_dialog: !matches!(
                 env::var("AGENT_BROWSER_NO_AUTO_DIALOG").as_deref(),
                 Ok("1" | "true" | "yes")
@@ -857,9 +872,7 @@ impl DaemonState {
             stream_client: None,
             stream_server: None,
             idle_activity: Arc::new(IdleActivity::new()),
-            launch_hash: None,
             effective_ca_cert: None,
-            network_auto_attach_installed: false,
             engine: env::var("AGENT_BROWSER_ENGINE").unwrap_or_else(|_| "chrome".to_string()),
             // README documents 25s, intentionally below the CLI's 30s IPC
             // read timeout so the daemon reports a proper timeout error
@@ -876,11 +889,9 @@ impl DaemonState {
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
-            parked_tabs: HashMap::new(),
-            refs_target: None,
-            opened_from: HashMap::new(),
-            tabs_by_session: false,
             while_busy: Arc::new(WhileBusy::default()),
+            per_browser: PerBrowser::default(),
+            launched_with: None,
         }
     }
 
@@ -974,35 +985,15 @@ impl DaemonState {
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
                         let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
-                            let _ = client
-                                .send_command(
-                                    "Fetch.continueWithAuth",
-                                    Some(json!({
-                                        "requestId": request_id,
-                                        "authChallengeResponse": {
-                                            "response": "ProvideCredentials",
-                                            "username": user,
-                                            "password": pass,
-                                        }
-                                    })),
-                                    Some(&sid),
-                                )
-                                .await;
-                        } else {
-                            let _ = client
-                                .send_command(
-                                    "Fetch.continueWithAuth",
-                                    Some(json!({
-                                        "requestId": request_id,
-                                        "authChallengeResponse": {
-                                            "response": "CancelAuth",
-                                        }
-                                    })),
-                                    Some(&sid),
-                                )
-                                .await;
-                        }
+                        let source = event.params.pointer("/authChallenge/source").and_then(Value::as_str);
+                        let answer = auth_challenge_answer(source, creds.as_ref());
+                        let _ = client
+                            .send_command(
+                                "Fetch.continueWithAuth",
+                                Some(json!({ "requestId": request_id, "authChallengeResponse": answer })),
+                                Some(&sid),
+                            )
+                            .await;
                     }
                     Some(event) if event.method == "Target.attachedToTarget" => {
                         let Some(sid) = event
@@ -1921,7 +1912,7 @@ impl DaemonState {
     }
 
     fn drain_cdp_events(&mut self) -> DrainedEvents {
-        let rx = match self.event_rx.as_mut() {
+        let rx = match self.per_browser.event_rx.as_mut() {
             Some(rx) => rx,
             None => return DrainedEvents::default(),
         };
@@ -2064,7 +2055,7 @@ impl DaemonState {
                                 event.params.get("sessionId").and_then(|v| v.as_str())
                             {
                                 if let Some(frame_id) =
-                                    self.iframe_sessions
+                                    self.per_browser.iframe_sessions
                                         .iter()
                                         .find_map(|(frame_id, known_sid)| {
                                             (known_sid == sid).then(|| frame_id.clone())
@@ -2105,7 +2096,7 @@ impl DaemonState {
                             &event.method,
                             event.session_id.as_deref(),
                             self.har_recording || self.request_tracking,
-                            &self.active_iframe_sessions,
+                            &self.per_browser.active_iframe_sessions,
                         );
 
                     let webmcp_event = event.session_id.as_deref().is_some_and(|sid| {
@@ -2121,8 +2112,8 @@ impl DaemonState {
                             .is_some_and(|browser| browser.has_page_session(sid)))
                             || (event.method == "WebMCP.toolResponded"
                                 && (session_matches
-                                    || self.active_iframe_sessions.contains(sid)
-                                    || self.iframe_sessions.values().any(|known| known == sid)))
+                                    || self.per_browser.active_iframe_sessions.contains(sid)
+                                    || self.per_browser.iframe_sessions.values().any(|known| known == sid)))
                     });
 
                     if !session_matches && !iframe_network_event && !webmcp_event {
@@ -2565,7 +2556,7 @@ impl DaemonState {
                                         "beforeunload" | "alert"
                                     );
                                 if !auto_handled {
-                                    self.pending_dialog = Some(PendingDialog {
+                                    self.per_browser.pending_dialog = Some(PendingDialog {
                                         dialog_type: dialog_event.dialog_type,
                                         message: dialog_event.message,
                                         url: dialog_event.url,
@@ -2576,7 +2567,7 @@ impl DaemonState {
                             }
                         }
                         "Page.javascriptDialogClosed" => {
-                            self.pending_dialog = None;
+                            self.per_browser.pending_dialog = None;
                         }
                         // Fetch.requestPaused is handled by the background
                         // fetch_handler_task — no need to collect here.
@@ -2917,14 +2908,8 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     let browser = state.browser.take();
-    state.launch_hash = None;
-    state.webmcp_enabled = false;
-    state.network_auto_attach_installed = false;
-    state.iframe_sessions.clear();
-    state.active_iframe_sessions.clear();
+    state.per_browser = PerBrowser::default();
     state.webmcp.clear_all();
-    state.screencasting = false;
-    state.reset_input_state();
     state.update_stream_client().await;
 
     let close_error = if let Some(mut mgr) = browser {
@@ -2944,6 +2929,37 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     if let Some(err) = close_error {
         return Err(err);
     }
+    Ok(())
+}
+
+/// The answer to a login prompt. Chrome raises the same event for a proxy and for a site, and `source` says which. The
+/// proxy's credentials are for the proxy: any page could ask for them with a 401 and read them from the `Authorization`
+/// header it gets back.
+fn auth_challenge_answer(source: Option<&str>, credentials: Option<&(String, String)>) -> Value {
+    match (source, credentials) {
+        (Some("Proxy"), Some((username, password))) => {
+            json!({ "response": "ProvideCredentials", "username": username, "password": password })
+        }
+        _ => json!({ "response": "CancelAuth" }),
+    }
+}
+
+/// Brings a browser back for a command that needs one. One the owner launched comes back as they launched it: its proxy,
+/// profile and identity are in that command and nowhere in the environment. A key since changed is the one to use.
+async fn relaunch_browser(state: &mut DaemonState, plugins: Vec<crate::plugins::PluginConfig>) -> Result<(), String> {
+    let Some(mut launch) = state.launched_with.clone() else {
+        auto_launch(state, plugins).await?;
+        state.webmcp_enabled = launch_options_from_env().webmcp;
+        return Ok(());
+    };
+    if has_active_browser_session(state) {
+        close_before_implicit_relaunch(state).await?;
+    }
+    if let Some(key) = state.session_name.clone() {
+        launch["restoreKey"] = json!(key);
+    }
+    handle_launch(&launch, state).await?;
+    state.webmcp_enabled = launch.get("webmcp").and_then(Value::as_bool).unwrap_or_else(|| launch_options_from_env().webmcp);
     Ok(())
 }
 
@@ -3353,11 +3369,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
             if state.browser.is_some() || state.active_provider_session.is_some() {
                 let _ = auto_save_restore_state(state).await;
             }
-            if let Err(e) = auto_launch(state, plugins_from_command_or_env(cmd)).await {
+            if let Err(e) = relaunch_browser(state, plugins_from_command_or_env(cmd)).await {
                 let context = auto_launch_error_context(env::var("AGENT_BROWSER_CDP").is_ok());
                 return error_response(&id, &format!("{}: {}", context, e));
             }
-            state.webmcp_enabled = launch_options_from_env().webmcp;
             lifecycle_launched = true;
         } else {
             lifecycle_reused = true;
@@ -3458,6 +3473,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
             let result = handle_launch(cmd, state).await;
             if result.is_ok() {
                 state.webmcp_enabled = webmcp_enabled;
+                state.launched_with = Some(cmd.clone());
             }
             result
         }
@@ -5574,7 +5590,7 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
         let is_external =
             launch_connection_is_external(cdp_url, cdp_port, auto_connect, provider_name);
         let was_external = mgr.is_cdp_connection();
-        let hash_changed = state.launch_hash != Some(new_hash);
+        let hash_changed = state.per_browser.launch_hash != Some(new_hash);
         let storage_state_requires_clean_launch = storage_state_owned.is_some() && !is_external;
         is_external != was_external
             || hash_changed
@@ -5913,7 +5929,7 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
             state.webmcp.clear_invocations();
-            state.ref_map.invalidate_all_documents();
+            state.per_browser.ref_map.invalidate_all_documents();
             wb.navigate(url).await?;
             let new_url = wb.get_url().await.unwrap_or_else(|_| url.to_string());
             let title = wb.get_title().await.unwrap_or_default();
@@ -5948,7 +5964,7 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                 .collect();
 
             let first_origin_header = {
-                let mut map = state.origin_headers.write().await;
+                let mut map = state.per_browser.origin_headers.write().await;
                 let first = map.is_empty();
                 map.insert(origin, headers);
                 first
@@ -5959,7 +5975,7 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             // routes already enabled it. Wildcard ensures we see all requests.
             if first_origin_header {
                 let session_id = mgr.active_session_id()?.to_string();
-                let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+                let has_proxy_creds = state.per_browser.proxy_credentials.read().await.is_some();
                 let mut params = json!({ "patterns": [{ "urlPattern": "*" }] });
                 if has_proxy_creds {
                     params["handleAuthRequests"] = json!(true);
@@ -6230,15 +6246,7 @@ async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     super::capture::flush(state, true);
     let save_result = auto_save_restore_state(state).await;
     close_all_browser_backends(state).await?;
-
-    // Stop background Fetch handler
-    if let Some(task) = state.fetch_handler_task.take() {
-        task.abort();
-    }
-    {
-        let mut map = state.origin_headers.write().await;
-        map.clear();
-    }
+    state.launched_with = None;
     state.session_setup = SessionSetup::default();
 
     if let Some(server) = state.inspect_server.take() {
@@ -6296,14 +6304,14 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     };
 
     let previous_refs = state.ref_map.ref_ids();
-    state.ref_map.begin_snapshot();
+    state.per_browser.ref_map.begin_snapshot();
     let tree = snapshot::take_snapshot(
         &mgr.client,
         &session_id,
         &options,
-        &mut state.ref_map,
-        state.active_frame_id.as_deref(),
-        &state.iframe_sessions,
+        &mut state.per_browser.ref_map,
+        state.per_browser.active_frame_id.as_deref(),
+        &state.per_browser.iframe_sessions,
     )
     .await?;
 
@@ -6639,7 +6647,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
         if annotate {
-            state.ref_map.begin_snapshot();
+            state.per_browser.ref_map.begin_snapshot();
             let _ = snapshot::take_snapshot(
                 &mgr.client,
                 &session_id,
@@ -6647,9 +6655,9 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
                     interactive: true,
                     ..SnapshotOptions::default()
                 },
-                &mut state.ref_map,
-                state.active_frame_id.as_deref(),
-                &state.iframe_sessions,
+                &mut state.per_browser.ref_map,
+                state.per_browser.active_frame_id.as_deref(),
+                &state.per_browser.iframe_sessions,
             )
             .await?;
         }
@@ -6820,7 +6828,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         move_mouse_interpolated(
             &mgr.client,
             &target_session_id,
-            &mut state.mouse_state,
+            &mut state.per_browser.mouse_state,
             x,
             y,
             if input_mode == "smooth" { 200 } else { 0 },
@@ -6846,7 +6854,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     .await?;
     record_click_animation(
         &result,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
 
@@ -6875,7 +6883,7 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     .await?;
     record_click_animation(
         &result,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
     if result.dialog_opened {
@@ -7894,20 +7902,20 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     // Each navigation can replace the document, so invalidate refs before it starts.
     let first_session_id = mgr.active_session_id()?.to_string();
-    state.ref_map.invalidate_page(&first_session_id);
+    state.per_browser.ref_map.invalidate_page(&first_session_id);
 
     // Navigate to URL1 and snapshot
     mgr.navigate(url1, wait_until).await?;
     let first_session_id = mgr.active_session_id()?.to_string();
     let options = SnapshotOptions::default();
-    let mut snap1_ref_map = state.ref_map.clone();
+    let mut snap1_ref_map = state.per_browser.ref_map.clone();
     let snap1 = snapshot::take_snapshot(
         &mgr.client,
         &first_session_id,
         &options,
         &mut snap1_ref_map,
         None,
-        &state.iframe_sessions,
+        &state.per_browser.iframe_sessions,
     )
     .await?;
 
@@ -7922,7 +7930,7 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &options,
         &mut snap2_ref_map,
         None,
-        &state.iframe_sessions,
+        &state.per_browser.iframe_sessions,
     )
     .await?;
 
@@ -8258,8 +8266,8 @@ fn restore_parked(state: &mut DaemonState, label: &str, now: Option<String>) {
     state.refs_target = now;
     super::element::set_active_frame(state.active_frame_id.as_deref());
     if let Some(mgr) = state.browser.as_ref() {
-        state.parked_tabs.retain(|l, p| mgr.has_label(l) && mgr.has_target(&p.target));
-        state.opened_from.retain(|t, _| mgr.has_target(t));
+        state.per_browser.parked_tabs.retain(|l, p| mgr.has_label(l) && mgr.has_target(&p.target));
+        state.per_browser.opened_from.retain(|t, _| mgr.has_target(t));
     }
 }
 
@@ -8492,7 +8500,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     .await?;
     record_click_animation(
         &result,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
 
@@ -8596,14 +8604,14 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 async fn handle_trace_start(state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    native_tracing::trace_start(&mgr.client, &session_id, &mut state.tracing_state).await
+    native_tracing::trace_start(&mgr.client, &session_id, &mut state.per_browser.tracing_state).await
 }
 
 async fn handle_trace_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let path = cmd.get("path").and_then(|v| v.as_str());
-    native_tracing::trace_stop(&mgr.client, &session_id, &mut state.tracing_state, path).await
+    native_tracing::trace_stop(&mgr.client, &session_id, &mut state.per_browser.tracing_state, path).await
 }
 
 async fn handle_profiler_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -8617,7 +8625,7 @@ async fn handle_profiler_start(cmd: &Value, state: &mut DaemonState) -> Result<V
     native_tracing::profiler_start(
         &mgr.client,
         &session_id,
-        &mut state.tracing_state,
+        &mut state.per_browser.tracing_state,
         categories,
     )
     .await
@@ -8627,7 +8635,7 @@ async fn handle_profiler_stop(cmd: &Value, state: &mut DaemonState) -> Result<Va
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let path = cmd.get("path").and_then(|v| v.as_str());
-    native_tracing::profiler_stop(&mgr.client, &session_id, &mut state.tracing_state, path).await
+    native_tracing::profiler_stop(&mgr.client, &session_id, &mut state.per_browser.tracing_state, path).await
 }
 
 /// Read an optional `fps` field from a recording command, rejecting rates the
@@ -10544,7 +10552,7 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     if let Some(sel) = selector {
         if let Some(ref_id) = super::element::parse_ref(sel) {
             let entry = state
-                .ref_map
+                .per_browser.ref_map
                 .get(&ref_id)
                 .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
             let backend_node_id = entry
@@ -10725,7 +10733,7 @@ async fn execute_subaction(
             .await?;
             record_click_animation(
                 &result,
-                &mut state.mouse_state,
+                &mut state.per_browser.mouse_state,
                 &state.recording_state.shared_cursor,
             );
             if result.dialog_opened {
@@ -11038,13 +11046,13 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 
     let ref_num = state.ref_map.next_ref_num();
     let temp_ref = format!("e{}", ref_num);
-    state.ref_map.add_with_frame(
+    state.per_browser.ref_map.add_with_frame(
         temp_ref.clone(),
         Some(backend_node_id),
         role,
         &actual_name,
         None,
-        state.active_frame_id.as_deref(),
+        state.per_browser.active_frame_id.as_deref(),
     );
     state.ref_map.set_next_ref_num(ref_num + 1);
 
@@ -11521,7 +11529,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     move_mouse_interpolated(
         &mgr.client,
         &source_session_id,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         sx,
         sy,
         0,
@@ -11546,13 +11554,13 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     // Move in steps to target, keeping the left button held (buttons: 1) so
     // that the browser sees a drag rather than a plain pointer move.
-    state.mouse_state.x = sx + source_offset.0;
-    state.mouse_state.y = sy + source_offset.1;
-    state.mouse_state.buttons = 1;
+    state.per_browser.mouse_state.x = sx + source_offset.0;
+    state.per_browser.mouse_state.y = sy + source_offset.1;
+    state.per_browser.mouse_state.buttons = 1;
     move_mouse_interpolated(
         &mgr.client,
         &target_session_id,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         tx,
         ty,
         if human { 250 } else { 100 },
@@ -13641,12 +13649,12 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         AUTH_LOGIN_ELEMENT_REF,
         "left",
         1,
-        &state.iframe_sessions,
+        &state.per_browser.iframe_sessions,
     )
     .await?;
     record_click_animation(
         &result,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         &state.recording_state.shared_cursor,
     );
 
@@ -13953,7 +13961,7 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .and_then(|v| v.as_str())
         .unwrap_or("mouseMoved");
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         event_type,
         cmd.get("x").and_then(|v| v.as_f64()),
         cmd.get("y").and_then(|v| v.as_f64()),
@@ -14228,7 +14236,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     move_mouse_interpolated(
         &mgr.client,
         &session_id,
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         x,
         y,
         duration,
@@ -14248,7 +14256,7 @@ async fn handle_mousedown(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let session_id = mgr.active_session_id()?.to_string();
     let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         "mousePressed",
         None,
         None,
@@ -14278,7 +14286,7 @@ async fn handle_mouseup(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let session_id = mgr.active_session_id()?.to_string();
     let button = cmd.get("button").and_then(|v| v.as_str()).unwrap_or("left");
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut state.per_browser.mouse_state,
         "mouseReleased",
         None,
         None,
@@ -15285,6 +15293,48 @@ mod tests {
         state.restore_validation_pending = true;
         assert_eq!(auto_save_restore_state(&mut state).await, Ok(None));
         assert_eq!(state.restore_save_status, "skipped_restore_unchecked");
+    }
+
+    /// A closed browser leaves nothing for the next one to read as its own: a dialog that blocks commands, a frame that
+    /// no longer exists, a route that would never fire on its first tab, a proxy login it wasn't launched with.
+    #[tokio::test]
+    async fn a_closed_browser_leaves_nothing_behind() {
+        let mut state = DaemonState::new();
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: None,
+        });
+        state.active_frame_id = Some("frame".to_string());
+        state.refs_target = Some("page".to_string());
+        state.opened_from.insert("popup".to_string(), "page".to_string());
+        state.tabs_by_session = true;
+        state.tracing_state.active = true;
+        state.routes.write().await.push(RouteEntry { url_pattern: "*".to_string(), response: None, abort: false, resource_types: Vec::new() });
+        state.origin_headers.write().await.insert("o".to_string(), HashMap::new());
+        *state.proxy_credentials.write().await = Some(("u".to_string(), "p".to_string()));
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.pending_dialog.is_none());
+        assert!(state.active_frame_id.is_none() && state.refs_target.is_none());
+        assert!(state.opened_from.is_empty() && !state.tabs_by_session);
+        assert!(!state.tracing_state.active, "a trace can't outlive the browser it was recording");
+        assert!(state.routes.read().await.is_empty());
+        assert!(state.origin_headers.read().await.is_empty());
+        assert!(state.proxy_credentials.read().await.is_none());
+    }
+
+    /// The same event asks for a proxy's login and a site's. Only the proxy gets it.
+    #[test]
+    fn a_login_prompt_gets_the_proxys_credentials_only_from_the_proxy() {
+        let credentials = ("user".to_string(), "pass".to_string());
+        assert_eq!(auth_challenge_answer(Some("Proxy"), Some(&credentials))["response"], "ProvideCredentials");
+        assert_eq!(auth_challenge_answer(Some("Server"), Some(&credentials)), json!({ "response": "CancelAuth" }));
+        assert_eq!(auth_challenge_answer(None, Some(&credentials))["response"], "CancelAuth", "unknown is not the proxy");
+        assert_eq!(auth_challenge_answer(Some("Proxy"), None)["response"], "CancelAuth");
     }
 
     #[test]
