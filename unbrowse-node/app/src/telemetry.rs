@@ -194,6 +194,10 @@ pub fn outcome(r: &Result<Value, (StatusCode, String)>) -> (&'static str, Option
 pub struct Saved {
     pub on: bool,
     pub install_id: String,
+    /// Whether a start has told the owner in full what is sent. Kept apart from the file's own making: anything that
+    /// reads the choice first makes the file, and the notice would then never be shown.
+    #[serde(default)]
+    pub told: bool,
 }
 
 fn path() -> std::path::PathBuf {
@@ -213,14 +217,14 @@ pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
         Ok(s) => s,
         Err(r) if r.is_newer() => {
             eprintln!("{}", r.message(path));
-            return (Saved { on: false, install_id: new_install_id() }, false);
+            return (Saved { on: false, install_id: new_install_id(), told: true }, false);
         }
         Err(_) => None,
     };
     match saved {
         Some(s) if is_install_id(&s.install_id) => (s, false),
         old => {
-            let s = Saved { on: old.is_none_or(|o| o.on), install_id: new_install_id() };
+            let s = Saved { on: old.as_ref().is_none_or(|o| o.on), install_id: new_install_id(), told: old.is_some_and(|o| o.told) };
             let _ = store::write_json(path, &unbrowse_files::TELEMETRY, &s);
             (s, true)
         }
@@ -235,6 +239,23 @@ pub fn install_id() -> String {
 /// Whether the owner's saved choice is on (the file; the environment may override it).
 pub fn saved_on() -> bool {
     load_or_create(&path()).0.on
+}
+
+/// Whether a node that started with telemetry on still sends: the owner's choice as it stands now, unless the
+/// environment set it. Turning it on takes a start, which makes the sender.
+fn choice_stands(env: Option<bool>, saved_on: bool) -> bool {
+    env.unwrap_or(saved_on)
+}
+
+/// `choice_stands`, read now.
+fn stands_now() -> bool {
+    choice_stands(env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref()), saved_on())
+}
+
+/// Whether what is counted may leave now: while the owner's choice stands, and the node is on the network, or nothing
+/// leaves the machine (R1.35). What is counted meanwhile is dropped, never sent later.
+fn may_send_now() -> bool {
+    stands_now() && crate::link::on_network_now().is_some()
 }
 
 /// `UNBROWSE_TELEMETRY`'s say: `0`, `false`, `off` or `no` turns it off; `1`, `true`, `on` or `yes` turns it on.
@@ -284,7 +305,7 @@ pub fn cli(args: &[String]) -> i32 {
             saved.on = c == "on";
             match store::write_json(&file, &unbrowse_files::TELEMETRY, &saved) {
                 Ok(()) => {
-                    println!("telemetry {c}; a running node takes it at its next start");
+                    println!("telemetry {c}; {}", if c == "off" { "a running node stops sending at once" } else { "a running node takes it at its next start" });
                     0
                 }
                 Err(e) => {
@@ -308,9 +329,8 @@ pub struct Config {
     pub every: Duration,
     /// The longest a send may take, connecting included.
     pub timeout: Duration,
-    /// Sends nothing while the node is local (the owner keeps it off the network): nothing leaves the machine (R1.35).
-    /// What is counted meanwhile is dropped, never sent later.
-    pub wait_while_local: bool,
+    /// Asked before every send (`may_send_now`).
+    pub may_send: fn() -> bool,
 }
 
 impl Default for Config {
@@ -319,7 +339,7 @@ impl Default for Config {
             endpoint: std::env::var("UNBROWSE_TELEMETRY_URL").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| ENDPOINT.into()),
             every: Duration::from_secs(60),
             timeout: Duration::from_secs(3),
-            wait_while_local: true,
+            may_send: may_send_now,
         }
     }
 }
@@ -389,7 +409,7 @@ impl Telemetry {
 fn ship(rx: mpsc::Receiver<Event>, config: Config) {
     let Ok(client) = reqwest::blocking::Client::builder().timeout(config.timeout).connect_timeout(config.timeout).build() else { return };
     let send = |batch: &[Event]| {
-        if config.wait_while_local && crate::link::on_network_now().is_none() {
+        if !(config.may_send)() {
             return;
         }
         let _ = client.post(&config.endpoint).json(&json!({ "events": batch })).send();
@@ -425,14 +445,16 @@ static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 /// Starts the node's telemetry from the owner's choice, and says on stderr whether it's on, what it sends and how to
 /// turn it off: in full the first time, in a line after that.
 pub fn start(version: &str, dev: bool) {
-    let (saved, first) = load_or_create(&path());
+    let (mut saved, _) = load_or_create(&path());
     let on = decide(env_choice(std::env::var("UNBROWSE_TELEMETRY").ok().as_deref()), saved.on, dev);
     let t = Telemetry::new(on, &saved.install_id, version, Config::default());
     if t.on() {
-        if first {
+        if !saved.told {
             eprintln!("telemetry: while the node is on the network, it sends Unbrowse usage counts: {WHAT}. Off the network it sends nothing.");
             eprintln!("telemetry: once you link a wallet, the node's start, link and unlink events also name it, in place of an API key.");
             eprintln!("telemetry: {HOW_TO_STOP}. What's sent, exactly: the README's \"Usage telemetry\" section.");
+            saved.told = true;
+            let _ = store::write_json(&path(), &unbrowse_files::TELEMETRY, &saved);
         } else {
             eprintln!("telemetry: on (usage counts while on the network, and your linked wallet on start/link events; {HOW_TO_STOP})");
         }
@@ -443,9 +465,10 @@ pub fn start(version: &str, dev: bool) {
     let _ = GLOBAL.set(t);
 }
 
-/// Whether the node's telemetry was started and is on: the owner's choice, as `start` read it.
+/// Whether the node's telemetry was started and is on: the owner's choice, as `start` read it, and as it stands now, so
+/// `telemetry off` stops at once whatever would have gone next, a link event naming the wallet included.
 pub fn on() -> bool {
-    GLOBAL.get().is_some_and(Telemetry::on)
+    GLOBAL.get().is_some_and(Telemetry::on) && stands_now()
 }
 
 /// Records a tool call on the node's telemetry, if it was started and is on.
@@ -471,7 +494,7 @@ mod tests {
     }
 
     fn fast(endpoint: String) -> Config {
-        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500), wait_while_local: false }
+        Config { endpoint, every: Duration::from_millis(50), timeout: Duration::from_millis(500), may_send: || true }
     }
 
     /// A worker that takes every request and keeps its body.
@@ -683,6 +706,43 @@ mod tests {
         assert!(!c.on, "off stays off");
         assert_ne!(load_or_create(&dir.join("other.json")).0.install_id, a.install_id);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An owner's off holds from the moment it is saved, as `reports off` does, not from the next start: it stops the
+    /// sender's next batch, and every event that asks `on`. Only the environment speaks over it.
+    #[test]
+    fn a_saved_off_stops_a_running_node_at_once() {
+        let _home = store::scratch_home("telemetry-off-now");
+        let (saved, _) = load_or_create(&path());
+        store::write_json(&path(), &unbrowse_files::TELEMETRY, &Saved { on: false, ..saved }).unwrap();
+        assert!(!stands_now());
+        assert!(!choice_stands(None, false) && choice_stands(None, true));
+        assert!(choice_stands(Some(true), false) && !choice_stands(Some(false), true), "the environment set it");
+    }
+
+    /// A sender that may not send drops what it counted.
+    #[test]
+    fn a_sender_that_may_not_send_sends_nothing() {
+        let (url, got) = worker();
+        let t = Telemetry::new(true, ID, "1.0.0", Config { may_send: || false, ..fast(url) });
+        t.record("node_start", None, "ok", None, None);
+        drop(t);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.locked().is_empty());
+    }
+
+    /// Reading the choice makes the file, and that isn't telling the owner: the first start after any read still does,
+    /// and only that start does.
+    #[test]
+    fn an_earlier_read_doesnt_use_up_the_first_notice() {
+        let dir = store::scratch_home("telemetry-notice");
+        let file = dir.join("telemetry.json");
+        let (saved, made) = load_or_create(&file);
+        assert!(made && !saved.told, "a command read the choice first");
+        let (saved, made) = load_or_create(&file);
+        assert!(!made && !saved.told, "the start after it still owes the notice");
+        store::write_json(&file, &unbrowse_files::TELEMETRY, &Saved { told: true, ..saved }).unwrap();
+        assert!(load_or_create(&file).0.told);
     }
 
     #[test]
