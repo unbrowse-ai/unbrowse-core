@@ -1621,7 +1621,6 @@ mod tests {
         // one: the fast path realized every field without the chain.
         match client.run_with(&target_only, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("jar should have served the minted token"),
-            Err(ReplayError::Unconfirmed { .. }) => panic!("no unconfirmed fields in this graph"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }
 

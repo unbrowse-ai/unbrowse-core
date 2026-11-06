@@ -218,6 +218,12 @@ pub struct RouteStats {
 }
 
 impl RouteStats {
+    /// Whether what a route sends has been seen working more than once: passes on two days. Two passes in one sitting
+    /// say less: a value that lasts a session would pass them both.
+    pub fn sighted(&self) -> bool {
+        self.pass_days >= 2
+    }
+
     /// Counts a call that passed at `at` (seconds).
     pub fn passed_at(&mut self, at: u64) {
         self.passed += 1;
@@ -287,7 +293,10 @@ pub struct Route {
     pub page_tries: PageTries,
     /// Changes state on the site, so it is labelled a write. See [`unbrowse_learn::ledger::writes`].
     pub write: bool,
-    /// Learned from one sighting; a value is unconfirmed until a second.
+    /// Learned from one sighting: it sends a value with no source the walk shows, unconfirmed until a second. A call that
+    /// passes is a sighting of the site taking that value, and one on another day is the second (`RouteStats::sighted`).
+    /// This says what the route has been through, and nothing more: the value stays what the graph says it is, so it
+    /// still never goes out in a listing (`recipe`).
     pub provisional: bool,
     pub learned_at: u64,
     #[serde(default)]
@@ -637,6 +646,7 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         route.stats = old.stats;
         // Learning the call again says nothing of whether the site lets an empty profile see the page.
         route.page_tries = old.page_tries;
+        route.provisional &= !route.stats.sighted();
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
         // What agents judged of the call stands through a learn of it: the pages it doesn't do, and an agent's name
