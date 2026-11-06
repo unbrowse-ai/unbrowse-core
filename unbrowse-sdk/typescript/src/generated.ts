@@ -177,6 +177,8 @@ export type CallResult = {
   fields?: Fields | null;
   ignored_inputs?: string[];
   inputs?: string[];
+  also_sends?: RouteStep[];
+  notes?: string[];
   more?: Record<string, string>;
   bounties?: BountyAsks;
   network?: {
@@ -581,6 +583,7 @@ export type Route =
       yours: boolean;
       inputs: RouteInput[];
       link?: string;
+      also_sends?: RouteStep[];
     }
   | {
       id: string;
@@ -626,6 +629,7 @@ export type RouteStake = {
   cooling: number;
   cool_until: number;
 };
+export type RouteStep = { method: string; host: string; path: string };
 export type Session = { host: string; cookies: number; updated: number | null };
 export type Settings = {
   map_while_browsing: boolean;
