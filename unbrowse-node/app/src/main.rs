@@ -3734,6 +3734,7 @@ fn main() {
     terms::announce();
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
+    browse::find_browsers();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {

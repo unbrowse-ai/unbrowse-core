@@ -153,7 +153,7 @@ fn sweep(site: &str, tab: Option<&str>) {
     {
         let mut swept = SWEPT.locked();
         let due = swept.iter().find(|(s, _)| s == site).is_none_or(|(_, at)| at.elapsed() >= SWEEP_EVERY);
-        if !(new || due) || !door(site).exists() {
+        if !(new || due) || !running(site) {
             return;
         }
         swept.retain(|(s, _)| s != site);
@@ -198,16 +198,79 @@ fn sweep(site: &str, tab: Option<&str>) {
     }
     for t in going {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
-            let mut tabs = TABS.locked();
-            let session = tabs.iter().find(|h| h.site == site && h.tab == t).map(|h| h.session.clone()).unwrap_or_default();
-            tabs.retain(|h| !(h.site == site && h.tab == t));
-            drop(tabs);
-            scripts_closed(site, Some(t.as_str()));
-            if !session.is_empty() {
-                forget_session(site, &session);
-            }
+            let idled = open.iter().any(|(l, idle)| *l == t && *idle >= TAB_IDLE);
+            tab_taken(site, &t, idled);
         }
     }
+}
+
+/// The node closed `tab` of `site` itself: nobody asked, so its session is told at its next command (`tab_taken_from`),
+/// and everything noted of it goes.
+fn tab_taken(site: &str, tab: &str, idled: bool) {
+    let mut tabs = TABS.locked();
+    let session = tabs.iter().find(|h| h.site == site && h.tab == tab).map(|h| h.session.clone()).unwrap_or_default();
+    tabs.retain(|h| !(h.site == site && h.tab == tab));
+    drop(tabs);
+    scripts_closed(site, Some(tab));
+    if !session.is_empty() {
+        forget_session(site, &session);
+        forget_learned(site, &session);
+    }
+    let why = if idled { format!("went {} minutes without a command", TAB_IDLE.as_secs() / 60) } else { format!("was the one unused longest when {site}'s browser, which holds {TABS_PER_SITE}, needed room for another session") };
+    let mut taken = TAKEN.locked();
+    taken.retain(|(t, _)| t != tab);
+    taken.push((tab.to_string(), format!("this session's tab in {site}'s browser was closed: it {why}. Its page is gone: open the page again")));
+    let n = taken.len();
+    if n > TAKEN_KEPT {
+        taken.drain(..n - TAKEN_KEPT);
+    }
+    drop(taken);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: site.to_string(),
+        what: format!("Closed a tab that {why}"),
+        kind: "browse".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+}
+
+/// The tabs the node closed itself, and why: what their sessions hear. Without it a session's next command would make
+/// a new, empty tab under the same name and answer from that as if nothing had happened.
+static TAKEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+const TAKEN_KEPT: usize = 512;
+
+/// Why command `args` from the session whose tab is `tab` can't go ahead: the node closed that tab since the session
+/// last acted. Opening a page, or closing what's left, is the session moving on, and ends it.
+fn tab_taken_from(tab: &str, args: &[String]) -> Option<String> {
+    let mut taken = TAKEN.locked();
+    let why = taken.iter().find(|(t, _)| t == tab).map(|(_, why)| why.clone())?;
+    if matches!(args.first().map(String::as_str), Some("open" | "goto" | "navigate" | "close")) {
+        taken.retain(|(t, _)| t != tab);
+        return None;
+    }
+    Some(why)
+}
+
+/// Whether what the node holds of a site's browser goes after `close`: the browser said it closed, or isn't there
+/// whatever it said. A close that failed on a browser still running leaves its pages open, secrets and scripts included,
+/// and every hold on them stands.
+fn browser_went(closed: bool, running: bool) -> bool {
+    closed || !running
+}
+
+/// `site`'s browser has gone, by a close or by itself: what the node noted of it goes the same way each time.
+fn browser_gone(site: &str) {
+    closed(&sockets(), site);
+    OPENED.locked().retain(|s| s != site);
+    TABS.locked().retain(|h| h.site != site);
+    GOALS.locked().retain(|(s, ..)| s != site);
+    LAST.locked().retain(|(_, s)| s != site);
+    scripts_closed(site, None);
 }
 
 /// Looks over every site's tabs for ones gone idle, with no command needed to ask: a page handed to an agent that never
@@ -215,10 +278,22 @@ fn sweep(site: &str, tab: Option<&str>) {
 /// background pass.
 pub fn sweep_idle() {
     let mut sites: Vec<String> = TABS.locked().iter().map(|h| h.site.clone()).collect();
+    // A browser found after a restart has no tab noted until this looks at it.
+    sites.extend(OPENED.locked().iter().cloned());
     sites.sort();
     sites.dedup();
     for site in sites {
-        sweep(&site, None);
+        if running(&site) {
+            sweep(&site, None);
+            continue;
+        }
+        // Gone by itself (a crash, its own idle limit): a command launching it again has the turn, and goes first.
+        let gate = gate(&format!("site:{site}"));
+        let turn = hold(&gate, std::time::Duration::ZERO);
+        if turn.is_some() && !running(&site) {
+            browser_gone(&site);
+            forget_learned(&site, "");
+        }
     }
 }
 
@@ -255,7 +330,7 @@ fn heal_tab() -> String {
 /// there.
 pub fn heal_done(site: &str) {
     let site = site_of(site);
-    if door(&site).exists() {
+    if running(&site) {
         let _ = close(&site, &heal_tab());
     }
     forget_session(&site, HEAL);
@@ -506,7 +581,7 @@ pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab
 /// How many pages `site`'s browser has open that no session's tab names (popups a tab opened): `None` when it can't
 /// say, or isn't running.
 fn unnamed_pages(site: &str) -> Option<usize> {
-    if !door(site).exists() {
+    if !running(site) {
         return Some(0);
     }
     Some(tabs(site)?.iter().filter(|t| t["label"].as_str().is_none_or(str::is_empty)).count())
@@ -815,9 +890,33 @@ fn still_doubted(kept: Option<&Holds>, doors: Vec<String>) -> Vec<String> {
 fn doors() -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(sockets()) else { return Vec::new() };
     dir.flatten()
-        .filter(|f| f.path().extension().is_some_and(|x| x == "sock" || x == "port"))
+        .filter(|f| f.path().extension().is_some_and(|x| x == "sock" || x == "port") && answers(&f.path()))
         .map(|f| f.file_name().to_string_lossy().into_owned())
         .collect()
+}
+
+/// The site a browser's files name: its profile is named for a host of the site, and its files for the site. None
+/// where the two don't agree (`session_of`, as the folder fits it): nothing here is taken on a file's word.
+fn site_of_files(session: &str, profile: &str, session_of: impl Fn(&str) -> String) -> Option<String> {
+    let host = Path::new(profile.trim()).file_name()?.to_str()?;
+    let site = site_of(host);
+    (session_of(&site) == session).then_some(site)
+}
+
+/// At the node's start: the browsers that outlived the last run, found by their files, come back to the node's notice.
+/// What it knew of them was in memory, so without this their pages would never close and the owner couldn't reach them.
+pub fn find_browsers() {
+    let Ok(dir) = std::fs::read_dir(sockets()) else { return };
+    let mut found: Vec<String> = dir
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|x| x == "profile"))
+        .filter_map(|f| site_of_files(f.path().file_stem()?.to_str()?, &std::fs::read_to_string(f.path()).ok()?, session_of))
+        .filter(|site| running(site))
+        .collect();
+    found.sort();
+    let mut opened = OPENED.locked();
+    found.retain(|s| !opened.contains(s));
+    opened.extend(found);
 }
 
 /// At the node's start: the holds the last run kept, for the sites whose browser kept running. A file that is there
@@ -840,7 +939,7 @@ pub fn restore_holds() {
     let mut places = PLACES.locked();
     let mut unheard = UNHEARD.locked();
     let typed = h.typing.into_iter().map(|(site, page)| Place { site, name: crate::hands::BY_OWNER.to_string(), at: place_of(&page), page });
-    for p in h.places.into_iter().chain(typed).filter(|p| door(&p.site).exists()) {
+    for p in h.places.into_iter().chain(typed).filter(|p| running(&p.site)) {
         if !unheard.contains(&p) {
             unheard.push(p.clone());
         }
@@ -851,7 +950,7 @@ pub fn restore_holds() {
     drop(unheard);
     drop(places);
     let mut scripted = SCRIPTED.locked();
-    for m in h.scripted.into_iter().filter(|(site, _)| door(site).exists()) {
+    for m in h.scripted.into_iter().filter(|(site, _)| running(site)) {
         if !scripted.contains(&m) {
             scripted.push(m);
         }
@@ -1172,7 +1271,7 @@ fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(Strin
         (None, None) => LAST.locked().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone()),
     }
     .filter(|s| !s.is_empty())
-    .ok_or("open a page first: [\"open\", \"https://…\"]")?;
+    .ok_or_else(|| tab_taken_from(&tab_of(session), args).unwrap_or_else(|| "open a page first: [\"open\", \"https://…\"]".to_string()))?;
     Ok((site, opened))
 }
 
@@ -1220,6 +1319,9 @@ fn browsed(session: &str, site: &str) {
 /// it once no other session has a tab there.
 pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
+    if let Some(why) = tab_taken_from(&tab_of(session), args) {
+        return Err(why);
+    }
     // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
     // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
     if args.first().is_some_and(|c| c == "open") && !crate::hands::held(&site) && cdp_of(&site).is_none() {
@@ -1273,7 +1375,12 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         }
         out
     };
-    browsed(session, &site);
+    // A session that closed what it had has no last site: its next command says to open a page, and starts no browser.
+    if closes && out.ok {
+        LAST.locked().retain(|(w, s)| !(w == session && *s == site));
+    } else {
+        browsed(session, &site);
+    }
     let out = Said { out: unsaid(&site, out.out), err: unsaid(&site, out.err), ..out };
     let (text, err) = (out.out.trim_end().to_string(), out.err.trim_end().to_string());
     store::log_activity(&Activity {
@@ -1357,9 +1464,9 @@ fn closing(labels: Option<&[String]>, tab: &str, others_noted: usize) -> Closing
 
 /// `close` from the session whose tab is `tab`: its own tab while another session has one, else the site's browser.
 fn close(site: &str, tab: &str) -> Result<Said, String> {
-    let running = door(site).exists();
-    let labels = running.then(|| tab_labels(site)).flatten();
-    let what = if running { closing(labels.as_deref(), tab, others(site, tab)) } else { Closing::Browser };
+    let up = running(site);
+    let labels = up.then(|| tab_labels(site)).flatten();
+    let what = if up { closing(labels.as_deref(), tab, others(site, tab)) } else { Closing::Browser };
     match what {
         Closing::Tab => {
             let out = Said::of(run(site, None, &["tab", "close", tab])?);
@@ -1376,12 +1483,11 @@ fn close(site: &str, tab: &str) -> Result<Said, String> {
             Ok(Said { ok: true, out: format!("This session has no tab open in {site}'s browser, so nothing was closed: other sessions' tabs stay open."), err: String::new() })
         }
         Closing::Browser => {
-            let out = Said::of(run(site, Some(tab), &["close"])?);
-            closed(&sockets(), site);
-            OPENED.locked().retain(|s| s != site);
-            TABS.locked().retain(|h| h.site != site);
-            scripts_closed(site, None);
-            Ok(out)
+            let said = run(site, Some(tab), &["close"]);
+            if browser_went(said.as_ref().is_ok_and(|o| o.status.success()), running(site)) {
+                browser_gone(site);
+            }
+            Ok(Said::of(said?))
         }
     }
 }
@@ -1645,6 +1751,8 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
 pub fn forget(site: &str, value: &str) -> Result<(), String> {
     let mut last = String::new();
     for wait in [0, 250, 1000] {
+        // The file, not `running`: a door nothing answers at may be a browser that hung, so this says the value may
+        // still be in the record rather than call it done.
         if !door(site).exists() {
             return Ok(());
         }
@@ -1718,6 +1826,20 @@ fn sockets() -> PathBuf {
 /// Where a site's running browser answers: its socket, or on Windows the file holding its port on 127.0.0.1.
 fn door(site: &str) -> PathBuf {
     sockets().join(format!("{}.{}", session_of(site), if cfg!(windows) { "port" } else { "sock" }))
+}
+
+/// Whether something answers at the door file `file`. The file alone says nothing: a browser that died left it behind.
+fn answers(file: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::net::UnixStream::connect(file).is_ok();
+    #[cfg(windows)]
+    return std::fs::read_to_string(file).ok().and_then(|p| p.trim().parse::<u16>().ok()).is_some_and(|port| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+}
+
+/// Whether `site`'s browser is running: it answers at its door. Connecting costs a browser nothing, and only a command
+/// counts as use of it.
+fn running(site: &str) -> bool {
+    answers(&door(site))
 }
 
 /// Where a site's session keeps the profile its browser runs in, beside its socket in `sockets`.
@@ -1834,7 +1956,7 @@ fn take_turn<'a>(gate: &'a Mutex<()>, site: &str) -> Result<std::sync::MutexGuar
 fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
     let gate = gate(&format!("site:{site}"));
     let _turn = take_turn(&gate, site)?;
-    let _profile = (!door(site).exists()).then(|| hold_profile(&launch_profile(site)));
+    let _profile = (!running(site)).then(|| hold_profile(&launch_profile(site)));
     cli(site, tab)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))
 }
 
@@ -1906,7 +2028,7 @@ fn listening_in(profile: &Path) -> Option<String> {
 /// The tabs `site`'s browser has open, as it lists them (`label`, `targetId`, `url`, `title`). Asking never starts a
 /// browser.
 fn tabs(site: &str) -> Option<Vec<serde_json::Value>> {
-    if !door(site).exists() {
+    if !running(site) {
         return None;
     }
     let data = send_now(site, serde_json::json!({ "id": format!("tabs-{}", store::now()), "action": "tab_list" }), ASK_WAIT).ok()?;
@@ -1937,7 +2059,7 @@ pub fn target_of(site: &str, tab: &str) -> Option<String> {
 /// The cookies the node's browser holds now, each with the domain it was set for: the session a route learned from
 /// this browsing runs with. Asking never starts a browser that isn't running.
 pub fn cookies(site: &str) -> Vec<(String, String, String)> {
-    if !door(site).exists() {
+    if !running(site) {
         return Vec::new();
     }
     let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return Vec::new() };
@@ -1950,7 +2072,7 @@ pub fn cookies(site: &str) -> Vec<(String, String, String)> {
 /// The node's own question: it never waits behind the agents' commands on the site ([`send_now`]).
 pub fn cdp_of(site: &str) -> Option<String> {
     let site = site_of(site);
-    if !door(&site).exists() {
+    if !running(&site) {
         return None;
     }
     let data = send_now(&site, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).ok()?;
@@ -1961,7 +2083,7 @@ pub fn cdp_of(site: &str) -> Option<String> {
 /// a time, so anything else that writes to it goes through that browser.
 pub fn profile_in_use(site: &str) -> Option<PathBuf> {
     let site = site_of(site);
-    if !door(&site).exists() {
+    if !running(&site) {
         return None;
     }
     let p = std::fs::read_to_string(profile_file(&sockets(), &site)).ok()?;
@@ -1970,13 +2092,13 @@ pub fn profile_in_use(site: &str) -> Option<PathBuf> {
 
 /// The sites with a browser open that agents opened, oldest first.
 pub fn open_sites() -> Vec<String> {
-    OPENED.locked().iter().filter(|s| door(s).exists()).cloned().collect()
+    OPENED.locked().iter().filter(|s| running(s)).cloned().collect()
 }
 
 /// The address of the page open in `tab` of `site`'s browser, else in the tab it has in front. Asking never starts
 /// a browser that isn't running, nor makes the tab.
 pub fn page_url(site: &str, tab: Option<&str>) -> Option<String> {
-    if !door(site).exists() {
+    if !running(site) {
         return None;
     }
     let url = match tab {
@@ -2173,6 +2295,128 @@ mod tests {
         assert_eq!(super::last_site("7:mcp:one").as_deref(), Some("one.example"));
     }
 
+    /// A home short enough for a socket under it: a test's usual folder can run past what a socket's path may hold.
+    fn short_home(name: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = if cfg!(unix) { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let dir = root.join(format!("ub-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        store::use_home(&dir);
+        dir
+    }
+
+    /// A browser answering at `site`'s door, for as long as what this returns is held.
+    #[cfg(unix)]
+    fn browser_at(site: &str) -> std::os::unix::net::UnixListener {
+        std::os::unix::net::UnixListener::bind(door(site)).unwrap()
+    }
+    #[cfg(windows)]
+    fn browser_at(site: &str) -> std::net::TcpListener {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(door(site), l.local_addr().unwrap().port().to_string()).unwrap();
+        l
+    }
+
+    /// A browser that died leaves its door file behind, and that file is no browser: not to the owner's window, to what
+    /// a restart holds on to, or to the list of what is running.
+    #[test]
+    fn a_door_file_nothing_answers_at_is_no_browser() {
+        let home = short_home("dead-door");
+        std::fs::create_dir_all(sockets()).unwrap();
+        let site = "dead-door.example";
+        drop(browser_at(site));
+        assert!(door(site).exists(), "the file stays");
+        assert!(!running(site));
+        OPENED.locked().push(site.to_string());
+        assert!(!open_sites().contains(&site.to_string()), "nothing for the owner to take over");
+        assert!(!doors().contains(&door_name(site)));
+        let browser = browser_at("live-door.example");
+        assert!(running("live-door.example") && doors().contains(&door_name("live-door.example")));
+        drop(browser);
+        OPENED.locked().retain(|s| s != site);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The node's notes of its browsers are memory; the browsers outlive it. The one still answering comes back to its
+    /// notice, so its pages can close and the owner can reach it; one that died since doesn't, and neither does a file
+    /// that names another site's browser.
+    #[test]
+    fn a_browser_that_outlived_the_node_is_found_again() {
+        let home = short_home("found");
+        std::fs::create_dir_all(sockets()).unwrap();
+        let (alive, dead) = ("found-alive.example", "found-dead.example");
+        runs_in(&sockets(), alive, &store::profile_dir("www.found-alive.example"));
+        runs_in(&sockets(), dead, &store::profile_dir(dead));
+        let _browser = browser_at(alive);
+        drop(browser_at(dead));
+        find_browsers();
+        assert!(open_sites().contains(&alive.to_string()));
+        assert!(!OPENED.locked().contains(&dead.to_string()));
+        find_browsers();
+        assert_eq!(OPENED.locked().iter().filter(|s| *s == alive).count(), 1, "found once");
+        OPENED.locked().retain(|s| s != alive);
+        assert_eq!(site_of_files(&spelled("shop.example"), "/p/www.shop.example", spelled).as_deref(), Some("shop.example"));
+        assert_eq!(site_of_files(&spelled("shop.example"), "/p/other.example", spelled), None);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A browser that went by itself leaves nothing behind for the next one to inherit, just as one closed does: no tab
+    /// the owner's window would show, and no hold on a page that no longer exists.
+    #[test]
+    fn what_the_node_held_of_a_browser_goes_with_it_however_it_went() {
+        let home = short_home("went");
+        std::fs::create_dir_all(sockets()).unwrap();
+        let site = "went-away.example";
+        runs_in(&sockets(), site, &store::profile_dir(site));
+        OPENED.locked().push(site.to_string());
+        in_front(site, "1:went");
+        set_goal(site, "1:went", "read the page");
+        browsed("1:went", site);
+        TYPED.locked().push((site.to_string(), "hello".to_string()));
+        keep_place(site, "vault:went-away.example:me", "document:W1", "https://went-away.example/a");
+        assert!(holds_a_secret(site, "document:W1"));
+        sweep_idle();
+        assert!(!holds_a_secret(site, "document:W1"), "the page went with it");
+        assert_eq!(front_tab(site), None);
+        assert!(!OPENED.locked().contains(&site.to_string()));
+        assert_eq!(last_site("1:went"), None);
+        assert!(!typed_on(site));
+        assert!(!profile_file(&sockets(), site).exists(), "the next browser is launched afresh");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A close that failed on a browser still running changes nothing the node holds of it; a browser that isn't there
+    /// is gone whatever the close said.
+    #[test]
+    fn a_close_counts_when_the_browser_went() {
+        assert!(browser_went(true, true), "it said it closed, and its door lingers a moment");
+        assert!(browser_went(false, false), "the close failed on a browser that died");
+        assert!(!browser_went(false, true), "still running, every hold stands");
+    }
+
+    /// A tab the node closed itself is said to its session, by the command that would otherwise have found a new, empty
+    /// tab under the same name, until it opens another page.
+    #[test]
+    fn a_session_hears_that_the_node_took_its_tab() {
+        let home = short_home("taken");
+        let (site, session) = ("taken.example", "1:taken");
+        let tab = tab_of(session);
+        in_front(site, session);
+        browsed(session, site);
+        tab_taken(site, &tab, false);
+        let said = tab_taken_from(&tab, &args(&["snapshot"])).expect("told");
+        assert!(said.contains("room") && said.contains("open the page again"), "{said}");
+        assert!(act(&args(&["snapshot"]), None, "agent", session).unwrap_err().contains("closed"), "with no last site left, the same");
+        assert!(tab_taken_from(&tab, &args(&["get", "url"])).is_some(), "until it moves on");
+        assert_eq!(tab_taken_from(&tab, &args(&["open", "https://taken.example/"])), None);
+        assert_eq!(tab_taken_from(&tab, &args(&["snapshot"])), None);
+        tab_taken(site, &tab, true);
+        assert!(tab_taken_from(&tab, &args(&["snapshot"])).unwrap().contains("without a command"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     /// A page that shows a vault password before the node filled it (the QA login page's hint) still never shows it
     /// to the agent: the reply says the login's name (QA check 5).
     #[test]
@@ -2339,12 +2583,15 @@ mod tests {
         let site = "f.example";
         std::fs::create_dir_all(super::sockets()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(super::door(site)).unwrap();
-        let heard = std::thread::spawn(move || {
+        let heard = std::thread::spawn(move || loop {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = String::new();
-            BufReader::new(&s).read_line(&mut line).unwrap();
+            // Asking whether a browser is there sends nothing.
+            if BufReader::new(&s).read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
             s.write_all(b"{\"success\":true,\"data\":{\"named\":null,\"queued\":true}}\n").unwrap();
-            line
+            return line;
         });
         // An agent's long command holds the site's turn.
         let gate = super::gate(&format!("site:{site}"));
@@ -2797,9 +3044,9 @@ mod tests {
     /// browser still running holds its pages as before.
     #[test]
     fn holds_and_scripted_tabs_outlive_a_restart_of_the_node() {
-        let home = store::scratch_home("holds-restart");
+        let home = short_home("holds-restart");
         std::fs::create_dir_all(sockets()).unwrap();
-        std::fs::write(door("restart.example"), "").unwrap();
+        let _browser = browser_at("restart.example");
         hold_secret("restart.example", "Restart-Pass-71", "vault:restart.example:me", "document:R1", "https://restart.example/login");
         mark_scripted("restart.example", "t-71");
         let kept = std::fs::read_to_string(home.join("secret-holds.json")).unwrap();
@@ -2843,9 +3090,9 @@ mod tests {
     /// still typing into is held though nothing ever read the field.
     #[test]
     fn a_restart_leaves_a_page_held_with_nothing_to_hide_it() {
-        let home = store::scratch_home("holds-unheard");
+        let home = short_home("holds-unheard");
         std::fs::create_dir_all(sockets()).unwrap();
-        std::fs::write(door("unheard.example"), "").unwrap();
+        let _browser = browser_at("unheard.example");
         hold_secret("unheard.example", "Unheard-Pass-61", "vault:card:visa:number", "document:U1", "https://unheard.example/pay");
         owner_typing("unheard.example", "https://unheard.example/code");
         FILLED.locked().retain(|(s, ..)| s != "unheard.example");
