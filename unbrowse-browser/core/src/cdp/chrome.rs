@@ -965,11 +965,6 @@ fn profile_held(_user_data_dir: &Path) -> bool {
     false
 }
 
-/// The debugger port this launch's arguments ask for, the last one if several do, as Chrome reads them.
-fn debugger_port_asked(args: &[String]) -> Option<u16> {
-    args.iter().rev().find_map(|a| a.strip_prefix("--remote-debugging-port=")?.parse().ok())
-}
-
 fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
@@ -1075,7 +1070,7 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
-    let ws_url = match wait_for_devtools(&mut child, &user_data_dir, debugger_port_asked(&args), deadline) {
+    let ws_url = match wait_for_devtools(&mut child, &user_data_dir, deadline) {
         Ok(url) => url,
         Err(e) => {
             terminate_launched_chrome(&mut child);
@@ -1122,13 +1117,9 @@ fn debugging_port() -> Result<u16, String> {
 /// socket found is this browser's and not whatever else holds the port.
 /// `DevToolsActivePort` is read too, for a Chrome that writes it, and written
 /// when Chrome does not: a surviving runtime Chrome is found again through it.
-/// Read, it counts only at the port this launch asked for (`asked`; 0 lets Chrome
-/// choose): any other is another launch's browser, which this one would then
-/// take for its own, and close.
 fn wait_for_devtools(
     child: &mut Child,
     user_data_dir: &Path,
-    asked: Option<u16>,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
     let (said, heard) = std::sync::mpsc::channel::<Result<String, String>>();
@@ -1175,9 +1166,7 @@ fn wait_for_devtools(
             Ok(Err(e)) => return Err(e),
             Err(_) => {}
         }
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir)
-            .filter(|(port, _)| asked.is_none_or(|a| a == 0 || a == *port))
-        {
+        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
             return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -2160,45 +2149,6 @@ mod tests {
 
     use super::*;
 
-    /// Chrome reads the last of a switch given twice, so that is the port this launch waits for.
-    #[test]
-    fn the_port_a_launch_asked_for_is_the_last_it_said() {
-        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        assert_eq!(debugger_port_asked(&args(&["--remote-debugging-port=9333", "--headless=new"])), Some(9333));
-        assert_eq!(debugger_port_asked(&args(&["--remote-debugging-port=9333", "--remote-debugging-port=0"])), Some(0));
-        assert_eq!(debugger_port_asked(&args(&["--headless=new"])), None);
-    }
-
-    /// A port file at another port was written by another launch in this profile: that browser isn't this one, and a
-    /// launch that took it would close it when it was done.
-    #[cfg(unix)]
-    #[test]
-    fn a_port_file_from_another_launch_is_not_this_browser() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("DevToolsActivePort"), "9222\n/devtools/browser/theirs\n").unwrap();
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        let found = wait_for_devtools(&mut child, dir.path(), Some(9333), deadline);
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(found.is_err(), "{found:?}");
-
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        let found = wait_for_devtools(&mut child, dir.path(), Some(9222), deadline);
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(found.as_deref(), Ok("ws://127.0.0.1:9222/devtools/browser/theirs"));
-    }
-
     /// The marks a dead browser leaves in a profile say it was there, not that it is.
     #[cfg(unix)]
     #[test]
@@ -2247,12 +2197,9 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 for arg do
-    case "$arg" in
-        --user-data-dir=*) profile="${arg#*=}" ;;
-        --remote-debugging-port=*) port="${arg#*=}" ;;
-    esac
+    case "$arg" in --user-data-dir=*) profile="${arg#*=}" ;; esac
 done
-printf '%s\n/devtools/browser/stderr-test\n' "$port" > "$profile/DevToolsActivePort"
+printf '9222\n/devtools/browser/stderr-test\n' > "$profile/DevToolsActivePort"
 for round in 1 2; do
     while [ ! -f "$profile/request-$round" ]; do sleep 0.01; done
     printf '\377' >&2
@@ -2275,7 +2222,10 @@ exec sleep 60
         let mut chrome = try_launch_chrome(&executable, &options).unwrap();
         std::env::remove_var("AGENT_BROWSER_RUNTIME_DIR");
         let profile = runtime.path().to_path_buf();
-        assert!(chrome.ws_url.ends_with("/devtools/browser/stderr-test"), "{}", chrome.ws_url);
+        assert_eq!(
+            chrome.ws_url,
+            "ws://127.0.0.1:9222/devtools/browser/stderr-test"
+        );
         for round in 1..=2 {
             std::fs::write(profile.join(format!("request-{round}")), b"").unwrap();
             let drained = profile.join(format!("drained-{round}"));
