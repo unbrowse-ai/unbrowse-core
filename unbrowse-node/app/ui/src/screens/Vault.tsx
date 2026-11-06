@@ -435,6 +435,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
           <p className="type-body text-text-1">Delete {name} now: it holds every password in plain text.</p>
         </div>
       )}
+      {!done && <p className="type-body text-text-2">If you export a file and stop here, delete it: it holds every password in plain text.</p>}
       {error && <p className="type-body text-fail-text">{error}</p>}
     </Dialog>
   );
