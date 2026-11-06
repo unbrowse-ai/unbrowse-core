@@ -8,6 +8,7 @@ import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
 import { ago, count, pct, usd, usd3 } from "../lib/money";
+import { mayDelete } from "../lib/routes";
 
 export function Routes() {
   const routes = useLive<Route[]>("routes");
@@ -22,6 +23,7 @@ export function Routes() {
   const shareOf = (id: string) => sharing.data?.routes.find((r) => r.id === id);
   const list = routes.data ?? [];
   const waiting = sharing.data?.routes.filter((r) => r.why === "preview").length ?? 0;
+  const deletable = (r: Route) => mayDelete(r.listing, chainOf(r.id)?.live ?? false, onChain.data !== null && onChain.error === null);
 
   return (
     <>
@@ -128,13 +130,13 @@ export function Routes() {
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={`Delete ${removing?.what}?`}
-        description={removing && chainOf(removing.id)?.live ? "Delist it first." : undefined}
+        description={removing && !deletable(removing) ? "Listed, or its listing can't be read right now. Delist it first, or try again once payments are up." : undefined}
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
             <Button
               variant="destructive"
-              disabled={!!(removing && chainOf(removing.id)?.live)}
+              disabled={!!removing && !deletable(removing)}
               pending={act.busy === "delete"}
               onClick={async () => {
                 await act.run("delete", "delete_route", { id: removing!.id });
