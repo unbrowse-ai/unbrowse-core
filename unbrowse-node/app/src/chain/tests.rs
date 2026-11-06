@@ -2039,3 +2039,164 @@ impl Drop for Reaped {
         let _ = self.0.wait();
     }
 }
+
+/// Stops the test's Anvil mining, so a write sits in its pool as one does past `rpc::RECEIPT_TIMEOUT`.
+async fn stop_mining(p: &impl Provider) {
+    let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (false,)).await.unwrap();
+}
+
+/// Mines what is in the pool and goes back to mining each write.
+async fn mine_and_go_on(p: &impl Provider) {
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (true,)).await.unwrap();
+}
+
+/// Long enough for a write to leave the node and not long enough for it to be mined: what a node that stopped, or a pass
+/// past its receipt timeout, leaves behind.
+const GIVES_UP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The chain takes a second deposit as a second. A deposit out of the node's sight and still in the pool shows in no
+/// balance, so asking again sends nothing, and asking once it landed is that deposit.
+/// `cargo test -p unbrowse-node-app a_deposit_that_may_still_land -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_deposit_that_may_still_land_is_not_sent_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("deposit-once", 0.01, 1).await;
+    let before = wallet(&chain, &keys).await.unwrap().deposit;
+    let p = ProviderBuilder::new().connect_http(url());
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, deposit(&chain, &keys, 5.0)).await.is_err(), "the write waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, deposit(&chain, &keys, 5.0)).await;
+    mine_and_go_on(&p).await;
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0, "one deposit went in: {again:?}");
+    deposit(&chain, &keys, 5.0).await.expect("the deposit that landed answers the same ask");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
+    deposit(&chain, &keys, 5.0).await.expect("with nothing out, a deposit is a deposit");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 10.0);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A top-up is sent by a pass that reads the balance, so a top-up still in the pool is the case that repeats by itself:
+/// each pass reads the deposit short and would send it again. `cargo test -p unbrowse-node-app a_top_up_still_in -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_top_up_still_in_the_pool_is_not_sent_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("top-up-once");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+    let operator = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&operator).unwrap();
+    anvil.fund(owner_address(&operator).unwrap()).await;
+    let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+    let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let d = file.deployment.unwrap();
+    let node = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&node).unwrap();
+    let me = owner_address(&node).unwrap();
+    anvil.fund(me).await;
+    let chain = Chain::default();
+    chain.start().await.expect("the node on its live chain");
+    async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+        let p = as_signer(owner_signer(operator)?).await?;
+        let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+        Ok(())
+    }
+    send_usdc(&operator, &d, me, 2.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, top_up(&chain, &node, 0.5, 0.25)).await.is_err(), "the top-up waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, top_up(&chain, &node, 0.5, 0.25)).await;
+    mine_and_go_on(&p).await;
+    let s = LeanSettlement::new(d.settlement, &p);
+    assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5), "up to the floor and no more: {again:?}");
+    forget_live();
+}
+
+/// An owner has one identity, ever. A registration still in the pool shows in no balance, so a second `ensure` waits for
+/// it instead of registering again, and reads the identity it made once it lands.
+/// `cargo test -p unbrowse-node-app a_registration_that_may_still_land -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_registration_that_may_still_land_is_not_made_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    crate::testchain::home("register-once");
+    let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+    anvil.with_registry().await;
+    let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+    let net = &arc::ARC_TESTNET;
+    store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { registry_from: Some(0), ..network_file(net).unwrap() }).unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&keys).unwrap();
+    let me = owner_address(&keys).unwrap();
+    anvil.fund(me).await;
+    let chain = Chain::default();
+    let _ = chain.start().await;
+    let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, crate::erc8004::ensure(&chain, &keys, "a node")).await.is_err(), "the registration waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, crate::erc8004::ensure(&chain, &keys, "a node")).await;
+    mine_and_go_on(&p).await;
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), 1, "one registration went out: {again:?}");
+    let r = crate::erc8004::ensure(&chain, &keys, "a node").await.expect("the one that landed");
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), 1, "and it is read, not made again");
+    assert!(!r.agent_id.is_empty());
+    forget_live();
+}
+
+/// A bounty stake goes on twice if the owner asks twice, as an owner whose post timed out would.
+/// `cargo test -p unbrowse-node-app a_bounty_post_that_may_still_land -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_bounty_post_that_may_still_land_is_not_sent_again() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("bounty-once", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let me = owner_address(&keys).unwrap();
+    // A first stake, so the token is approved and the write that waits is the post itself.
+    bounty_post(&chain, &keys, "a route for the weather", 1_000.0).await.unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let before = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap();
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, bounty_post(&chain, &keys, "a route for the news", 1_000.0)).await.is_err(), "the post waits to be mined");
+    let again = tokio::time::timeout(GIVES_UP, bounty_post(&chain, &keys, "a route for the news", 1_000.0)).await.map(|r| r.map(|b| b.note));
+    mine_and_go_on(&p).await;
+    let after = UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap();
+    assert_eq!(before - after, unb_units(1_000.0), "one stake went on: {again:?}");
+    let landed = bounty_post(&chain, &keys, "a route for the news", 1_000.0).await.expect("the post that landed answers the same ask");
+    assert!(landed.id > 0);
+    assert_eq!(UNB::new(d.unb, &p).balanceOf(me).call().await.unwrap(), after, "and nothing more went on");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A write priced under the chain's fee stops every write after it. The no-op that takes its nonce clears the way, the
+/// write it replaced can't land, and a kept one reads as gone and goes again, once.
+/// `cargo test -p unbrowse-node-app a_stuck_write_gives_way -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_stuck_write_gives_way_and_a_kept_one_goes_again_once() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("stuck-write", 0.01, 1).await;
+    let before = wallet(&chain, &keys).await.unwrap().deposit;
+    let me = owner_address(&keys).unwrap();
+    let p = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+    stop_mining(&p).await;
+    assert!(tokio::time::timeout(GIVES_UP, deposit(&chain, &keys, 5.0)).await.is_err(), "the write waits to be mined");
+    let nonce = p.get_transaction_count(me).latest().await.unwrap();
+    assert_eq!(p.get_transaction_count(me).pending().await.unwrap(), nonce + 1, "the write holds the next nonce");
+    assert!(tokio::time::timeout(GIVES_UP, crate::rpc::replace(&p, nonce)).await.is_err(), "the replacement waits to be mined");
+    mine_and_go_on(&p).await;
+    assert_eq!(p.get_transaction_count(me).latest().await.unwrap(), nonce + 1, "the replacement took the nonce");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before, "and the deposit never landed");
+    assert!(deposit(&chain, &keys, 5.0).await.is_err(), "one look isn't enough to call it gone");
+    crate::inflight::age("deposit", 600);
+    deposit(&chain, &keys, 5.0).await.expect("gone, so it goes again");
+    assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
