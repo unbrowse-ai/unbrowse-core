@@ -171,6 +171,12 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     }
     // The deposit the key draws on: the owner's wallet's once it granted the key (spec §76.1), else the node's own.
     let me = chain::payer_of(node.keys.as_ref(), a.index, epoch).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    // A key its payer revoked, or whose grant ran out, keeps its epoch's cap, so the checks here pass it, and every
+    // provider then refuses it (`network::verify_body_voucher`). That says nothing about the entry: left to the fetch,
+    // it would set an innocent entry off the ranking for up to 32 epochs, across restarts, and write a failed line
+    // naming it. The chain says so now, as a provider would, before any entry is tried.
+    let key = chain::agent_signer(node.keys.as_ref(), a.index).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?.address();
+    chain::check_agent(&node.chain, me, key).await.map_err(|e| (StatusCode::PAYMENT_REQUIRED, format!("this agent can't pay for routes: {e}. Nothing was paid and no node was asked; the owner renews or grants the key in the Unbrowse app, under Money")))?;
     let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 

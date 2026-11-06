@@ -1872,6 +1872,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A key its payer revoked can buy nothing, so every provider refuses it. That is the payer's own failure, whatever
+    /// the entry is like: the entry stays on the ranking, no failed line names it, and the agent hears it is its money.
+    /// `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_key_that_cant_pay_never_darkens_the_entry_it_tried() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("dead-key");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("dead-key");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
+        let proven = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &recipe::of_route(&search_route(1)).unwrap(), 0.01).await.unwrap().unwrap();
+        n.share.saw(&proven);
+        let entry = proven.listing.entry();
+        chain::revoke(&n.chain, keys, agent.index).await.unwrap();
+        let net = alone(&n).await;
+
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        let (status, why) = crate::api::do_call(&n, &agent, format!("{entry:#x}"), HashMap::new()).await.expect_err("a revoked key buys nothing");
+        net.stop().await;
+        assert_eq!(n.share.off_until(entry, epoch), None, "the entry did nothing wrong: {why}");
+        assert_eq!(status, axum::http::StatusCode::PAYMENT_REQUIRED, "{why}");
+        assert!(why.contains("revoked"), "{why}");
+        assert!(chain::receipts(agent.index, epoch).unwrap().is_empty(), "no line names the entry");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Two listings of byte-identical bodies name one content id, and so one entry (`Listings.entryIdOf`, spec
     /// §76.1): the node that lists them serves the body to a voucher for that entry, and refuses a voucher that names
     /// another body's entry, whichever body it asks for. `cargo test -p unbrowse-node-app share -- --ignored`
