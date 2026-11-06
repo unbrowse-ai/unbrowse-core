@@ -649,15 +649,7 @@ pub async fn check(
         // Verify the click changed the state (Playwright parity: _setChecked re-checks).
         // If the coordinate-based click missed (e.g. hidden input, overlay), retry
         // with a JS .click() on the element and its associated input.
-        if !super::element::is_element_checked(
-            client,
-            session_id,
-            ref_map,
-            selector_or_ref,
-            iframe_sessions,
-        )
-        .await?
-        {
+        if !click_took(client, session_id, ref_map, selector_or_ref, iframe_sessions, true).await {
             js_click_checkbox(
                 client,
                 session_id,
@@ -701,15 +693,7 @@ pub async fn uncheck(
         position = Some(result.position);
 
         // Same verify-and-retry as check().
-        if super::element::is_element_checked(
-            client,
-            session_id,
-            ref_map,
-            selector_or_ref,
-            iframe_sessions,
-        )
-        .await?
-        {
+        if !click_took(client, session_id, ref_map, selector_or_ref, iframe_sessions, false).await {
             js_click_checkbox(
                 client,
                 session_id,
@@ -721,6 +705,31 @@ pub async fn uncheck(
         }
     }
     Ok(position)
+}
+
+/// How long a control gets to show a click took before it counts as missed. A second click on a control that was only
+/// slow undoes the first, so this waits out a framework's round trip; a real miss costs this much once.
+const CLICK_SETTLE_MS: u64 = 500;
+
+/// Whether a click on a checkbox or radio left it `want`, given a moment to say so. A control that can no longer be read
+/// took the click: the page moved on, or it was replaced, and there is nothing left to click again.
+async fn click_took(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector_or_ref: &str,
+    iframe_sessions: &HashMap<String, String>,
+    want: bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(CLICK_SETTLE_MS);
+    loop {
+        match super::element::is_element_checked(client, session_id, ref_map, selector_or_ref, iframe_sessions).await {
+            Ok(checked) if checked == want => return true,
+            Err(_) => return true,
+            Ok(_) if tokio::time::Instant::now() >= deadline => return false,
+            Ok(_) => tokio::time::sleep(tokio::time::Duration::from_millis(50)).await,
+        }
+    }
 }
 
 /// Fallback for when the coordinate-based CDP click did not toggle the
