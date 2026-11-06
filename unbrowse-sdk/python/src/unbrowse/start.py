@@ -138,11 +138,18 @@ def bring(
             )
         started = _launch(found, node_env, output)
         while not _answers(url):
-            if started.exited or time.monotonic() > deadline:
+            gone = started.exited
+            if gone and _answers(url):
+                break
+            if gone or time.monotonic() > deadline:
                 started.stop()
                 why = started.said()
                 raise error_for(f"the node at {found} didn't come up at {url}" + (f":\n{why}" if why else ""), 0, "unreachable")
             time.sleep(0.25)
+        # Two starters: this one's node lost the port and exited, and what answers is the other's, not this one's to stop.
+        if started.exited:
+            started.stop()
+            started = None
     # A node this started, or one in a home named here, gives its own token: a token in the environment may be another node's.
     own = started is not None or home is not None
     tok: Optional[str] = token or (None if own else os.environ.get("UNBROWSE_AGENT_TOKEN"))
