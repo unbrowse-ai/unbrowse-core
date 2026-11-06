@@ -44,6 +44,66 @@ async fn named_call_due(node: &Arc<Node>, a: &Agent, id: &str) -> bool {
     chain::payer_of(keys, a.index, epoch).is_ok_and(|p| p == me)
 }
 
+/// On route coins, re-checks each entry whose coin the owner's wallet stakes before its check lapses
+/// (`chain::checks_due`): one paid call through the entry, from the network as a first fetch is, with the kept route's
+/// own default inputs. A payer runs a kept body free (R3.12), so without this a staker's check would stand on its first
+/// fetch for good; a check that lapses makes each staker show again that the route works, and a broken route's call
+/// can't pass, so its stakers stop counting in its security (R8.2). Write routes, and routes with an input that has no
+/// default, are never called here: the owner's own calls renew those. Each entry is tried at most once per
+/// `chain::RECHECK_LEAD` epochs, so a line not yet claimed isn't paid for twice.
+pub async fn recheck_pass(node: &Arc<Node>) {
+    use std::sync::Mutex;
+    static TRIED: Mutex<std::collections::BTreeMap<alloy::primitives::FixedBytes<32>, u64>> = Mutex::new(std::collections::BTreeMap::new());
+    if store::load_settings().paused {
+        return;
+    }
+    let Ok(keys) = node.key() else { return };
+    let Ok(me) = chain::owner_address(keys) else { return };
+    let due = match chain::checks_due(&node.chain, me).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("re-checks: couldn't read this wallet's checks yet: {e}");
+            return;
+        }
+    };
+    if due.is_empty() {
+        return;
+    }
+    let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
+    // The calls are paid from the owner's wallet, so the check is its own.
+    let Some(a) = crate::agents::list().into_iter().find(|a| !a.revoked && chain::payer_of(keys, a.index, epoch).is_ok_and(|p| p == me)) else { return };
+    for entry in due {
+        let tried = |t: &std::collections::BTreeMap<_, u64>| t.get(&entry).is_some_and(|&e| e + chain::RECHECK_LEAD > epoch);
+        if tried(&TRIED.lock().unwrap_or_else(|e| e.into_inner())) {
+            continue;
+        }
+        let hex = format!("{entry:#x}");
+        let Some(route) = share::cached(&hex) else { continue };
+        if route.write {
+            continue;
+        }
+        let Some(inputs) = route.inputs.iter().map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect::<Option<HashMap<_, _>>>() else { continue };
+        TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, epoch);
+        let r = call_entry(node, &a, &hex, inputs, "", true, Vec::new()).await;
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: route.site.clone(),
+            what: "Re-checked a route this wallet stakes".into(),
+            kind: "network".into(),
+            result: if r.is_ok() { "done" } else { "failed" }.into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(match &r {
+                Ok(_) => format!("A paid call to entry {hex} passed: its check counts toward the entry's security for another {} epochs", chain::CHECK_EPOCHS),
+                Err((_, why)) => format!("The paid call to entry {hex} didn't pass, so this wallet's stake there stops counting toward security when its check lapses: {why}"),
+            }),
+        });
+        node.events.emit("activity", ());
+    }
+}
+
 /// The use of another contributor's entry this call pays for: its line names the node that served the body, in the
 /// place the call reserved under the cap and the deposit before it fetched the body, and the body is kept only once
 /// that line passed.

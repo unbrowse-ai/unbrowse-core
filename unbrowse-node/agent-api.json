@@ -1310,6 +1310,9 @@
         "latest_passed": {
           "type": "boolean"
         },
+        "checked_until": {
+          "type": "integer"
+        },
         "total_staked": {
           "type": "number"
         },
@@ -1345,6 +1348,7 @@
         "earned_coins",
         "checked",
         "latest_passed",
+        "checked_until",
         "total_staked",
         "earning_staked",
         "security",
