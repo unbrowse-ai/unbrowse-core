@@ -23,6 +23,8 @@
 //! Every format is one entry in [`ALL`], named for its file. A file the node writes is added here, with a fixture of
 //! the oldest form a node ever wrote it in under `fixtures/`, which its reader is tested on.
 
+pub mod private;
+
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -206,6 +208,14 @@ impl Format {
             Ok((found, _)) if found < self.version() => keep_original(path, &bytes, found).map_err(|e| Refusal::Uncopied(e.to_string())),
             _ => Ok(()),
         }
+    }
+
+    /// Writes `value` at `path` in this format, readable by the owner alone ([`private::write`]): not over a file a
+    /// newer node wrote, and not before an older file's bytes are kept ([`Format::writable`]).
+    pub fn write_at<T: Serialize + ?Sized>(&self, path: &Path, value: &T) -> Result<(), String> {
+        self.writable(path).map_err(|r| r.message(path))?;
+        let bytes = self.to_vec_pretty(value)?;
+        private::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 

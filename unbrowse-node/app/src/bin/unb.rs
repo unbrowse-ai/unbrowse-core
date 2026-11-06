@@ -289,14 +289,9 @@ fn node_program() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(name))
 }
 
-/// The node's home, as the node reads it.
-fn node_home() -> std::path::PathBuf {
-    std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"))
-}
-
 /// Where a node started from here writes its output: the same file the window's node writes.
 fn node_log() -> std::path::PathBuf {
-    node_home().join("node.log")
+    unbrowse_files::private::home().join("node.log")
 }
 
 /// Whether anything answers the node's proof route at `base`.
@@ -307,7 +302,7 @@ fn answers(http: &reqwest::blocking::Client, base: &str) -> bool {
 /// Starts the node with no window, the way the window starts it: detached, so it outlives this command and the
 /// terminal it ran in, its output appended to `node.log`. A `UNBROWSE_NODE` naming another port is the port it takes.
 fn start_node(program: &std::path::Path, base: &str) -> Result<(), String> {
-    let home = node_home();
+    let home = unbrowse_files::private::home();
     std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     let log = node_log();
     let mut cmd;

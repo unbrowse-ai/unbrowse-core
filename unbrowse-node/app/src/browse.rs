@@ -1042,7 +1042,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         return Err(e);
     }
     if let Some(u) = &opened {
-        runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
+        runs_in(&sockets(), &site, &store::profile_dir(u.host_str().unwrap_or_default()));
         // The page it is on, for the learner: its log grows with every answer the page loads, and the part of it a
         // later learn reads may start after the page was opened (`learn::learn_with`).
         let _ = std::fs::write(page_file(&site), u.as_str());
@@ -1573,7 +1573,7 @@ fn cli(site: &str, tab: Option<&str>) -> Result<Command, String> {
     on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
     in_tab(&mut cmd, tab);
-    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::home().join("profiles"), site));
+    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::profiles_dir(), site));
     Ok(cmd)
 }
 
@@ -1636,7 +1636,7 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
 
 /// The profile `site`'s browser runs in, or starts in.
 fn launch_profile(site: &str) -> PathBuf {
-    PathBuf::from(&launch(&sockets(), &store::home().join("profiles"), site)[1])
+    PathBuf::from(&launch(&sockets(), &store::profiles_dir(), site)[1])
 }
 
 /// The profiles held now by a browser launched in them (`hold_profile`).

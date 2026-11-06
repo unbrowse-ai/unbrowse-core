@@ -118,7 +118,7 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &store::user_home()).then_some(keychain);
+        let migrate = takes_keychain_key(&store::home(), &unbrowse_files::private::user_home()).then_some(keychain);
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
     Ok(Box::new(keychain))
@@ -212,7 +212,7 @@ struct SiteView {
 }
 
 fn sites() -> Vec<SiteView> {
-    let Ok(dir) = std::fs::read_dir(store::home().join("profiles")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(store::profiles_dir()) else { return Vec::new() };
     let mut out: Vec<SiteView> = dir
         .flatten()
         .filter_map(|e| {
@@ -234,7 +234,7 @@ struct SessionView {
 }
 
 fn sessions() -> Vec<SessionView> {
-    let Ok(dir) = std::fs::read_dir(store::home().join("jars")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(store::jars_dir()) else { return Vec::new() };
     let mut out: Vec<SessionView> = dir
         .flatten()
         .filter_map(|e| {
@@ -256,7 +256,7 @@ fn forget_session(host: String) -> Result<(), String> {
     if !is_host(&host) {
         return Err(format!("not a host: {host}"));
     }
-    std::fs::remove_file(store::home().join("jars").join(format!("{host}.json"))).map_err(|e| e.to_string())
+    std::fs::remove_file(store::jar_path(&host)).map_err(|e| e.to_string())
 }
 
 // ---- settings ----
@@ -650,7 +650,7 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             }
             let root = unbrowse_core::RootKey::load(keys.as_ref()).map_err(|e| e.to_string())?;
             let v = export_root(&root, pass)?;
-            write_private(path, v.backup.as_bytes())?;
+            unbrowse_files::private::create_new(path, v.backup.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
             log_key_event("Exported an encrypted backup of the node's key");
             Ok(format!("wrote an encrypted backup of {} to {file}: keep it, and its passphrase, off this machine", v.address))
         } else {
@@ -671,17 +671,6 @@ fn backup_cli(export: bool, file: &str) -> i32 {
             1
         }
     }
-}
-
-/// Writes a new file only its owner can read; one already there is never written over.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| e.to_string())
 }
 
 /// The address of the root key in `keys`, if it has one: read, never made, so a look at the address never creates a
@@ -2125,7 +2114,7 @@ fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Resu
     // Agents set up as the owner's user hold their tokens in the owner's files, where any program of that user reads them.
     let found: Vec<(std::path::PathBuf, agents::Agent)> = {
         let tokens: Vec<String> = live.iter().map(|a| agents::token_of(&root, a)).collect();
-        agent_user::token_copies(&store::user_home(), &data, &tokens, 3)
+        agent_user::token_copies(&unbrowse_files::private::user_home(), &data, &tokens, 3)
             .into_iter()
             .filter_map(|p| {
                 let text = std::fs::read_to_string(&p).ok()?;
@@ -3782,8 +3771,8 @@ mod tests {
         let v = export_root(&root, &pass).unwrap();
         assert_eq!(v.address, root.address().to_checksum());
         let file = old_home.join("node.backup.json");
-        write_private(&file, v.backup.as_bytes()).unwrap();
-        assert!(write_private(&file, b"{}").is_err(), "an export never writes over a file");
+        unbrowse_files::private::create_new(&file, v.backup.as_bytes()).unwrap();
+        assert!(unbrowse_files::private::create_new(&file, b"{}").is_err(), "an export never writes over a file");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
 

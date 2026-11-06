@@ -20,10 +20,7 @@ pub fn home() -> PathBuf {
     if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
         return h;
     }
-    if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
-        return PathBuf::from(h);
-    }
-    user_home().join(".unbrowse")
+    unbrowse_files::private::home()
 }
 
 #[cfg(test)]
@@ -35,6 +32,26 @@ thread_local! {
 #[cfg(test)]
 pub fn has_scratch_home() -> bool {
     TEST_HOME.with(|h| h.borrow().is_some())
+}
+
+/// The folder of session jars, one file per host the node holds a session for.
+pub fn jars_dir() -> PathBuf {
+    home().join("jars")
+}
+
+/// The session jar named `name` (a host, or a route's [`unbrowse_learn::client::jar_name`]).
+pub fn jar_path(name: &str) -> PathBuf {
+    jars_dir().join(format!("{name}.json"))
+}
+
+/// The folder of the node's browser profiles, one per host.
+pub fn profiles_dir() -> PathBuf {
+    home().join("profiles")
+}
+
+/// The node's browser profile for `host`.
+pub fn profile_dir(host: &str) -> PathBuf {
+    profiles_dir().join(host)
 }
 
 /// A fresh scratch folder as this test thread's home: the owner's data and other tests' are never touched.
@@ -55,10 +72,6 @@ pub fn use_home(dir: &Path) {
     TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.to_path_buf()));
 }
 
-/// The user's home folder: `HOME`, else Windows' `USERPROFILE`.
-pub fn user_home() -> PathBuf {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-}
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -110,9 +123,7 @@ fn refused(path: &Path, r: &unbrowse_files::Refusal) {
 /// sessions (jars), its routes and what it did, so each is 0600, and every folder of the node's own under its home is
 /// 0700, a folder kept from before included. A file a newer node wrote is never written over: that is an error.
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T) -> Result<(), String> {
-    format.writable(path).map_err(|r| r.message(path))?;
-    let bytes = format.to_vec_pretty(value)?;
-    unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
+    format.write_at(path, value)?;
     narrow_to(path);
     Ok(())
 }
@@ -124,10 +135,10 @@ fn narrow_to(path: &Path) {
     let Some(dir) = path.parent() else { return };
     let Ok(rel) = dir.strip_prefix(&home) else { return };
     let mut at = home.clone();
-    let _ = unbrowse_learn::client::narrow(&at);
+    let _ = unbrowse_files::private::narrow(&at);
     for part in rel.components() {
         at.push(part);
-        let _ = unbrowse_learn::client::narrow(&at);
+        let _ = unbrowse_files::private::narrow(&at);
     }
 }
 
@@ -639,10 +650,10 @@ pub fn log_activity(a: &Activity) {
 /// The same, into the activity log kept in `dir`.
 pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let path = dir.join("activity.jsonl");
-    let _ = unbrowse_learn::client::private_dir(dir);
-    let _ = unbrowse_learn::client::narrow(dir);
+    let _ = unbrowse_files::private::dir_at(dir);
+    let _ = unbrowse_files::private::narrow(dir);
     // Who called what on which site, for the owner alone.
-    if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
+    if let Ok(mut f) = unbrowse_files::private::open(&path, true) {
         if let Ok(line) = unbrowse_files::ACTIVITY.to_vec(a) {
             let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
         }
@@ -1052,7 +1063,7 @@ pub struct HeldRoute {
 /// The hosts the node's browser has walked (one profile folder each). A holder serves routes for the sites it engages,
 /// and these are part of what it engages.
 pub fn walked_hosts() -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir(home().join("profiles")) else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir(profiles_dir()) else { return Vec::new() };
     dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
 }
 
