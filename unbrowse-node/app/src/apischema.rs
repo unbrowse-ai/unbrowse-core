@@ -415,7 +415,7 @@ pub fn types() -> Map<String, Value> {
             "CoinStatus",
             all(json!({ "entry": s(), "coin": s(), "launched": yes(), "state": one_of(&["none", "trading", "ready", "graduated", "expired"]), "price": num(),
                 "twap": num(), "unb_reserve": num(), "coin_reserve": num(), "snipe_tax_bps": int(), "balance": num(), "staked": num(), "unstaking": num(),
-                "ready_at": int(), "earned_usdc": num(), "earned_unb": num(), "earned_coins": num(), "checked": yes(), "latest_passed": yes(), "checked_until": int(),
+                "ready_at": int(), "earned_usdc": num(), "earned_unb": num(), "earned_coins": num(), "checked": yes(), "latest_passed": yes(),
                 "total_staked": num(), "earning_staked": num(), "security": num(), "security_counted": num(), "security_pooled": num() })),
         ),
         (

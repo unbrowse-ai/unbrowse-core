@@ -358,7 +358,6 @@ class CoinStatus(TypedDict):
     earned_coins: float
     checked: bool
     latest_passed: bool
-    checked_until: int
     total_staked: float
     earning_staked: float
     security: float

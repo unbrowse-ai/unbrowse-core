@@ -3300,8 +3300,6 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
-        // On route coins, staked entries whose check is about to lapse are called again, paid (R8.2).
-        api::recheck_pass(n).await;
         leak::pass(n).await;
         // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
         witness::pass(n).await;

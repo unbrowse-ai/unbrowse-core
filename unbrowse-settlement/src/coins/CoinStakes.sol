@@ -69,11 +69,6 @@ contract CoinStakes is ReentrancyGuard {
     uint64 public constant STAKE_AGE = 72 hours; // rank.stake_age
     uint64 public constant PRICE_WINDOW = 72 hours; // rank.price_window
     uint64 public constant IDENTITY_EPOCHS = 30; // rank.identity_window, in epochs of a day
-    /// @notice A check counts toward security for this many epochs after the passed line (or bounty) that made it. A
-    ///         payer pays an entry once (§77) and runs the kept body free after, so later failures never reach the chain;
-    ///         a check that lapses instead makes every staker show again, by a paid call that passes, that the route
-    ///         still works. A broken route can't pass one, so its stakers drop out of security without anyone reporting.
-    uint64 public constant CHECK_EPOCHS = 7; // rank.check_window, in epochs of a day (proposed)
     uint256 public constant IDENTITY_CHECKS = 10; // rank.identity_checks
     uint256 public constant IDENTITY_ROUTES = 3; // rank.identity_routes
     uint256 private constant ACC = 1e36;
@@ -92,15 +87,12 @@ contract CoinStakes is ReentrancyGuard {
 
     /// @dev A wallet's standing on one entry. `passEpoch`/`passIndex` and `failEpoch`/`failIndex` place its latest passed
     ///      and failed paid lines (voucher epoch, line index); the later of the two is its latest call (R8.2).
-    ///      `freshEpoch` is the epoch of the latest passed line that checked it, as payer or as the serving
-    ///      contributor, or of the bounty that did; the check counts toward security until `CHECK_EPOCHS` after it.
     struct Standing {
         bool checked;
         uint64 passEpoch;
         uint64 passIndex;
         uint64 failEpoch;
         uint64 failIndex;
-        uint64 freshEpoch;
     }
 
     /// @dev A wallet's record of paid checks (R8.3): passed lines per epoch over the last `IDENTITY_EPOCHS`, as a ring,
@@ -179,13 +171,6 @@ contract CoinStakes is ReentrancyGuard {
         }
     }
 
-    /// @notice The first epoch in which `wallet`'s check of `entryId` no longer counts toward security, unless a paid
-    ///         call that passes renews it first; 0 if it never checked the entry.
-    function checkedUntil(bytes32 entryId, address wallet) external view returns (uint64) {
-        Standing storage s = _standing[entryId][wallet];
-        return s.checked ? s.freshEpoch + CHECK_EPOCHS : 0;
-    }
-
     function standing(bytes32 entryId, address wallet)
         external
         view
@@ -217,22 +202,20 @@ contract CoinStakes is ReentrancyGuard {
 
     /// @notice An entry's security, `S = (Σ_i √s_i)²` (R8.1): `s_i` is the stake of wallet `i`, valued in UNB at the
     ///         coin's time-weighted price over `PRICE_WINDOW`, counted only if it is staked, its wallet checked the entry
-    ///         within the last `CHECK_EPOCHS`, its own latest paid call on the entry passed, and it has stayed staked
-    ///         `STAKE_AGE` (R8.2). Wallets
+    ///         and its own latest paid call on the entry passed, and it has stayed staked `STAKE_AGE` (R8.2). Wallets
     ///         without a record of paid checks (R8.3) are summed and counted as one. A view for clients: the rank is a
     ///         client rule (R8.4), read from what the contracts hold.
     function security(bytes32 entryId) external view returns (uint256 s, uint256 counted, uint256 pooled) {
         address coin = coins.coinOf(entryId);
         if (coin == address(0)) return (0, 0, 0);
         uint256 px = coins.twap(coin, PRICE_WINDOW);
-        uint64 now_ = settlement.epoch();
         EnumerableSet.AddressSet storage set = _stakers[coin];
         uint256 rootSum;
         for (uint256 i; i < set.length(); ++i) {
             address w = set.at(i);
             Position storage p = _pos[coin][w];
             Standing storage st = _standing[entryId][w];
-            if (p.staked == 0 || !st.checked || !_latestPassed(st) || st.freshEpoch + CHECK_EPOCHS <= now_) continue;
+            if (p.staked == 0 || !st.checked || !_latestPassed(st)) continue;
             if (block.timestamp < uint256(p.since) + STAKE_AGE) continue;
             uint256 v = Math.mulDiv(p.staked, px, 1e18);
             (,, bool own) = record(w);
@@ -343,8 +326,8 @@ contract CoinStakes is ReentrancyGuard {
         if (msg.sender != address(settlement)) revert NotSettlement();
         _outcome(entryId, payer, epoch_, index, passed);
         if (!passed || !counts) return;
-        _check(entryId, payer, epoch_);
-        if (contributor != payer) _check(entryId, contributor, epoch_);
+        _check(entryId, payer);
+        if (contributor != payer) _check(entryId, contributor);
         _addRecord(payer, route, epoch_);
     }
 
@@ -370,7 +353,7 @@ contract CoinStakes is ReentrancyGuard {
     /// @notice A bounty's approval checks its entry for the lister and the poster, from the approving call (R6.3).
     function markChecked(bytes32 entryId, address wallet) external {
         if (msg.sender != bounties) revert NotBounties();
-        _check(entryId, wallet, settlement.epoch());
+        _check(entryId, wallet);
     }
 
     // ─────────────────────────────────────────────────────────────── internals
@@ -393,9 +376,8 @@ contract CoinStakes is ReentrancyGuard {
         emit Staked(coin, wallet, amount, from);
     }
 
-    function _check(bytes32 entryId, address wallet, uint64 epoch_) private {
+    function _check(bytes32 entryId, address wallet) private {
         Standing storage s = _standing[entryId][wallet];
-        if (epoch_ > s.freshEpoch) s.freshEpoch = epoch_;
         if (s.checked) return;
         address coin = coins.coinOf(entryId);
         if (coin != address(0)) {

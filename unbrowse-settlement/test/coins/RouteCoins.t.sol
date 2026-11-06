@@ -411,35 +411,6 @@ contract RouteCoinsTest is Test {
         assertEq(back, both);
     }
 
-    function test_security_aCheckLapsesAfterTheWindow_untilAPaidRecheckPasses() public {
-        (address coin,) = _launch(ENTRY_A, 1_000 ether);
-        _unb(payer, 1_000 ether);
-        vm.prank(payer);
-        uint256 b = rc.buy(coin, 1_000 ether, 0, FAR, payer);
-        _stake(payer, coin, b);
-        _claim(_pay(payer, agentPk, ENTRY_A, 10e6, true, 0));
-        uint64 checkedAt = s.epoch();
-        assertEq(cs.checkedUntil(ENTRY_A, payer), checkedAt + cs.CHECK_EPOCHS());
-        assertEq(cs.checkedUntil(ENTRY_A, buyer), 0, "never checked");
-        vm.warp(vm.getBlockTimestamp() + 72 hours);
-        (uint256 sec,,) = cs.security(ENTRY_A);
-        assertGt(sec, 0, "aged and freshly checked");
-
-        // No passed call for the window: the payer's check lapses, though its latest call never failed.
-        while (s.epoch() < checkedAt + cs.CHECK_EPOCHS()) vm.warp(vm.getBlockTimestamp() + 1 days);
-        (, bool latest,,) = cs.standing(ENTRY_A, payer);
-        assertTrue(latest);
-        (uint256 lapsed,,) = cs.security(ENTRY_A);
-        assertEq(lapsed, 0, "a lapsed check counts for nothing");
-        assertEq(cs.earningStaked(coin), b, "it still earns: earning needs a check once (R6.8)");
-
-        // A paid re-check that passes renews it.
-        _claim(_pay(payer, agentPk, ENTRY_A, 10e6, true, 0));
-        assertEq(cs.checkedUntil(ENTRY_A, payer), s.epoch() + cs.CHECK_EPOCHS());
-        (uint256 back,,) = cs.security(ENTRY_A);
-        assertGt(back, 0);
-    }
-
     function test_record_tenChecksOnThreeRoutesMakeAnIdentity() public {
         (bool counts) = _counts(payer);
         assertFalse(counts);
