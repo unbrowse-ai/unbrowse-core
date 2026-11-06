@@ -18,7 +18,7 @@ use crate::goal::{self, Shape};
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Field {
     pub path: String,
-    /// `text`, `long text`, `number`, `true/false`, `money`, `link`, `date`, `list`, `object` or `empty`.
+    /// `text`, `long text`, `number`, `true/false`, `money`, `link`, `date`, `address`, `list`, `object` or `empty`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub example: Option<String>,
@@ -121,12 +121,83 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value) {
     }
 }
 
+/// The public network addresses `s` holds, whole, each as where it starts and ends: a dotted quad of four numbers up to
+/// 255, or a global IPv6 address. Private and local ones say nothing of who is asking.
+fn addresses(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let part = |c: char| c.is_ascii_hexdigit() || c == '.' || c == ':';
+    for (at, c) in s.char_indices().chain([(s.len(), ' ')]) {
+        if part(c) {
+            continue;
+        }
+        // The address may end in the separator that follows it (`203.0.113.9:sra`): read to its last digit.
+        let token = s[from..at].trim_matches([':', '.']);
+        let start = from + s[from..at].find(token).unwrap_or(0);
+        let head = token.split(':').next().unwrap_or_default();
+        let v4 = head.parse::<std::net::Ipv4Addr>().ok().filter(|ip| !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_broadcast());
+        if v4.is_some() {
+            out.push((start, start + head.len()));
+        } else if token.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.segments()[0] & 0xe000 == 0x2000) {
+            out.push((start, start + token.len()));
+        }
+        from = at + c.len_utf8();
+    }
+    out
+}
+
+/// What a text says with its addresses taken out.
+fn unaddressed(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut from = 0;
+    for (start, end) in addresses(s) {
+        out.push_str(&s[from..start]);
+        out.push_str(ADDRESS_HIDDEN);
+        from = end;
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
+/// What stands for a network address in an answer no one asked it of.
+pub const ADDRESS_HIDDEN: &str = "[address]";
+
+/// `answer` with every public network address in it hidden, unless the goal names the field that holds it or the caller
+/// asked for that field: a site that says the caller's own address back (in a client id, a log of the request) would
+/// put the machine's address in front of an agent, and from there in anything the agent writes. Nothing here knows
+/// whose address it is, so a caller who wants one names its field.
+pub fn without_addresses(answer: Value, goal_text: &str, asked_for: &[String]) -> Value {
+    if asked_for.iter().any(|a| a == ALL) {
+        return answer;
+    }
+    fn walk(v: Value, path: String, goal_text: &str, asked_for: &[String]) -> Value {
+        match v {
+            Value::String(s) => {
+                let asked = asked_for.iter().any(|a| path == *a || path.starts_with(&format!("{a}.")) || path.starts_with(&format!("{a}[]")) || path.starts_with(&format!("{a}{{}}")));
+                Value::String(if asked || goal_says(goal_text, &path) { s } else { unaddressed(&s) })
+            }
+            Value::Array(a) => Value::Array(a.into_iter().map(|x| walk(x, format!("{path}[]"), goal_text, asked_for)).collect()),
+            Value::Object(m) => Value::Object(m.into_iter().map(|(k, x)| { let p = join(&path, &k); (k, walk(x, p, goal_text, asked_for)) }).collect()),
+            other => other,
+        }
+    }
+    walk(answer, String::new(), goal_text, asked_for)
+}
+
+/// Whether a goal says a field's own name, in any of its words: `get my ip address` says `ip`.
+fn goal_says(goal_text: &str, path: &str) -> bool {
+    let said: Vec<String> = goal_text.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect();
+    name_words(leaf(path)).iter().any(|w| said.contains(w))
+}
+
 fn kind_of(v: &Value) -> (&'static str, Option<String>) {
     match v {
         Value::Null => ("empty", None),
         Value::Bool(b) => ("true/false", Some(b.to_string())),
         Value::Number(n) => ("number", Some(n.to_string())),
         Value::String(s) if s.trim().is_empty() => ("empty", None),
+        // Named, so it can be asked for, and never shown as an example.
+        Value::String(s) if !addresses(s).is_empty() => ("address", None),
         Value::String(s) => {
             let kind = if s.chars().count() > LONG_TEXT {
                 "long text"
@@ -197,6 +268,15 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
     has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
 }
 
+/// The list of records with the most fields, when one has enough to be records rather than a list of settings.
+fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
+    let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for f in fields {
+        *by_list.entry(records_of(&f.path)).or_default() += 1;
+    }
+    by_list.into_iter().filter(|(l, n)| !l.is_empty() && *n >= 3).max_by_key(|(l, n)| (*n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
+}
+
 fn records_of(path: &str) -> &str {
     match path.rfind("[]").into_iter().chain(path.rfind("{}")).max() {
         Some(at) => &path[..at + 2],
@@ -232,12 +312,18 @@ fn singular(w: &str) -> &str {
 pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<String> {
     let wanted = goal::fields(goal_text);
     let asked: Vec<String> = asked.iter().map(|a| a.to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
-    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object").collect();
+    let usable: Vec<&Field> = fields.iter().filter(|f| f.kind != "empty" && f.kind != "object" && (f.kind != "address" || goal_says(goal_text, &f.path))).collect();
     let mut keep: Vec<&str> = Vec::new();
+    // An answer with a list of records answers with them: the richest such list is its answer, and what sits outside
+    // every list (the request said back, the session, settings) is about the call.
+    let main_list = richest_list(&usable);
     // The goal's own fields: named by a key, or shown by a look of their own.
     for f in &usable {
         let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
-        let by_name = wanted.iter().any(|w| names(&f.path, &w.word) || (w.now && figure && traded(&f.path)));
+        // Outside the records, in an answer that has them, a key above the field names nothing: `request.search.root`
+        // is no field of a search's.
+        let beside = main_list.is_some() && records_of(&f.path).is_empty();
+        let by_name = wanted.iter().any(|w| (if beside { name_words(leaf(&f.path)).iter().any(|k| singular(k) == singular(&w.word)) } else { names(&f.path, &w.word) }) || (w.now && figure && traded(&f.path)));
         let by_look = wanted.iter().any(|w| match w.shape {
             Shape::Money => f.kind == "money",
             Shape::Link => f.kind == "link",
@@ -254,10 +340,19 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     if keep.is_empty() {
         keep.extend(usable.iter().filter(|f| f.kind == "long text" && records_of(&f.path).is_empty()).map(|f| f.path.as_str()));
     }
-    // What says back the search: a record's name for it.
+    // What says back the search: a record's name for it. Outside any list, in an answer with records, it is the request
+    // said back.
     for f in &usable {
-        if f.kind != "long text" && f.example.as_deref().is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()))) {
+        let a_record = main_list.is_none() || !records_of(&f.path).is_empty();
+        if a_record && f.kind != "long text" && f.example.as_deref().is_some_and(|e| asked.iter().any(|a| e.to_lowercase().contains(a.as_str()))) {
             keep.push(&f.path);
+        }
+    }
+    // The records come back with their names, whatever else was kept.
+    if let Some(list) = main_list {
+        if !keep.is_empty() {
+            let named = NAMES.iter().filter_map(|n| usable.iter().find(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text"));
+            keep.extend(named.take(2).map(|f| f.path.as_str()));
         }
     }
     // The records the goal's fields sit in, and each one's name beside them.
@@ -312,10 +407,12 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
             4
         }
     };
-    let mut ranked: Vec<(usize, usize, &str)> = fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (rank(f), i, f.path.as_str())).collect();
+    // Beside the answer's records, what sits outside them comes last: it fills what room is left.
+    let aside = |f: &Field| main_list.is_some() && records_of(&f.path).is_empty();
+    let mut ranked: Vec<(bool, usize, usize, &str)> = fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (aside(f), rank(f), i, f.path.as_str())).collect();
     ranked.sort();
     let mut out: Vec<String> = Vec::new();
-    for (_, _, p) in ranked {
+    for (_, _, _, p) in ranked {
         if !out.iter().any(|o| o == p) {
             out.push(p.to_string());
         }
@@ -526,8 +623,18 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
     let covered = |p: &str| keep.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
     let lists: Vec<&str> = keep.iter().map(|k| records_of(k)).collect();
     let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty").collect();
-    // Beside what came back first (the same records' other fields), then the rest, each in the answer's order.
-    more.sort_by_key(|f| !lists.contains(&records_of(&f.path)));
+    // The lists of records first: the ones that came back, then the richest, each record's name before its other
+    // fields. Then what sits outside any list: an answer with a list of hits shows them here, however much it says about
+    // the request first.
+    let mut rich: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in &more {
+        *rich.entry(records_of(&f.path).to_string()).or_default() += 1;
+    }
+    let named = |f: &Field| NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n));
+    more.sort_by_key(|f| {
+        let list = records_of(&f.path);
+        (list.is_empty(), !lists.contains(&list), std::cmp::Reverse(rich.get(list).copied().unwrap_or(0)), !named(f))
+    });
     let more_total = more.len();
     more.truncate(MORE_LISTED);
     (kept, Shown { returned: keep, more, more_total, whole: false, add: Some(ADD) })
@@ -688,6 +795,54 @@ mod tests {
         assert_eq!(names_as("titleText").as_deref(), Some("title"));
         assert_eq!(names_as("name").as_deref(), Some("name"));
         assert_eq!(names_as("text").as_deref(), Some("text"));
+    }
+
+    /// An archive's search: a report of the request and the session at the top, the hits far below. The defaults are
+    /// the hits and their names; what the request said back stays out.
+    #[test]
+    fn an_answer_with_records_answers_with_them_not_the_request_said_back() {
+        let answer = json!({
+            "session": {"client": {"archive_user": false, "tier": "free"}},
+            "request": {"search": {"user_query": "apollo 11", "client_url": "https://archive.example/search?query=apollo%2011", "hits_per_page": 50, "items": 3}},
+            "response": {"body": {"hits": {"total": 2, "hits": [
+                {"fields": {"title": "Apollo 11 launch", "mediatype": "movies", "downloads": 10, "date": "1969-07-16"}},
+                {"fields": {"title": "Apollo 11 landing", "mediatype": "audio", "downloads": 20, "date": "1969-07-20"}}]}}},
+        });
+        let d = defaults(&paths(&answer), "search archive items", &["apollo 11".into()]);
+        assert!(d.contains(&"response.body.hits.hits[].fields.title".to_string()), "{d:?}");
+        assert!(!d.iter().any(|p| p == "request.search.user_query"), "the request said back: {d:?}");
+        let last = d.iter().rposition(|p| p.starts_with("response.")).unwrap();
+        assert!(d[..=last].iter().all(|p| p.starts_with("response.")), "the records come first: {d:?}");
+    }
+
+    /// What a reply leaves out leads to the answer's records, however much it says about the request before them.
+    #[test]
+    fn what_was_left_out_shows_the_records_first() {
+        let report: serde_json::Map<String, Value> = (0..40).map(|i| (format!("setting_{i}"), json!(format!("value of setting {i} that nobody asked for")))).collect();
+        let answer = json!({ "report": report, "padding": "x".repeat(4000), "stats": {"took": 3},
+            "body": {"hits": [{"title": "One", "creator": "A", "year": 1969, "extra": {"a": 1, "b": 2}}, {"title": "Two", "creator": "B", "year": 1970, "extra": {"a": 1, "b": 2}}]} });
+        let (_, s) = shown(&answer, &["stats.took".to_string()], &[]);
+        assert!(s.more.iter().take(5).any(|f| f.path == "body.hits[].title"), "{:?}", s.more.iter().take(6).map(|f| &f.path).collect::<Vec<_>>());
+    }
+
+    /// A site's log of the request can name the machine that asked. It is never a default, nor shown as an example, and
+    /// is hidden wherever else it comes back; a caller who asks for that field, or a goal that names it, gets it.
+    #[test]
+    fn a_callers_network_address_comes_back_only_when_asked_for() {
+        let answer = json!({"session": {"client_id": "8.8.4.4:sra:cip", "note": "from 2001:4860:4860::8888 today"}, "version": "10.0.0.1", "at": "127.0.0.1",
+            "hits": [{"title": "One", "year": 1969, "pages": 3}, {"title": "Two", "year": 1970, "pages": 4}]});
+        let all = paths(&answer);
+        assert_eq!(all.iter().find(|f| f.path == "session.client_id").map(|f| (f.kind, f.example.clone())), Some(("address", None)));
+        assert!(!defaults(&all, "search items", &[]).contains(&"session.client_id".to_string()));
+        let hidden = without_addresses(answer.clone(), "search items", &[]);
+        assert_eq!(hidden["session"]["client_id"], "[address]:sra:cip");
+        assert_eq!(hidden["session"]["note"], "from [address] today");
+        assert_eq!((hidden["version"].clone(), hidden["at"].clone()), (json!("10.0.0.1"), json!("127.0.0.1")), "a private or local address says nothing");
+        assert_eq!(without_addresses(answer.clone(), "search items", &["session.client_id".into()])["session"]["client_id"], "8.8.4.4:sra:cip");
+        assert_eq!(without_addresses(answer.clone(), "search items", &["session".into()])["session"]["client_id"], "8.8.4.4:sra:cip");
+        assert_eq!(without_addresses(answer.clone(), "search items", &[ALL.into()]), answer);
+        assert_eq!(without_addresses(json!({"ip": "8.8.4.4"}), "get my ip address", &[]), json!({"ip": "8.8.4.4"}));
+        assert_eq!(without_addresses(json!({"v": "1.2.3", "n": "12.5", "t": "2026.11.06"}), "x", &[]), json!({"v": "1.2.3", "n": "12.5", "t": "2026.11.06"}));
     }
 
     #[test]

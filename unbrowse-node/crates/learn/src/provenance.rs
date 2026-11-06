@@ -70,6 +70,16 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
     }
     let n = before.min(trace.exchanges.len());
     let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    // A read takes a value from a read wherever one holds it: a POST that says it back would ride along on every call,
+    // sent again for a value any page gave. A step that writes keeps its order: the latest issuer is the session's.
+    let reads = |i: usize| trace.exchanges.get(i).is_some_and(|e| matches!(e.method.as_str(), "GET" | "HEAD"));
+    if reads(before) {
+        for i in (0..n).rev().filter(|&i| preferred(i) && reads(i)) {
+            if let Some(at) = find_structured(trace, i, value) {
+                return Some(origin(trace, i, at, None));
+            }
+        }
+    }
     for i in (0..n).rev().filter(|&i| preferred(i)) {
         if let Some(at) = find_structured(trace, i, value) {
             return Some(origin(trace, i, at, None));

@@ -32,6 +32,7 @@ Testing it downloaded. Use it for a node that must never drive its owner's own C
 | How | What happens |
 |---|---|
 | The node fetches it (`fetch_browser`, on by default) | The first goal that needs the browser waits while the node fetches what it lacks (up to 240 s), then goes on. Turn it off with `unbrowse browser fetch off` |
+| A site refuses the headless browser | The walk asks again in a clean browser, then in one with a window, which passes doors a headless browser can't. On a server or in a test bank, `unbrowse browser headless on` (or `UNBROWSE_HEADLESS=1`) stops the window: such a walk answers `how: browse` or says why it can't |
 | `unbrowse browser install` | The same, now, from a shell. A program the node has already (beside it, `UNBROWSE_BROWSER`, or installed before) is kept |
 | `unbrowse browser install --from <path>` | The program at `<path>`, or the browser package's tarball there, instead of the release's: for a machine with no registry, or a build from source |
 | `UNBROWSE_BROWSER=<path>` | The node drives that program, when it is there |

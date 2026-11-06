@@ -67,13 +67,15 @@ pub fn types() -> Map<String, Value> {
     let named: Vec<(&str, Value)> = vec![
         // ---- the agent API ----
         // `kind` says a file input takes a path to upload; a route listed by a node that predates file inputs has none.
+        // A step of a route besides its last that may change something on the site: never an input of the agent's.
+        ("RouteStep", all(json!({ "method": s(), "host": s(), "path": s() }))),
         ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(),
             "options": list(obj(json!({ "value": s(), "label": s() }), &["value"])) }), &["name", "default", "secret"])),
         (
             "Route",
             json!({ "anyOf": [
                 obj(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
-                    "inputs": list(r("RouteInput")), "link": s() }),
+                    "inputs": list(r("RouteInput")), "link": s(), "also_sends": list(r("RouteStep")) }),
                     &["id", "site", "what", "method", "path", "write", "listed", "yours", "inputs"]),
                 obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
                     "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation"), "link": s() }),
@@ -89,7 +91,7 @@ pub fn types() -> Map<String, Value> {
         ("Retry", one_of(&["as_is", "check_first", "never"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
         ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
-        ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
+        ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
         (
             "Fields",
             obj(json!({ "returned": list(s()), "more": list(r("AnswerField")), "more_total": int(), "whole": yes(), "add": s() }), &["returned", "more", "more_total", "whole"]),
@@ -100,7 +102,7 @@ pub fn types() -> Map<String, Value> {
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
-                    "ignored_inputs": list(s()), "inputs": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
+                    "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
@@ -476,7 +478,7 @@ pub fn settings(taking: bool) -> Value {
         "share_previewed": yes,
         "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
-        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes,
+        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num, "witness": yes, "bounty_auto": yes

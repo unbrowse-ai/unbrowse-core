@@ -65,7 +65,7 @@ export type Agent = {
 export type AgentSpend = { index: number; spent: number; cap: number };
 export type AnswerField = {
   path: string;
-  kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "list" | "object" | "empty";
+  kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "address" | "list" | "object" | "empty";
   example?: string;
 };
 export type Backed = {
@@ -177,6 +177,8 @@ export type CallResult = {
   fields?: Fields | null;
   ignored_inputs?: string[];
   inputs?: string[];
+  also_sends?: RouteStep[];
+  notes?: string[];
   more?: Record<string, string>;
   bounties?: BountyAsks;
   network?: {
@@ -582,6 +584,7 @@ export type Route =
       yours: boolean;
       inputs: RouteInput[];
       link?: string;
+      also_sends?: RouteStep[];
     }
   | {
       id: string;
@@ -627,6 +630,7 @@ export type RouteStake = {
   cooling: number;
   cool_until: number;
 };
+export type RouteStep = { method: string; host: string; path: string };
 export type Session = { host: string; cookies: number; updated: number | null };
 export type Settings = {
   map_while_browsing: boolean;
@@ -647,6 +651,7 @@ export type Settings = {
   light: boolean;
   auto_update: boolean;
   fetch_browser: boolean;
+  headless_only: boolean;
   update_channel: "stable" | "canary" | null;
   passkeys: boolean;
   passkeys_never: string[];
@@ -1268,6 +1273,7 @@ export interface OwnerCommandTypes {
         light?: boolean;
         auto_update?: boolean;
         fetch_browser?: boolean;
+        headless_only?: boolean;
         update_channel?: "stable" | "canary" | null;
         passkeys?: boolean;
         passkeys_never?: string[];

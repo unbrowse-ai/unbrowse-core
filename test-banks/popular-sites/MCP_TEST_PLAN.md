@@ -36,19 +36,21 @@ was read from the code, and the first three reach the owner's machine:
 - **`TMPDIR` is shared.** Walks are captured under `$TMPDIR/unbrowse-node-walks`,
   one folder for every node of this user, and the mint's fallback deletes it. Give
   the node a `TMPDIR` of its own.
-- **Windows open by themselves.** A walk the site refused is asked again in a clean
-  browser and then in a **headed** one (`Next::Person` in the engine), and a step
-  the site walled reopens with `--headed` (`mint.rs`). No setting turns this off.
-  Name a wrapper in `browser.json` that refuses any launch without `--headless`.
-- **Refusing that launch reaches a click.** A launch that fails falls through to
-  the mint's CLI path, whose `pass_challenge` clicks "Verify you are human". Set
-  `UNBROWSE_BROWSER` to a wrapper that refuses `--headed`, and `click` in a `learn_`
-  session, which is only that path. Log every refusal: each one is a window or a
-  click the node would have made, and the report counts them.
+- **Windows open by themselves unless told not to.** A walk the site refused is asked
+  again in a clean browser and then in a **headed** one (`Next::Person` in the engine),
+  and a step the site walled reopens with `--headed` (`mint.rs`). Set `headless_only`
+  in `settings.json` (or `UNBROWSE_HEADLESS=1`): such a walk then ends as `how: browse`
+  or says why it can't. Also name a wrapper in `browser.json` that refuses any launch
+  without `--headless`, so a window the setting missed is refused and counted.
+- **A failed launch reaches a click.** A launch that fails falls through to the mint's
+  CLI path, whose `pass_challenge` clicks "Verify you are human". That is the product's
+  rule (spec §32); the bank's is that it never passes a challenge. Set `UNBROWSE_BROWSER`
+  to a wrapper that refuses `--headed`, and `click` in a `learn_` session, which is only
+  that path. Log every refusal: with `headless_only` on, a run should log none.
 - **Write settings before the first start.** `settings.json` needs `api_port`, and
   `UNBROWSE_PORT` must stay unset: it rewrites the file to the default. Also set
-  `peer_network`, `auto_update`, `fetch_browser`, `passkeys` to false and
-  `share_routes` to `off`, and start the node under `env -i` so nothing of the
+  `peer_network`, `auto_update`, `fetch_browser`, `passkeys` to false, `headless_only`
+  to true and `share_routes` to `off`, and start the node under `env -i` so nothing of the
   owner's shell reaches it. Set `UNBROWSE_DEVNET_PORT`, `UNBROWSE_DEVNET_FORK=none`,
   `UNBROWSE_TELEMETRY=0` and `UNBROWSE_REPORTS=0`. Anvil is looked for under
   `$HOME/.foundry/bin`, so link it there.

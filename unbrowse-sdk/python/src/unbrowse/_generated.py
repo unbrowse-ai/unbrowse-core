@@ -87,7 +87,7 @@ class AgentSpend(TypedDict):
 
 class _AnswerFieldRequired(TypedDict):
     path: str
-    kind: Literal["text", "long text", "number", "true/false", "money", "link", "date", "list", "object", "empty"]
+    kind: Literal["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]
 
 
 class AnswerField(_AnswerFieldRequired, total=False):
@@ -277,6 +277,8 @@ class CallResult(_CallResultRequired, total=False):
     fields: Optional[Fields]
     ignored_inputs: List[str]
     inputs: List[str]
+    also_sends: List[RouteStep]
+    notes: List[str]
     more: Dict[str, str]
     bounties: BountyAsks
     network: CallResultNetwork
@@ -1116,6 +1118,7 @@ class _Route1Required(TypedDict):
 
 class Route1(_Route1Required, total=False):
     link: str
+    also_sends: List[RouteStep]
 
 
 class _Route2Required(TypedDict):
@@ -1200,6 +1203,12 @@ class RouteStake(TypedDict):
     cool_until: int
 
 
+class RouteStep(TypedDict):
+    method: str
+    host: str
+    path: str
+
+
 class _SaveSettingsSettingsRequired(TypedDict):
     map_while_browsing: bool
     hold_routes: bool
@@ -1222,6 +1231,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     light: bool
     auto_update: bool
     fetch_browser: bool
+    headless_only: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
@@ -1272,6 +1282,7 @@ class _SettingsRequired(TypedDict):
     light: bool
     auto_update: bool
     fetch_browser: bool
+    headless_only: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
