@@ -698,6 +698,21 @@ fn learned_from(page: &str, exchanges: Vec<unbrowse_learn::Exchange>, target: &s
     store::Route::from_graph("r".into(), "the goal".into(), page.into(), graph).unwrap()
 }
 
+/// A site that writes its search into its address the way a form does (`/maps/search/coffee+shops/`), and asks its own
+/// call for it with spaces (`q=coffee shops`): the route takes the search as an input, and another search's page
+/// (`/maps/search/ramen+tokyo/`) is the same route asked for "ramen tokyo", never a page learned again.
+#[test]
+fn a_search_written_with_pluses_in_the_path_is_one_route_for_every_search() {
+    let page = "https://www.maps.example/maps/search/coffee+shops/";
+    let answer = json!({ "places": [{ "name": "Kopi Bar", "rating": 4.5 }, { "name": "Bean There", "rating": 4.2 }] }).to_string();
+    let target = "https://www.maps.example/search?tbm=map&q=coffee+shops";
+    let r = learned_from(page, vec![walked("GET", page, None, "<html><body>coffee shops</body></html>", true), walked("GET", target, None, &answer, false)], target);
+    assert_eq!(r.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref())).collect::<Vec<_>>(), [("search", Some("coffee shops"))]);
+    let other = "https://www.maps.example/maps/search/ramen+tokyo/";
+    assert!(fits(&r, other));
+    assert_eq!(inputs_for(&r, other, HashMap::new()).get("search").map(String::as_str), Some("ramen tokyo"));
+}
+
 /// A stored route answers a url only where the url's page is the route's own page, or its own call's address,
 /// differing just where the route takes an input: whatever the hosts. From the walks that exposed it: a route
 /// learned on api.github.com/repos/firecrawl/firecrawl with no inputs answered github.com/superdesigndev/treg
@@ -965,7 +980,7 @@ fn a_value_that_never_reaches_the_answer_is_said() {
     let input = |name: &str, default: &str| unbrowse_learn::Field { loc: unbrowse_learn::Loc::Query(name.into()), class: unbrowse_learn::Class::Input { name: name.into(), secret: false, default: Some(default.into()), optional: false } };
     let step = |exchange, fields: Vec<unbrowse_learn::Field>| unbrowse_learn::Step {
         exchange, method: "GET".into(), status: 200, url: "https://shop.example/a".into(), fields, body: None, response_shape: None,
-        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(),
+        needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
     };
     route.graph = unbrowse_learn::Graph { steps: vec![step(0, vec![input("q", "lamp")]), step(1, vec![input("page", "1")])], provisional: false, page_origin: None };
     route.inputs = vec![
