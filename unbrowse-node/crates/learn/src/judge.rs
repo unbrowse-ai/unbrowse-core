@@ -45,7 +45,12 @@ pub enum Judgment<'a> {
 }
 
 /// One exchange as the judge sees it: a compact table row, not a dump.
-#[derive(Clone, Debug, Serialize)]
+///
+/// Names alone mislead (`data, extensions` is every GraphQL answer, `ROOT_QUERY` every Apollo page), so the row also
+/// says what the node read of the answer, as facts and never as its content: how big it is, how many records its
+/// longest list holds, which of the goal's own field words it holds, and whether it says back what the page was asked
+/// for. None of these carries a value the site sent.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ExchangeRow {
     pub index: usize,
     pub method: String,
@@ -58,6 +63,42 @@ pub struct ExchangeRow {
     pub carries: Vec<String>,
     /// Response top-level keys, capped: what it answers.
     pub answers: Vec<String>,
+    /// The size of the answer's data, in bytes (a page's is its embedded state, not its markup).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: usize,
+    /// How many records the answer's longest list holds (1 for a single object, 0 for none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub records: usize,
+    /// The goal's own field words the answer's records hold (`price`, `name`): the goal's words, never the site's values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<String>,
+    /// The answer says back the value the page was asked for (the search, the city).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub says_back: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl ExchangeRow {
+    /// The row in words, for a choice's option: what it is, what it answers with, and what the node read of that.
+    fn said(&self) -> String {
+        let mut s = format!("#{} {} {} on {} answers with {}", self.index, self.method, self.path, self.host, self.answers.join(", "));
+        if self.bytes > 0 {
+            s.push_str(&format!("; {} bytes of data", self.bytes));
+        }
+        if self.records > 0 {
+            s.push_str(&format!("; {} records", self.records));
+        }
+        if !self.holds.is_empty() {
+            s.push_str(&format!("; its records hold {}", self.holds.join(", ")));
+        }
+        if self.says_back {
+            s.push_str("; it says back what the page was asked for");
+        }
+        s
+    }
 }
 
 /// A judge's answer: the picked candidate (or yes/no), with Jev's calibrated
@@ -173,14 +214,7 @@ impl TypesafeJudge {
                 state,
                 questions: serde_json::Value::Object(qmap),
             };
-            let mut builder = self
-                .client
-                .post(format!("{}/v1/systemone", self.api_base))
-                .json(&req);
-            if let Some(key) = &self.api_key {
-                builder = builder.bearer_auth(key);
-            }
-            let res: SystemOneResult = builder.send().ok()?.json().ok()?;
+            let res = self.post(&req)?;
             for (id, a) in res.answers {
                 if let Ok(idx) = id.trim_start_matches('p').parse::<usize>() {
                     scored.push((idx, a.noul.unwrap_or(0.0)));
@@ -197,15 +231,7 @@ impl TypesafeJudge {
         if shortlist.is_empty() {
             return None;
         }
-        let criteria: serde_json::Map<String, serde_json::Value> = shortlist
-            .iter()
-            .map(|c| {
-                (
-                    c.index.to_string(),
-                    serde_json::json!(format!("#{} {} {} on {} answers with {}", c.index, c.method, c.path, c.host, c.answers.join(", "))),
-                )
-            })
-            .collect();
+        let criteria: serde_json::Map<String, serde_json::Value> = shortlist.iter().map(|c| (c.index.to_string(), serde_json::json!(c.said()))).collect();
         let req = SystemOneRequest {
             model: self.model.clone(),
             state: serde_json::json!({ "exchanges": shortlist, "goal": goal }),
@@ -218,14 +244,7 @@ impl TypesafeJudge {
                 }),
             )])),
         };
-        let mut builder = self
-            .client
-            .post(format!("{}/v1/systemone", self.api_base))
-            .json(&req);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-        let res: SystemOneResult = builder.send().ok()?.json().ok()?;
+        let res = self.post(&req)?;
         let a = res.answers.get("goal")?;
         let picked = a.choice.as_ref()?;
         let picked_idx = picked.parse::<usize>().ok()?;
@@ -273,10 +292,46 @@ impl TypesafeJudge {
 }
 
 impl TypesafeJudge {
+    /// One request to the endpoint, and its answers. An answer that can't be read (the endpoint refused, or answered
+    /// in another shape: an answer without its `type`) is no answer, and the rule decides; the node's log says why, so
+    /// an endpoint that answers in another shape is found from the log, not from the source.
+    fn post(&self, req: &SystemOneRequest) -> Option<SystemOneResult> {
+        let mut builder = self.client.post(format!("{}/v1/systemone", self.api_base)).json(req);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let said = |why: String| eprintln!("judge: the decision model's answer was no answer, so the rule decides: {why}");
+        let res = match builder.send().and_then(|r| r.error_for_status()) {
+            Ok(r) => r,
+            Err(e) => {
+                said(e.to_string());
+                return None;
+            }
+        };
+        let text = match res.text() {
+            Ok(t) => t,
+            Err(e) => {
+                said(e.to_string());
+                return None;
+            }
+        };
+        match serde_json::from_str::<SystemOneResult>(&text) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                said(format!("{e} (each answer is {{type, choice, probabilities, confidence, noul}})"));
+                None
+            }
+        }
+    }
+
     /// Which pieces of a walked URL are the caller's values (a search term in the path, an id) and which are the
     /// site's fixed route: one noul fan-out, a probability per piece. A string the caller would change to get a
     /// different answer for `goal` becomes an input; the rest stays constant.
     pub fn ask_inputs(&self, goal: &str, url: &str, pieces: &[String]) -> Option<Vec<f64>> {
+        // No piece, no question.
+        if pieces.is_empty() {
+            return None;
+        }
         // The pieces are the path's, and they are what is asked about; the query's values are not, and stay here.
         let url = names_only(url);
         let url = url.as_str();
@@ -295,11 +350,7 @@ impl TypesafeJudge {
             state: serde_json::json!({ "goal": goal, "url": url, "pieces": pieces }),
             questions: serde_json::Value::Object(qmap),
         };
-        let mut builder = self.client.post(format!("{}/v1/systemone", self.api_base)).json(&req);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-        let res: SystemOneResult = builder.send().ok()?.error_for_status().ok()?.json().ok()?;
+        let res = self.post(&req)?;
         Some((0..pieces.len()).map(|i| res.answers.get(&format!("p{i}")).and_then(|a| a.noul).unwrap_or(0.0)).collect())
     }
 }
@@ -324,6 +375,12 @@ fn without_values(rows: &[ExchangeRow]) -> Vec<ExchangeRow> {
 
 impl Judge for TypesafeJudge {
     fn ask(&self, judgment: Judgment<'_>) -> Option<Answer> {
+        // Nothing to choose from or judge is no question: it isn't sent.
+        match &judgment {
+            Judgment::GoalRequest { candidates: rows, .. } | Judgment::Relevant { rows } if rows.is_empty() => return None,
+            Judgment::Origin { candidates: [], .. } => return None,
+            _ => {}
+        }
         // Nothing the walk's calls sent goes to the model but the names of what they carry.
         let clean: Vec<ExchangeRow>;
         let judgment = match judgment {
@@ -348,15 +405,7 @@ impl Judge for TypesafeJudge {
         let (state, questions) = match judgment {
             Judgment::GoalRequest { goal, candidates } => {
                 let state = serde_json::json!({ "exchanges": candidates });
-                let criteria: serde_json::Map<String, serde_json::Value> = candidates
-                    .iter()
-                    .map(|c| {
-                        (
-                            c.index.to_string(),
-                            serde_json::json!(format!("#{} {} {} answers with {}", c.index, c.method, c.path, c.answers.join(", "))),
-                        )
-                    })
-                    .collect();
+                let criteria: serde_json::Map<String, serde_json::Value> = candidates.iter().map(|c| (c.index.to_string(), serde_json::json!(c.said()))).collect();
                 (
                     state,
                     vec![("goal".to_string(), serde_json::json!({
@@ -412,14 +461,7 @@ impl Judge for TypesafeJudge {
             state,
             questions: serde_json::Value::Object(qmap),
         };
-        let mut builder = self
-            .client
-            .post(format!("{}/v1/systemone", self.api_base))
-            .json(&req);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-        let res: SystemOneResult = builder.send().ok()?.json().ok()?;
+        let res = self.post(&req)?;
         let (kind, a) = match judgment {
             Judgment::GoalRequest { .. } | Judgment::Origin { .. } => ("choice", res.answers.get("goal").or_else(|| res.answers.get("origin"))?),
             _ => ("noul", res.answers.values().next()?),
@@ -469,6 +511,7 @@ mod tests {
                 status: 200,
                 carries: vec![],
                 answers: vec!["csrf".into()],
+                ..Default::default()
             },
             ExchangeRow {
                 index: 1,
@@ -480,6 +523,7 @@ mod tests {
                 status: 200,
                 carries: vec!["query".into()],
                 answers: vec!["items".into()],
+                ..Default::default()
             },
         ]
     }
@@ -543,6 +587,64 @@ connection: close
         let offered = serve(r#"{"answers":{"goal":{"type":"choice","choice":"1","probabilities":{"1":0.9},"confidence":0.8}}}"#);
         let a = judge(offered).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).unwrap();
         assert_eq!(a.picked, Some(1));
+    }
+
+    /// A loopback gateway that answers each request with `body`, counting the requests it was sent.
+    fn gateway(body: &'static str) -> (TypesafeJudge, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let judge = TypesafeJudge {
+            api_base: format!("http://{at}"),
+            model: "test".into(),
+            api_key: None,
+            client: crate::tls::blocking().build().unwrap(),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        };
+        (judge, asked)
+    }
+
+    /// Nothing to choose from, or no piece to judge, is no question: nothing is sent to the model.
+    #[test]
+    fn an_empty_question_is_never_sent() {
+        let (judge, asked) = gateway(r#"{"answers":{}}"#);
+        assert!(judge.ask(Judgment::GoalRequest { goal: "search stays", candidates: &[] }).is_none());
+        assert!(judge.ask(Judgment::Relevant { rows: &[] }).is_none());
+        assert!(judge.ask(Judgment::Origin { value: "x", candidates: &[] }).is_none());
+        assert!(judge.ask_inputs("search stays", "https://stay.example/s/homes", &[]).is_none());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An answer in another shape (one without its `type`) is no answer: the rule decides, as with no model at all.
+    #[test]
+    fn an_answer_without_its_type_is_no_answer() {
+        let (judge, asked) = gateway(r#"{"answers":{"goal":{"choice":"1","probabilities":{"1":0.9},"confidence":0.9}}}"#);
+        assert!(judge.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Names alone can't tell two `data, extensions` answers apart: the model is told what the node read of each, as
+    /// facts (its size, its records, the goal's words they hold, whether it says back what was asked), never a value.
+    #[test]
+    fn the_model_is_told_what_each_answer_holds_never_its_values() {
+        let hotels = ExchangeRow { index: 7, answers: vec!["data".into(), "extensions".into()], bytes: 48_000, records: 25, holds: vec!["price".into(), "name".into()], says_back: true, ..rows()[1].clone() };
+        let menu = ExchangeRow { index: 8, answers: vec!["data".into(), "extensions".into()], bytes: 900, ..rows()[1].clone() };
+        let said = hotels.said();
+        assert!(said.contains("25 records") && said.contains("price, name") && said.contains("says back"), "{said}");
+        assert!(!menu.said().contains("records") && !menu.said().contains("says back"), "{}", menu.said());
+        let sent = serde_json::to_string(&without_values(&[hotels, menu])).unwrap();
+        assert!(sent.contains("\"records\":25") && !sent.contains("\"says_back\":false"), "{sent}");
     }
 
     #[test]
