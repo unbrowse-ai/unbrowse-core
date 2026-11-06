@@ -224,7 +224,7 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | Command | What it does and prints |
 |---|---|
 | `telemetry` | On or off, and whether `UNBROWSE_TELEMETRY` set it, what it sends, the install id, and how to stop it |
-| `telemetry on` \| `telemetry off` | Sets the choice in `~/.unbrowse/telemetry.json`, from the next start |
+| `telemetry on` \| `telemetry off` | Sets the choice in `~/.unbrowse/telemetry.json`: off stops a running node at once, on takes the next start |
 
 ### terms
 
