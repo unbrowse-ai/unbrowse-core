@@ -298,6 +298,13 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 
 - `test-banks/popular-sites`: `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` (16 passed)
   and `python3 test-banks/popular-sites/validate.py`. Its `probe_*.py` scripts go to real sites; they are not tests.
+- Agents on the node, in CI: `qa.yml` runs on every pull request. Beside its checklist, which turns other web tools off,
+  `.github/qa/tool_choice.py` runs tasks in fresh Claude Code sessions with `WebFetch` and `WebSearch` on hand, and reads
+  from each session's record which web tool it reached for first. Run it by hand with
+  `python3 .github/qa/tool_choice.py --mcp-config <file> --out <folder>`.
+- Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
+  (`scratch-node.sh`) and compares with the sites that passed (`run_bank.py compare`), then Claude works through
+  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml` on

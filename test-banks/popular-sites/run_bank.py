@@ -14,6 +14,7 @@ It runs against a scratch node only: it refuses the owner's port, and any addres
     python3 run_bank.py judge --out run.json --site etsy.com --route <id> --verdict wrong --url <url> --why <what you saw>
     python3 run_bank.py run --cases search-cases.json --sites etsy.com --out run.json --samples /private/dir --after-judge
     python3 run_bank.py report --out run.json --reads reads.json --result mcp-runs/<date>.json
+    python3 run_bank.py compare --out run.json
 """
 import argparse
 import hashlib
@@ -866,6 +867,38 @@ def command_report(args):
     print(json.dumps({k: report[k] for k in ("counts", "checks_total", "calls_total", "paid_usdc_total", "read_differs")}, indent=1))
 
 
+def compare_to_baseline(baseline, entries):
+    """How a run stands against the sites that passed: a site that answered wrong has regressed, one the run couldn't
+    reach says nothing either way. A wall or a site down is no fault of a build, and no proof of one either."""
+    latest = {e["site"]: e for e in entries}
+    cant_tell = ("blocked", "requires_account", "not_applicable", "not_tested")
+    out = {"passed": [], "regressed": [], "cant_tell": []}
+    for site in baseline:
+        entry = latest.get(site)
+        outcome = judge_site(entry["checks"], entry.get("retried_timeout", False)) if entry else "not_tested"
+        kind = "passed" if outcome in PASSES else "cant_tell" if outcome in cant_tell else "regressed"
+        out[kind].append({"site": site, "outcome": outcome})
+    return out
+
+
+def comparison_text(result):
+    total = sum(len(v) for v in result.values())
+    lines = [f"**Read regression: {len(result['passed'])} of {total} still pass, {len(result['regressed'])} regressed, {len(result['cant_tell'])} couldn't be told.**", ""]
+    lines += [f"- regressed: {r['site']} ({r['outcome']})" for r in result["regressed"]]
+    lines += [f"- couldn't tell: {r['site']} ({r['outcome']})" for r in result["cant_tell"]]
+    return "\n".join(lines) + "\n"
+
+
+def command_compare(args):
+    baseline = json.loads(Path(args.baseline).read_text())["sites"]
+    result = compare_to_baseline(baseline, load(args.out, {"sites": []})["sites"])
+    text = comparison_text(result)
+    print(text)
+    if args.summary:
+        Path(args.summary).write_text(text)
+    return 1 if result["regressed"] else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -913,8 +946,14 @@ def main(argv=None):
     report.add_argument("--result", required=True)
     report.set_defaults(func=command_report)
 
+    compared = commands.add_parser("compare")
+    compared.add_argument("--baseline", default=str(HERE / "regression.json"))
+    compared.add_argument("--out", required=True)
+    compared.add_argument("--summary")
+    compared.set_defaults(func=command_compare)
+
     args = parser.parse_args(argv)
-    args.func(args)
+    return args.func(args)
 
 
 if __name__ == "__main__":

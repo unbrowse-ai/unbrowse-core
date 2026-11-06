@@ -14,6 +14,8 @@ from run_bank import (
     build_report,
     check_links,
     compare,
+    compare_to_baseline,
+    comparison_text,
     door_in,
     first_party,
     judge_check,
@@ -382,6 +384,37 @@ class RunTests(unittest.TestCase):
     def test_a_third_party_route_is_named(self):
         self.assertTrue(first_party({"site": "www.shop.test"}, "shop.test"))
         self.assertFalse(first_party({"site": "algolia.net"}, "shop.test"))
+
+
+class RegressionTests(unittest.TestCase):
+    STEPS = ("first", "replay", "call_unrelated", "no_results", "recheck")
+
+    def entry(self, site, **outcomes):
+        checks = [{"step": s, "outcome": outcomes.get(s, "pass")} for s in self.STEPS]
+        return {"site": site, "checks": checks, "retried_timeout": False}
+
+    def test_only_a_wrong_answer_is_a_regression(self):
+        got = compare_to_baseline(
+            ["kept.example", "wrong.example", "walled.example", "missed.example"],
+            [self.entry("kept.example"), self.entry("wrong.example", replay="ok_but_wrong"), self.entry("walled.example", first="blocked")],
+        )
+        self.assertEqual([r["site"] for r in got["passed"]], ["kept.example"])
+        self.assertEqual(got["regressed"], [{"site": "wrong.example", "outcome": "ok_but_wrong"}])
+        self.assertEqual([r["site"] for r in got["cant_tell"]], ["walled.example", "missed.example"])
+
+    def test_the_latest_run_of_a_site_stands(self):
+        got = compare_to_baseline(["a.example"], [self.entry("a.example", first="fail"), self.entry("a.example")])
+        self.assertEqual(len(got["passed"]), 1)
+
+    def test_the_baseline_has_a_case_for_every_site(self):
+        baseline = json.loads((HERE / "regression.json").read_text())["sites"]
+        cases = {c["site"] for c in json.loads((HERE / "search-cases.json").read_text())["cases"]}
+        self.assertTrue(baseline)
+        self.assertEqual([s for s in baseline if s not in cases], [])
+
+    def test_the_summary_says_how_many_stand(self):
+        text = comparison_text(compare_to_baseline(["a.example", "b.example"], [self.entry("a.example"), self.entry("b.example", first="fail")]))
+        self.assertIn("1 of 2 still pass, 1 regressed", text)
 
 
 class SafetyTests(unittest.TestCase):
