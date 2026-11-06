@@ -103,6 +103,9 @@ it starting is said; after that it goes to `~/.agent-browser/logs/daemon-<day>.l
 daemon whose socket or pid file has gone can't be reached or listed, so the default idle timeout closes it even with a
 window open (`idle_daemon_waits`). On Windows a session is ready only at the port its daemon wrote.
 
+`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
+never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
