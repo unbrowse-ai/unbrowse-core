@@ -580,6 +580,12 @@ fn max_held(storage_gb: f64) -> usize {
     ((storage_gb * 1_000_000.0 / PER_ROUTE_KB) as usize).max(1)
 }
 
+/// Held while `held.json` is read, the chain is asked and the list is written back: `hold_tick` and a change notice
+/// (`share::recheck_held`) each keep the whole list across chain calls, so one could take back what the other wrote.
+/// Only the running node writes that file, so this is a lock of the process, and one a task can wait on: a file's lock
+/// held across those calls would stop a runtime thread.
+pub static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
 /// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
 /// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, or in light mode
@@ -593,6 +599,7 @@ fn max_held(storage_gb: f64) -> usize {
 /// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
 pub async fn hold_tick(node: &Arc<Node>) {
     use std::collections::BTreeSet;
+    let _one = HOLDS.lock().await;
     /// The owners whose holds this process has reconciled with the chain.
     static RECONCILED: std::sync::Mutex<BTreeSet<Address>> = std::sync::Mutex::new(BTreeSet::new());
     let s = store::load_settings();

@@ -1266,6 +1266,26 @@ pub fn walked_hosts() -> Vec<String> {
     dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
 }
 
+/// Held while a file more than one process writes is read and written back: the window's node and a command in a shell
+/// each keep the whole file, so without it the later write takes back what the earlier one added. As `agents::Held`.
+/// It is taken on a file of its own beside `path`, since writing `path` replaces it.
+pub struct FileHeld(fs::File);
+
+pub fn hold_file(path: &Path) -> Result<FileHeld, String> {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    f.lock().map_err(|e| e.to_string())?;
+    Ok(FileHeld(f))
+}
+
+impl Drop for FileHeld {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn load_held() -> Vec<HeldRoute> {
     read_json(&home().join("held.json"), &unbrowse_files::HELD)
 }
