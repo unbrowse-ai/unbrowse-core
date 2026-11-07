@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::OpenProcess;
 
 use commands::{attach_ca_cert_to_launch_command, gen_id, parse_command, ParseError};
 use connection::{
-    cleanup_stale_files, daemon_unreachable, ensure_daemon, get_socket_dir, is_pid_alive,
+    daemon_unreachable, ensure_daemon, get_socket_dir,
     send_command, walk_daemons, DaemonOptions, Response,
 };
 use flags::{clean_args, parse_flags, Flags};
@@ -1096,7 +1096,7 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     // Check if already running
     if let Ok(pid_str) = fs::read_to_string(&pid_path) {
         if let Ok(pid) = pid_str.trim().parse::<u32>() {
-            if is_pid_alive(pid) {
+            if connection::is_dashboard(pid) {
                 let running_config = read_dashboard_config();
                 let requested_config = DashboardConfig {
                     port,
@@ -1343,6 +1343,19 @@ fn run_dashboard_stop(json_mode: bool) {
         }
     };
 
+    // A pid file outlives its process and the number comes round again: only the dashboard's claim says this is it.
+    if !connection::is_dashboard(pid) {
+        remove_dashboard_sidecars();
+        if json_mode {
+            print_json_value(
+                json!({ "success": true, "data": { "stopped": false, "reason": "not running" } }),
+            );
+        } else {
+            println!("Dashboard is not running");
+        }
+        return;
+    }
+
     #[cfg(unix)]
     {
         unsafe {
@@ -1374,11 +1387,7 @@ fn run_close_all(flags: &Flags) {
     // separates out the standalone dashboard. We only want to send `close` to
     // real session daemons; the dashboard has its own `dashboard stop`.
     let inventory = walk_daemons();
-    let sessions: Vec<(String, u32)> = inventory
-        .sessions
-        .iter()
-        .map(|s| (s.name.clone(), s.pid))
-        .collect();
+    let sessions: Vec<String> = inventory.sessions.iter().map(|s| s.name.clone()).collect();
 
     if sessions.is_empty() {
         if flags.json {
@@ -1395,12 +1404,14 @@ fn run_close_all(flags: &Flags) {
     let mut closed: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
 
-    for (session, pid) in &sessions {
+    for session in &sessions {
         let cmd = json!({ "id": gen_id(), "action": "close" });
-        // A close whose response was lost leaves the daemon in an unknown
-        // state; force-kill it like an unreachable one.
+        // A close whose response was lost reached the daemon, which is slow or
+        // on its way out: it gets the time a close takes before it is stopped
+        // like an unreachable one.
         let result = send_command(cmd, session).and_then(|resp| {
             if resp.code.as_deref() == Some("outcome_unknown") {
+                connection::wait_for_daemon_exit(session, None, std::time::Duration::from_secs(5));
                 Err(resp.error.unwrap_or_default())
             } else {
                 Ok(resp)
@@ -1416,23 +1427,16 @@ fn run_close_all(flags: &Flags) {
                 failed.push((session.clone(), err));
             }
             Err(_) => {
-                // Daemon is unreachable despite its process existing.
-                // Force-kill the process and clean up stale files so future
-                // sessions are not poisoned.
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(*pid as i32, libc::SIGKILL);
+                // Unreachable: the daemon is stopped if the session's lock
+                // proves which process it is, and otherwise its pid file named
+                // something else by now, which is left alone. Stale files go
+                // either way, so future sessions are not poisoned.
+                connection::kill_stale_daemon(session);
+                if connection::session_held(session) {
+                    failed.push((session.clone(), "its daemon would not stop".to_string()));
+                } else {
+                    closed.push(session.clone());
                 }
-                #[cfg(windows)]
-                unsafe {
-                    let handle = OpenProcess(1, 0, *pid); // PROCESS_TERMINATE = 1
-                    if handle != 0 {
-                        windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
-                        CloseHandle(handle);
-                    }
-                }
-                cleanup_stale_files(session);
-                closed.push(session.clone());
             }
         }
     }
@@ -1498,6 +1502,11 @@ fn main() {
 
     // Standalone dashboard server mode
     if env::var("AGENT_BROWSER_DASHBOARD").is_ok() {
+        // Held for as long as this process lives: it is what `dashboard stop` proves it by.
+        let Some(_claim) = connection::claim_session(connection::DASHBOARD_CLAIM) else {
+            eprintln!("Another dashboard is already running");
+            exit(1);
+        };
         let port: u16 = env::var("AGENT_BROWSER_DASHBOARD_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
