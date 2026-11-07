@@ -272,6 +272,18 @@ pub const Store = struct {
         const net = s.net orelse return;
         const t = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, api.Net.events, .{ net, @as(*anyopaque, s), onEvent });
         t.detach();
+        const k = try std.Thread.spawn(.{ .stack_size = 1 << 16 }, ticks, .{s});
+        k.detach();
+    }
+
+    /// A slow tick: the chain's clock and a site's balance move with no event from the node, so a withdrawal coming due
+    /// or a top-up landing would otherwise wait for the next thing that happens.
+    fn ticks(s: *Store) void {
+        const net = s.net orelse return;
+        while (true) {
+            net.io.sleep(.fromSeconds(30), .awake) catch {};
+            onEvent(s, "tick", "");
+        }
     }
 
     /// On the event thread: copied into a job and sent to the main thread.
@@ -332,7 +344,7 @@ pub const Store = struct {
 
     /// What every answer says about the line and the Keychain.
     fn note(s: *Store, r: api.Reply) void {
-        if (r.status == 0) s.conn = .down else if (s.conn == .down) s.conn = .connecting;
+        s.conn = connAfter(s.conn, r);
         if (r.status == 503 and std.mem.indexOf(u8, r.body, "Keychain") != null) s.keychain = true;
     }
 };
@@ -353,6 +365,12 @@ fn merged(a: std.mem.Allocator, now: []const u8, patch: []const u8) ![]u8 {
 fn failed(a: std.mem.Allocator, r: api.Reply) []const u8 {
     if (r.status == 0) return "The node stopped answering before it said how this went. It may have gone through: check before you try again.";
     return api.errorText(a, r);
+}
+
+/// The line to the node after an answer. An answer that couldn't be read says only that this one went wrong.
+fn connAfter(now: Conn, r: api.Reply) Conn {
+    if (r.status == 0) return if (r.unread) now else .down;
+    return if (now == .down) .connecting else now;
 }
 
 fn parse(r: Res, a: std.mem.Allocator, body: []const u8) !*const anyopaque {
@@ -458,6 +476,12 @@ test "an action the node never answered says it may have gone through" {
     const a = arena.allocator();
     try std.testing.expect(std.mem.indexOf(u8, failed(a, .{ .status = 0, .body = &.{} }), "may have gone through") != null);
     try std.testing.expectEqualStrings("no", failed(a, .{ .status = 400, .body = @constCast("{\"error\":\"no\"}") }));
+}
+
+test "an answer that couldn't be read doesn't say the node is down" {
+    try std.testing.expectEqual(Conn.up, connAfter(.up, .{ .status = 0, .unread = true, .body = &.{} }));
+    try std.testing.expectEqual(Conn.down, connAfter(.up, .{ .status = 0, .body = &.{} }));
+    try std.testing.expectEqual(Conn.connecting, connAfter(.down, .{ .status = 200, .body = &.{} }));
 }
 
 test "put and get" {

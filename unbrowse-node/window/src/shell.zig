@@ -142,7 +142,7 @@ fn topbar(a: *App, c: *ui.Context) void {
 fn banners(a: *App, c: *ui.Context) void {
     if (a.store.conn == .down) {
         const found = if (a.store.net) |n| n.found.load(.acquire) else false;
-        const how = if (found) "The node was started outside the window (a service or a terminal), so the window waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
+        const how = if (found) "This window found the node already running, so it waits for it to come back rather than start a second one" else "The window started unbrowse-node and keeps trying";
         _ = kit.alert(c, .{ .status = .warning, .title = "Can't reach the node", .description = c.print("Nothing answers on 127.0.0.1:{d}. {s}; agents need it running.", .{ a.port(), how }) });
     } else if (a.store.keychain) {
         _ = kit.alert(c, .{ .status = .info, .title = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .description = "The node needs its key for the wallet, agent keys and passwords. Routes, activity and settings work meanwhile." });
