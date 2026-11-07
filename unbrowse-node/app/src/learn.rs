@@ -3463,6 +3463,40 @@ mod tests {
         }
     }
 
+    /// Every placeholder a route sends comes from an input. A route that says `q={q}` with no input in `inputs`
+    /// cannot be reused: every query learns it again (the Eden report's Google Maps routes).
+    #[test]
+    fn every_placeholder_a_route_sends_is_an_input() {
+        let root = "https://shop.example/search?q=lamp&page=2&adults=2";
+        let page = walked("GET", root, "<html><body>a shop</body></html>", true);
+        let api = walked("GET", "https://shop.example/api/search?q=lamp&page=2", r#"{"results":[{"id":"p1","name":"Lamp"}]}"#, false);
+        let trace = Trace { exchanges: vec![page, api], inputs: walk_inputs(root, &[]) };
+        let route = route_of(&trace, 1, "search the shop for lamps", root, true).unwrap();
+        let mut unproduced: Vec<String> = Vec::new();
+        let mut seen = 0usize;
+        for step in &route.graph.steps {
+            for (i, _) in step.url.match_indices('{') {
+                let Some(len) = step.url[i + 1..].find('}') else { continue };
+                let slot = &step.url[i + 1..i + 1 + len];
+                seen += 1;
+                let produced = step.fields.iter().any(|f| {
+                    let input = matches!(f.class, unbrowse_learn::graph::Class::Input { .. });
+                    match (&f.loc, slot.strip_prefix("path[")) {
+                        (unbrowse_learn::Loc::Path(n), Some(rest)) => input && rest.trim_end_matches(']').parse::<usize>().ok() == Some(*n),
+                        (unbrowse_learn::Loc::Query(k), None) => input && k == slot,
+                        _ => false,
+                    }
+                });
+                if !produced {
+                    unproduced.push(format!("{{{slot}}} in {}", step.url));
+                }
+            }
+        }
+        assert!(seen > 0, "the route sent no placeholder, so this test held nothing: {:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
+        assert!(unproduced.is_empty(), "a placeholder no input fills: {unproduced:?} (inputs {:?})", route.inputs);
+        assert!(route.inputs.iter().any(|i| i.name == "q"), "the search is an input: {:?}", route.inputs);
+    }
+
     fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
         Exchange {
             method: method.into(),
