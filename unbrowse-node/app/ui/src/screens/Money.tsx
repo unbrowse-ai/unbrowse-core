@@ -15,7 +15,7 @@ import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
 import { Advanced } from "../parts/Advanced";
-import { amount, count, date, duration, short, usd } from "../lib/money";
+import { amount, cashedOut, count, date, duration, short, usd } from "../lib/money";
 import { askable, askAgainNote, leaving, withdrawReady as ready } from "../lib/withdraw";
 import { isDevnet, payments, PAYMENTS_WORD } from "../lib/payments";
 
@@ -292,6 +292,7 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
   const e = d?.earnings;
   const available = Number(e?.available ?? 0);
   const signedIn = !!link.data?.owner;
+  const [out, setOut] = useState<string | null>(null);
   return (
     <Panel>
       <PanelHeader>
@@ -304,9 +305,10 @@ function EarningsSummary({ money: d }: { money: MoneyData | null }) {
           <Figure label="Security hold" value={`${amount(Number(e?.security_hold ?? 0), { decimals: 0 })} UNB points`} hint="Its value can change" />
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={() => act.run("out", "withdraw_vested")}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
+          <Button disabled={!(available > 0)} pending={act.busy === "out"} onClick={async () => { const tx = await act.run<string>("out", "withdraw_vested"); setOut(tx === undefined ? null : cashedOut(tx)); }}>Cash out{available > 0 ? ` ${dollars(e?.available)}` : ""}</Button>
           <span className="type-body-sm text-text-2">{signedIn ? "To your linked wallet" : "To this node's wallet"}</span>
         </div>
+        {out && <p className="type-body text-text-2">{out}</p>}
         {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       </PanelBody>
     </Panel>
@@ -915,7 +917,7 @@ function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
   return (
     <Dialog
       open
-      onOpenChange={(o) => !o && onClose(done != null)}
+      onOpenChange={(o) => !o && !busy && onClose(done != null)}
       title="Restore from a backup"
       description="It replaces this node's key; the current one is kept. Link your wallet again after, if you linked one."
       footer={
@@ -923,7 +925,8 @@ function ImportDialog({ onClose }: { onClose: (restored: boolean) => void }) {
           <Button onClick={() => onClose(true)}>Done</Button>
         ) : (
           <>
-            <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
+            {/* The node may be waiting on the owner's yes: left now, the key could still change behind this window. */}
+            <Button variant="secondary" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
             <Button pending={busy} onClick={restore} disabled={!backup || !pass}>Restore this key</Button>
           </>
         )
@@ -962,7 +965,7 @@ function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
   return (
     <Dialog
       open
-      onOpenChange={(o) => !o && onClose(done != null)}
+      onOpenChange={(o) => !o && !busy && onClose(done != null)}
       title="Restore from your words"
       description="It replaces this node's key; the current one is kept."
       footer={
@@ -970,7 +973,8 @@ function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
           <Button onClick={() => onClose(true)}>Done</Button>
         ) : (
           <>
-            <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
+            {/* The node may be waiting on the owner's yes: left now, the key could still change behind this window. */}
+            <Button variant="secondary" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
             <Button pending={busy} onClick={restore} disabled={n !== 12 && n !== 24}>Restore this key</Button>
           </>
         )
