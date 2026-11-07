@@ -179,15 +179,55 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
     Ok(())
 }
 
+/// How long one bridge command may take. A browser or a daemon that has stopped answering ends the bridge's answer
+/// rather than the call: a step no bridge answered is a step the browser runs, as it always was.
+const CLI_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a bridge command and reads its output, ending it at `wait`: a command that never returns must not hold the
+/// call. Its output goes to a file rather than a pipe, so a command that says a lot is not held by a full pipe either.
+/// `None` when it didn't finish or couldn't be started.
+fn bounded(mut cmd: Command, wait: std::time::Duration) -> Option<String> {
+    use std::process::Stdio;
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("unbrowse-bridge-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()));
+    let said = std::fs::File::create(&path).ok()?;
+    cmd.stdout(Stdio::from(said.try_clone().ok()?)).stderr(Stdio::null()).stdin(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + wait;
+    let done = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    done.then_some(out).flatten()
+}
+
 /// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
 /// profile) goes with every command alike: a command that names a launch the browser isn't running, its profile left
 /// out included, relaunches it, and the page it had open is gone.
 /// It runs on the node's settings alone ([`on_its_own`]): its sessions are the node's, never those of an agent-browser
 /// the user runs with their own settings.
 fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
+    cli_at(browser, session, profile, None)
+}
+
+/// The CLI for a session, attached to a browser already running at `cdp` when one is: a profile is open in one browser
+/// at a time, so a second launch on it would be refused (and the page it needed never load). `--cdp` puts these
+/// commands in the browser the node already has, which is also the one whose cookies the jar came from.
+fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Command {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
-    if let Some(p) = profile {
+    if let Some(endpoint) = cdp {
+        cmd.args(["--cdp", endpoint]);
+    } else if let Some(p) = profile {
         cmd.args(["--profile", p]);
     }
     if let Err(e) = on_its_own(&mut cmd, &unbrowse_files::private::home()) {
@@ -284,7 +324,7 @@ fn wait_settled(
 impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
-        let _ = cli(&self.browser, &self.session, self.profile.as_deref()).arg("close").output();
+        let _ = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()).arg("close").output();
     }
 
     /// Executes one request in the browser: the site's page is open (for
@@ -292,14 +332,114 @@ impl BrowserMint {
     /// method, headers and body runs in it. Works for POSTs, which a plain
     /// navigation can't carry. The response comes back as an [`Exchange`], and
     /// every cookie the browser picked up joins the jar.
+    /// Every call the page's own code makes when opened at `page_url`, read from the browser the node runs: the
+    /// page is opened with the caller's values in its address, its scripts make the calls and sign them, and each
+    /// request is returned as the page made it — its address, headers and body. This is the general signing bridge:
+    /// it knows no site, and a page that renders through a real DOM (a framework app) is exactly what a browser is
+    /// for. A page with no call at a step's path answers nothing for that step, and the step is walled.
+    pub fn signed_page(&self, page_url: &str) -> Vec<(String, crate::sandbox::Signed)> {
+        // The browser the node already has for this site first (its profile is open in one browser at a time, and that
+        // is the one whose cookies the jar came from). A browser that doesn't answer ends the attempt at once; a visit
+        // that records nothing is tried once more in a browser of the bridge's own, whose profile nobody else holds.
+        let first = (self.cdp_endpoint.as_deref(), self.profile.as_deref());
+        let own = (None, None);
+        for (cdp, profile) in [first, own] {
+            let made = self.visit(page_url, cdp, profile);
+            if !made.is_empty() {
+                return made;
+            }
+            if cdp.is_none() && profile.is_none() {
+                break;
+            }
+        }
+        Vec::new()
+    }
+
+    /// One visit of `page_url` in the browser `cdp` names, or one launched in `profile`, and the calls it makes.
+    fn visit(&self, page_url: &str, cdp: Option<&str>, profile: Option<&str>) -> Vec<(String, crate::sandbox::Signed)> {
+        let ab = |args: &[&str]| -> Option<String> {
+            let mut cmd = cli_at(&self.browser, &self.session, profile, cdp);
+            cmd.args(args);
+            bounded(cmd, CLI_WAIT)
+        };
+        // The CLI records requests only once it is asked to list them, and a clear on its own returns before it turns
+        // recording on: ask for the list first, so the visit after it is recorded.
+        ab(&["--json", "network", "requests"]);
+        // Only this visit's calls: a stale one from an earlier visit is not this call's answer.
+        ab(&["network", "requests", "--clear"]);
+        if ab(&["open", page_url]).is_none() {
+            return Vec::new();
+        }
+        // The page's calls are made while it renders; read until one lands, then take them all. The CLI may say what
+        // it is doing before its JSON (`[agent-browser] launched browser`): the document is the part from the first
+        // brace to the last.
+        let read = || -> Option<serde_json::Value> {
+            let out = ab(&["--json", "network", "requests"])?;
+            let start = out.find('{')?;
+            let end = out.rfind('}')?;
+            serde_json::from_str(out[start..=end].trim()).ok()
+        };
+        let calls = |said: &Option<serde_json::Value>| -> Vec<serde_json::Value> {
+            said.as_ref().and_then(|v| v.pointer("/data/requests")).and_then(|r| r.as_array()).cloned().unwrap_or_default()
+        };
+        std::thread::sleep(PAGE_WAIT);
+        let mut said = read();
+        // Opening the address the page already stands on can be served from the page in front of us, which makes no
+        // new calls: reload it, so its own code runs again and signs this visit's request.
+        if calls(&said).is_empty() {
+            ab(&["reload"]);
+            std::thread::sleep(PAGE_WAIT);
+            said = read();
+        }
+        for _ in 0..6 {
+            if !calls(&said).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            said = read();
+        }
+        // A page keeps making calls after its first ones (a widget that renders late, a module that loads on idle): read
+        // once more a few seconds on, when the list is what the page did since the clear, so nothing is lost by waiting.
+        if !calls(&said).is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            if let Some(later) = read() {
+                let count = later.pointer("/data/requests").and_then(|r| r.as_array()).map_or(0, Vec::len);
+                if count >= calls(&said).len() {
+                    said = Some(later);
+                }
+            }
+        }
+        let requests = calls(&said);
+        if requests.is_empty() {
+            eprintln!("   [mint] the page at {page_url} made no calls to read");
+            return Vec::new();
+        }
+        requests
+            .iter()
+            .filter_map(|r| {
+                let url = r.get("url")?.as_str()?;
+                let method = r.get("method")?.as_str()?.to_string();
+                let headers = r.get("headers")?.as_object()?;
+                let path = url::Url::parse(url).map(|u| u.path().to_string()).ok()?;
+                Some((
+                    format!("{method} {path}"),
+                    crate::sandbox::Signed {
+                        url: url.to_string(),
+                        headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
+                        body: r.get("postData").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = cli(&self.browser, &self.session, self.profile.as_deref())
-                .args(args)
-                .output()
-                .map_err(|e| MintError::Browser(format!("{e}")))?;
-            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
+            cmd.args(args);
+            let out = bounded(cmd, CLI_WAIT).ok_or_else(|| MintError::Browser("the browser didn't answer".into()))?;
+            Ok(out)
         };
         // Keep-alive: a page already open on this origin is a warm context —
         // the site's cookies and clearance are already in it, and a fetch from
@@ -324,11 +464,10 @@ impl BrowserMint {
     fn fetched(&self, req: &crate::replay::Request, warm: bool) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = cli(&self.browser, &self.session, self.profile.as_deref())
-                .args(args)
-                .output()
-                .map_err(|e| MintError::Browser(format!("{e}")))?;
-            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
+            cmd.args(args);
+            let out = bounded(cmd, CLI_WAIT).ok_or_else(|| MintError::Browser("the browser didn't answer".into()))?;
+            Ok(out)
         };
         if !warm {
             ab(&["close"])?;
@@ -749,6 +888,23 @@ mod tests {
             frames: None,
             seed: Vec::new(),
         }
+    }
+
+    /// The bridge reads the browser program's own report of what the page did: every call with its address, its
+    /// headers and its body, keyed by method and path, even when the CLI says a line before its JSON.
+    #[cfg(unix)]
+    #[test]
+    fn the_page_bridge_reads_the_calls_the_browser_reports() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-signed-page-{}", std::process::id()));
+        let said = r#"{"success":true,"data":{"requests":[{"url":"https://shop.example/api/search","method":"POST","headers":{"x-sig":"s1","accept":"text/event-stream"},"postData":"{\"q\":\"k\"}"}]}}"#;
+        let (program, _log) = a_program(&dir, &format!("[agent-browser] launched browser\n{said}"));
+        let mint = a_mint(program, &dir);
+        let made = mint.signed_page("https://shop.example/search");
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0].0, "POST /api/search");
+        assert_eq!(made[0].1.url, "https://shop.example/api/search");
+        assert_eq!(made[0].1.body.as_deref(), Some(&b"{\"q\":\"k\"}".to_vec()[..]));
+        assert!(made[0].1.headers.iter().any(|(k, v)| k == "x-sig" && v == "s1"));
     }
 
     #[cfg(unix)]
