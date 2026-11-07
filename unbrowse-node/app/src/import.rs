@@ -100,7 +100,9 @@ pub fn session(host: &str) -> Result<Kept, String> {
     let name = browsers::name_of(&exe).unwrap_or_else(|| "your browser".into());
     let profile = browsers::profile_dir(&exe).ok_or_else(|| format!("the node doesn't know where {name} keeps its cookies on this machine"))?;
 
-    let work = store::home().join("import").join(format!("{}-{}", session_name(&host), std::process::id()));
+    let import = store::home().join("import");
+    leave_no_copies(&import, std::process::id());
+    let work = import.join(format!("{}-{}", session_name(&host), std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let copied = copy_cookie_store(&profile, &work.join("profile"))?;
     if !copied {
@@ -117,6 +119,17 @@ pub fn session(host: &str) -> Result<Kept, String> {
         ));
     }
     keep(&host, mine, &name)
+}
+
+/// Takes away the copies of a cookie store an import that was killed left behind: each is named for the process that made
+/// it, and holds the owner's whole cookie database. Only this process's own may still be in use, as far as one node goes.
+fn leave_no_copies(import: &Path, pid: u32) {
+    let Ok(dirs) = std::fs::read_dir(import) else { return };
+    for dir in dirs.flatten() {
+        if !dir.file_name().to_string_lossy().ends_with(&format!("-{pid}")) {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
 }
 
 /// Imports `host`'s session from a cookie file the owner exported: only the cookies a browser would send to `host`
@@ -199,25 +212,26 @@ fn copy_cookie_store(profile: &Path, into: &Path) -> Result<bool, String> {
 }
 
 /// Opens the copied profile headless and reads the cookies the browser holds. The browser decrypts them; the node
-/// runs it in `work` so this never touches the browser the owner is using or the node's own sessions.
+/// runs it on `work`'s copy so this never touches the browser the owner is using or the node's own sessions. It asks the
+/// browser itself (`Storage.getCookies`): the browser CLI's `cookies get` asks the page, which holds only what the page
+/// it shows can send, and nothing is open here.
 fn read_cookies(exe: &str, work: &Path) -> Result<Vec<Cookie>, String> {
-    let sockets = work.join("run");
-    std::fs::create_dir_all(&sockets).map_err(|e| e.to_string())?;
-    let run = |args: &[&str]| -> Result<std::process::Output, String> {
-        let mut cmd = std::process::Command::new(browse::binary()?);
-        cmd.env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", exe);
-        cmd.args(["--session", "unbrowse-import", "--profile"]).arg(work.join("profile")).args(args);
-        cmd.output().map_err(|e| format!("the node's browser didn't run: {e}"))
+    let options = agent_browser_core::cdp::chrome::LaunchOptions {
+        headless: true,
+        executable_path: Some(exe.to_string()),
+        profile: Some(work.join("profile").display().to_string()),
+        ..Default::default()
     };
-    // Headless (the default), so no window opens. getAllCookies needs no page open, so nothing is navigated to.
-    let out = run(&["--json", "cookies", "get"]);
-    let _ = run(&["close"]);
-    let out = out?;
-    if !out.status.success() {
-        return Err(format!("the node's browser couldn't read the cookies: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    Ok(cookies_in(&v, ""))
+    let mut chrome = agent_browser_core::cdp::chrome::launch_chrome(&options).map_err(|e| format!("the node's browser didn't open: {e}"))?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let read = rt.block_on(async {
+        let cdp = CdpClient::connect(&chrome.ws_url).await.map_err(|e| format!("couldn't reach the node's browser: {e}"))?;
+        let held = cdp.send_command("Storage.getCookies", None, None).await.map_err(|e| format!("the node's browser couldn't read the cookies: {e}"));
+        let _ = cdp.send_command("Browser.close", None, None).await;
+        held
+    });
+    chrome.wait_or_kill(Duration::from_secs(10));
+    Ok(cookies_in(&read?, ""))
 }
 
 // ---- reading cookie files ----
@@ -386,19 +400,37 @@ fn into_profiles(host: &str, mine: &[Cookie]) -> Result<usize, String> {
     let cookies: Vec<Value> = mine.iter().map(|c| Cookie { expires: c.expires.or(Some(until)), ..c.clone() }.to_cdp()).collect();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let site = site_of(host);
-    let mut done = 0;
     let open = browse::profile_in_use(&site);
-    if let Some(ws) = open.as_ref().and_then(|_| browse::cdp_of(&site)) {
-        rt.block_on(set_cookies(&ws, &cookies))?;
-        done += 1;
-    }
+    let ws = open.as_ref().and_then(|_| browse::cdp_of(&site));
     let exe = browsers::current().ok_or_else(browsers::missing)?;
-    for profile in profiles_for(&store::profiles_dir(), host) {
-        if open.as_deref() == Some(profile.as_path()) {
-            continue;
-        }
-        into_closed_profile(&rt, &exe, &profile, &cookies)?;
-        done += 1;
+    each_profile(open.as_deref(), ws.is_some(), profiles_for(&store::profiles_dir(), host), |profile| match profile {
+        None => rt.block_on(set_cookies(ws.as_deref().unwrap_or_default(), &cookies)),
+        Some(p) => into_closed_profile(&rt, &exe, p, &cookies),
+    })
+}
+
+/// Puts the session into each profile (`put`: `None` for the one a running browser has open, through that browser): one
+/// that won't take it doesn't cost the others. A profile open in a browser the node can't reach is said, not skipped:
+/// the session isn't in it. How many took it, or what went wrong with all of them when none did.
+fn each_profile(open: Option<&Path>, reachable: bool, profiles: Vec<PathBuf>, mut put: impl FnMut(Option<&Path>) -> Result<(), String>) -> Result<usize, String> {
+    let (mut done, mut failed) = (0, Vec::new());
+    let mut tally = |r: Result<(), String>| match r {
+        Ok(()) => done += 1,
+        Err(e) => failed.push(e),
+    };
+    match (open, reachable) {
+        (Some(_), true) => tally(put(None)),
+        (Some(p), false) => tally(Err(format!("{} is open in a browser the node can't reach", p.display()))),
+        (None, _) => {}
+    }
+    for profile in profiles.iter().filter(|p| open != Some(p.as_path())) {
+        tally(put(Some(profile)));
+    }
+    if done == 0 && !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    for e in &failed {
+        eprintln!("import: a profile didn't take the session: {e}");
     }
     Ok(done)
 }
@@ -463,6 +495,51 @@ fn session_name(host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// One profile that won't take a session doesn't cost the rest, and one the node couldn't reach is said: the import
+    /// used to stop at the first error and pass over an open profile without a word.
+    #[test]
+    fn a_profile_that_wont_take_the_session_doesnt_cost_the_others() {
+        let (a, b, c) = (PathBuf::from("/p/a"), PathBuf::from("/p/b"), PathBuf::from("/p/c"));
+        let took = each_profile(None, false, vec![a.clone(), b.clone(), c.clone()], |p| if p == Some(b.as_path()) { Err("locked".into()) } else { Ok(()) });
+        assert_eq!(took, Ok(2));
+        let took = each_profile(Some(&a), false, vec![a.clone()], |_| Ok(()));
+        assert!(took.unwrap_err().contains("can't reach"), "and an open profile it can't reach isn't one that took it");
+        let mut through_the_browser = 0;
+        let took = each_profile(Some(&a), true, vec![a.clone(), b.clone()], |p| {
+            through_the_browser += usize::from(p.is_none());
+            Ok(())
+        });
+        assert_eq!((took, through_the_browser), (Ok(2), 1));
+        assert!(each_profile(None, false, vec![a.clone()], |_| Err("locked".into())).unwrap_err().contains("locked"));
+    }
+
+    /// A copy of the owner's whole cookie store left by a killed import goes at the next one.
+    #[test]
+    fn a_killed_imports_copy_of_the_cookie_store_goes_at_the_next_one() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-import-copies-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shop-example-111")).unwrap();
+        std::fs::create_dir_all(dir.join("shop-example-222")).unwrap();
+        leave_no_copies(&dir, 222);
+        assert!(!dir.join("shop-example-111").exists() && dir.join("shop-example-222").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The live half of FP-02: a profile the owner's browser wrote gives back what it holds with no page open. The CLI's
+    /// `cookies get` asks a page, so this read nothing. Needs a browser: `cargo test -- --ignored a_browser_import_reads`.
+    #[test]
+    #[ignore = "needs a browser on this machine"]
+    fn a_browser_import_reads_a_profile_with_no_page_open() {
+        let work = std::env::temp_dir().join(format!("unbrowse-import-live-{}", std::process::id()));
+        let exe = browsers::current().expect("a browser on this machine");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cookie = json!({ "name": "sid", "value": "abc", "domain": "shop.example", "path": "/", "secure": true, "expires": store::now() as f64 + 3600.0 });
+        into_closed_profile(&rt, &exe, &work.join("profile"), &[cookie]).unwrap();
+        let read = read_cookies(&exe, &work).unwrap();
+        let _ = std::fs::remove_dir_all(&work);
+        assert!(read.iter().any(|c| c.name == "sid" && c.value == "abc"), "{}", read.len());
+    }
+
     use super::*;
 
     fn cookie(name: &str, domain: &str, host_only: bool, path: &str) -> Cookie {
