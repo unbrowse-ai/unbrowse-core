@@ -237,6 +237,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         user_agent: None,
         cdp_endpoint,
         frames: None,
+        // The session the node keeps for the site: what an agent signed in to by browsing, or the owner imported. A
+        // session cookie dies with the browser that got it, and a walk often launches a new one (spec §104).
+        seed: kept_session(&host),
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
     let done = AtomicBool::new(false);
@@ -1860,6 +1863,7 @@ fn try_the_page(id: &str) {
         user_agent: None,
         cdp_endpoint: None,
         frames: None,
+        seed: Vec::new(),
     };
     let walked = url::Url::parse(&route.root).ok().map(|u| mint.mint(&u));
     let trace = walked.filter(Result::is_ok).and_then(|_| trace_from_walk(&dir, &session));
@@ -2198,15 +2202,7 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
         return;
     }
     let jar_path = store::jar_path(host);
-    let tokens = store::load_routes()
-        .into_iter()
-        .filter(|r| r.site == host)
-        .flat_map(|r| r.graph.steps.into_iter().flat_map(|s| s.fields))
-        .filter_map(|f| match f.class {
-            unbrowse_learn::graph::Class::Minted { name } if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) => Some(name),
-            _ => None,
-        })
-        .collect();
+    let tokens = header_tokens(host);
     let held = crate::browse::cookies(site);
     let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path, &unbrowse_files::JAR), &held, host, &tokens);
     if !jar.is_empty() {
@@ -2220,6 +2216,36 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
             let _ = store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope);
         }
     }
+}
+
+/// The names in `host`'s jar that are values its routes send in a header (a bearer token, an API key), not cookies.
+fn header_tokens(host: &str) -> std::collections::HashSet<String> {
+    store::load_routes()
+        .into_iter()
+        .filter(|r| r.site == host)
+        .flat_map(|r| r.graph.steps.into_iter().flat_map(|s| s.fields))
+        .filter_map(|f| match f.class {
+            unbrowse_learn::graph::Class::Minted { name } if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The session the node keeps for `host`, for a walk's browser to start with: the cookies of its jar, each set where
+/// the site set it (`jar_scope_path`), and none of its header tokens, which ride in headers. An agent that signed in by
+/// browsing left it there (`refresh_jar`), so the page it then asks `unbrowse_do` about is walked signed in (spec §104).
+/// Nothing when the owner keeps signed-in calls off.
+fn kept_session(host: &str) -> Vec<unbrowse_learn::mint::SeedCookie> {
+    if !store::load_settings().signed_in_calls {
+        return Vec::new();
+    }
+    let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_path(host), &unbrowse_files::JAR);
+    let scope: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_scope_path(host), &unbrowse_files::JAR);
+    let tokens = header_tokens(host);
+    jar.into_iter()
+        .filter(|(name, _)| !tokens.contains(name))
+        .map(|(name, value)| unbrowse_learn::mint::SeedCookie { domain: scope.get(&name).cloned(), name, value })
+        .collect()
 }
 
 /// Keeps a route learned from the owner's browsing: theirs alone, run with the session the browsing used (the
@@ -2982,6 +3008,42 @@ mod tests {
         assert_eq!(names, ["amount", "fromAccountId", "toAccountId"]);
         let from = route.inputs.iter().find(|i| i.name == "fromAccountId").unwrap();
         assert_eq!(from.default.as_deref(), Some("28329"));
+    }
+
+    /// A walk starts with the site's kept session: the jar's cookies, each where the site set it, and not the tokens its
+    /// routes send in headers. With signed-in calls off it starts with nothing.
+    #[test]
+    fn a_walk_starts_with_the_sites_kept_session() {
+        store::scratch_home("kept-session");
+        let jar = std::collections::BTreeMap::from([("JSESSIONID".to_string(), "a1".to_string()), ("pref".to_string(), "b2".to_string()), ("x-api-key".to_string(), "k3".to_string())]);
+        store::write_json(&store::jar_path("bank.site.example"), &unbrowse_files::JAR, &jar).unwrap();
+        let scope = std::collections::BTreeMap::from([("pref".to_string(), ".site.example".to_string())]);
+        store::write_json(&store::jar_scope_path("bank.site.example"), &unbrowse_files::JAR, &scope).unwrap();
+        let url = "https://bank.site.example/parabank/services/accounts";
+        let route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "kept", "site": "bank.site.example", "what": "read the accounts", "method": "GET", "path": "/parabank/services/accounts",
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+        }))
+        .unwrap();
+        let mut route = route;
+        route.graph.steps[0].fields.push(unbrowse_learn::graph::Field {
+            loc: unbrowse_learn::slots::Loc::Header("x-api-key".into()),
+            class: unbrowse_learn::graph::Class::Minted { name: "x-api-key".into() },
+        });
+        store::save_route(&route).unwrap();
+        let seed = kept_session("bank.site.example");
+        assert_eq!(
+            seed,
+            [
+                unbrowse_learn::mint::SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None },
+                unbrowse_learn::mint::SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) },
+            ]
+        );
+        let mut s = store::load_settings();
+        s.signed_in_calls = false;
+        store::save_settings(&s).unwrap();
+        assert!(kept_session("bank.site.example").is_empty());
     }
 
     /// A scrubbed cut of a walk the node recorded (`tests/fixtures/walks`), as a browsing session.
