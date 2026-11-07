@@ -36,7 +36,12 @@ pub enum ReplayError {
     /// The target answered, but with no answer: a refusal, an error said in the site's words, a challenge, nothing,
     /// or a detour to another page (`answer::replayed_not_an_answer`).
     #[error("the site answered {status}, but not with an answer: {why}")]
-    NotAnAnswer { status: u16, why: String },
+    NotAnAnswer {
+        status: u16,
+        why: String,
+        /// The answer is the site checking the caller: a challenge, not a session that ended.
+        challenge: bool,
+    },
     #[error("request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("the request did not complete: {0}")]
@@ -420,7 +425,7 @@ pub fn replay_ledgered(
     let found_nothing = crate::answer::found_nothing(last, inputs, &target);
     if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()).filter(|_| !found_nothing) {
         if let Some(why) = crate::answer::replayed_not_an_answer(last, &asked, &target) {
-            return Err(ReplayError::NotAnAnswer { status: target.status, why });
+            return Err(ReplayError::NotAnAnswer { status: target.status, why, challenge: crate::answer::a_challenge(&target) });
         }
     }
     if let Some(expected) = last.response_shape.as_ref().filter(|_| !found_nothing) {
