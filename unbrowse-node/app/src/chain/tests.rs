@@ -1895,6 +1895,88 @@ async fn a_node_waiting_on_its_network_reads_that_networks_folder() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A server with a listing of its own: what the tests of served lines start from.
+async fn a_server_of(chain: &Chain, route: &str) -> (unbrowse_core::MemoryStore, Address) {
+    let server = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&server).unwrap();
+    faucet(chain, &server, 300_000.0).await.unwrap();
+    set_fee(chain, &server, 0.25, None).await.unwrap();
+    list_entry(chain, &server, route, "news.example", "Search news").await.unwrap();
+    hold(chain, &server, route, true).await.unwrap();
+    let addr = owner_address(&server).unwrap();
+    (server, addr)
+}
+
+/// Whether a failed line may be charged is the chain's answer about that line's own voucher (`chargeableFailures`), so
+/// a stream whose failures are all free says nothing of another's: the failed line past the cap goes, whichever line
+/// the pass read first. `cargo test -p unbrowse-node-app a_free_failure_of_one_stream -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_free_failure_of_one_stream_leaves_anothers_charge_standing() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("charge-per-stream", 0.25, 2).await;
+    let (server, s_addr) = a_server_of(&chain, "route-r").await;
+    let d = chain.deployed().unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    let entry = test_entry("route-r");
+    // Agent 0's one failure is free. Agent 1's stream carries 10 failures in 30 lines: 7 are free, so 3 are charged.
+    let free = add_network_receipt(0, epoch, entry, Some(s_addr), 0.25, false, 0.0, 100.0, 20_000.0).unwrap();
+    let mut failed = None;
+    for i in 0..30 {
+        let line = add_network_receipt(1, epoch, entry, Some(s_addr), 0.25, i >= 10, f64::from(i) * 0.25, 100.0, 20_000.0).unwrap();
+        failed.get_or_insert(line);
+    }
+    let failed = failed.unwrap();
+    let (run0, run1) = (running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap(), running_voucher(&chain, &keys, 1, epoch).await.unwrap().unwrap());
+    owe(PaidLine::of(&run0, free.index as usize).unwrap(), || true).unwrap();
+    owe(PaidLine::of(&run1, failed.index as usize).unwrap(), || true).unwrap();
+    claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the charged failure goes");
+    let p = ProviderBuilder::new().connect_http(url());
+    let a1 = agent_signer(&keys, 1).unwrap().address();
+    let paid = d.usdc_f(LeanSettlement::new(d.settlement, &p).claimedOf(owner_address(&keys).unwrap(), a1, epoch).call().await.unwrap());
+    assert!((paid - 0.25).abs() < 1e-9, "the failed line past the cap was paid: {paid}");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A payer refused for a backstop it was late with stops being refused once the line is paid, whoever paid it: towers
+/// claim in the last quarter of the window, after a server stops waiting, and the line is then paid in full. A window
+/// that closes unpaid stays a refusal. `cargo test -p unbrowse-node-app a_late_backstop -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("late-backstop", 0.25, 1).await;
+    let (_server, s_addr) = a_server_of(&chain, "route-r").await;
+    let d = chain.deployed().unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    let entry = test_entry("route-r");
+    let line = add_network_receipt(0, epoch, entry, Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
+    let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
+    let paid = PaidLine::of(&run, line.index as usize).unwrap();
+    owe(paid.clone(), || true).unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let at = (epoch + 1) * EPOCH + BACKSTOP_WAIT + BACKSTOP_GRACE + 1;
+    let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    let now = current_epoch(&chain).await.unwrap();
+    let me = owner_address(&keys).unwrap();
+    let body = format!("sha256:{}", "ab".repeat(32));
+    let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
+    let refused = crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25)).await.unwrap_err();
+    assert!(refused.contains("overdue"), "the backstop is late: {refused}");
+    // The tower's claim, sent from a node that isn't this server.
+    let tower = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&tower).unwrap();
+    faucet(&chain, &tower, 1_000.0).await.unwrap();
+    let done = claim_for_others(&chain, &tower, vec![paid]).await.unwrap();
+    assert_eq!(done.claimed.len(), 1, "the tower's claim paid the line");
+    let ask = crate::network::sign_body_voucher(&keys, 0, &domain(&d), me, entry, &body, d.fee_units(0.25), now).unwrap();
+    crate::network::verify_body_voucher(&chain, &ask, entry, &body, d.fee_units(0.25)).await.expect("a payer whose line was paid is served");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
 /// once worth sending.
 async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {

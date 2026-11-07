@@ -139,8 +139,9 @@ pub fn owed_of(payer: Address) -> Vec<PaidLine> {
 
 /// Whether `payer`'s backstop claim is overdue (R3.22, spec §76.2 item 9): a line it signed for a body this node served
 /// is unclaimed on the chain past its backstop and the grace after it. A payee that claims its own lines (it has gas)
-/// never sees one; a server with no gas relies on the payer's backstop, and stops serving a payer that skips it.
-pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<String>, String> {
+/// never sees one; a server with no gas relies on the payer's backstop, and stops serving a payer that skips it. Says
+/// why, and the line's spent key: a claim from anyone before the window closes still pays it (`network::stands`).
+pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(String, FixedBytes<32>)>, String> {
     let owed = owed_of(payer);
     if owed.is_empty() {
         return Ok(None);
@@ -151,11 +152,19 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<St
     let s = LeanSettlement::new(d.settlement, &p);
     // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
     for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
-        if !s.spentLine(spent_key(&o.voucher(), line_leaf(&o.line()))).call().await.map_err(|e| e.to_string())? {
-            return Ok(Some(format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch)));
+        let key = spent_key(&o.voucher(), line_leaf(&o.line()));
+        if !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+            return Ok(Some((format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch), key)));
         }
     }
     Ok(None)
+}
+
+/// Whether the line with spent key `key` has been paid.
+pub async fn line_spent(chain: &Chain, key: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).spentLine(key).call().await.map_err(|e| e.to_string())
 }
 
 pub(super) fn owed_path() -> PathBuf {
@@ -281,9 +290,12 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
-    // Failed lines each payer may still be charged for, read the first time one of its failed lines comes up: a failed
-    // line within the payer's free-failure cap is never sent (R4.20).
-    let mut charge: std::collections::BTreeMap<Address, U256> = std::collections::BTreeMap::new();
+    // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
+    // within the payer's free-failure cap is never sent (R4.20). The chain answers for a voucher's own stream and counts
+    // (`chargeableFailures`), so the answer is kept by those, not by payer: another key's stream, or a later voucher of
+    // this one, can owe a charge where the first read owed none. Vouchers that between them read more than the payer's
+    // cap leaves are sorted out by the claim, which is tried before it is sent.
+    let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
@@ -297,15 +309,16 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             continue;
         }
         if !l.passed {
-            let left = match charge.get(&o.payer) {
+            let stream = (o.payer, o.agent, o.epoch, o.lines, o.passed_lines);
+            let left = match charge.get(&stream) {
                 Some(n) => *n,
                 None => chargeable_failures(&p, d.settlement, &v).await?,
             };
             if left.is_zero() {
-                charge.insert(o.payer, left);
+                charge.insert(stream, left);
                 continue;
             }
-            charge.insert(o.payer, left - U256::from(1u64));
+            charge.insert(stream, left - U256::from(1u64));
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
