@@ -1577,7 +1577,7 @@ mod secret_tests {
             class: Class::Input { name: name.into(), secret, default: Some(value.into()), optional: false },
         };
         step.fields = vec![input("user", false, "me"), input("password", true, "vault:example.com:me"), input("code", true, "secret:2")];
-        let route = Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), Graph { steps: vec![step], provisional: false, page_origin: None }).unwrap();
+        let route = Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), Graph { steps: vec![step], provisional: false, page_origin: None , ..Graph::default() }).unwrap();
         let default = |n: &str| route.inputs.iter().find(|i| i.name == n).unwrap().default.clone();
         assert_eq!(default("user").as_deref(), Some("me"));
         assert_eq!(default("password").as_deref(), Some("vault:example.com:me"));

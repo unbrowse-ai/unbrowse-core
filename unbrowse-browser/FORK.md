@@ -132,6 +132,9 @@ The CLI dies at the timeout, the daemon doesn't, so the message says the command
 `close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
 never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
 
+`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
+never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
@@ -143,6 +146,10 @@ value `forget` is told is secret is replaced however short it is, where it stand
 What a build says about itself is asked once per process, and the mark that it is being asked is process-wide. A page
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
+
+## `auth login` says logged in only when the page has stopped asking (`native/actions.rs` `wait_for_login_outcome`, `login_outcome`)
+
+Upstream answered `loggedIn: true` whatever came back. Now a visible password box after the form was sent fails the command, as does a box marked `autocomplete=one-time-code`. That is all a browser can read of a login, so a page that hides its form and asks for a second factor in a box not marked that way still reads as logged in. A form hidden behind a spinner is read twice before it counts as gone, since it comes back when the password was wrong.
 
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
@@ -164,6 +171,10 @@ The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER
 ## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
 A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
 
+## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
+
+A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
+
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
 
 A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click or a drag left down because a dialog opened mid-way is let go once no dialog holds its page, whoever answered it: the daemon answers alerts itself. `mousedown`, `mouseup`, `mousemove`, `drag` and raw mouse input stop at a dialog and say `dialogOpened`, where upstream's waited out the 30 s DevTools timeout holding the state lock; a button pressed by `mousedown` stays the caller's to release.
@@ -182,6 +193,10 @@ A ref carries the loader of the document a snapshot numbered it in, and is refus
 
 The tree is built at `.chrome-<version>.partial` and renamed into place, so a killed install doesn't read as installed.
 ## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
+`network har start` and `stop` run beside capture on the same entries. `--content none` is about the recording's file: the capture log still gets every answer's text, and the mode ends with the recording. Starting or stopping a recording leaves the walk the requests still waiting for an answer, and stopping writes what the log hadn't had, each once. With capture on, a `har stop` nobody started is refused rather than emptying the walk's entries. A recording that went over its body budget says how many it left out (`bodiesLeftOut`).
+
+## A HAR recording and the capture log don't take from each other (`native/actions.rs` `har_body_mode`, `handle_har_start`, `handle_har_stop`)
+
 `network har start` and `stop` run beside capture on the same entries. `--content none` is about the recording's file: the capture log still gets every answer's text, and the mode ends with the recording. Starting or stopping a recording leaves the walk the requests still waiting for an answer, and stopping writes what the log hadn't had, each once. With capture on, a `har stop` nobody started is refused rather than emptying the walk's entries. A recording that went over its body budget says how many it left out (`bodiesLeftOut`).
 
 ## A plugin can be taken back out (`cli/src/plugins.rs` `remove_plugin_config`)
@@ -292,6 +307,7 @@ An anti-forgery token a page sends is kept for the session whether the walk keep
 With `intercept` set, every request is checked to resolve to a public address and pinned there (`core/src/intercept.rs`).
 A browser that refused `Fetch.enable` used to get a line on stderr while the walk went on over its own connections. The
 walk now ends before the page is opened, and says why.
+
 ## A left copy of a Chrome profile goes at the next copy (`core/src/cdp/chrome.rs` `sweep_left_copies`)
 
 Copies are named with their maker's pid, and one whose maker is gone and that no browser holds is removed.
