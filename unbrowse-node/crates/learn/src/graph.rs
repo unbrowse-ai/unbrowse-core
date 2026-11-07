@@ -53,6 +53,9 @@ pub enum Class {
     Derived { origin: Origin },
     /// Made by the page's own code; only a browser can produce it.
     Computed,
+    /// Made by the page's own code from a producer the walk recorded ([`crate::signing::Producer`]): replay asks the
+    /// transport to run it, and only a transport with no signing bridge falls back to the browser.
+    Script { producer: crate::signing::Producer },
     /// A session value the node's own browsing minted before the capture started, such as
     /// a cookie the site set on an earlier visit. The caller can't re-derive it from
     /// responses; the node supplies it from its live session or vault.
@@ -176,6 +179,13 @@ pub fn swapped(value: &str, part: &str, now: &str) -> String {
     }
     out.push_str(&value[from..]);
     out
+}
+
+/// Whether a step sends a value the caller gave: an input, a fact about their file, or their words inside a longer value.
+pub fn carries_the_caller(step: &Step) -> bool {
+    !step.held.is_empty()
+        || matches!(step.body, Some(Body::Upload { .. }))
+        || step.fields.iter().any(|f| matches!(f.class, Class::Input { .. } | Class::File { .. }))
 }
 
 /// Whether what the caller sends as `input` can change what the route answers: the target sends it, or a step the
@@ -1161,6 +1171,7 @@ impl Graph {
                         format!("from step {} ({at}){wrap}", from.map_or("?".into(), |f| f.to_string()))
                     }
                     Class::Computed => "computed by the page".into(),
+                    Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
                     Class::Fresh { id, .. } => format!("made anew each call (the walk's was {id})"),

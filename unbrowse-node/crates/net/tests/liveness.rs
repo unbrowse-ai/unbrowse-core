@@ -357,3 +357,23 @@ async fn what_a_node_announced_before_it_was_listed_is_found_once_it_is() {
     }
     assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
 }
+
+/// A peer refused after it counted takes its provider records with it: AGENTS.md's rule, however it came to be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_refused_after_it_counted_leaves_no_provider_record() {
+    let reg = Arc::new(Reg::default());
+    reg.seeds_on.store(true, Ordering::SeqCst);
+    let short = |id: &str| {
+        let mut cfg = config(id, "1.0.0");
+        cfg.admission_ttl = Duration::from_secs(4);
+        cfg
+    };
+    let (a, _) = node_with(&reg, "0xa", true, vec![], short("0xa")).await;
+    let (b, _) = node_with(&reg, "0xb", true, vec![], short("0xb")).await;
+    until(|| async { (knows(&a, b.peer_id()).await && knows(&b, a.peer_id()).await).then_some(()) }).await;
+    until(|| async { b.provide(SITE).await.ok()?; a.recorded_site_providers(SITE).await.contains(&b.peer_id()).then_some(()) }).await;
+    // The identity no longer places the peer where it sits: the registry's word when it is next read.
+    reg.ids.lock().unwrap().get_mut("0xb").unwrap().anchor = [7u8; 32];
+    until(|| async { (a.admit(b.peer_id()).await == Standing::Refused).then_some(()) }).await;
+    assert!(!a.recorded_site_providers(SITE).await.contains(&b.peer_id()));
+}

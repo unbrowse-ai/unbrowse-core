@@ -12,6 +12,11 @@ use std::time::Duration;
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
 
+/// How long a handoff browser waits for the person it was left open for. Verification takes a person a minute; an
+/// agent's run has no person coming at all, and a browser nobody closed ran until the machine did (the Eden report
+/// ended one run with 88 node and Chrome processes still up).
+pub const HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub struct ChromeProcess {
     child: Child,
     pub ws_url: String,
@@ -76,12 +81,29 @@ impl ChromeProcess {
         let _ = self.child.wait();
     }
 
-    /// Keep a headed browser and its profile alive for a human handoff. A
-    /// reaper retains ownership of temporary resources until the user closes
-    /// Chrome, then performs the usual cleanup.
-    pub fn preserve_until_closed(mut self) {
+    /// Keep a headed browser and its profile alive for a human handoff: the person has [`HANDOFF_TTL`] to finish
+    /// verification and close it themselves, and nobody coming closes it too, so a walk that never passed the door
+    /// never leaves a browser running for good (the handoff was open until then, which an agent's failed run made
+    /// forever). The reaper keeps the profile's temporary resources until the browser goes, then cleans up as usual.
+    pub fn preserve_until_closed(self) {
+        self.preserve_for(HANDOFF_TTL);
+    }
+
+    /// The same handoff, with the wait it is given: the browser waits for the person to close it, and at the deadline
+    /// it is closed the way any browser of a walk's is (dropped, which kills it and its tree).
+    pub fn preserve_for(self, ttl: Duration) {
+        let mut me = self;
         std::thread::spawn(move || {
-            let _ = self.child.wait();
+            let deadline = std::time::Instant::now() + ttl;
+            loop {
+                match me.child.try_wait() {
+                    // The person closed it; the drop below finishes the cleanup.
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                    // Nobody came: the handoff is over, and the drop kills what it kept.
+                    _ => break,
+                }
+            }
         });
     }
 
@@ -2910,6 +2932,41 @@ exec sleep 60
         type Target = PathBuf;
         fn deref(&self) -> &PathBuf {
             &self.0
+        }
+    }
+
+    /// A handoff nobody finishes closes itself: it was left open *for a person*, and an agent's failed walk has no
+    /// person coming (the Eden report ended one run with 88 node and Chrome processes still running).
+    #[cfg(unix)]
+    #[test]
+    fn test_preserve_for_closes_what_nobody_came_for() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = ChromeProcess {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            #[cfg(unix)]
+            pgid: None,
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        };
+        process.preserve_for(Duration::from_millis(120));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // The reaper drops the process at its deadline, and the drop kills and reaps it: gone means gone.
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the handoff browser outlived its deadline");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 

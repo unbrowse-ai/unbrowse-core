@@ -671,6 +671,82 @@
    "url_source": "previous_run",
    "retest": true,
    "classification_2026_11_02": "pass_after_judge"
+  },
+  {
+   "site": "booking.com",
+   "goal": "search Booking.com stays",
+   "url": "https://www.booking.com/searchresults.html?ss={q}&group_adults=2",
+   "values": [
+    "paris",
+    "osaka",
+    "lisbon"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "vary": {
+    "group_adults": "1"
+   },
+   "url_note": "route shape from the Eden report of 2026-11-06; group_adults varies on the replay ask, which a route that wrote the one-digit value in as a constant cannot answer (that report's finding 4)"
+  },
+  {
+   "site": "airbnb.com",
+   "goal": "search Airbnb homes",
+   "url": "https://www.airbnb.com/s/{q}/homes?adults=2",
+   "values": [
+    "bangkok",
+    "lisbon",
+    "seoul"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "vary": {
+    "adults": "1"
+   },
+   "url_note": "route shape from the Eden report of 2026-11-06; adults varies on the replay ask for the same reason as booking.com's group_adults"
+  },
+  {
+   "site": "google.com",
+   "goal": "search Google Maps places",
+   "url": "https://www.google.com/search?tbm=map&q={q}",
+   "values": [
+    "ramen tokyo",
+    "bookstore taipei",
+    "hiking trail"
+   ],
+   "category": "search_portals",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "url_note": "the Eden report of 2026-11-06 stored this route three times with inputs: [], so every query learned again; a bound input is what this case checks"
+  },
+  {
+   "site": "trip.com",
+   "goal": "search Trip.com flights from a city",
+   "url": "https://www.trip.com/flights/showfarefirst?dcity={q}&acity=sin&ddate=2027-06-01",
+   "values": [
+    "bjs",
+    "sha",
+    "can"
+   ],
+   "category": "travel_transport",
+   "market": "GLOBAL",
+   "url_source": "known",
+   "url_note": "route shape from the Eden report of 2026-11-06: its flight list arrives as text/event-stream, which the candidate filter left out, so the answers here must hold flights and not the page's state; values are IATA city codes and ddate is fixed, refresh it when it passes"
+  },
+  {
+   "site": "lazada.com",
+   "goal": "search Lazada products",
+   "url": "https://www.lazada.com/tag/{q}/?q={q}",
+   "values": [
+    "airpods",
+    "rice cooker",
+    "running shoes"
+   ],
+   "category": "commerce_marketplace",
+   "market": "SG",
+   "url_source": "known",
+   "url_note": "the walked page of the Eden report of 2026-11-06: the model picked its ajax call but the stored route lost that parameter and answered with the page's header and footer; the answers here must hold products for every value"
   }
  ]
 }

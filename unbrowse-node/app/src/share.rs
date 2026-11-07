@@ -1124,7 +1124,7 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
 /// agent's own non-secret words are not the caller's to lose.
 fn carries_the_callers(class: &Class) -> bool {
     match class {
-        Class::Minted { .. } | Class::Input { secret: true, .. } | Class::Derived { .. } | Class::Computed | Class::File { .. } => true,
+        Class::Minted { .. } | Class::Input { secret: true, .. } | Class::Derived { .. } | Class::Computed | Class::Script { .. } | Class::File { .. } => true,
         Class::Input { secret: false, .. } | Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Fresh { .. } => false,
     }
 }
