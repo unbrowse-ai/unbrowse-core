@@ -3,14 +3,15 @@ import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
-import { hasKey } from "./core";
-import { useNode } from "./node";
+import { hasKey, onPayload, type Hands } from "./core";
+import { useLive, useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
 import { Browser } from "./screens/Browser";
 import { Routes } from "./screens/Routes";
 import { Money } from "./screens/Money";
 import { payments, PAYMENTS_WORD } from "./lib/payments";
+import { handsNotice } from "./lib/hands";
 import { termsDue } from "./lib/terms";
 import { Vault } from "./screens/Vault";
 import { Access } from "./screens/Access";
@@ -115,6 +116,7 @@ export function App() {
           </Button>
           <div className="ms-auto flex items-center gap-2">
             {chainBadge && <Badge status={pay === "offline" ? "warn" : undefined}>{chainBadge}</Badge>}
+            {area !== "browser" && <HandsNotice go={go} />}
           </div>
         </header>
 
@@ -159,6 +161,18 @@ export function App() {
 }
 
 /** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
+/** An agent waits on the owner for a page, or the owner holds one: one press to it from any screen. */
+function HandsNotice({ go }: { go: (a: AreaId) => void }) {
+  const hands = useLive<Hands>("hands");
+  useEffect(() => {
+    const off = onPayload("hands", hands.reload);
+    return () => void off.then((f) => f());
+  }, [hands.reload]);
+  const notice = handsNotice(hands.data);
+  if (!notice) return null;
+  return <Button size="sm" variant={notice.urgent ? "primary" : "secondary"} onClick={() => go("browser")}>{notice.word}</Button>;
+}
+
 function ShareNotice({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
   const s = node.settings.data;
