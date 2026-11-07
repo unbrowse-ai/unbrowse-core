@@ -37,6 +37,8 @@ pub const Burst = struct {
     more: u32 = 0,
     more_done: u32 = 0,
     more_ms: f64 = 0,
+    /// When the last of them left: past `lost_ms` the ones unanswered stop counting, as a lane's do.
+    more_at: f64 = 0,
     /// When the burst's first call left, and its last answer came (ms).
     t0: f64 = 0,
     last_end: f64 = 0,
@@ -61,7 +63,10 @@ pub const Burst = struct {
         const start = if (end) at - (ev.ms orelse 0) else at;
         if (b.len + b.more == 0 or (b.inFlight(at) == 0 and at - b.last_end > quiet_ms)) b.reset(start);
         if (b.len == max) {
-            b.more += 1;
+            // An end here answers a start counted here, unless every one of those is answered: then it's a call this
+            // window never saw leave, a start and an end in one.
+            if (!end or b.more == b.more_done) b.more += 1;
+            b.more_at = at;
             if (end) {
                 b.more_done += 1;
                 b.more_ms += ev.ms orelse 0;
@@ -108,7 +113,7 @@ pub const Burst = struct {
         for (b.lanes[0..b.len]) |l| if (running(l, now)) {
             n += 1;
         };
-        return n + (b.more - b.more_done);
+        return n + if (now - b.more_at < lost_ms) b.more - b.more_done else 0;
     }
 
     pub fn done(b: *const Burst) usize {
@@ -146,6 +151,32 @@ pub const Burst = struct {
         return b.len + b.more == 0;
     }
 };
+
+test "a burst past the lanes drawn ends when its calls are answered" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Burst = .{};
+    var buf: [256]u8 = undefined;
+    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1}));
+    try std.testing.expectEqual(@as(usize, max + 3), b.inFlight(1100));
+    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"r\",\"ok\":true,\"ms\":500,\"at_ms\":1500}}", .{i + 1}));
+    try std.testing.expectEqual(@as(usize, 0), b.inFlight(2000));
+    // So the next call after a quiet spell starts a new burst.
+    const gen = b.gen;
+    b.apply(a, "{\"id\":99,\"phase\":\"start\",\"route\":\"r\",\"at_ms\":9000}");
+    try std.testing.expectEqual(gen + 1, b.gen);
+}
+
+test "calls past the lanes that are never answered stop counting as in flight" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Burst = .{};
+    var buf: [256]u8 = undefined;
+    for (0..max + 3) |i| b.apply(a, try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"r\",\"at_ms\":1000}}", .{i + 1}));
+    try std.testing.expectEqual(@as(usize, 0), b.inFlight(1000 + lost_ms));
+}
 
 test "a burst of calls at once: in flight, done, wall time against the sum" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
