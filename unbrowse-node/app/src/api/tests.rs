@@ -1643,6 +1643,45 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
     assert!(matches!(w.ask("k", t + LATE_KEPT), Ask::Walk));
 }
 
+/// A panic while a page is walked ends its site's task. The pages of that task are walked again when next asked, not said
+/// to be pending for good, and the reply still comes at its time.
+#[tokio::test]
+async fn a_panic_in_a_walk_leaves_no_page_pending_for_good() {
+    let walks: &'static std::sync::Mutex<Walks> = Box::leak(Box::default());
+    let page = |url: &str| DoBody { goal: "get it".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true };
+    let site = vec![(0, page("https://a.example/1")), (1, page("https://a.example/2"))];
+    let done = pages_run(vec![site], std::time::Duration::from_millis(200), walks, |_| async move {
+        if true {
+            panic!("a page panics");
+        }
+        (0, std::time::Duration::ZERO, Ok(json!({})))
+    })
+    .await;
+    assert!(done.is_empty());
+    let now = std::time::Instant::now();
+    for url in ["https://a.example/1", "https://a.example/2"] {
+        assert!(matches!(walks.locked().ask(&in_flight(&page(url)), now), Ask::Walk), "{url} is walked again");
+    }
+}
+
+/// A late answer is kept for the next ask of the same page with the same values: an ask for another item on the page
+/// never gets the answer of the one before it.
+#[test]
+fn a_late_answer_goes_only_to_an_ask_with_the_same_values() {
+    let ask = |inputs: &[(&str, &str)], session: &str| DoBody {
+        goal: "get it".into(),
+        url: "https://a.example/".into(),
+        inputs: inputs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        session: session.into(),
+        browser: String::new(),
+        fields: Vec::new(),
+        many: true,
+    };
+    assert_eq!(in_flight(&ask(&[("a", "1"), ("b", "2")], "")), in_flight(&ask(&[("b", "2"), ("a", "1")], "")), "the order they came in is no difference");
+    assert_ne!(in_flight(&ask(&[("q", "lamp")], "")), in_flight(&ask(&[("q", "chair")], "")));
+    assert_ne!(in_flight(&ask(&[], "one")), in_flight(&ask(&[], "two")));
+}
+
 /// A goal a route was learned for may need values the ask doesn't give: a sign-in learned once takes a username and a
 /// password, and "sign in" with a login page names neither. The agent gets the page, never "the route needs a value".
 /// Nothing was sent. With the values, or with no page to go to, the route's own answer stands.
