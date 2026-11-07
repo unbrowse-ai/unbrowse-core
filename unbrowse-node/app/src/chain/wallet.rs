@@ -401,7 +401,10 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
         }
     }
     let s = LeanSettlement::new(d.settlement, &p);
-    let deposited = s.account(me).call().await.map_err(|e| e.to_string())?.balance;
+    // What lines can be drawn on, as `spendable` and Money read it: a withdrawal asked for is on its way out, whichever the
+    // balance says until it goes. Filling that takes nothing from it: `withdraw` pays what is pending.
+    let account = s.account(me).call().await.map_err(|e| e.to_string())?;
+    let deposited = account.balance.saturating_sub(account.pending);
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
     let held = if gas_is_usdc(net, &d) {
