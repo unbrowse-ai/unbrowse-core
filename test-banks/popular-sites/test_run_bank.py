@@ -235,6 +235,18 @@ class RunTests(unittest.TestCase):
         self.assertEqual(judge_site(site["checks"]), "pass")
         self.assertEqual(site["phase"], "fresh")
 
+    def test_the_same_answer_for_any_nonsense_is_the_sites_fallback(self):
+        popular = ["Popular kettle stand", "Bestselling mug", "Gift card", "Travel flask", "Tea towel set"]
+        answers = dict(GOOD, zqnonsense=page("You searched for zqnonsense", *popular), zqesnesnon=page("You searched for zqesnesnon", *popular))
+        site = run(FakeNode(answers, ROUTE))
+        check = next(c for c in site["checks"] if c["step"] == "no_results")
+        self.assertEqual((check["outcome"], check["why"]), ("pass", "site_fallback_same_for_any_nonsense"), check)
+        self.assertEqual(check["evidence"]["second_nonsense"]["value"], "zqesnesnon")
+        # Another answer for another nonsense value is a search that matched something: still wrong.
+        answers["zqesnesnon"] = page("other", "Hose reel", "Garden gloves", "Rake")
+        check = next(c for c in run(FakeNode(answers, ROUTE))["checks"] if c["step"] == "no_results")
+        self.assertEqual((check["outcome"], check["why"]), ("ok_but_wrong", "results_for_nonsense"))
+
     def test_no_list_for_the_nonsense_where_every_value_had_one_is_nothing_found(self):
         def found(word, *titles):
             return {"cursor": {"resultCount": str(len(titles))}, "results": [{"title": f"{t} {word}", "url": f"https://docs.test/{t}"} for t in titles]}
