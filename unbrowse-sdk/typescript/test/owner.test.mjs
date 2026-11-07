@@ -12,6 +12,8 @@ import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 // The node's key waits on the Keychain until a test says it is unlocked.
 let keyLocked = true;
 const TOKEN = "owner-token";
+// The token the running node holds: a restart makes a fresh one (api.rs, `owner_token`).
+let nodeToken = TOKEN;
 const seen = [];
 const streams = [];
 let server;
@@ -93,7 +95,7 @@ before(async () => {
       seen.push({ method: req.method, url: req.url, headers: req.headers, body });
       const auth = req.headers.authorization;
       // A request without a token stands for one a proxy in front of the node would have signed.
-      if (auth !== undefined && auth !== `Bearer ${TOKEN}`) return reply(res, 401, { error: "the owner's token only" });
+      if (auth !== undefined && auth !== `Bearer ${nodeToken}`) return reply(res, 401, { error: "the owner's token only" });
       if (req.method === "GET" && url.pathname === "/owner/events") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.flushHeaders(); // as axum does: the stream is open before the first event
@@ -374,12 +376,64 @@ test("a stream that drops comes back and says so, until it is closed", async () 
   assert.equal(errors.length, 0, "a stream that ended cleanly isn't an error");
 });
 
-test("a stream refused by the node reports why and keeps trying", async () => {
+test("a stream that reads its token follows the node's fresh token through a restart", async () => {
+  let held = TOKEN; // what owner.token holds
+  const errors = [];
+  const stream = new UnbrowseOwner({ token: () => held, baseUrl: base }).events({ onError: (e) => errors.push(e) });
+  let opened = 0;
+  stream.on("open", () => opened++);
+  try {
+    await until(() => opened === 1);
+    nodeToken = "the-next-start's-token";
+    streams[streams.length - 1].end(); // the node restarts...
+    await until(() => errors.length >= 1); // ...and for a moment the file still holds the old token
+    assert.equal(errors[0].code, "unauthorized");
+    assert.equal(stream.closed, false, "the file can change, so the stream keeps trying");
+    held = nodeToken;
+    await until(() => opened === 2);
+    assert.equal(last().headers.authorization, `Bearer ${nodeToken}`);
+  } finally {
+    stream.close();
+    nodeToken = TOKEN;
+  }
+});
+
+test("a command reads a token it's given the way to read, each time", async () => {
+  let held = TOKEN;
+  const o = new UnbrowseOwner({ token: () => held, baseUrl: base });
+  await o.command("settings");
+  assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+  nodeToken = held = "the-next-start's-token";
+  try {
+    await o.command("settings");
+    assert.equal(last().headers.authorization, `Bearer ${nodeToken}`);
+  } finally {
+    nodeToken = TOKEN;
+  }
+});
+
+test("a stream whose token can't change stops at the refusal, and says why", async () => {
   const errors = [];
   const stream = owner("wrong").events({ onError: (e) => errors.push(e) });
-  await until(() => errors.length >= 1);
-  stream.close();
+  await until(() => stream.closed);
+  assert.equal(errors.length, 1);
   assert.equal(errors[0].code, "unauthorized");
+  assert.match(errors[0].message, /ownerToken/);
+  const tries = seen.filter((r) => r.url === "/owner/events" && r.headers.authorization === "Bearer wrong").length;
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(seen.filter((r) => r.url === "/owner/events" && r.headers.authorization === "Bearer wrong").length, tries, "it never asks again");
+});
+
+test("a refusal with no token of ours is a proxy's to mend: the stream keeps trying", async () => {
+  let refused = 0;
+  const proxied = (url, init) => (refused++ < 1 ? Promise.resolve(new Response(JSON.stringify({ error: "the proxy has no token yet" }), { status: 401 })) : fetch(url, init));
+  const errors = [];
+  const stream = new UnbrowseOwner({ baseUrl: base, fetch: proxied }).events({ onError: (e) => errors.push(e) });
+  let opened = 0;
+  stream.on("open", () => opened++);
+  await until(() => opened === 1);
+  assert.equal(errors[0].code, "unauthorized");
+  stream.close();
 });
 
 test("one listener's failure leaves the others listening", async () => {
