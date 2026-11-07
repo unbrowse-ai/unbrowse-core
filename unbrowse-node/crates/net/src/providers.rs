@@ -75,9 +75,14 @@ impl Providers {
     }
 
     /// `peer` answered nothing for `content_id`, or served a body that didn't match, in `epoch`. It is set aside from
-    /// `epoch` through the end of its exclusion, and tried again in the epoch `until` returns.
+    /// `epoch` through the end of its exclusion, and tried again in the epoch `until` returns. A failure while it is
+    /// already set aside counts nothing: calls running at once, each trying it before the first came back, are one
+    /// failure of the schedule, and a burst must not cost it the longest exclusion.
     pub fn failed(&mut self, content_id: &str, peer: PeerId, epoch: u64) -> u64 {
         let s = self.strikes.entry((content_id.to_string(), peer)).or_insert(Strikes { count: 0, until: 0 });
+        if epoch < s.until {
+            return s.until;
+        }
         s.count = s.count.saturating_add(1);
         s.until = epoch.saturating_add(exclusion(s.count));
         let until = s.until;
@@ -208,6 +213,17 @@ mod tests {
         assert_eq!(p.failures(body, bad), 13);
         assert!(p.excluded(body, bad, epoch - 1));
         assert_eq!(p.failed(body, bad, epoch) - epoch, MAX_EXCLUSION);
+    }
+
+    /// Calls running at once all find the provider failing: that is one failure on the schedule, not one each.
+    #[test]
+    fn a_provider_fails_once_however_many_calls_found_it_failing() {
+        let (mut p, bad, body) = (Providers::new(), PeerId::random(), "sha256:aa");
+        for _ in 0..6 {
+            assert_eq!(p.failed(body, bad, 10), 11);
+        }
+        assert_eq!(p.failures(body, bad), 1);
+        assert_eq!(p.failed(body, bad, 11), 13, "the next epoch's failure is the second");
     }
 
     #[test]
