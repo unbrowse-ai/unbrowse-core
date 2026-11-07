@@ -97,7 +97,9 @@ dies. A second daemon leaves without touching a file, a cleanup takes the same l
 only while it holds the lock (`owned_daemon_pid`), so a reused pid can't be hit. A session held by something nobody can
 reach is stopped after 10 s (`settle_held_session`). Once a close has gone through, the daemon refuses what comes in behind it (`session_closing`, nothing ran) instead of launching a browser for a process about to exit. The `.lock` file stays behind on purpose: removing it would let two
 processes lock two files of one name. A daemon's stderr stays on its CLI's pipe until its socket is bound, so what stops
-it starting is said. On Windows a session is ready only at the port its daemon wrote.
+it starting is said; after that it goes to `~/.agent-browser/logs/daemon-<day>.log`, so a panic in a session can be read. A
+daemon whose socket or pid file has gone can't be reached or listed, so the default idle timeout closes it even with a
+window open (`idle_daemon_waits`). On Windows a session is ready only at the port its daemon wrote.
 
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
