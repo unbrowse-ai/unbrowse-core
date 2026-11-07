@@ -181,6 +181,13 @@ pub fn swapped(value: &str, part: &str, now: &str) -> String {
     out
 }
 
+/// Whether a step sends a value the caller gave: an input, a fact about their file, or their words inside a longer value.
+pub fn carries_the_caller(step: &Step) -> bool {
+    !step.held.is_empty()
+        || matches!(step.body, Some(Body::Upload { .. }))
+        || step.fields.iter().any(|f| matches!(f.class, Class::Input { .. } | Class::File { .. }))
+}
+
 /// Whether what the caller sends as `input` can change what the route answers: the target sends it, or a step the
 /// target takes a value from does, or a step that may change what the site holds does (a search kept in the session
 /// and read back by the next call). A value sent only to a read the answer takes nothing from changes nothing.
