@@ -162,6 +162,9 @@ fn get_config_path(session: &str) -> PathBuf {
 /// `.pid`, `.config`, ...), so only a name that is one plain path component
 /// may reach those paths.
 pub fn check_session_name(session: &str) -> Result<(), String> {
+    if session == DASHBOARD_CLAIM {
+        return Err(format!("'{session}' is the name of the dashboard's own files: choose another session name"));
+    }
     if is_valid_session_name(session) {
         Ok(())
     } else {
@@ -235,6 +238,23 @@ pub fn claim_session(session: &str) -> Option<SessionClaim> {
 /// Whether a live process holds the session: its daemon, starting, running or on its way out.
 pub fn session_held(session: &str) -> bool {
     claim_session(session).is_none()
+}
+
+/// The name the standalone dashboard holds, as a daemon holds its session. It is no session's name
+/// (`check_session_name`), so the two can't be taken for each other.
+pub const DASHBOARD_CLAIM: &str = "dashboard";
+
+/// Whether the process `pid` is the dashboard. A dashboard just started takes its claim a moment after its pid file is
+/// written, so a process that is there is given that moment.
+pub fn is_dashboard(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while is_pid_alive(pid) && Instant::now() < deadline {
+        if session_held(DASHBOARD_CLAIM) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    session_held(DASHBOARD_CLAIM)
 }
 
 /// The pid of the process known to be this session's daemon. A `.pid` file alone names whatever now has that number;
@@ -824,7 +844,7 @@ fn daemon_version_matches(session: &str) -> bool {
 /// Stops a session's daemon. Only a process proved to be it is signalled (`owned_daemon_pid`): a pid file read on its
 /// own may name anything by now. A daemon from before sessions were held proves nothing, and goes by `close` or not at
 /// all.
-fn kill_stale_daemon(session: &str) {
+pub fn kill_stale_daemon(session: &str) {
     if let Some(pid) = owned_daemon_pid(session) {
         #[cfg(unix)]
         {
@@ -2072,6 +2092,13 @@ mod tests {
         assert_eq!(owned_daemon_pid(session), None, "a pid file nobody holds proves nothing");
         cleanup_stale_files(session);
         assert!(!get_pid_path(session).exists());
+    }
+
+    /// The dashboard's files sit beside the sessions', named for it, so no session may have that name.
+    #[test]
+    fn no_session_takes_the_dashboards_name() {
+        assert!(check_session_name(DASHBOARD_CLAIM).is_err());
+        assert!(check_session_name("dashboard-2").is_ok());
     }
 
     /// Every file a session's daemon leaves is on the one list both its exit and a stale cleanup go by.

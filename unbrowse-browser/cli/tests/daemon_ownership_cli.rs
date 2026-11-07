@@ -130,6 +130,59 @@ fn a_daemon_nobody_can_reach_is_stopped_before_a_new_one_starts() {
     wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
 }
 
+/// A process of no concern to this test's sessions, standing where a reused pid would.
+fn unrelated_process() -> Daemon {
+    Daemon(Command::new("sleep").arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+}
+
+fn run_cli(tmp: &TempDir, args: &[&str]) -> std::process::Output {
+    let mut cli = Command::new(BIN);
+    isolated(&mut cli, tmp);
+    cli.args(args).output().unwrap()
+}
+
+/// A pid file outlives its daemon, and the number comes round again. `close --all` never signals what it names unless
+/// the session's lock says that process is the daemon.
+#[test]
+fn close_all_leaves_alone_a_process_a_stale_pid_file_names() {
+    let tmp = TempDir::new().unwrap();
+    let mut unrelated = unrelated_process();
+    std::fs::write(file(&tmp, "pid"), unrelated.0.id().to_string()).unwrap();
+
+    let done = run_cli(&tmp, &["close", "--all"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+
+    thread::sleep(Duration::from_millis(200));
+    assert!(!exited(&mut unrelated), "close --all killed a process that isn't a daemon");
+    assert!(!file(&tmp, "pid").exists(), "the stale file goes, the process stays");
+}
+
+/// The daemon itself, unreachable, is still stopped: proving what it is takes nothing from it.
+#[test]
+fn close_all_stops_a_daemon_nobody_can_reach() {
+    let tmp = TempDir::new().unwrap();
+    let mut unreachable = start_ready_daemon(&tmp);
+    std::fs::remove_file(file(&tmp, "sock")).unwrap();
+
+    let done = run_cli(&tmp, &["close", "--all"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    wait_for("the unreachable daemon to stop", || exited(&mut unreachable));
+}
+
+/// `dashboard stop` goes by the same proof.
+#[test]
+fn dashboard_stop_leaves_alone_a_process_a_stale_pid_file_names() {
+    let tmp = TempDir::new().unwrap();
+    let mut unrelated = unrelated_process();
+    std::fs::write(tmp.path().join("dashboard.pid"), unrelated.0.id().to_string()).unwrap();
+
+    let done = run_cli(&tmp, &["dashboard", "stop"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+
+    thread::sleep(Duration::from_millis(200));
+    assert!(!exited(&mut unrelated), "dashboard stop signalled a process that isn't the dashboard");
+}
+
 /// `close` with no daemon has nothing to do, and says so without starting one. A daemon writes its log as it starts, so
 /// the log's absence says none did.
 #[test]

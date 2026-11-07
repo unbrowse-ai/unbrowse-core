@@ -127,6 +127,9 @@ A daemon gets 10 s on SIGTERM to save the session and close its browser; upstrea
 
 The CLI dies at the timeout, the daemon doesn't, so the message says the command may have taken effect.
 
+`close --all` and `dashboard stop` go by the same proof (`kill_stale_daemon`, `is_dashboard`): a pid file on its own is
+never signalled. The dashboard holds a claim named `dashboard`, so no session may have that name.
+
 ## A capture log counts as settled only once it is (`core/src/capture.rs`)
 
 `<session>.named` says a log needs no second reading, so it is written only after the rewrite that took its passwords
