@@ -66,6 +66,10 @@ pub struct RouteClient {
     excluded: Vec<String>,
     /// The chain a heal found and a retry proved, for the caller to keep as the route.
     healed: Option<Graph>,
+    /// The browser already running to walk in, and where pictures of a walk go, kept here so the order the builder's
+    /// calls come in doesn't matter: `with_browser` takes them up whenever it comes.
+    cdp: Option<String>,
+    frames: Option<agent_browser_core::screencast::FrameSink>,
     /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
     /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
     sign_in: Option<SignIn>,
@@ -74,7 +78,9 @@ pub struct RouteClient {
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, chrome: false, root: None, target: None, writes, judged_write: false, egress: Default::default(), excluded: Vec::new(), healed: None }
+        // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
+        let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -109,14 +115,19 @@ impl RouteClient {
     /// `target_path`), and the call is retried with the recomputed chain.
     pub fn with_root(mut self, root: &str, target_method: &str, target_path: &str) -> Self {
         self.root = Some(root.to_string());
-        // The heal walks the root, so it walks in the root's own profile, the one the route was learned in: a page
-        // of one site never runs in a profile kept for another.
-        if let (Some(b), Some(host)) = (self.browser.as_mut(), url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from))) {
+        self.walk_in_the_roots_profile();
+        self.target = Some((target_method.to_string(), target_path.to_string()));
+        self
+    }
+
+    /// The heal walks the root, so it walks in the root's own profile, the one the route was learned in: a page of one
+    /// site never runs in a profile kept for another.
+    fn walk_in_the_roots_profile(&mut self) {
+        let host = self.root.as_deref().and_then(|r| url::Url::parse(r).ok()).and_then(|u| u.host_str().map(String::from));
+        if let (Some(b), Some(host)) = (self.browser.as_mut(), host) {
             b.profile = dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned());
             b._host = host;
         }
-        self.target = Some((target_method.to_string(), target_path.to_string()));
-        self
     }
 
     /// Persists minted session values under `dir`, one JSON file per host, loaded
@@ -160,21 +171,23 @@ impl RouteClient {
         let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.browser = host.map(|host| BrowserMint {
             try_controls: false,
-            frames: None,
+            frames: self.frames.clone(),
             browser: browser.to_string(),
-            cdp_endpoint: None,
+            cdp_endpoint: self.cdp.clone(),
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
             session: own,
             profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned()),
             _host: host,
         });
+        self.walk_in_the_roots_profile();
         self
     }
 
     /// Walks in a browser already running, at its DevTools address, rather than launching one: the site's profile
     /// can only be open in one browser at a time.
     pub fn with_cdp(mut self, endpoint: Option<String>) -> Self {
+        self.cdp = endpoint.clone();
         if let Some(b) = self.browser.as_mut() {
             b.cdp_endpoint = endpoint;
         }
@@ -183,6 +196,7 @@ impl RouteClient {
 
     /// Sends pictures of a heal's walk to `sink`, for whoever watches it.
     pub fn with_frames(mut self, sink: agent_browser_core::screencast::FrameSink) -> Self {
+        self.frames = Some(sink.clone());
         if let Some(b) = self.browser.as_mut() {
             b.frames = Some(sink);
         }
@@ -943,6 +957,32 @@ mod tests {
         assert_eq!(healed(&[]).unwrap().steps.len(), 2, "the fixture's chain does reach the host");
         let refused = healed(&["tracker.example".to_string()]).unwrap_err();
         assert!(refused.contains("config.tracker.example"), "{refused}");
+    }
+
+    /// The builder's calls say what the client is, in any order: a browser named last still walks where it was told to,
+    /// and in the root's profile.
+    #[test]
+    fn a_client_is_the_same_whatever_order_it_was_built_in() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let cdp = || Some("ws://127.0.0.1:9222".to_string());
+        let late = RouteClient::new(g.clone()).with_cdp(cdp()).with_root("https://root.example/app", "GET", "list").with_browser("in-process");
+        let early = RouteClient::new(g).with_browser("in-process").with_cdp(cdp()).with_root("https://root.example/app", "GET", "list");
+        let (late, early) = (late.browser.unwrap(), early.browser.unwrap());
+        assert_eq!(late.cdp_endpoint, early.cdp_endpoint);
+        assert_eq!(late.profile, early.profile);
+        assert_eq!(late._host, "root.example");
+    }
+
+    /// A route made from someone else's body is held to their rule from the start: a caller who forgets to say so
+    /// doesn't run it as the node's own, and it gets no browser.
+    #[test]
+    fn a_foreign_step_makes_the_route_someone_elses_unless_told_otherwise() {
+        let mut g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        assert_eq!(RouteClient::new(g.clone()).egress, crate::egress::Egress::Own);
+        g.steps[0].foreign = true;
+        let client = RouteClient::new(g).with_browser("in-process");
+        assert_eq!(client.egress, crate::egress::Egress::Foreign);
+        assert!(client.browser.is_none());
     }
 
     /// The owner's login is theirs: a route that came from another node never spends it, whatever a caller hands it.
