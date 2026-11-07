@@ -10,7 +10,7 @@
 //! - **hold**: every node is a watchtower for its peers. It checks what it is handed (`chain::check_stream`) and keeps
 //!   it in a bounded store, `MAX_LINES` lines in all and `MAX_LINES_PER_PAYER` for any one payer; a node in light
 //!   mode watches for no one.
-//! - **claim**: a tower does nothing until the last stretch of a line's window (`due`, `TOWER_LEAD` before it closes),
+//! - **claim**: a tower does nothing until the last stretch of a line's window (`due`, `tower_lead` before it closes),
 //!   after the serving node's claim (once its lines are worth its gas) and the payer's backstop (half way through epoch
 //!   e + 1, `chain::backstop_due`). Then it claims whatever is still unclaimed, from its own gas, and only when the gas is no more than the lines pay out.
 //!   A line already claimed is seen spent and dropped without a transaction.
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use alloy::primitives::U256;
 use unbrowse_net::{PeerId, Standing, Towers};
 
-use crate::chain::{self, PaidLine, EPOCH};
+use crate::chain::{self, PaidLine};
 use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
 use crate::{agents, Node};
@@ -45,12 +45,14 @@ pub const MAX_LINES_PER_PAYER: usize = 512;
 pub const PART: usize = 128;
 /// How long before a line's window closes its towers claim it: the last quarter of the window's last epoch, which
 /// leaves the serving node's claim and the payer's backstop (half way through that epoch) to go first.
-pub const TOWER_LEAD: u64 = EPOCH / 4;
+pub fn tower_lead(length: u64) -> u64 {
+    length / 4
+}
 
-/// Whether a line of voucher epoch `epoch` is a tower's to claim at chain time `at`: in the last `TOWER_LEAD` of its
-/// window, which closes as epoch `epoch + 2` begins.
-pub fn due(epoch: u64, at: u64) -> bool {
-    at >= epoch.saturating_add(2).saturating_mul(EPOCH).saturating_sub(TOWER_LEAD)
+/// Whether a line of voucher epoch `epoch` is a tower's to claim at block `at`, on epochs of `length` blocks: in the last
+/// `tower_lead` of its window, which closes as epoch `epoch + 2` begins.
+pub fn due(epoch: u64, at: u64, length: u64) -> bool {
+    at >= epoch.saturating_add(2).saturating_mul(length).saturating_sub(tower_lead(length))
 }
 
 fn held_path() -> std::path::PathBuf {
@@ -79,7 +81,7 @@ pub fn held() -> Result<Vec<PaidLine>, String> {
 fn keep(lines: Vec<PaidLine>, now: u64) -> Result<(), String> {
     let _one = lock();
     let mut all = held()?;
-    all.retain(|o| o.epoch.saturating_add(1) >= now);
+    all.retain(|o| chain::claimable(o.epoch, now));
     let mut fresh: Vec<PaidLine> = Vec::new();
     for l in lines {
         match all.iter_mut().find(|o| chain::owed_key(o) == chain::owed_key(&l)) {
@@ -157,9 +159,10 @@ fn worth(lines: &[PaidLine], price: u128, usdc: impl Fn(U256) -> f64) -> bool {
 }
 
 /// `lines` split at epoch `now` into those whose window is open and the keys of those it closed on: no claim pays one of
-/// the second, so it is let go, and never counted as paying for a claim's gas.
+/// the second, so it is let go, and never counted as paying for a claim's gas. A line of an epoch the chain hasn't
+/// reached is another deployment's (`chain::claimable`), and goes with them.
 fn by_window(lines: Vec<PaidLine>, now: u64) -> (Vec<PaidLine>, Vec<(alloy::primitives::Address, alloy::primitives::Address, u64, U256)>) {
-    let (open, closed): (Vec<_>, Vec<_>) = lines.into_iter().partition(|o| o.epoch.saturating_add(1) >= now);
+    let (open, closed): (Vec<_>, Vec<_>) = lines.into_iter().partition(|o| chain::claimable(o.epoch, now));
     (open, closed.iter().map(chain::owed_key).collect())
 }
 
@@ -179,12 +182,12 @@ pub async fn claim_watched(node: &Node, when: chain::ClaimWhen) -> Result<Option
         return Ok(None);
     }
     let d = node.chain.deployed()?;
-    let at = chain::chain_time(&node.chain).await?;
+    let (at, length) = (chain::chain_block(&node.chain).await?, d.blocks_per_epoch());
     let (open, closed) = by_window(all, chain::current_epoch(&node.chain).await?);
     if !closed.is_empty() {
         forget(&closed)?;
     }
-    let due: Vec<PaidLine> = open.into_iter().filter(|o| when == chain::ClaimWhen::Now || due(o.epoch, at)).collect();
+    let due: Vec<PaidLine> = open.into_iter().filter(|o| when == chain::ClaimWhen::Now || due(o.epoch, at, length)).collect();
     if due.is_empty() {
         return Ok(None);
     }
@@ -233,7 +236,7 @@ pub async fn hand_over(node: &Node) {
     let (Ok(keys), Ok(now)) = (node.key(), chain::current_epoch(&node.chain).await) else { return };
     let mut handed: Vec<Mark> = store::read_json(&handed_path(), &unbrowse_files::HANDED);
     let before = handed.len();
-    handed.retain(|m| m.1.saturating_add(1) >= now);
+    handed.retain(|m| chain::claimable(m.1, now));
     let mut changed = handed.len() != before;
     for a in agents::list() {
         for e in [now.saturating_sub(1), now] {
@@ -354,13 +357,13 @@ mod tests {
     /// a tower only in its last quarter, with that quarter still to go before the window closes.
     #[test]
     fn a_tower_claims_only_in_the_last_stretch_of_the_window() {
-        let e = 20_000;
-        let closes = (e + 2) * EPOCH;
-        assert!(!due(e, e * EPOCH + 1), "not in the voucher's own epoch");
-        assert!(!due(e, (e + 1) * EPOCH), "nor when the payer's claim goes");
-        assert!(!due(e, (e + 1) * EPOCH + EPOCH / 2), "nor when the serving node's does");
-        assert!(due(e, closes - TOWER_LEAD), "but in the last stretch");
-        const { assert!(TOWER_LEAD >= EPOCH / 8, "with hours left to get the claim in") };
+        let (e, length) = (20_000, 172_800);
+        let closes = (e + 2) * length;
+        assert!(!due(e, e * length + 1, length), "not in the voucher's own epoch");
+        assert!(!due(e, (e + 1) * length, length), "nor when the payer's claim goes");
+        assert!(!due(e, (e + 1) * length + length / 2, length), "nor when the serving node's does");
+        assert!(due(e, closes - tower_lead(length), length), "but in the last stretch");
+        assert!(tower_lead(length) >= length / 8, "with hours left to get the claim in");
     }
 
     /// A hand-over's lines that pay one of this node's own listings are its receipts, kept as its own; the rest are
@@ -477,11 +480,11 @@ mod tests {
         }
     }
 
-    /// Sets the chain's next block to `at` and mines it.
-    async fn mine_at(at: u64) {
+    /// Mines the chain up to block `at`.
+    async fn mine_to(at: u64) {
         let p = ProviderBuilder::new().connect_http(chain::url());
-        let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        let head = p.get_block_number().await.unwrap();
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (alloy::primitives::U256::from(at - head),)).await.unwrap();
     }
 
     /// a lists an entry and serves its body; b pays for five uses of it, claims the first three itself, hands its
@@ -592,15 +595,16 @@ mod tests {
         assert!((a_mid - a_before - 3.0 * 0.075).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
         // The payer's turn and the server's pass: the tower waits.
-        c.on(move |_| async move { mine_at((epoch + 1) * EPOCH + EPOCH / 2 + 60).await });
+        let length = chain::DEVNET_EPOCH_BLOCKS;
+        c.on(move |_| async move { mine_to((epoch + 1) * length + length / 2 + 60).await });
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Worth(0.1)).await.unwrap() }).is_none(), "nothing before the last stretch");
         // The last stretch, before the window closes.
-        let at = (epoch + 2) * EPOCH - TOWER_LEAD + 60;
-        c.on(move |_| async move { mine_at(at).await });
+        let at = (epoch + 2) * length - tower_lead(length) + 60;
+        c.on(move |_| async move { mine_to(at).await });
         let tx = c.on(|n| async move { claim_watched(&n, ClaimWhen::Worth(0.1)).await.unwrap() });
         assert!(tx.is_some(), "the tower claims what b left");
-        let closes = (epoch + 2) * EPOCH;
-        assert!(c.on(|n| async move { chain::chain_time(&n.chain).await.unwrap() }) < closes, "inside the window");
+        let closes = (epoch + 2) * length;
+        assert!(c.on(|n| async move { chain::chain_block(&n.chain).await.unwrap() }) < closes, "inside the window");
         assert!(c.watching().is_empty(), "the claimed lines and the spent ones are let go");
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Now).await.unwrap() }).is_none(), "nothing is claimed twice");
 

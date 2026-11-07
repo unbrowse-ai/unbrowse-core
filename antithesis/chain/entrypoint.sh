@@ -63,6 +63,10 @@ if [ ! -f "$STATE/setup-done" ]; then
   mkdir -p "$home"
   printf '%s' "${PLATFORM_KEY#0x}" > "$home/root.key"
   chmod 600 "$home/root.key"
+  # An epoch here, in blocks (R1.28): few, so a day passes in a moment. Past epoch 0, as every chain Settlement runs on is.
+  mkdir -p "$home/networks"
+  printf '{"network":"arc-testnet","chain_id":5042002,"epoch_blocks":7200,"existing":{"usdc":"%s"}}' "$USDC" > "$home/networks/arc-testnet.json"
+  cast rpc --rpc-url "$RPC" anvil_mine 0x1c20 >/dev/null
   UNBROWSE_HOME="$home" UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC="$RPC" unbrowse-node chain deploy --pool 1000 1000
   # The built-in file reads registrations from Arc testnet's own height; this chain starts at block 0.
   jq '.registry_from = 0' "$home/networks/arc-testnet.json" > "$STATE/arc-testnet.json"
