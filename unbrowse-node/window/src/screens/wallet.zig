@@ -187,20 +187,37 @@ fn bond(a: *App, c: *ui.Context, w: types.Wallet) void {
 /// Advanced: withdrawing from the Settlement deposit, which takes two days. The main path never offers it.
 fn withdrawPanel(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
-    const withdraw_ready = w.pending_withdrawal > 0 and w.epoch >= w.withdraw_epoch;
-    const p = look.panel(c, "Withdraw from the deposit", if (w.pending_withdrawal > 0) c.print("{s} USDC leaving{s}", .{ fmt.usdc(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "");
+    const withdraw_ready = withdrawReady(w);
+    const p = look.panel(c, "Withdraw from the deposit", if (w.pending_withdrawal > 0) c.print("{s} USDC leaving{s}", .{ fmt.usdc(fa, leaving(w)), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    look.body(c, "A withdrawal completes two days after you ask, so no agent's payment is left without funds. Once you're signed in, it goes to your account. USDC you bought by card is meant to be spent on calls.");
+    look.body(c, "A withdrawal completes two days after you ask, so no agent's payment is left without funds. It goes to your linked wallet; with none linked, it stays at this node's own address. USDC you bought by card is meant to be spent on calls.");
+    if (leaving(w) < w.pending_withdrawal) look.status(c, .warn, c.print("Agents' payments used part of the deposit since you asked: {s} USDC is what's left to go, not the {s} you asked for.", .{ fmt.usdc(fa, leaving(w)), fmt.usdc(fa, w.pending_withdrawal) }));
     const r2 = ui.div(c).row().gap(8);
     defer r2.end();
     if (look.secondary(c, "Move to the deposit", .{ .disabled = w.held <= 0 })) openMove(a, .deposit, w);
-    if (look.secondary(c, "Ask to withdraw", .{ .disabled = w.deposit <= 0 })) openMove(a, .withdraw, w);
+    if (look.secondary(c, "Ask to withdraw", .{ .disabled = askable(w) <= 0 })) openMove(a, .withdraw, w);
     if (withdraw_ready and look.primary(c, "Complete withdrawal", .{ .loading = a.store.isBusy("withdraw") })) a.store.act(.generic, "withdraw", "withdraw", "{}");
     const dev = if (a.store.get(.node_info)) |i| i.dev else false;
     if (dev and look.ghost(c, "Advance a day (devnet)", .{ .size = .sm })) a.store.act(.generic, "day", "advance_day", "{}");
+}
+
+/// Whether a withdrawal asked for can be completed now.
+fn withdrawReady(w: types.Wallet) bool {
+    return w.pending_withdrawal > 0 and w.epoch >= w.withdraw_epoch;
+}
+
+/// The most a new request can ask for: the contract takes only what isn't already leaving (`requestWithdraw`).
+fn askable(w: types.Wallet) f64 {
+    return @max(0, w.deposit - w.pending_withdrawal);
+}
+
+/// What completing pays: claims made meanwhile can draw the deposit below what was asked for, and only what is left goes
+/// (`withdraw`).
+fn leaving(w: types.Wallet) f64 {
+    return @min(w.pending_withdrawal, w.deposit);
 }
 
 /// The bond, said plainly (spec §74.3, §85: the bond is the UNB a listing wallet stakes on routes behind its identity).
@@ -593,7 +610,7 @@ fn moveText(m: Move) MoveText {
 fn maxOf(m: Move, w: types.Wallet) ?f64 {
     return switch (m) {
         .deposit => w.held, // deposit is USDC
-        .withdraw => w.deposit,
+        .withdraw => askable(w),
         .faucet => null,
     };
 }
@@ -635,6 +652,13 @@ fn moveDialog(a: *App, c: *ui.Context) void {
         f.end();
     }
     if (too_much) look.failText(c, "That's more than you have.");
+    // A new request moves the date of everything already leaving (`requestWithdraw` sets it for the whole amount).
+    if (a.move == .withdraw and w.pending_withdrawal > 0) {
+        look.status(c, .warn, if (withdrawReady(w))
+            c.print("{s} USDC is ready to complete now. Asking again starts the two days over for all of it: complete it first.", .{fmt.usdc(fa, leaving(w))})
+        else
+            c.print("{s} USDC is already leaving. Asking again adds to it and starts the two days over for all of it.", .{fmt.usdc(fa, leaving(w))}));
+    }
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = footer(c);
