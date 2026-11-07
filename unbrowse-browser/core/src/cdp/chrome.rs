@@ -3196,6 +3196,7 @@ exec sleep 60
             pgid: None,
             #[cfg(target_os = "linux")]
             xvfb: None,
+            hold: None,
         };
         process.preserve_for(Duration::from_millis(120));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
