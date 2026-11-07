@@ -1818,7 +1818,8 @@ fn only_a_write_or_a_goal_with_no_page_ends_on_an_error() {
 fn an_answer_is_read_the_same_way_whichever_route_gave_it() {
     let mut route = store::Route::from_graph("r".into(), "list items".into(), "https://shop.example/".into(), serde_json::from_value(json!({ "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "fields": [], "needs_browser": false }], "provisional": false })).unwrap()).unwrap();
     let subject = vec!["bitcoin".to_string()];
-    let ask = |subject| Asked { url: "https://shop.example/coins/bitcoin", goal: "list items", subject, reworded: false, sibling: false };
+    let none = HashMap::new();
+    let ask = |subject| Asked { url: "https://shop.example/coins/bitcoin", goal: "list items", subject, reworded: false, sibling: false, given: &none };
     let failed = json!({ "ok": false, "error": "the site answered 500" });
     let empty = json!({ "ok": true, "data": { "items": [] } });
     let others = json!({ "ok": true, "data": [{ "name": "ether" }, { "name": "dogecoin" }] });
@@ -1833,4 +1834,29 @@ fn an_answer_is_read_the_same_way_whichever_route_gave_it() {
     route.write = true;
     assert_eq!(unanswered(&failed, &route, &ask(&[])), None, "a write may have landed");
     assert_eq!(unanswered(&page, &route, &ask(&subject)), None, "and is never tried another way for what it answered");
+}
+
+/// A call whose answer says the walk's search and nothing of the one asked answered the walk, whatever its status: some
+/// value of the walk's rode along where no input reaches it (a next-page cursor that carries the old search).
+#[test]
+fn an_answer_that_says_only_the_walks_search_answered_the_walk() {
+    let mut r = route("stale", "shop.example", "search listings", &["q"]);
+    r.inputs[0].default = Some("macbook air".into());
+    let asked = HashMap::from([("q".to_string(), "ipad mini".to_string())]);
+    let stale = json!({"results": [{"title": "MacBook Air M2 13"}, {"title": "macbook air 2020"}]});
+    let fresh = json!({"results": [{"title": "iPad Mini 6"}, {"title": "MacBook Air sleeve for iPad"}]});
+    assert!(goal::answers_the_walk(&r, &asked, &stale));
+    assert!(!goal::answers_the_walk(&r, &asked, &fresh));
+    let same = HashMap::from([("q".to_string(), "macbook air".to_string())]);
+    assert!(!goal::answers_the_walk(&r, &same, &stale), "the walk's own value is no new ask");
+}
+
+/// Two answers that differ only in the words asked are the same answer: the route never heard the value.
+#[test]
+fn two_answers_differing_only_in_the_asked_words_are_one() {
+    let a = json!({"title": "Results for kindle", "items": [{"name": "Lamp shade brass"}, {"name": "Garden chair"}]});
+    let b = json!({"title": "Results for coffee", "items": [{"name": "Lamp shade brass"}, {"name": "Garden chair"}]});
+    let c = json!({"title": "Results for coffee", "items": [{"name": "Coffee grinder burr"}, {"name": "Espresso cups"}]});
+    assert!(goal::same_answer(&a, &b, &["kindle", "coffee"]));
+    assert!(!goal::same_answer(&a, &c, &["kindle", "coffee"]));
 }

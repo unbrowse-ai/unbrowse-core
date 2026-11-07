@@ -81,12 +81,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
             continue;
         }
+        let asked = inputs.clone();
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
         if came_back_empty(&called, &route, &url) {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
         let this = match called {
-            Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling }) {
+            Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
                 None => return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })),
                 Some(why) => fail(why),
             },
@@ -169,13 +170,26 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         other => other,
     };
+    // A route is kept for what it does with a value it wasn't learned on: one that answers a second value as it answered
+    // the first takes nothing from it, and would answer every later ask with the walk's. The page is handed over.
+    let learned = match learned {
+        Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone())).await {
+            Some(name) => {
+                let _ = store::drop_learned(&route.id);
+                Err(format!("the call the page makes answers the same whatever {name} is, so it can't do another value: drive the page").into())
+            }
+            None => Ok((route, by)),
+        },
+        other => other,
+    };
     // A route just learned answers as a stored one does: the walk saw the call answer once, on the walk's terms, and
     // its answer to this ask is read the same way before anyone is told it worked. One that doesn't answer stays kept,
     // as a stored one that failed does, and takes no older route's place.
     let learned = match learned {
         Ok((route, by)) => {
             let inputs = inputs_for(&route, &url, body.inputs);
-            let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false };
+            let given = inputs.clone();
+            let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
             let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
             if came_back_empty(&called, &route, &url) {
                 called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
@@ -250,6 +264,8 @@ pub(super) struct Asked<'a> {
     pub(super) reworded: bool,
     /// The route was found on another page of the same collection.
     pub(super) sibling: bool,
+    /// The inputs the call was given.
+    pub(super) given: &'a HashMap<String, String>,
 }
 
 /// Whether a read is worth one more call before anything else is tried: a page's own state sometimes ships without its
@@ -278,6 +294,15 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     // next) is not this page's answer.
     if ok && !ask.subject.is_empty() && records(data) && !learn::data_names(data, ask.subject) {
         return Some(json!("its answer lists other things, never this page's"));
+    }
+    // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
+    // site's status says: some value of the walk's rode along where no input reaches it.
+    if ok && page && answers_the_walk(route, ask.given, data) {
+        return Some(json!("it answered what the walk asked, not what this page asks"));
+    }
+    // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
+    if ok && page && !route.judged.fields && !holds_goal(data, ask.goal) {
+        return Some(json!("its answer doesn't hold what this goal asks for"));
     }
     // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
     if ok && !route.judged.fields && page && !has_value(data) {
@@ -557,6 +582,70 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
         }
     }
     r
+}
+
+/// A word for a value no route was learned on: any list or search answers it with something else, or says it found nothing.
+const SECOND_VALUE: [&str; 2] = ["coffee", "london"];
+
+/// The input a route takes its caller's value by, and a value to try it with: the longest that isn't a flag, a date or a
+/// number, and that reaches the answer. A value the page itself offers comes first.
+fn second_value(route: &store::Route, given: &HashMap<String, String>) -> Option<(String, String)> {
+    let plain = |v: &str| !unbrowse_learn::slots::bound_by_key(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
+    let input = route
+        .inputs
+        .iter()
+        .filter(|i| !i.secret && !i.optional && unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
+        .filter_map(|i| given.get(&i.name).or(i.default.as_ref()).filter(|v| plain(v)).map(|v| (i, v)))
+        .max_by_key(|(_, v)| v.chars().count())?;
+    let (i, was) = input;
+    let offered = i.options.iter().map(|o| o.value.clone()).find(|o| o != was && !o.to_lowercase().contains(&was.to_lowercase()));
+    let word = SECOND_VALUE.iter().find(|w| !was.to_lowercase().contains(**w)).map(|w| w.to_string());
+    offered.or(word).map(|v| (i.name.clone(), v))
+}
+
+/// Whether two answers say the same thing, the words of the values asked for aside.
+pub(super) fn same_answer(a: &Value, b: &Value, asked: &[&str]) -> bool {
+    let words = |v: &Value| -> std::collections::BTreeSet<String> {
+        let text = v.to_string().to_lowercase();
+        let skip: Vec<String> = asked.iter().flat_map(|a| a.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(String::from).collect::<Vec<_>>()).collect();
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4 && !skip.iter().any(|s| s == w)).map(String::from).collect()
+    };
+    let (x, y) = (words(a), words(b));
+    let both = x.intersection(&y).count();
+    let all = x.union(&y).count();
+    all > 0 && both * 100 >= all * 95
+}
+
+/// The input of `route` a second value changes nothing of, when a call with one answers as the first did and never says
+/// it. A call that fails says nothing either way: a site may refuse a value that isn't one of its own.
+async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>) -> Option<String> {
+    let (name, value) = second_value(route, given)?;
+    let first = do_call_fields(node, a, route.id.clone(), given.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+    let was_of = |n: &str| given.get(n).or(route.inputs.iter().find(|i| i.name == n).and_then(|i| i.default.as_ref())).cloned();
+    let was = was_of(&name).unwrap_or_default();
+    // The same value the page was asked for may ride in more than one place (a path piece and a query key): each moves.
+    let mut other = given.clone();
+    for i in &route.inputs {
+        if i.name == name || was_of(&i.name).is_some_and(|v| v.eq_ignore_ascii_case(&was)) {
+            other.insert(i.name.clone(), value.clone());
+        }
+    }
+    let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+    let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
+    let stale = answers_the_walk(route, &other, &second["data"]);
+    (stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, &value]))).then_some(name)
+}
+
+/// Whether `data` answers the walk rather than this call: an input was given a new value, the answer says the old one,
+/// and it says no word of the new one. A value too short to say anything by itself is passed over.
+pub(super) fn answers_the_walk(route: &store::Route, given: &HashMap<String, String>, data: &Value) -> bool {
+    let text = data.to_string().to_lowercase();
+    let words = |v: &str| v.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3).map(str::to_lowercase).collect::<Vec<_>>();
+    route.inputs.iter().any(|i| {
+        let (Some(was), Some(now)) = (i.default.as_deref(), given.get(&i.name)) else { return false };
+        let (old, new) = (words(was), words(now));
+        was != now && !old.is_empty() && !new.is_empty() && old.iter().all(|w| text.contains(w.as_str())) && !new.iter().any(|w| text.contains(w.as_str()))
+    })
 }
 
 /// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).

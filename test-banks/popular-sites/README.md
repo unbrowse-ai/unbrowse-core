@@ -46,6 +46,10 @@ does not infer the visitor's location or the site's legal domicile.
   trip.com and lazada.com came from the Eden report of that date and check its
   findings: the adults/group_adults constant, the route stored with no inputs, the
   SSE flight list, and the ajax parameter the stored route lost.
+  The 2026-11-07 cases for www.google.com (flights), carousell.sg, amazon.com and
+  opentable.sg complete the report's ten sites: a sentence query the site breaks
+  into parts, a next-page cursor that carried the walk's search into every later
+  one, an answer that held only its own search parameters, and a door that refuses.
 - `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
   separate fresh, replay, and site-specific authenticated route tests. The
   [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records

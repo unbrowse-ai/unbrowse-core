@@ -654,7 +654,12 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
     if let Some(step) = graph.steps.last_mut() {
         readings.iter().for_each(|r| unbrowse_learn::paging::apply(step, r));
         // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
+        // So do the calls before it in the chain: the page sent them too, with nothing done on it.
         step.on_load = on_load && (200..300).contains(&target.status) && target.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && !target.echoes_its_request();
+    }
+    if on_load {
+        let before = graph.steps.len().saturating_sub(1);
+        graph.steps[..before].iter_mut().filter(|s| (200..300).contains(&s.status)).for_each(|s| s.on_load = true);
     }
     let write = graph.steps.last().is_some_and(unbrowse_learn::ledger::writes);
     if let Some(why) = unbrowse_learn::answer::not_an_answer(&target, write) {
@@ -1035,6 +1040,18 @@ fn says_back(e: &Exchange, value: &str) -> bool {
     !v.is_empty() && e.response_body.as_deref().is_some_and(|b| b.to_lowercase().contains(&v))
 }
 
+/// Whether a call's answer says none of the words (three letters or more) of the values asked. Values with no such
+/// word (a date, a number) say nothing either way, and when none has one, nothing is said.
+fn never_says_a_word(e: &Exchange, asked: &[String]) -> bool {
+    let words: Vec<String> = asked
+        .iter()
+        .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>())
+        .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+        .collect();
+    let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+    !words.is_empty() && !body.is_empty() && !words.iter().any(|w| body.contains(w.as_str()))
+}
+
 /// The words of a call's path: each piece split at its punctuation and its case changes (`/api/v1/getMarket_v2` is
 /// api, v1, get, market, v2).
 fn path_words(path: &str) -> Vec<String> {
@@ -1180,6 +1197,12 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // back, is about the page the search ran on (its ad slot, its settings).
     if !wants_one(goal) && !asked.is_empty() && h.records < 2 && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && !asked.iter().any(|v| says_back(e, v)) {
         return Some(format!("its answer is {} records and never says back \"{}\"", h.records, asked.join("\" or \"")));
+    }
+    // A list a search answers says something of what was searched, somewhere in it: its titles, the place it searched,
+    // the words it matched. A list that says not one word of it (a strip of featured items, a banner's cards) answers
+    // whatever was searched the same, and a route made of it would hand every search that strip.
+    if !wants_one(goal) && !e.is_main_document() && never_says_a_word(e, asked) {
+        return Some(format!("its answer never says a word of \"{}\"", asked.join("\" or \"")));
     }
     if short_for_a_list(&h, goal, asked) && !e.is_main_document() {
         return Some(format!("its answer is {} records, not a list", h.records));
@@ -1522,7 +1545,8 @@ fn model_rows(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String
                 mime: e.response_mime.clone(),
                 resource_type: e.resource_type.clone().unwrap_or_default(),
                 status: c.status,
-                carries: e.url.query_pairs().map(|(k, _)| k.to_string()).take(12).collect(),
+                carries: unbrowse_learn::judge::carried_names(e),
+                shape: e.json_body().map(|v| unbrowse_learn::judge::shape_of(&v)).unwrap_or_default(),
                 answers: c.keys.clone(),
                 bytes: c.bytes,
                 records: h.records,
@@ -4211,6 +4235,22 @@ $(document).ready(function() {
         let state = serde_json::json!({"Search": {"results": (0..40).map(|i| card(&format!("iPhone 15 {i}GB"), "S$650")).collect::<Vec<_>>()}});
         let page = walked("GET", "https://www.market.example/search/iphone%2015/", &format!(r#"<html><body><script id="state" type="application/json">{state}</script></body></html>"#), true);
         assert_eq!(picked(url, goal, vec![page, widget]).as_deref(), Ok("GET /search/iphone%2015/"));
+    }
+
+    /// The same widget with the page's own search out of the walk: it sends the search and answers priced records, and
+    /// says not one word of what was searched. It answers every search the same, so it is no route for this one.
+    #[test]
+    fn a_list_that_says_no_word_of_the_search_is_not_its_answer() {
+        let url = "https://www.market.example/search/iphone%2015";
+        let goal = "search listings for a product, return listing title and price";
+        let widget = serde_json::json!({"results": (0..12).map(|i| card(&format!("Phone {i}"), "S$828")).collect::<Vec<_>>()});
+        let mut widget = walked("POST", "https://www.market.example/api/certified-search/", &widget.to_string(), false);
+        widget.request_body = Some(r#"{"query":"iphone 15"}"#.into());
+        let page = walked("GET", "https://www.market.example/search/iphone%2015/", "<html><body><div id=app></div></body></html>", true);
+        assert!(picked(url, goal, vec![page, widget.clone()]).is_err());
+        assert!(never_says_a_word(&widget, &["iphone 15".to_string()]));
+        assert!(!never_says_a_word(&widget, &["phone".to_string()]));
+        assert!(!never_says_a_word(&widget, &["2026-12-10".to_string()]), "a date has no word to say");
     }
 
     /// A page's address asks for a locale and a tab as well as the search. A site's header call sends the locale, and its
