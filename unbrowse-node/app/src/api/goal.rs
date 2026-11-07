@@ -302,7 +302,7 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     }
     // A list that says not one word of what this call asks for (a strip of featured cards, fares with every place left
     // out) answers every search the same, and its caller can't tell it answers this one.
-    if ok && page && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url) {
+    if ok && page && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
         return Some(json!("its answer never says a word of what this page asks for"));
     }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
@@ -684,11 +684,16 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
 /// Whether `data` says none of the words (three letters or more, letters only) of the values a call was given and its
 /// page's address asks for. Values with no such word (a date, a number, a code of two) say nothing either way, and when
 /// none has one, nothing is said.
-pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url: &str) -> bool {
+pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url: &str, path: &str) -> bool {
+    // A word the site names its pages or its call by (`search` in `/search/iphone 15/`, `/certified-search`) is the
+    // site's, not the ask: its answers say it whatever was asked.
+    let path = path.to_lowercase();
+    let pieces: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(str::to_lowercase).collect())).unwrap_or_default();
     let asked = given.values().cloned().chain(page_values(url));
     let words: Vec<String> = asked
         .flat_map(|v| v.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect::<Vec<_>>())
         .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+        .filter(|w| !path.contains(w.as_str()) && !pieces.contains(w))
         .collect();
     let text = data.to_string().to_lowercase();
     // An empty list says nothing either way: the site may hold nothing for the ask.

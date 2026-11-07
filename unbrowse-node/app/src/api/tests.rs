@@ -1855,16 +1855,16 @@ fn an_answer_that_says_only_the_walks_search_answered_the_walk() {
 /// answers any search alike; one that names the search once, or values with no word to say, are another matter.
 #[test]
 fn a_list_that_says_no_word_of_the_ask_is_not_its_answer() {
-    let given: HashMap<String, String> = [("part1".to_string(), "iphone 15".to_string())].into();
-    let strip = json!({"results": [{"price": "876.33", "id": "P126967"}, {"price": "728.00", "id": "P203534"}]});
-    assert!(goal::says_none_asked(&strip, &given, "https://www.market.example/search/iphone%2015/"));
+    let given: HashMap<String, String> = [("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())].into();
+    let strip = json!({"results": [{"price": "876.33", "id": "P126967", "from": "certified-search"}, {"price": "728.00", "id": "P203534"}]});
+    assert!(goal::says_none_asked(&strip, &given, "https://www.market.example/search/iphone%2015/", "/api/certified-search"));
     let named = json!({"results": [{"price": "S$999", "title": "iPhone 15 Pro 256gb"}]});
-    assert!(!goal::says_none_asked(&named, &given, "https://www.market.example/search/iphone%2015/"));
+    assert!(!goal::says_none_asked(&named, &given, "https://www.market.example/search/iphone%2015/", "/api/certified-search"));
     let fares = json!({"fares": [{"price": 176.6, "flightNo": "MU546"}]});
     let none = HashMap::new();
-    assert!(goal::says_none_asked(&fares, &none, "https://air.example/flights?dcity=sin&acity=tyo&ddate=2026-12-10"));
-    assert!(!goal::says_none_asked(&fares, &none, "https://air.example/flights?ddate=2026-12-10&n=2"), "a date has no word to say");
-    assert!(!goal::says_none_asked(&json!({"items": [], "total": 0}), &given, "https://www.market.example/search/iphone%2015/"), "an empty list says nothing");
+    assert!(goal::says_none_asked(&fares, &none, "https://air.example/flights?dcity=sin&acity=tyo&ddate=2026-12-10", "/api/certified-search"));
+    assert!(!goal::says_none_asked(&fares, &none, "https://air.example/flights?ddate=2026-12-10&n=2", "/api/certified-search"), "a date has no word to say");
+    assert!(!goal::says_none_asked(&json!({"items": [], "total": 0}), &given, "https://www.market.example/search/iphone%2015/", "/api/certified-search"), "an empty list says nothing");
 }
 
 /// Two answers that differ only in the words asked are the same answer: the route never heard the value.
