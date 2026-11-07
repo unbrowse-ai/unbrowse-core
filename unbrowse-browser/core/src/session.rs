@@ -941,9 +941,10 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
 
     let walked = walk_tab(&client, &session_id, &mut chrome, &opts).await;
     // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
-    // each. Only a door left for a person to pass keeps its tab open.
+    // each. Only a door left for a person to pass keeps its tab open: a plain refusal or a page that never answered
+    // shows them nothing to do.
     if let Some(id) = own_tab {
-        if !walked.as_ref().is_err_and(|e| e.starts_with("mint unresolved (")) {
+        if !walked.as_ref().is_err_and(|e| e.starts_with("mint unresolved (challenge)")) {
             let _ = client.send_command("Target.closeTarget", Some(serde_json::json!({ "targetId": id })), None).await;
         }
     }
@@ -1324,8 +1325,10 @@ async fn walk_tab(
                     Next::Stop => "the page never answered, so the site refused nothing: the browser is closed and its profile stays as it was".to_string(),
                 }
             }
-        } else {
+        } else if state == "challenge" {
             "attached browser left open for verification".to_string()
+        } else {
+            "the walk's tab is closed: it had nothing on it for a person to do".to_string()
         };
         return Err(format!("mint unresolved ({state}); {handoff}"));
     }
