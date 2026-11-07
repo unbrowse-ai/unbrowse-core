@@ -863,6 +863,8 @@ pub fn read_activity(limit: usize) -> Vec<Activity> {
 pub struct Settings {
     pub map_while_browsing: bool,
     pub hold_routes: bool,
+    /// Read by nothing. It stays in the file because a node older than this one requires it, and an update can go back to
+    /// one: without it that node couldn't read the owner's settings.
     pub signed_in_calls: bool,
     pub paused: bool,
     pub api_port: u16,
@@ -1302,9 +1304,69 @@ pub fn save_settings(s: &Settings) -> Result<(), String> {
     write_json(&settings_path(), &unbrowse_files::SETTINGS, s)
 }
 
+/// Held while `settings.json` is read and written back, across processes (the running node and a command in a shell):
+/// one reads, changes a field and writes the whole file, so a write that started before the owner's `share off` and
+/// ended after it would put the old value back. Take it before `load_settings`. One process's two writers each open the
+/// file, so the lock holds between them too.
+pub struct SettingsHeld(fs::File);
+
+/// Takes the lock on the settings, waiting for whoever holds it. A holder only reads and writes one small file, so a wait
+/// this long means a holder went on to something else (a command calling the running node, which wants the lock too): the
+/// caller then goes ahead unlocked, as every write did before, rather than hang.
+pub fn settings_held() -> Result<SettingsHeld, String> {
+    let _ = fs::create_dir_all(home());
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(home().join("settings.lock")).map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(SettingsHeld(f)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+impl Drop for SettingsHeld {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(test)]
 mod max_fetch_tests {
     use super::*;
+
+    /// Two writers of the file, each changing its own field: neither undoes the other. Without the lock most of these go
+    /// missing, the way a pass of the running node put back what `share off` had just turned off.
+    #[test]
+    fn two_writers_of_the_settings_never_undo_each_other() {
+        let home = scratch_home("settings-writers");
+        save_settings(&Settings { list_per_day: Some(0), max_fetch_usdc: 0.0, ..Settings::default() }).unwrap();
+        let writers: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|which| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    use_home(&home);
+                    for _ in 0..40 {
+                        let _held = settings_held().unwrap();
+                        let mut s = load_settings();
+                        std::thread::yield_now();
+                        match which {
+                            0 => s.list_per_day = s.list_per_day.map(|n| n + 1),
+                            _ => s.max_fetch_usdc += 1.0,
+                        }
+                        save_settings(&s).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let s = load_settings();
+        assert_eq!((s.list_per_day, s.max_fetch_usdc), (Some(40), 40.0));
+    }
 
     /// A settings file written before the per-fetch maximum reads it as the default, and keeps everything else it says.
     #[test]

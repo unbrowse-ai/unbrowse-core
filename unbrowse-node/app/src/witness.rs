@@ -561,6 +561,7 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         ["witness", v @ ("on" | "off")] => {
+            let _held = store::settings_held();
             let mut s = store::load_settings();
             s.witness = *v == "on";
             if let Err(e) = store::save_settings(&s) {
