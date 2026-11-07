@@ -384,6 +384,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Unbonded(address indexed identity, uint256 amount);
     event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
+    /// @notice `entryId` came back into the live set (`relistEntry`): the event that undoes an `EntryDelisted` or `Left`
+    ///         for readers of the record, who otherwise read the entry as ended for good.
+    event EntryRelisted(bytes32 indexed entryId, address indexed contributor);
     event Released(address indexed identity, bytes32 indexed id, uint256 amount);
     /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
     ///         free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2).
@@ -1072,6 +1075,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (_isLive(e)) revert EntryNotLive();
         _list(e, msg.sender);
         _count(msg.sender, _routeOf(e, entryId), true);
+        emit EntryRelisted(entryId, msg.sender);
     }
 
     /// @notice Takes the entry out of the live set. Its one bond stands behind every entry, so delisting unbonds
@@ -1090,13 +1094,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return e.live && e.tenure == _bond[e.contributor].tenure;
     }
 
+    /// @notice An entry as a client reads it. `live` is false for an entry no line can be paid on: its contributor may
+    ///         relist after a leak proof, but a takedown holds for good (R6.36), and a client that read it live would pay
+    ///         for a body whose every claim reverts, leaving its server unpaid. `RouteStakes.takenDown` keys by
+    ///         contributor and route; a node's own record of a takedown keys by body, so this is what it reads for the rest.
     function entry(bytes32 entryId)
         external
         view
         returns (address contributor, bytes32 domainHash, uint256 fee, bool live)
     {
         Entry storage e = _entries[entryId];
-        return (e.contributor, e.domainHash, feeOf[e.contributor], _isLive(e));
+        contributor = e.contributor;
+        live = _isLive(e) && !stakes.takenDown(keccak256(abi.encode(contributor, _routeOf(e, entryId))));
+        return (contributor, e.domainHash, feeOf[contributor], live);
     }
 
     /// @notice The route an entry serves, whose pool its lines feed and whose verifiers they check (R6.25, R6.27).
