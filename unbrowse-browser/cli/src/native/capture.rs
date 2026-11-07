@@ -65,8 +65,10 @@ fn answered_but_unread<'a>(entries: impl Iterator<Item = (&'a str, Option<i64>, 
 /// closing). Written requests leave memory unless a HAR recording is also running.
 pub fn flush(state: &mut DaemonState, all: bool) {
     apply_queued(state);
-    if !state.har_explicit {
-        let unread = answered_but_unread(state.har_entries.iter().map(|e| (e.request_id.as_str(), e.status, e.answered_at())), now_secs(), all);
+    // A recording keeps its entries, so one it has written stays beside the rest: the final flush skips those by id.
+    if !state.har_explicit || all {
+        let waiting = state.har_entries.iter().filter(|e| !state.har_logged.contains(&e.request_id));
+        let unread = answered_but_unread(waiting.map(|e| (e.request_id.as_str(), e.status, e.answered_at())), now_secs(), all);
         if let Some(log) = state.capture.as_mut() {
             unread.iter().for_each(|id| log.queue(id));
         }
@@ -76,6 +78,7 @@ pub fn flush(state: &mut DaemonState, all: bool) {
     for request_id in due {
         let Some(pos) = state.har_entries.iter().rposition(|e| e.request_id == request_id) else { continue };
         let entry = if state.har_explicit {
+            state.har_logged.insert(request_id);
             state.har_entries[pos].clone()
         } else {
             let entry = state.har_entries.remove(pos);
@@ -421,6 +424,25 @@ mod unread_tests {
         assert_eq!(typed_text("keyboard", &json!({ "subaction": "type", "text": "v" })), Some(("v", None)));
         assert_eq!(typed_text("inserttext", &json!({ "text": "v" })), Some(("v", None)));
         assert_eq!(typed_text("click", &json!({ "selector": "#a" })), None);
+    }
+
+    /// A recording's end writes what the walk hasn't had yet, and each entry once: the recording keeps its entries, so
+    /// nothing else stops the next flush writing them again.
+    #[test]
+    fn a_recording_ending_writes_each_of_its_entries_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = DaemonState::new();
+        state.capture = CaptureLog::open_in(dir.path(), "walk");
+        state.har_explicit = true;
+        state.har_entries.push(crate::native::actions::test_har_entry("answered", Some(200)));
+        state.har_entries.push(crate::native::actions::test_har_entry("in-flight", None));
+
+        flush(&mut state, true);
+        flush(&mut state, true);
+
+        let log = std::fs::read_to_string(dir.path().join("walk.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("answered"), "{log}");
     }
 
     /// A call whose answer nobody read is written once it has waited, or as the session closes; one with no answer yet,
