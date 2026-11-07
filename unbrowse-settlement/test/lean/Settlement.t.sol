@@ -136,6 +136,7 @@ contract LeanSettlementTest is Test {
     function setUp() public {
         // The test zone's signatures are valid around this time.
         vm.warp(TestZone.T);
+        vm.roll(TestZone.T); // epochs count blocks (R1.28); block and clock start level, so an epoch reads as it always has
         unb = new UNB();
         usdc = new USDC(_usdcDecimals());
         pool = _seededPool(usd(SEED), SEED);
@@ -280,7 +281,7 @@ contract LeanSettlementTest is Test {
     }
 
     function _warpEpochs(uint64 n) internal {
-        vm.warp(block.timestamp + uint256(n) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(n) * EPOCH);
     }
 
     function _holders(address a, address b) internal pure returns (address[] memory h) {
@@ -944,7 +945,7 @@ contract LeanSettlementTest is Test {
     /// Terms raised and lowered again within an epoch: that epoch's vouchers keep the highest.
     function test_reauthorize_keepsTheMostGenerousTermsOfTheEpoch() public {
         _authorize(payer, agent, usd(30 ether), 0);
-        _authorize(payer, agent, usd(5 ether), uint64(block.timestamp + 10));
+        _authorize(payer, agent, usd(5 ether), uint64(vm.getBlockNumber() + 10));
         Signed memory x = _signed();
         _claim(x, 0);
         _claim(x, 2);
@@ -1458,10 +1459,10 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(payer), usd(990 ether));
     }
 
-    /// The same holds at the last second of the request epoch.
+    /// The same holds at the last block of the request epoch.
     function test_withdrawal_requestedLateInEpoch_stillOutlastsWindow() public {
         Signed memory x = _signed();
-        vm.warp((uint256(e0) + 1) * EPOCH - 1);
+        vm.roll((uint256(e0) + 1) * EPOCH - 1);
         vm.prank(payer);
         s.requestWithdraw(usd(500 ether));
         (,, uint64 at) = s.account(payer);
@@ -1753,6 +1754,7 @@ contract LeanSettlementTest is Test {
         onRealDomains.claimEscrow("ethlab.xyz", abi.encode(RealDnssec.ethlab()));
         // The test zone's root is not the Internet's.
         vm.warp(TestZone.T);
+        vm.roll(TestZone.T); // epochs count blocks (R1.28); block and clock start level, so an epoch reads as it always has
         vm.expectRevert();
         onRealDomains.claimEscrow(DOMAIN, TestZone.shop());
     }
@@ -2245,7 +2247,7 @@ contract LeanSettlementTest is Test {
     function test_constructorViews() public view {
         assertEq(address(s.unb()), address(unb));
         assertEq(address(s.usdc()), address(usdc));
-        assertEq(s.epochLength(), EPOCH);
+        assertEq(s.epochBlocks(), EPOCH);
         assertEq(s.unbondEpochs(), UNBOND);
         assertEq(s.platform(), platform);
         assertEq(address(s.pool()), address(pool));
@@ -2253,7 +2255,43 @@ contract LeanSettlementTest is Test {
         assertEq(dm.escrowWait(), ESCROW_WAIT);
         assertEq(address(s.domains()), address(dm));
         assertEq(dm.dnssec(), s.dnssec());
-        assertEq(s.epoch(), uint64(block.timestamp / EPOCH));
+        assertEq(s.epoch(), uint64(block.number / EPOCH));
+    }
+
+    /// R1.28: an epoch is counted in blocks, never timestamps. A proposer can skew a block's timestamp; if that moved the
+    /// epoch, it would shorten every delay an epoch times without one block passing.
+    function test_aClockJumpWithNoNewBlocksNeverMovesTheEpoch() public {
+        uint64 before = s.epoch();
+        vm.warp(vm.getBlockTimestamp() + 15 * EPOCH);
+        assertEq(s.epoch(), before, "Settlement");
+        assertEq(s.stakes().epoch(), before, "the route stakes");
+        assertEq(dm.epoch(), before, "the domain proofs");
+    }
+
+    /// What that clock times: a withdrawal stays waiting however far the clock jumps, until the blocks have passed.
+    function test_aClockJumpNeverMaturesAWithdrawal() public {
+        vm.prank(payer);
+        s.requestWithdraw(usd(1 ether));
+        vm.warp(vm.getBlockTimestamp() + 100 * EPOCH);
+        vm.prank(payer);
+        vm.expectRevert(LeanSettlement.TooEarly.selector);
+        s.withdraw();
+    }
+
+    /// The other half of R1.28: blocks alone move it, and Settlement, the route stakes and the domain proofs each read
+    /// their own clock, so they must turn over at the same block: an epoch read from one and computed in another agree.
+    function test_blocksAloneMoveTheEpochAndEveryClockTurnsAtTheSameBlock() public {
+        RouteStakes st = s.stakes();
+        uint256 next = (uint256(s.epoch()) + 1) * EPOCH;
+        uint64 before = s.epoch();
+        vm.roll(next - 1);
+        assertEq(s.epoch(), before, "the epoch's last block");
+        assertEq(st.epoch(), before, "the route stakes, on its last block");
+        assertEq(dm.epoch(), before, "the domain proofs, on its last block");
+        vm.roll(next);
+        assertEq(s.epoch(), before + 1, "the next epoch's first block");
+        assertEq(st.epoch(), before + 1, "the route stakes, on its first block");
+        assertEq(dm.epoch(), before + 1, "the domain proofs, on its first block");
     }
 
     // ─────────────────────────────────────────── the pool: withholding and the burn swap (R6.8, R6.9, R4.6)
@@ -3150,7 +3188,7 @@ contract LeanSettlementTest is Test {
         st.stakeOn(ROUTE_A, 1);
         vm.expectRevert(LeanSettlement.AboveFilled.selector);
         s.unbond(1);
-        vm.warp(block.timestamp + UNBOND * EPOCH);
+        vm.roll(vm.getBlockNumber() + UNBOND * EPOCH);
         st.release(ROUTE_A);
         assertEq(_bond(contributor), 0);
         uint256 bal = unb.balanceOf(contributor);
@@ -4018,7 +4056,7 @@ contract LeanSettlementTest is Test {
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "a revoked key is no longer the wallet's");
 
         // An expiring key: excluded while it lasts, drawn once it has expired.
-        _actAsKeyOf(claimant, ws[1], uint64(block.timestamp + EPOCH));
+        _actAsKeyOf(claimant, ws[1], uint64(vm.getBlockNumber() + EPOCH));
         id = _request(DOMAIN_B, siteWallet, claimant);
         _draw(id, keccak256("expiring"));
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "a live key that signed for the claimant is out");

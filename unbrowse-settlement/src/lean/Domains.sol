@@ -200,7 +200,7 @@ contract Domains is ReentrancyGuard {
     /// @notice A proven domain's wait before its escrow is released (R4.14, `escrow.wait`), and an HTTP binding's
     ///         challenge window: its shares are held until it ends.
     uint64 public immutable escrowWait;
-    uint64 public immutable epochLength;
+    uint64 public immutable epochBlocks;
     /// @notice A request's deposit, in USDC (`domain.deposit`, R4.15 item 1): anyone may request and may hold no stake,
     ///         so it is the cost that keeps requests from being free to spam. OPEN (owner): fixed at deployment to the
     ///         value the owner sets.
@@ -284,7 +284,7 @@ contract Domains is ReentrancyGuard {
     /// @param settlement_ The Settlement deployed next by the same key, which checks it is named here.
     /// @param anchors_ The DNSSEC trust anchors, the root's DS records in wire form (`chain::ROOT_ANCHORS`).
     /// @param escrowWait_ The epochs between a domain's proof and its escrow's release, and an HTTP binding's window.
-    /// @param epochLength_ Settlement's epoch, in seconds; Settlement checks it is its own.
+    /// @param epochBlocks_ Settlement's epoch, in blocks (R1.28); Settlement checks it is its own.
     /// @param deposit_ `domain.deposit`, a request's deposit in USDC's smallest unit. OPEN (owner).
     /// @param witnessFee_ `domain.witness_fee`, each revealing witness's fee in USDC's smallest unit. OPEN (owner). The
     ///        fees of a round's witnesses come out of its deposit, so `WITNESSES` of them may not exceed it.
@@ -294,26 +294,26 @@ contract Domains is ReentrancyGuard {
         LeanSettlement settlement_,
         bytes memory anchors_,
         uint64 escrowWait_,
-        uint64 epochLength_,
+        uint64 epochBlocks_,
         uint256 deposit_,
         uint256 witnessFee_,
         uint256 minorityLossBps_
     ) {
         if (address(settlement_) == address(0)) revert ZeroAddress();
-        if (epochLength_ == 0 || witnessFee_ == 0 || minorityLossBps_ == 0) revert ZeroAmount();
+        if (epochBlocks_ == 0 || witnessFee_ == 0 || minorityLossBps_ == 0) revert ZeroAmount();
         if (minorityLossBps_ > BPS) revert BadShare();
         if (witnessFee_ * WITNESSES > deposit_) revert FeesOverDeposit();
         settlement = settlement_;
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
-        epochLength = epochLength_;
+        epochBlocks = epochBlocks_;
         deposit = deposit_;
         witnessFee = witnessFee_;
         minorityLossBps = minorityLossBps_;
     }
 
     function epoch() public view returns (uint64) {
-        return uint64(block.timestamp / epochLength);
+        return uint64(block.number / epochBlocks);
     }
 
     function _canon(string calldata domain) private view returns (bytes memory) {
@@ -752,8 +752,8 @@ contract Domains is ReentrancyGuard {
             return _end(id, r, Outcome.NoWitnesses);
         }
         r.state = State.Drawn;
-        r.commitEnd = uint64(block.timestamp) + epochLength;
-        r.revealEnd = r.commitEnd + epochLength;
+        r.commitEnd = uint64(block.number) + epochBlocks;
+        r.revealEnd = r.commitEnd + epochBlocks;
         emit Drawn(id, r.witnesses, r.commitEnd, r.revealEnd);
     }
 
@@ -783,7 +783,7 @@ contract Domains is ReentrancyGuard {
     function commit(uint256 id, bytes32 c, bytes32[] calldata routes) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
-        if (block.timestamp >= r.commitEnd) revert Closed();
+        if (block.number >= r.commitEnd) revert Closed();
         uint256 k = _slot(r, msg.sender);
         uint8 bit = uint8(1 << k);
         if (r.committed & bit != 0) revert Answered();
@@ -803,8 +803,8 @@ contract Domains is ReentrancyGuard {
     function reveal(uint256 id, address found, bytes32 salt) external {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
-        if (block.timestamp < r.commitEnd && r.committed != _all()) revert TooEarly();
-        if (block.timestamp >= r.revealEnd) revert Closed();
+        if (block.number < r.commitEnd && r.committed != _all()) revert TooEarly();
+        if (block.number >= r.revealEnd) revert Closed();
         uint256 k = _slot(r, msg.sender);
         uint8 bit = uint8(1 << k);
         if (r.revealed & bit != 0) revert Answered();
@@ -828,7 +828,7 @@ contract Domains is ReentrancyGuard {
     function settle(uint256 id) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
-        if (block.timestamp < r.revealEnd && r.revealed != _all()) revert TooEarly();
+        if (block.number < r.revealEnd && r.revealed != _all()) revert TooEarly();
         _minority(id, r);
         if (!r.recheck) {
             bool agreed = _count(r.named) >= MAJORITY;

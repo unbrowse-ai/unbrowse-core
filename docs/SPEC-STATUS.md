@@ -18,9 +18,11 @@ so. The counts below are counted from the rows of the two parts.
 
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
-| §0–§5 (163 rules) | 68 | 40 | 14 | 21 | 20 | 0 |
+| §0–§5 (163 rules) | 71 | 40 | 11 | 21 | 20 | 0 |
 | §6–§11 (163 rules) | 73 | 11 | 1 | 10 | 66 | 2 |
-| **All 326** | **141** | **51** | **15** | **31** | **86** | **2** |
+| **All 326** | **144** | **51** | **12** | **31** | **86** | **2** |
+
+Counting epochs in blocks (issue #199) moved R0.7, R1.20 and R1.28 from differs to built.
 
 Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
 and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy

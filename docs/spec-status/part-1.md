@@ -41,21 +41,21 @@ is **n/a**.
 
 | Section | Rules | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|---|
-| §0 | 7 | 0 | 1 | 2 | 0 | 4 | 0 |
-| §1 | 35 | 13 | 8 | 6 | 3 | 5 | 0 |
+| §0 | 7 | 1 | 1 | 1 | 0 | 4 | 0 |
+| §1 | 35 | 15 | 8 | 4 | 3 | 5 | 0 |
 | §2 | 30 | 16 | 10 | 1 | 1 | 2 | 0 |
 | §3 | 37 | 15 | 11 | 3 | 5 | 3 | 0 |
 | §4 | 33 | 18 | 5 | 2 | 4 | 4 | 0 |
 | §5 | 22 | 6 | 6 | 0 | 8 | 2 | 0 |
-| **All** | **164** | **68** | **41** | **14** | **21** | **20** | **0** |
+| **All** | **164** | **71** | **41** | **11** | **21** | **20** | **0** |
 
 Chapter 5's ranking is built (roadmap item 7, 31 October 2026): every node computes each entry's standing from the
 chain's claimed lines, keeps a default per route, and explores unverified entries. Spec §78 removed ratings.
 Commit-reveal, rebuttal, declared faults in the ranking and re-runs are not built, and no failure report or canary
 reaches the chain yet. Chapter 4's free-failure cap is built (`FailureCap.sol`); its gaps are execute lines, the
 false-fail gate and robots delisting. Chapters 1 to 3 are mostly built: listing writes nothing to the chain, a first claim carries the signed
-listing, and credit goes to the earliest root. What differs: the contract keys everything by wallet address and counts
-epochs by timestamp, and the receipt line carries fewer fields than the spec's.
+listing, and credit goes to the earliest root. What differs: the contract keys everything by wallet address, and the
+receipt line carries fewer fields than the spec's.
 
 ---
 
@@ -92,7 +92,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R0.4 | Rule identifiers are stable | — | **n/a** | Convention |
 | R0.5 | Informative text adds no rule | — | **n/a** | Convention |
 | R0.6 | Payments in USDC; bonds, bounties and burns in UNB; no conversion, no price feed (the onboarding clause retired, spec §76) | — | **partly** | Fees, deposits, caps and claims are USDC and the bond is UNB (`LeanSettlement.sol` `usdc`, `unb`); no price feed is read (`poolBuy` compares two quotes of the same pool). Gap: the contract does convert, through the pool, for withholding and the burn |
-| R0.7 | An epoch is 24 hours, counted in blocks | — | **differs** | `LeanSettlement.sol` `epoch()` is `block.timestamp / epochLength`, with `epochLength` 86,400 s (`chain.rs` `EPOCH`) |
+| R0.7 | An epoch is 24 hours, counted in blocks | — | **built** | `LeanSettlement.sol` `epoch()` is `block.number / epochBlocks`; `epochBlocks` is the network file's, measured (`chain::epoch_blocks`). How near 24 hours an epoch stays is the chain's block time: nothing on chain corrects for it |
 
 The informative note on versions after R0.7 adds no rule and isn't counted. It is built: every file the node writes
 carries its format's version and a newer one is refused and never written over (`unbrowse-files`, `ALL`; tests in
@@ -125,7 +125,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R1.17 | Removed | — | **n/a** | Removed in the spec |
 | R1.18 | The wallet certifies each node's peer key; replicas encrypted to the owner's nodes | client | **not built** | No node certificates; the vault is local to one node |
 | R1.19 | The website signs in with Sign-In with Ethereum (EIP-4361) | client | **differs** | Privy sign-in, then the wallet signs a plain three-line link message (`link.rs`), not an EIP-4361 message |
-| R1.20 | Grant `(pk, cap, expiry)` by `authorizeAgent` with expiry in blocks; `revokeAgent`; made, renewed and revoked by the app, never shown | contract | **differs** | `authorizeAgent(agent, capPerEpoch, expiry)` and `revokeAgent` are built, with the expiry in unix seconds. The node makes its first agent key on its first run with no chain write (`agents::ensure_first`), grants every live key on the chain from sign-in on and renews its own before it runs out (`agents::keep_granted`, hourly and at sign-in); a local node writes no grant (`agent_create`). The automatic key's cap is `agent.key_cap`, 5 USDC an epoch (`agents::AUTO_CAP_USDC`); an older key at 100 takes 5 at its next renewal unless the owner set a cap, and the owner raises it under Advanced (`agents::set_cap`, `agent cap`). A grant from the owner's wallet against its own deposit is the wallet's to send (`wallet_grant`), since Settlement takes `authorizeAgent` only from the payer |
+| R1.20 | Grant `(pk, cap, expiry)` by `authorizeAgent` with expiry in blocks; `revokeAgent`; made, renewed and revoked by the app, never shown | contract | **built** | `authorizeAgent(agent, capPerEpoch, expiry)` and `revokeAgent` are built, with the expiry a block number. The node keeps a key's expiry as a date and writes it as a block (`chain::block_at`). The node makes its first agent key on its first run with no chain write (`agents::ensure_first`), grants every live key on the chain from sign-in on and renews its own before it runs out (`agents::keep_granted`, hourly and at sign-in); a local node writes no grant (`agent_create`). The automatic key's cap is `agent.key_cap`, 5 USDC an epoch (`agents::AUTO_CAP_USDC`); an older key at 100 takes 5 at its next renewal unless the owner set a cap, and the owner raises it under Advanced (`agents::set_cap`, `agent cap`). A grant from the owner's wallet against its own deposit is the wallet's to send (`wallet_grant`), since Settlement takes `authorizeAgent` only from the payer |
 | R1.21 | Agent keys are plain signing keys, one recovery | contract | **built** | `derive.rs` `RootKey::agent` (secp256k1); `LeanSettlement.sol` `_verify` (`ECDSA.tryRecover`) |
 | R1.22 | No line paid past cap, expiry or revocation; a server rejects such a voucher first | contract; client | **built** | Contract built: `_verify`, `_claim` (`test_claim_overCap_rejected`, `test_claim_expiredAtVoucherEpoch_rejected`, `test_revoke_postRevocationVoucherRejected`). The server (`network.rs` `verify_body_voucher`) checks authorised, revoked and expired (`chain/discovery.rs` `check_agent`), and releases no body that would take the bodies it released to the key that epoch past the cap less what claims paid of it (`agent_room`, `spend`; `a_server_releases_no_body_past_the_keys_cap`). A server sees only its own releases, so a key that spent its cap at other servers is caught at the claim |
 | R1.23 | Agent and vault keys derived from a root the passkey unlocks; vault key never the wallet key | client | **differs** | Agent and vault keys are derived from the root (`derive.rs` `agent`, `vault_key`), but the root is the wallet key itself, kept in the OS keystore or `root.key`, with no passkey |
@@ -133,7 +133,7 @@ protocol takes one name in libp2p and isn't run side by side.
 | R1.25 | Any state-changing request is a write, whatever its label | client | **built** | `ledger.rs` `writes` treats every method but GET and HEAD as a write, except POSTs to query and search endpoints and GraphQL queries; a paid write runs only for a goal that asks for a change (`api/goal.rs` `writes_goal`, `api/call.rs` `call_entry`). A GET that changes state is held as a write once the agent driving it says so (`unbrowse_judge` `writes`, `store::Judged::writes`, kept through relabelling, a relearn and the listed recipe; test `a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there`): the node can't tell from the request, the agent sees what the call did |
 | R1.26 | Deposits in USDC, the ERC-20; no native value | contract | **built** | `deposit` pulls the ERC-20, and `depositWithAuthorization` pulls it under USDC's EIP-3009 `receiveWithAuthorization` (Arc's USDC, FiatTokenV2) with no approval, crediting the account the authorisation's nonce names (`test/lean/DepositWithAuthorization.t.sol`); `LeanSettlement.sol` has no payable function and no `receive` |
 | R1.27 | A withdrawal is paid 2 epochs after it is asked, after the lines claimed meanwhile; constant | contract | **built** | `requestWithdraw`, `withdraw`, constant `WITHDRAW_DELAY`; `test_deposit_withdraw_waitsTwoEpochs`, `test_claimsDuringDelay_reducePendingWithdrawal`, `test_withdrawal_neverRacesClaims` |
-| R1.28 | Epochs counted in blocks, never timestamps | contract | **differs** | `epoch()` reads `block.timestamp` (R0.7) |
+| R1.28 | Epochs counted in blocks, never timestamps | contract | **built** | `epoch()` reads `block.number` in Settlement, `RouteStakes` and `Domains` (`test_aClockJumpWithNoNewBlocksNeverMovesTheEpoch`, `singleton_driver_epoch.py`); a witness round's windows and a key's expiry count blocks too |
 | R1.29 | A node funds its deposit by card or USDC; paying never touches the pool; it buys UNB only for a bond | client | **partly** | Deposits from the key's USDC on Arc in one call with no approval, under USDC's EIP-3009 authorisation (`chain/wallet.rs` `deposit`, `LeanSettlement.depositWithAuthorization`), which also lets any wallet fund another account's deposit. By card: the website's `/fund` page (Circle's Arc Onramp Kit) lands USDC at the node's address, which the node deposits, keeping its gas (`link.rs` `fund_page`, `add_funds`; `main.rs` `top_up`). The node buys no UNB itself (`post_bond` takes the owner's). USDC from another chain arrives through Arc's own CCTP v2 or Gateway (`arc.rs` names both), with no bridge of the node's. Gap: the node doesn't drive a CCTP burn itself |
 | R1.30 | The app shows exact dollar amounts, and the bond in UNB with a dollar estimate | client | **partly** | `chain/wallet.rs` `wallet` gives USDC amounts and the bond in UNB. Gap: no dollar estimate of the bond |
 | R1.31 | The node asks its owner for no confirmation; the agent decides what to ask its user; fees within the key's caps, each at most `agent.max_fetch` | client | **partly** | Fees never ask the owner. Cards do, against R1.31 as written (security fix, external review 2026-11-04): the first fill on a checkout waits for the owner's approval, held 10 minutes for that card, site and session (`api/browse.rs` `approve_checkout`, `browse.rs` `fill_card`, `CARD_GRANT_SECS`), and every route call that pays by card asks again (`api/call.rs` `approve_route_payment`). Protocol fees are bounded by `max_fetch_usdc` and the key's cap (`agents.rs`). Signed-in data to another site is refused (`share.rs` `bound`) |
@@ -314,4 +314,4 @@ here; the papers explain them.
 | The spec's line fields: kind, author, domain and the unanswered request | R3.14, R7.11 |
 | Execute lines, and skills the node lists and fetches | R3.30, R4.9 to R4.11, R4.23 |
 | Robots delisting, and host bindings declared by Related Website Sets or CSP (the site policy's floor, delisting and hosts are honoured) | R2.27, R4.32 |
-| Identity-keyed accounts and block-counted epochs | R0.7, R1.16, R1.20, R1.28, R4.5 |
+| Identity-keyed accounts | R1.16, R4.5 |

@@ -58,7 +58,7 @@ contract RouteStakes {
 
     LeanSettlement public immutable settlement;
     /// @notice Settlement's epoch length: stake counts from the close of the epoch it was added in.
-    uint64 public immutable epochLength;
+    uint64 public immutable epochBlocks;
 
     /// @notice Where fraud proofs are committed, revealed and voted on (R6.16, R6.34). Made by this contract's
     ///         constructor, and the only caller of `convict` and `decide`.
@@ -133,9 +133,9 @@ contract RouteStakes {
     ///        leak program's verifying key, which pins the detector version (`fraud.detector`) it runs.
     /// @param jurorStake_ `fraud.juror_stake`, the least own counted stake a juror holds throughout (R6.34), passed to the
     ///        court. OPEN (owner): a deployment passes the value the owner sets.
-    constructor(LeanSettlement settlement_, uint64 epochLength_, ISP1Verifier verifier_, bytes32 leakProgram_, uint256 jurorStake_) {
+    constructor(LeanSettlement settlement_, uint64 epochBlocks_, ISP1Verifier verifier_, bytes32 leakProgram_, uint256 jurorStake_) {
         settlement = settlement_;
-        epochLength = epochLength_;
+        epochBlocks = epochBlocks_;
         court = new FraudCourt(this, verifier_, leakProgram_, jurorStake_);
     }
 
@@ -151,7 +151,7 @@ contract RouteStakes {
 
     /// @notice Settlement's epoch, read from the same clock.
     function epoch() public view returns (uint64) {
-        return uint64(block.timestamp / epochLength);
+        return uint64(block.number / epochBlocks);
     }
 
     // ─────────────────────────────────────────────────────────────── the wallet's stake (R6.24)

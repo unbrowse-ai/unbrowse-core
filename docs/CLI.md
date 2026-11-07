@@ -452,7 +452,7 @@ stay for doing a step by hand, and `fraud_close` can be called again to take up 
 | `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
 | `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
 | `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |
-| `advance_day` | | Devnet only: moves its clock an epoch |
+| `advance_day` | | Devnet only: mines an epoch of blocks, its clock moving with them |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
 | `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
 | `delist_route` | `{id}` | Delists one, and keeps it off |

@@ -82,7 +82,7 @@ contract LeakGroth16Test is ListingsBase {
         vm.roll(block.number + 100);
         vm.prank(reporter);
         court.commit(court.commitment(key, reporter, court.leakEvidenceOf(VALUES, PROOF)));
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         Listings.Listing memory l = _listing(alice, BODY_ID);
         bytes memory sig = _sig(ALICE_PK, ls.digest(l));
         vm.prank(reporter);
@@ -92,7 +92,7 @@ contract LeakGroth16Test is ListingsBase {
         (,,,, address rep,, uint128 share,,,,,) = court.cases(key);
         assertEq(rep, reporter, "the replay took nothing");
         assertGt(share, 0);
-        vm.warp(block.timestamp + (court.VEST_EPOCHS() + 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + (court.VEST_EPOCHS() + 1) * EPOCH);
         court.close(key);
         assertEq(unb.balanceOf(reporter), share, "the reporter is paid");
         assertEq(unb.balanceOf(bot), 0, "the bot is paid nothing");

@@ -315,7 +315,7 @@ ratings; they now weigh reports.
 | `allocation.team_launch_buy_max` | 7% | | n/a |
 | `vesting.lock_short` | 3 months | | not built |
 | `vesting.lock_long` | 6 months | | not built |
-| `time.epoch` | 24 hours | 86,400 s (`chain::EPOCH` → `epochLength`), counted from `block.timestamp`, not blocks (`LeanSettlement.epoch`) | partly |
+| `time.epoch` | 24 hours | counted in blocks (`LeanSettlement.epoch`, `epochBlocks`), the network file's measure of 24 hours of them; `chain::EPOCH` is the 86,400 s that turns blocks into a time to show | yes |
 | `time.withdrawal_delay` | 2 epochs | `WITHDRAW_DELAY` 2 | yes |
 | `fees.contributor` | 55% | `CONTRIB_PCT` 55; `chain::SPLIT` | yes |
 | `fees.website` | 30% | `SITE_PCT` 30 | yes |
@@ -436,7 +436,7 @@ ratings; they now weigh reports.
 | `routes.site_hosts_max` | 64 | `Domains.sol` `HOSTS_MAX` 64 | yes |
 | `escrow.wait` | not set, open (§76.2 item 11, §81) | `Domains.sol` `escrowWait`, fixed at deploy: 14 epochs on the devnet and testnet (`chain::ESCROW_WAIT`, the network file's `escrow_wait`) | n/a |
 | `domain.witnesses`, `domain.majority` | 5, 3 | `Domains.sol` `WITNESSES` 5, `MAJORITY` 3 | yes |
-| `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd` an `epochLength` apart | yes |
+| `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd`, block numbers, an `epochBlocks` apart | yes |
 | `domain.stake`, `domain.recheck` | 10% of the witness's own counted stake at the request; 1 times the largest answer deposit still held (spec §85 item 6) | `STAKE_BPS` 1,000 of the pledge (`answerDeposit`), the pledge at most the own stake that counts now (`ownCounted`, `RouteStakes.heldOn(.., 0)`); `RECHECK` 1 (`_largestHeld`) | yes |
 | `domain.deposit`, `domain.witness_fee` | not set, open (owner), in USDC | `Domains` constructor immutables `deposit` and `witnessFee`, with no default: a zero fee is refused (`ZeroAmount`), and five fees over the deposit (`FeesOverDeposit`); `chain deploy --domain-deposit --witness-fee`, DeployLean `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE` (required) | n/a |
 | `domain.minority_loss` | not set, open (owner), a share (spec §87) | `Domains.minorityLossBps`, a constructor immutable in basis points, 1 to 10,000 (`ZeroAmount`, `BadShare`); `_minority` at `settle`: when `MAJORITY` reveals name one wallet, each reveal naming another loses that share of its answer deposit, burned; no-file reveals and non-revealers lose nothing; first rounds and re-checks; `chain deploy --minority-loss`, DeployLean `DOMAIN_MINORITY_LOSS_BPS` (required) | yes |

@@ -137,7 +137,7 @@ pub async fn check_voucher_key(chain: &Chain, payer: Address, agent: Address, ep
     let s = LeanSettlement::new(d.settlement, &p);
     let terms = s.termsFor(payer, agent, epoch).call().await.map_err(|e| format!("checking agent: {e}"))?;
     let revoked_at = s.revokedAt(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
-    let length = s.epochLength().call().await.map_err(|e| e.to_string())?;
+    let length = s.epochBlocks().call().await.map_err(|e| e.to_string())?;
     match voucher_refused(terms.capPerEpoch, revoked_at, terms.expiry, epoch, length) {
         Some(why) => Err(why.into()),
         None => Ok(()),
@@ -159,11 +159,8 @@ pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Resul
     if a.revoked {
         return Err("the agent has been revoked".into());
     }
-    if a.expiry != 0 {
-        let (epoch, length) = (current_epoch(chain).await?, s.epochLength().call().await.map_err(|e| e.to_string())?);
-        if a.expiry <= epoch.saturating_mul(length) {
-            return Err("the agent's key has expired".into());
-        }
+    if a.expiry != 0 && a.expiry <= current_epoch(chain).await?.saturating_mul(d.blocks_per_epoch()) {
+        return Err("the agent's key has expired".into());
     }
     Ok(())
 }

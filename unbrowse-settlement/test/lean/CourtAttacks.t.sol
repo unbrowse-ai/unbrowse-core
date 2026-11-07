@@ -44,7 +44,7 @@ contract CourtAttacksTest is ListingsBase {
     }
 
     function _warp(uint64 epochs) internal {
-        vm.warp(block.timestamp + uint256(epochs) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(epochs) * EPOCH);
         nextIndex = 0;
     }
 

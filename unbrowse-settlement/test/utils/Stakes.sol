@@ -26,35 +26,35 @@ uint256 constant MINORITY_LOSS = 2_500;
 
 /// The route stakes for the next contract `deployer` (the calling contract, `address(this)`) creates after them: deploy
 /// Settlement straight after, as the node's `chain::deploy_as` does, and its constructor finds itself named.
-function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
-    return stakesWith(deployer, epochLength, new SP1MockVerifier(), LEAK_PROGRAM);
+function stakesFor(address deployer, uint64 epochBlocks) returns (RouteStakes) {
+    return stakesWith(deployer, epochBlocks, new SP1MockVerifier(), LEAK_PROGRAM);
 }
 
 // The same, with the leak proof checked by `verifier` against `program`. Made before the address is reckoned, so the
 // route stakes are still the deployer's next contract but one.
-function stakesWith(address deployer, uint64 epochLength, ISP1Verifier verifier, bytes32 program) returns (RouteStakes) {
+function stakesWith(address deployer, uint64 epochBlocks, ISP1Verifier verifier, bytes32 program) returns (RouteStakes) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 1);
-    return new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
+    return new RouteStakes(LeanSettlement(next), epochBlocks, verifier, program, JUROR_STAKE);
 }
 
 /// The route stakes and the domain proofs for the next contract `deployer` creates after them, as the node's
 /// `chain::deploy_as` makes them: the stakes, then the domains, then Settlement, which finds itself named by both.
-function booksFor(address deployer, uint64 epochLength, bytes memory anchors, uint64 escrowWait)
+function booksFor(address deployer, uint64 epochBlocks, bytes memory anchors, uint64 escrowWait)
     returns (RouteStakes, Domains)
 {
-    return booksWith(deployer, epochLength, new SP1MockVerifier(), LEAK_PROGRAM, anchors, escrowWait);
+    return booksWith(deployer, epochBlocks, new SP1MockVerifier(), LEAK_PROGRAM, anchors, escrowWait);
 }
 
 // The same, with the leak proof checked by `verifier` against `program`.
 function booksWith(
     address deployer,
-    uint64 epochLength,
+    uint64 epochBlocks,
     ISP1Verifier verifier,
     bytes32 program,
     bytes memory anchors,
     uint64 escrowWait
 ) returns (RouteStakes st, Domains dm) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 2);
-    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program, JUROR_STAKE);
-    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
+    st = new RouteStakes(LeanSettlement(next), epochBlocks, verifier, program, JUROR_STAKE);
+    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochBlocks, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS);
 }

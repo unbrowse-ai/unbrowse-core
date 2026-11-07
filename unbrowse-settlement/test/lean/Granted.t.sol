@@ -23,7 +23,7 @@ contract GrantedKeysTest is ListingsBase {
         st = s.stakes();
         court = st.court();
         vm.prank(alice);
-        s.authorizeAgent(node, 1 ether, uint64(block.timestamp + 30 days));
+        s.authorizeAgent(node, 1 ether, uint64(vm.getBlockNumber() + 30 * EPOCH));
     }
 
     /// One listing of `content` for Alice's identity, signed by the key of `pk`, alone under its own root.
@@ -63,8 +63,8 @@ contract GrantedKeysTest is ListingsBase {
         _refused(_postBy(NODE_PK, "sha256:revoked", SITE));
         uint256 later = 0x1A7E;
         vm.prank(alice);
-        s.authorizeAgent(vm.addr(later), 1 ether, uint64(block.timestamp + 1 days));
-        vm.warp(block.timestamp + 2 days);
+        s.authorizeAgent(vm.addr(later), 1 ether, uint64(vm.getBlockNumber() + EPOCH));
+        vm.roll(vm.getBlockNumber() + 2 * EPOCH);
         nextIndex = 0;
         _refused(_postBy(later, "sha256:expired", SITE));
     }
@@ -153,7 +153,7 @@ contract GrantedKeysTest is ListingsBase {
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.TooEarly.selector);
         court.revealSkill(x.listing, x.sig, body, 1);
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         // The locator must point at a request's address; the body must be the one the listing's content id names; the
         // listing must be the author's.
         vm.prank(reporter);
@@ -183,7 +183,7 @@ contract GrantedKeysTest is ListingsBase {
         assertEq(after_, balance, "the payer is charged nothing");
         // The reporter's quarter is paid at the close.
         assertEq(unb.balanceOf(reporter), 0);
-        vm.warp(block.timestamp + (court.VEST_EPOCHS() + 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + (court.VEST_EPOCHS() + 1) * EPOCH);
         court.close(key);
         assertEq(unb.balanceOf(reporter), bond * 2500 / 10_000, "the reporter's quarter");
         vm.prank(reporter);
