@@ -220,7 +220,7 @@ async fn a_deploy_run_again_uses_what_the_last_run_made() {
     // A first run that stopped once it had made its test UNB.
     let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
     let unb = *UNB::deploy(&p).await.unwrap().address();
-    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), &DEVNET_OPEN, LeakVerifier::Groth16);
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), epoch_blocks(net, file.epoch_blocks).unwrap(), &DEVNET_OPEN, LeakVerifier::Groth16);
     let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
     let at = deploying_path(net);
     let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
@@ -414,7 +414,7 @@ fn the_owners_network_file_is_read_over_the_built_in_one() {
     assert!(f.deployment.is_none(), "absent: no deployment recorded");
     assert_eq!(f.registry_from, Some(7));
 
-    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash() };
+    let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), domains: Address::repeat_byte(7), escrow_wait: ESCROW_WAIT, epoch_blocks: DEVNET_EPOCH_BLOCKS, bounties: None, chain_id: net.chain_id, block: 9, code: code_hash() };
     let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
     store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
     let f = read_network_file(net, &home, shipped).unwrap();
@@ -462,6 +462,7 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     anvil.fund(owner_address(&operator).unwrap()).await;
     let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
     let (_, file) = deploy_shared(&l, &operator, None, &DEVNET_OPEN).await.expect("deployed");
+    let epoch_blocks = file.epoch_blocks;
     let d = file.deployment.unwrap();
     let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
 
@@ -469,15 +470,19 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
         Err(Missing::Absent(why)) => assert!(why.contains(says), "{what}: {why}"),
         other => panic!("{what}: {other:?}"),
     };
-    usable(&p, net, &d).await.expect("the deployment as made");
-    usable(&p, net, &Deployment { code: String::new(), ..d.clone() }).await.expect("a file that records no code");
-    usable(&p, net, &Deployment { code: "0xabcd".into(), ..d.clone() }).await.expect("what a file records of the code is no one's word");
+    let read = usable(&p, net, &d, epoch_blocks).await.expect("the deployment as made");
+    assert_eq!(Some(read.epoch_blocks), epoch_blocks, "the epoch is the chain's word");
+    // The code can't say how long an epoch is: the same contracts, on another count of blocks, aren't a day (R1.28).
+    refused(usable(&p, net, &d, Some(86_400)).await, "epochs of", "an epoch of other blocks than the file's");
+    refused(usable(&p, net, &d, None).await, "epochs of", "a file that names none");
+    usable(&p, net, &Deployment { code: String::new(), ..d.clone() }, epoch_blocks).await.expect("a file that records no code");
+    usable(&p, net, &Deployment { code: "0xabcd".into(), ..d.clone() }, epoch_blocks).await.expect("what a file records of the code is no one's word");
 
     // A file that names another contract as Settlement, recording the right code.
-    refused(usable(&p, net, &Deployment { settlement: d.domains, ..d.clone() }).await, "other contracts", "the wrong address");
+    refused(usable(&p, net, &Deployment { settlement: d.domains, ..d.clone() }, epoch_blocks).await, "other contracts", "the wrong address");
     // A file that names money elsewhere than Settlement does.
-    refused(usable(&p, net, &Deployment { pool: Address::repeat_byte(9), ..d.clone() }).await, "Settlement's pool", "another pool");
-    refused(usable(&p, net, &Deployment { usdc: Address::repeat_byte(9), ..d.clone() }).await, "Settlement's USDC", "another USDC");
+    refused(usable(&p, net, &Deployment { pool: Address::repeat_byte(9), ..d.clone() }, epoch_blocks).await, "Settlement's pool", "another pool");
+    refused(usable(&p, net, &Deployment { usdc: Address::repeat_byte(9), ..d.clone() }, epoch_blocks).await, "Settlement's USDC", "another USDC");
 
     let set_code = async |at: Address, code: &[u8]| {
         let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (at, format!("0x{}", hex::encode(code)))).await.unwrap();
@@ -509,21 +514,21 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
         let (start, _) = *conform::expected(name).blank.last().unwrap();
         comment[start + 8] ^= 1;
         set_code(at, &comment).await;
-        usable(&p, net, &d).await.unwrap_or_else(|e| panic!("{name}, its metadata changed: {e:?}"));
+        usable(&p, net, &d, epoch_blocks).await.unwrap_or_else(|e| panic!("{name}, its metadata changed: {e:?}"));
         // One byte of code.
         let blank = &conform::expected(name).blank;
         let open = (0..good.len()).find(|i| !blank.iter().any(|(s, l)| (*s..s + l).contains(i))).unwrap();
         let mut changed = good.clone();
         changed[open] ^= 1;
         set_code(at, &changed).await;
-        refused(usable(&p, net, &d).await, "other contracts", name);
+        refused(usable(&p, net, &d, epoch_blocks).await, "other contracts", name);
         set_code(at, &good).await;
     }
 
     // The mock verifier, which takes empty proofs, behind the right court.
     let good = p.get_code_at(verifier).await.unwrap().to_vec();
     set_code(verifier, &SP1MockVerifier::DEPLOYED_BYTECODE).await;
-    refused(usable(&p, net, &d).await, "leak verifier", "the mock");
+    refused(usable(&p, net, &d, epoch_blocks).await, "leak verifier", "the mock");
     set_code(verifier, &good).await;
 
     // The right code behind the wrong link: Settlement's immutable names books made for another Settlement. Its code
@@ -531,7 +536,7 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     let signer = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().unwrap();
     let (juror_stake, ..) = DEVNET_OPEN.units(d.usdc_decimals).unwrap();
-    let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), EPOCH, verifier, program, juror_stake).send().await.unwrap().get_receipt().await.unwrap();
+    let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), DEVNET_EPOCH_BLOCKS, verifier, program, juror_stake).send().await.unwrap().get_receipt().await.unwrap();
     let other = r.contract_address.unwrap();
     let good = p.get_code_at(d.settlement).await.unwrap().to_vec();
     let at = books.address().to_vec();
@@ -545,9 +550,9 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     }
     assert!(swapped > 0, "Settlement holds the books' address in its code");
     set_code(d.settlement, &rewired).await;
-    refused(usable(&p, net, &d).await, "route stakes' Settlement", "books made for another Settlement");
+    refused(usable(&p, net, &d, epoch_blocks).await, "route stakes' Settlement", "books made for another Settlement");
     set_code(d.settlement, &good).await;
-    usable(&p, net, &d).await.expect("put back");
+    usable(&p, net, &d, epoch_blocks).await.expect("put back");
 }
 
 /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
@@ -884,12 +889,12 @@ fn a_batch_counts_each_wallet_it_pays_once() {
 /// window, and then claims what they left, with half an epoch still to go.
 #[test]
 fn a_payers_claim_waits_for_its_payees_through_half_its_last_epoch() {
-    let e = 20_000;
-    let window_ends = (e + 1 + 1) * EPOCH;
-    assert!(!backstop_due(e, e * EPOCH + 1), "not in its own epoch, when its payees claim");
-    assert!(!backstop_due(e, (e + 1) * EPOCH), "nor as it closes");
-    assert!(backstop_due(e, (e + 1) * EPOCH + BACKSTOP_WAIT), "half way through the last epoch of its window");
-    assert!(window_ends - ((e + 1) * EPOCH + BACKSTOP_WAIT) >= EPOCH / 2, "with half an epoch left to claim it");
+    let (e, length) = (20_000, 172_800);
+    let window_ends = (e + 1 + 1) * length;
+    assert!(!backstop_due(e, e * length + 1, length), "not in its own epoch, when its payees claim");
+    assert!(!backstop_due(e, (e + 1) * length, length), "nor as it closes");
+    assert!(backstop_due(e, (e + 1) * length + backstop_wait(length), length), "half way through the last epoch of its window");
+    assert!(window_ends - ((e + 1) * length + backstop_wait(length)) >= length / 2, "with half an epoch left to claim it");
 }
 
 #[test]
@@ -1218,6 +1223,7 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
     store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
     store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
     store::write_json(&folder.join("1-8.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // its window has closed
+    store::write_json(&folder.join("1-20764.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // another deployment's epochs: R1.28
     let none = std::collections::BTreeMap::new();
     let all = |_: u32, _: u64| true;
     assert_eq!(unclaimed(&folder, 10, all), Ok(7.0));
@@ -1374,6 +1380,37 @@ fn an_entry_is_its_bodys() {
     let id = content_entry_id("sha256:ab");
     assert_eq!(id, keccak256(b"unbrowse/content/sha256:ab"));
     assert_ne!(id, entry_id("sha256:ab"), "a route key is another namespace");
+}
+
+/// A network's records outlive its deployments, and epochs count blocks (R1.28): an arc-testnet node comes to a new
+/// deployment holding records from epoch 20,764 of the old timestamp count, when the chain says about 418.
+#[test]
+fn a_record_from_an_epoch_the_chain_hasnt_reached_is_another_deployments() {
+    assert!(claimable(418, 418) && claimable(417, 418), "this epoch and the last");
+    assert!(!claimable(416, 418), "its window has closed");
+    assert!(!claimable(20_764, 418), "the old count, thousands of epochs ahead of the chain");
+}
+
+/// One epoch is the chain's own pace (R1.28), so a network that hasn't been measured can't be deployed on: nothing
+/// stands in for its number, and the deploy fixes it for good.
+#[test]
+fn a_network_with_no_measured_epoch_cant_be_deployed_on() {
+    let net = &arc::ARC_MAINNET;
+    assert_eq!(epoch_blocks(net, Some(170_000)), Ok(170_000));
+    assert!(epoch_blocks(net, None).unwrap_err().contains("epoch_blocks"));
+    assert!(epoch_blocks(net, Some(0)).is_err(), "zero is none");
+    let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
+    assert_eq!(shipped.epoch_blocks, None, "mainnet's is the owner's to measure");
+}
+
+/// What the wallet says is left of the day is the blocks left, at a day's pace; never a rule, and never negative.
+#[test]
+fn the_end_of_an_epoch_is_read_from_the_blocks_left() {
+    let length = 172_800;
+    assert_eq!(epoch_ends_in(10, 10 * length, length), EPOCH, "a whole epoch to go");
+    assert_eq!(epoch_ends_in(10, 10 * length + length / 2, length), EPOCH / 2, "half");
+    assert_eq!(epoch_ends_in(10, 11 * length, length), 0, "none at the boundary");
+    assert_eq!(epoch_ends_in(10, 12 * length, length), 0, "and none past it");
 }
 
 /// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
@@ -1822,6 +1859,30 @@ async fn payer_on_a_devnet(name: &str, fee: f64, agents: u32) -> (PathBuf, crate
     (home, env, chain, keys)
 }
 
+/// Epochs count blocks, never timestamps (R1.28): a jump of the chain's clock moves no epoch, and a day on a devnet is
+/// an epoch of blocks, which moves it by one and the clock with it. `cargo test -p unbrowse-node-app
+/// a_clock_jump_moves_no_epoch -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_clock_jump_moves_no_epoch_and_a_day_of_blocks_moves_one() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, _keys) = payer_on_a_devnet("epoch-blocks", 0.01, 1).await;
+    let p = ProviderBuilder::new().connect_http(url());
+    let clock = async || p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.unwrap().unwrap().header.timestamp;
+    let start = current_epoch(&chain).await.unwrap();
+    assert!(start > 0, "a devnet starts past epoch 0, as every chain Settlement runs on is");
+
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (40 * EPOCH,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    assert_eq!(current_epoch(&chain).await.unwrap(), start, "forty days of clock, one block");
+
+    let before = clock().await;
+    advance_day(&chain).await.unwrap();
+    assert_eq!(current_epoch(&chain).await.unwrap(), start + 1, "a day of blocks");
+    assert!(clock().await >= before + EPOCH, "and the clock with it, for what is wall time on any chain");
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// A deposit's EIP-3009 authorisation is timed by the chain's clock, which USDC judges it by: once `advance_day`
 /// has moved a devnet's clock past this machine's, a deposit still goes in. `cargo test -p unbrowse-node-app
 /// a_deposit_goes_in -- --ignored`
@@ -1833,7 +1894,9 @@ async fn a_deposit_goes_in_after_the_devnet_clock_moves_on() {
     let before = wallet(&chain, &keys).await.unwrap().deposit;
     advance_day(&chain).await.unwrap();
     advance_day(&chain).await.unwrap();
-    assert!(chain_time(&chain).await.unwrap() > store::now() + DEPOSIT_AUTH_SECS, "the devnet's clock is past this machine's");
+    let p = ProviderBuilder::new().connect_http(url());
+    let clock = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.unwrap().unwrap().header.timestamp;
+    assert!(clock > store::now() + DEPOSIT_AUTH_SECS, "the devnet's clock is past this machine's");
     deposit(&chain, &keys, 5.0).await.expect("valid by the chain's clock");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, before + 5.0);
     drop(chain);
@@ -1956,9 +2019,11 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let paid = PaidLine::of(&run, line.index as usize).unwrap();
     owe(paid.clone(), || true).unwrap();
     let p = ProviderBuilder::new().connect_http(url());
-    let at = (epoch + 1) * EPOCH + BACKSTOP_WAIT + BACKSTOP_GRACE + 1;
-    let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
-    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    // Blocks, not the clock, move the epoch (R1.28): mined to just past the backstop and the server's grace after it.
+    let length = d.blocks_per_epoch();
+    let at = (epoch + 1) * length + backstop_wait(length) + backstop_grace(length) + 1;
+    let head = p.get_block_number().await.unwrap();
+    let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(at.saturating_sub(head)),)).await.unwrap();
     let now = current_epoch(&chain).await.unwrap();
     let me = owner_address(&keys).unwrap();
     let body = format!("sha256:{}", "ab".repeat(32));
@@ -2086,9 +2151,9 @@ async fn claims_wait_until_worth_it_and_no_line_outlives_its_window() {
     let past_the_backstop = |e: u64| {
         let p = ProviderBuilder::new().connect_http(url());
         async move {
-            let at = (e + 1) * EPOCH + BACKSTOP_WAIT + 1;
-            let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
-            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+            let at = (e + 1) * DEVNET_EPOCH_BLOCKS + backstop_wait(DEVNET_EPOCH_BLOCKS) + 1;
+            let head = p.get_block_number().await.unwrap();
+            let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(at.saturating_sub(head)),)).await.unwrap();
         }
     };
 

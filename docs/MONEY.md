@@ -267,7 +267,7 @@ the fee (`api/call.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* 
 that pays is a fetch of another contributor's body on a cache miss; a body already kept runs again for free.
 
 **Deposit and vouchers.** The node's key deposits Settlement USDC (`deposit`) and authorises each agent key with a
-cap per epoch and an expiry (`authorizeAgent`). An epoch is 24 hours (`EPOCH`, `epochLength`). Each paid fetch adds a
+cap per epoch and an expiry (`authorizeAgent`). An epoch is 24 hours of the chain's blocks (`epochBlocks`, R1.28). Each paid fetch adds a
 receipt line to the agent's running voucher: the entry, the fee, and the node that served the body, written with the
 line and never changed (`chain::Reserved::network_line`). Before the site is
 called, the node checks the line fits under the key's cap and the deposit (`chain::reserve`). A voucher for epoch `e`

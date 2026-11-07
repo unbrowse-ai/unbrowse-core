@@ -7,7 +7,7 @@
 //!   that drew it, it fetches the file once, commits to the wallet it names (or to none) within the round's first epoch,
 //!   posting an answer deposit of `domain.stake` of its pledge from the wallet's own UNB (never its bond), and reveals
 //!   it in the second. The requester's node draws and settles the round;
-//!   any witness does once the requester has left it stalled (`STALLED_BLOCKS`, `STALLED_SECS`). The duty takes its
+//!   any witness does once the requester has left it stalled (`STALLED_BLOCKS`, `stalled_past_reveal`). The duty takes its
 //!   answer deposits back once a binding has seasoned, when nothing can overturn it any more. It fetches public hosts only, over HTTPS, with no redirect followed
 //!   (R2.12's rule, `Egress::Foreign`), at most `FETCHES_PER_PASS` files a pass and one per domain, and reads at most
 //!   `MAX_BODY` bytes. A transport failure is no answer at all, never "none": a witness that couldn't reach the site
@@ -45,9 +45,12 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Every witness drawn for a round, as the round's masks have them.
 const ALL: u8 = 0b1_1111;
 /// A round's requester draws and settles it as soon as it can; anyone else only once it has stalled this long, so the
-/// witnesses don't all race to send the same write. Blocks past the seed block, and seconds past the reveal window.
+/// witnesses don't all race to send the same write. Blocks past the seed block, and past the reveal window an hour of
+/// an epoch of `length` blocks: the round's windows are counted in blocks, as epochs are (R1.28).
 const STALLED_BLOCKS: u64 = 64;
-const STALLED_SECS: u64 = 3_600;
+fn stalled_past_reveal(length: u64) -> u64 {
+    length / 24
+}
 
 /// What a site serves at `PATH`: the line a witness reads.
 pub fn file_for(wallet: Address) -> String {
@@ -193,15 +196,16 @@ enum Turn {
 
 /// A drawn round's next step for a node: `bit` is its witness bit, zero when it wasn't drawn; `mine` whether it asked
 /// for the round. A witness past its commit window has no answer left to give, so nothing of its own holds the round up:
-/// it settles a stalled round like any other witness, and a round with a silent seat doesn't stay drawn for good.
-fn turn(bit: u8, committed: u8, revealed: u8, mine: bool, now: u64, commit_end: u64, reveal_end: u64) -> Turn {
+/// it settles a stalled round like any other witness, and a round with a silent seat doesn't stay drawn for good. `now`
+/// and the windows are block numbers (R1.28), and `stalled` the blocks past the reveal window a round is left stalled.
+fn turn(bit: u8, committed: u8, revealed: u8, mine: bool, now: u64, commit_end: u64, reveal_end: u64, stalled: u64) -> Turn {
     if bit != 0 && committed & bit == 0 && now < commit_end {
         return Turn::Commit;
     }
     if committed & bit != 0 && revealed & bit == 0 && (now >= commit_end || committed == ALL) && now < reveal_end {
         return Turn::Reveal;
     }
-    if (mine && (now >= reveal_end || revealed == ALL)) || now >= reveal_end + STALLED_SECS {
+    if (mine && (now >= reveal_end || revealed == ALL)) || now >= reveal_end + stalled {
         return Turn::Settle;
     }
     Turn::Wait
@@ -263,7 +267,8 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
         duty.open.push(duty.cursor);
     }
     let head = read.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.ok_or("no head block")?;
-    let (number, now) = (head.header.number, head.header.timestamp);
+    let number = head.header.number;
+    let stalled_after = stalled_past_reveal(d.blocks_per_epoch());
     let mut fetched = BTreeSet::new();
     let mut still = Vec::new();
     // `duty.open` stands until the pass is over: an answer is written to the file mid-pass, with every round still in it.
@@ -286,7 +291,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
                 if k.is_none() && !mine {
                     continue;
                 }
-                match turn(bit, r.committed, r.revealed, mine, now, r.commitEnd, r.revealEnd) {
+                match turn(bit, r.committed, r.revealed, mine, number, r.commitEnd, r.revealEnd, stalled_after) {
                     Turn::Commit => {
                         // An answer already kept may be on the chain from a commit whose receipt never came: it is the
                         // only one that can be revealed, so it is sent again and never fetched anew.
@@ -492,6 +497,7 @@ pub struct DomainRound {
     pub committed: u32,
     pub revealed: u32,
     pub named: u32,
+    /// The blocks the commit and reveal windows end at (R1.28).
     pub commit_end: u64,
     pub reveal_end: u64,
 }
@@ -698,16 +704,16 @@ pub(crate) mod tests {
     /// duty falls in its own window, and a round nobody drew it for is only ever settled.
     #[test]
     fn each_turn_of_a_drawn_round_falls_in_its_window() {
-        let (ce, re) = (100, 200);
-        let turn_at = |bit, committed, revealed, mine, now| turn(bit, committed, revealed, mine, now, ce, re);
+        let (ce, re, stalled) = (100, 200, stalled_past_reveal(chain::DEVNET_EPOCH_BLOCKS));
+        let turn_at = |bit, committed, revealed, mine, now| turn(bit, committed, revealed, mine, now, ce, re, stalled);
         assert_eq!(turn_at(1, 0, 0, false, 50), Turn::Commit, "drawn, in the commit window");
         assert_eq!(turn_at(1, 1, 0, false, 50), Turn::Wait, "committed, others still may");
         assert_eq!(turn_at(1, ALL, 0, false, 50), Turn::Reveal, "everyone committed: the reveal opens early");
         assert_eq!(turn_at(1, 1, 0, false, 150), Turn::Reveal, "the commit window is over");
         assert_eq!(turn_at(1, 1, 1, false, 150), Turn::Wait, "revealed");
         assert_eq!(turn_at(1, 0, 0, false, 150), Turn::Wait, "missed its commit, the reveal window runs");
-        assert_eq!(turn_at(1, 0, 0, false, 200 + STALLED_SECS), Turn::Settle, "missed its commit and the round stalled");
-        assert_eq!(turn_at(1, 1, 0, false, 200 + STALLED_SECS), Turn::Settle, "committed, never revealed, stalled");
+        assert_eq!(turn_at(1, 0, 0, false, 200 + stalled), Turn::Settle, "missed its commit and the round stalled");
+        assert_eq!(turn_at(1, 1, 0, false, 200 + stalled), Turn::Settle, "committed, never revealed, stalled");
         assert_eq!(turn_at(0, 0, 0, true, 200), Turn::Settle, "the requester settles at the window's end");
         assert_eq!(turn_at(0, ALL, ALL, true, 150), Turn::Settle, "the requester settles once all have revealed");
         assert_eq!(turn_at(0, ALL, 0, false, 150), Turn::Wait, "not its round");
@@ -748,8 +754,7 @@ pub(crate) mod tests {
             .unwrap();
         }
         let p = ProviderBuilder::new().connect_http(url());
-        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, 1).await.unwrap();
     }
 
     /// One process, one Anvil: a site serves its file on loopback (the test's own origin, which no other build has),
@@ -869,8 +874,7 @@ pub(crate) mod tests {
         .unwrap();
         let usdc_before = usdc.balanceOf(site_addr).call().await.unwrap();
         assert_eq!(s.escrow(keccak256(b"shop.example")).call().await.unwrap(), d.fee_units(0.3), "held through the window");
-        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * (d.escrow_wait + 1),)).await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, d.escrow_wait + 1).await.unwrap();
         let sp = as_signer(owner_signer(&site).unwrap()).await.unwrap();
         async {
             let _ = crate::rpc::mined!(Domains::new(d.domains, &sp).releaseEscrow("shop.example".into()), "releasing the escrow");
@@ -881,8 +885,7 @@ pub(crate) mod tests {
         assert_eq!(usdc.balanceOf(site_addr).call().await.unwrap() - usdc_before, d.fee_units(0.3), "the site's 30%, paid to its bound wallet");
         // Once the binding seasons, the witnesses' passes take their answer deposits back; their bonds never moved.
         let seasoning = dm.SEASONING().call().await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * seasoning,)).await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, seasoning).await.unwrap();
         for (w, bond) in ws.iter().zip(bonds) {
             let a = owner_address(w).unwrap();
             tick(w, &d, true).await.unwrap();
@@ -958,8 +961,7 @@ pub(crate) mod tests {
             }
         };
         let next_epoch = || async {
-            let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.unwrap();
-            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+            chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, 1).await.unwrap();
         };
 
         // A floor, set at once by an HTTP-proven owner, and read by the node.
@@ -981,8 +983,7 @@ pub(crate) mod tests {
         let early = async { Ok::<_, String>(crate::rpc::mined!(dm.setSitePolicy(site_name.into(), U256::ZERO, U256::ZERO, false, vec![host.clone()]), "declaring a host early")) }.await;
         assert!(early.is_err() || !early.unwrap().status(), "no hosts before seasoning");
         let seasoning = Domains::new(d.domains, &p).SEASONING().call().await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * seasoning,)).await.unwrap();
-        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, seasoning).await.unwrap();
         assert!(set(0.0, false, vec![host]).await.unwrap());
         crate::sitepolicy::refresh(&chain, site_name).await.unwrap();
         let declared = |u: &str| crate::sitepolicy::declares(site_name, &url::Url::parse(u).unwrap());
