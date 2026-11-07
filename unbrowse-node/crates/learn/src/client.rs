@@ -172,6 +172,7 @@ impl RouteClient {
         self.browser = host.map(|host| BrowserMint {
             try_controls: false,
             frames: self.frames.clone(),
+            seed: Vec::new(),
             browser: browser.to_string(),
             cdp_endpoint: self.cdp.clone(),
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
@@ -1548,6 +1549,7 @@ mod tests {
             body: None,
             response_shape: None,
             needs_browser: false,
+            reads_page: false,
             sets_cookie: false,
             on_load: false,
             foreign: false,
