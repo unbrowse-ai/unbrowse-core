@@ -108,10 +108,32 @@ replay has to keep — not a set of headers to copy.
    no bridge answers `None` and the step goes to the browser exactly as before, so
    no route changes behaviour until a bridge exists. Steps, recipes and sharing
    treat a script value as the page's (a shared route says "browser-made").
-4. **The bridge runtime (next).** The general signer, behind the seam: a script
-   sandbox (quickjs + DOM/network shims) or a page kept warm per site, which runs
-   the recorded producer for any site — never per-site code. The two runtimes are
-   interchangeable because the bridge only sees `Request` in and headers out.
+4. **The bridge runtime (done).** Two runtimes behind one seam, chosen by the
+   bundle, never by the site:
+   - **`crates/learn/src/sandbox.rs`** boots the captured scripts in a Node sandbox
+     with shimmed `window`, `document`, storage, timers, `fetch` and `XHR`, and reads
+     back the request the page's code made. `SIGNING_PROGRAM` names the runtime
+     (default: `node` on the path); a machine without one answers `None` and the step
+     goes to the browser as before. It answers the page's **whole request** (URL,
+     headers, body), because a signature is bound to the body the page made it for.
+   - **`BrowserMint::signed_page`** is the warm-page bridge for bundles that render
+     through a real DOM (a framework app makes no calls in a shim): the page is
+     opened in the browser the node already has for the site, at the route's page
+     with the caller's values in its address, and its network log is read back as
+     those same `Signed` requests. One page load per call, not per step.
+   The runner tries the sandbox first, then the page, caches by `METHOD path`, and
+   applies what the page sent. Measured: Trip.com's route, learned from one walk,
+   answers `ok` through plain HTTP for several city/date pairs (79, 74 and 49
+   itineraries), with `x-ctx-wclient-req`, `w-payload-source`, `x-ctx-fvpc` and
+   `token` coming from the page's own call.
+
+   Two rules make that work generally:
+   - A header the page set **replaces** the route's value of the same name; a stale
+     value left in front of a signature is a signature the site reads as wrong.
+   - A call the page does not make, whose answer **nothing later needs**, is skipped
+     (`Graph::feeds_later`): the route goes on as a browser that never made that call
+     would. A call a later step reads from is not optional, and still walls.
+
 5. **Eval coverage.** The bank's `trip.com` case (SSE + signed call) must pass as a
    `called` route; a regression here means the producer went stale and the route
    should heal instead of silently falling back.
