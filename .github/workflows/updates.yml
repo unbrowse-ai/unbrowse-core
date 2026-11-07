@@ -68,6 +68,26 @@ jobs:
           path: updates/*.tgz
           if-no-files-found: error
 
+  # The root's expiry, read every day: an expired root fails every node's check, and nothing else says it is near. A job
+  # of its own that reads no key, so going red here, from a month before, stops no timestamp being signed. On the
+  # schedule only: a halt run by hand isn't turned red by it.
+  root:
+    name: The root isn't about to expire
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/updates.mjs
+            unbrowse-node/app/src/update.rs
+            unbrowse-node/updates
+          sparse-checkout-cone-mode: false
+      - run: node .github/scripts/updates.mjs root-check
+
   # Publishes what `sign` made, by npm's trusted publishing, which names this workflow and the `release` environment.
   # It reads no signing key.
   updates:
