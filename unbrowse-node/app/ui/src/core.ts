@@ -208,5 +208,8 @@ export type {
   Browsers,
 } from "unbrowse";
 
+/** What agents may pay with a card on a site without asking, and what went out on the day kept (spec §103). */
+export type CardLimit = import("unbrowse").wire.CardLimit;
+
 export const TERMS_URL = "https://github.com/unbrowse-ai/unbrowse-core/blob/main/TERMS.md";
 export const PRIVACY_URL = "https://github.com/unbrowse-ai/unbrowse-core/blob/main/PRIVACY.md";
