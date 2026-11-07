@@ -246,10 +246,10 @@ announcements, 35 `FIND_NODE` and 35 `ADD_PROVIDER` asked of it (k exceeds the n
 `reannouncing_costs` in `tests/offline.rs`). The table check adds a ping, 32 bytes each way, per connection every 5
 minutes, and a dial to each table peer that went quiet and idle.
 
-**Kept schedules.** The providers set aside (R7.20) and the dark entries (R7.12) are saved under the node's home on
-every change, `set-aside.json` and `dark-entries.json` (`Providers::open`, `share::Dark::open`, `Share::kept`), so a
-restart still skips them. The format is `{"v": 1, "items": [...]}`, at most 2048 items and 1 MiB
-(`unbrowse_net::load_kept`, `save_kept`, in the formats `unbrowse_files::SET_ASIDE` and `DARK_ENTRIES`), written whole
+**Kept schedules.** The providers set aside (R7.20), the dark entries (R7.12) and the signed withdrawals (R2.16) are
+saved under the node's home on every change, `set-aside.json`, `dark-entries.json` and `withdrawn.json`
+(`Providers::open`, `share::Dark::open`, `Share::kept`), so a restart still skips them. The format is `{"v": 1, "items": [...]}`, at most 2048 items and 1 MiB
+(`unbrowse_net::load_kept`, `save_kept`, in the formats `unbrowse_files::SET_ASIDE`, `DARK_ENTRIES` and `WITHDRAWN`), written whole
 by a rename; a file torn, unreadable or too large reads as empty, and so does one a newer node wrote, which is never
 written over.
 
@@ -675,10 +675,13 @@ of a delist only at its next read of the chain, up to 10 minutes later (`share::
 - **A withdrawal the chain can't show.** The chain holds an entry only once a claim has credited it, so a delist of
   one no claim has shown yet changes nothing there. Its notice then carries the contributor's signed withdrawal
   (`Change::signed`, `share::announce_delist`, `listing::sign_withdrawal`): the entry, its body's content id and the
-  notice's time, signed by the key that signed the listing, under Settlement's domain. A node that keeps the body and
-  finds no entry on the chain drops its copy only if that signature recovers to the signer of the listing it read for
-  it (`share::withdrawn_by_lister`), and calls naming the entry are refused until a later version is listed (R2.16:
-  republishing restores a withdrawn listing). A notice without one, or with one another key signed, changes nothing.
+  notice's time, signed by the key that signed the listing, under Settlement's domain. A node that finds no entry on
+  the chain takes back the listings, read this run or kept on disk, whose signer that signature recovers to
+  (`share::withdrawn_by`), whether or not it keeps the body, and keeps that in `withdrawn.json` so a restart doesn't
+  undo it. Listings of one body are one entry, so one contributor withdraws only its own: the entry is withdrawn, its
+  copy dropped and calls naming it refused, once no listing read of it stands. A later version restores a listing, so
+  a route delisted and listed again takes a new version even of the same body (R2.16, `listing::republish`). A notice
+  without a signature, or with one no listing's key made, changes nothing.
 - **What is read.** Only a notice signed by its source's key (`ValidationMode::Strict`), for a registrable site, on
   that site's own topic, naming 1 to 32 well-formed entry ids, made within 10 minutes of the reader's clock, whose
   source is within its rate (64, then 1 a second) and counts by admission (§2). A source not judged yet is met and
