@@ -136,6 +136,10 @@ A browser that dies comes back from the `launch` command it came from, with its 
 
 The key file is made only when no key exists anywhere. A mistyped `AGENT_BROWSER_ENCRYPTION_KEY`, or a damaged or unreadable key file, is an error, where upstream wrote a new key over the good one and left every saved login sealed with a key that was gone. A new key is written owner-only beside the file and linked into place, so it is whole from its first byte and never replaces one another process placed first.
 
+## A walk in someone's browser keeps its tab only for a challenge (`core/src/session.rs` `mint`)
+
+A plain refusal or a page that never answered closes the walk's tab: it shows a person nothing to do.
+
 ## A dialog belongs to the page it opened on (`native/actions.rs` `pending_dialogs`, `dialog_holds_page`)
 
 A dialog pauses its own page, active or not, so the daemon tracks one per page or frame, not one slot for whatever is active. A paused tab stays reachable, `dialog` answers on the page the dialog holds (the active page's first, else the newest), a command is refused only on the page held, and a dialog goes with its tab. A button a click left down because a dialog opened mid-click is let go once no dialog is open, whoever answered it: the daemon answers alerts itself.
