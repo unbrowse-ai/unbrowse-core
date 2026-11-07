@@ -404,7 +404,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     // can't cover beside the lines of the same stream this node keeps already.
     let kept = chain::owed_of(v.payer).iter().filter(|o| o.agent == v.agent && o.epoch == v.epoch).fold(U256::ZERO, |sum, o| sum.saturating_add(o.amount));
     claimable_line(l.holders.len(), l.amount, v.cumulative, kept)?;
-    chain::check_agent(chain, v.payer, v.agent).await?;
+    chain::check_voucher_key(chain, v.payer, v.agent, v.epoch).await?;
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
     }

@@ -115,7 +115,7 @@ pub async fn check_stream(chain: &Chain, lines: &[PaidLine]) -> Result<(), Strin
     if first.epoch > now || first.epoch.saturating_add(1) < now {
         return Err("the voucher's epoch can't be claimed now".into());
     }
-    check_agent(chain, first.payer, first.agent).await
+    check_voucher_key(chain, first.payer, first.agent, first.epoch).await
 }
 
 /// How long into the last epoch of a line's window its payer waits for the payees to claim before claiming what they
