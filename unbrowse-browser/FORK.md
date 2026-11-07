@@ -118,6 +118,10 @@ What a build says about itself is asked once per process, and the mark that it i
 that finds the mark waits up to 3 s for the answer instead of going out as `HeadlessChrome`. A dropped asking takes its
 mark back.
 
+## `auth login` says logged in only when the page has stopped asking (`native/actions.rs` `wait_for_login_outcome`, `login_outcome`)
+
+Upstream answered `loggedIn: true` whatever came back. Now a visible password box after the form was sent fails the command, as does a box marked `autocomplete=one-time-code`. That is all a browser can read of a login, so a page that hides its form and asks for a second factor in a box not marked that way still reads as logged in. A form hidden behind a spinner is read twice before it counts as gone, since it comes back when the password was wrong.
+
 ## A session restores only its own state (`native/state.rs`, `native/actions.rs` `validate_restore_if_pending`)
 
 Saved state is found by its whole name, `<restore key>-<session id>`, never by prefix: upstream's prefix match gave the key `shop` the cookies saved under `shop-eu`. The cost is that a `--session-name` no longer picks up a file another `--session` saved. A save replaces the file in one rename, so a crash can't leave a session with no state, and a `.previous` from an older crash is still read. An encrypted save removes the plain copy from before the key was set. A restore check waits for a page the session opened: on a blank browser it stays pending, and an `auto` save is skipped as `skipped_restore_unchecked` until it has run.
