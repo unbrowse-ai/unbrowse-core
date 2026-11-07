@@ -599,7 +599,7 @@ contract SettlementHandler is Test {
         amount = bound(amount, ONE / 10, 20 * ONE);
         if (balance < 2 * amount) return;
         _payLine(amount);
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         _payLine(amount);
         (,, uint256 earned) = st.stakeOf(entries[0], w);
         if (earned == 0) return;
@@ -744,7 +744,7 @@ contract SettlementHandler is Test {
     /// Epochs pass with nobody claiming: prices fall, stake warms up, vesting and unbonding mature. At most five at a
     /// time. Checked stake never lapses (spec §91), so a run's stake keeps earning across the gaps.
     function quiet(uint256 epochs) external {
-        vm.warp(block.timestamp + bound(epochs, 1, 5) * EPOCH);
+        vm.roll(vm.getBlockNumber() + bound(epochs, 1, 5) * EPOCH);
     }
 
     /// A third party trades the pool either way, moving the price the next withholding swaps at.
@@ -860,6 +860,7 @@ contract SettlementInvariants is Test {
 
     function setUp() public {
         vm.warp(1_790_000_000);
+        vm.roll(1_790_000_000);
         unb = new UNB();
         usdc = new USDC(_usdcDecimals());
         pool = new UnbPool(usdc, unb);

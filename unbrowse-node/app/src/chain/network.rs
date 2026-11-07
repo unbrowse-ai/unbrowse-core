@@ -23,6 +23,11 @@ pub struct NetworkFile {
     /// Contracts already on the network that `chain deploy` uses instead of deploying a stand-in.
     #[serde(default)]
     pub existing: Existing,
+    /// One epoch on this network, in its blocks (R1.28): 24 hours of them, which `chain deploy` gives the contracts and a
+    /// node holds a deployment to. The one deploy value that isn't the protocol's: it is the chain's pace, so it comes
+    /// from measuring the chain, and a network that hasn't been measured has none, and can't be deployed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_blocks: Option<u64>,
     /// The escrow wait `chain deploy` gives Settlement, in epochs (`escrow.wait`, R4.14); unset, the node's
     /// default (`escrow_wait`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +202,7 @@ impl Missing {
 }
 
 /// Whether a recorded deployment can be used: on the chain, made from this node's contracts.
-pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Deployment, Missing> {
+pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment, epoch_blocks: Option<u64>) -> Result<Deployment, Missing> {
     let code = p.get_code_at(d.settlement).await.map_err(|e| Missing::Unreachable(format!("reading Settlement on {}: {e}", net.name)))?;
     if code.is_empty() {
         return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));
@@ -218,12 +223,13 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     let domains = s.domains().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's domain proofs on {}: {e}", net.name)))?;
     let escrow_wait = Domains::new(domains, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?;
     // A key's cap is a daily limit because an epoch is a day: a Settlement counting epochs of another length would make
-    // every limit the owner sets, and every "today" the node says, wrong.
-    let epoch_length: u64 = s.epochLength().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's epoch on {}: {e}", net.name)))?;
-    if epoch_length != EPOCH {
-        return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_length} s, not a day; update the network file", net.name)));
+    // every limit the owner sets, and every "today" the node says, wrong. The code can't say (the length is an immutable,
+    // blanked in `conform`), and blocks are the chain's own pace, so the network's file does.
+    let epoch_blocks_read: u64 = s.epochBlocks().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's epoch on {}: {e}", net.name)))?;
+    if Some(epoch_blocks_read) != epoch_blocks {
+        return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_blocks_read} blocks, and its network file says {epoch_blocks:?}; update the network file", net.name)));
     }
     // The bounties are Settlement's word too: a file written before they shipped names none.
     let bounties = s.bounties().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's bounties on {}: {e}", net.name)))?;
-    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, bounties: (bounties != Address::ZERO).then_some(bounties), ..d.clone() })
+    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, bounties: (bounties != Address::ZERO).then_some(bounties), ..d.clone() })
 }

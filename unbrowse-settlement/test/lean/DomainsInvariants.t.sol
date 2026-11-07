@@ -218,14 +218,14 @@ contract DomainsHandler is Test {
             vm.prank(ws[i]);
             try dm.commit(id, c, _routes(_indexOf(ws[i]))) {} catch {}
         }
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         for (uint256 i; i < 5; ++i) {
             if (answers & (1 << i) == 0) continue;
             address found = _found(asked, wallet, seed, i);
             vm.prank(ws[i]);
             try dm.reveal(id, found, bytes32(i)) {} catch {}
         }
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         dm.settle(id);
     }
 
@@ -306,7 +306,7 @@ contract DomainsHandler is Test {
     }
 
     function quiet(uint256 epochs) external {
-        vm.warp(block.timestamp + bound(epochs, 1, 20) * EPOCH);
+        vm.roll(vm.getBlockNumber() + bound(epochs, 1, 20) * EPOCH);
         _tidy();
     }
 
@@ -373,6 +373,7 @@ contract DomainsInvariants is Test {
 
     function setUp() public {
         vm.warp(1_790_000_000);
+        vm.roll(1_790_000_000);
         unb = new UNB();
         usdc = new USDC(6);
         (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);

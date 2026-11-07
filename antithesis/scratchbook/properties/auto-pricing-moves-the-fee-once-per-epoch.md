@@ -47,7 +47,7 @@ epochs. Node termination helps but isn't required. A disk-full custom fault give
 ## Instrumentation (none exists)
 
 - Workload, **missing** (`anytime_`): from `FeeSet(contributor indexed, fee)` logs (`LeanSettlement.sol:230,726-729`),
-  per contributor per epoch (block timestamp / epochLength), excluding txs the driver caused (it logs the tx hashes of
+  per contributor per epoch (block number / epochBlocks), excluding txs the driver caused (it logs the tx hashes of
   its `set_pricing` calls): `Always(count <= 1)`. Also `Always(fee_after / fee_before within [0.9, 1.1] or the
   halfway-to-market move)`.
 - SUT, **missing**: in `reprice`, `AlwaysOrUnreachable("auto pricing sets the fee once per epoch")`. Keep the last

@@ -98,7 +98,7 @@ contract Breaks {
         (uint256 cap, uint64 expiry) = settlement.termsFor(v.payer, v.agent, v.epoch);
         uint64 revoked = settlement.revokedAt(v.payer, v.agent);
         if (cap == 0 || (revoked != 0 && v.epoch >= revoked)) revert NotAuthorized();
-        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochLength()) revert NotAuthorized();
+        if (expiry != 0 && expiry <= uint256(v.epoch) * settlement.epochBlocks()) revert NotAuthorized();
         uint64 now_ = settlement.epoch();
         if (now_ < v.epoch || now_ > v.epoch + settlement.CLAIM_WINDOW()) revert OutsideWindow();
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, settlement.lineLeaf(line))) revert BadProof();

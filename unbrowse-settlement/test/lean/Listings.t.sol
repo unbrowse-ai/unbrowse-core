@@ -82,7 +82,7 @@ abstract contract ListingsBase is Test {
 
     function setUp() public virtual {
         vm.warp(TestZone.T);
-        vm.roll(100);
+        vm.roll(TestZone.T);
         unb = new UNB();
         usdc = new USDC(18);
         pool = new UnbPool(usdc, unb);
@@ -537,7 +537,7 @@ contract ListingsTest is ListingsBase {
         // Each entry serving a claimed line is its wallet's check on the route.
         _claimN(_id(CONTENT), 1, 1 ether);
         _claimN(_id("sha256:a-copy-with-other-bytes"), 1, 1 ether);
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
 
         // Each holds what it staked and the withheld halves of its earlier claims, staked there too (R6.9).
         (uint256 aliceStake,,) = s.stakes().weightOf(route, alice);
@@ -570,7 +570,7 @@ contract ListingsTest is ListingsBase {
         vm.prank(copier);
         stc2.stakeOn(route, 2 ether);
         _claimN(id, 1, 1 ether); // the copier's check
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         // Its weight there: the 2 it staked and the withheld half of its first claim (R6.9), weighing early (R6.38).
         (uint256 copierStake,,) = stc2.weightOf(route, copier);
         (uint256 counted,,,) = s.stakes().routePool(route);
@@ -581,7 +581,7 @@ contract ListingsTest is ListingsBase {
         assertEq(counted, copierStake, "the stake is the copier's, and its check still holds");
         // Alice's entry serves from now on; the copier no longer checks the route, and its stake keeps counting: a
         // check is not a timer (spec §91).
-        vm.warp(block.timestamp + 3 * EPOCH);
+        vm.roll(vm.getBlockNumber() + 3 * EPOCH);
         (counted,,,) = s.stakes().routePool(route);
         assertEq(counted, copierStake, "checked once, its stake still counts");
         uint256 before = earned(alice);
@@ -708,7 +708,7 @@ contract ListingsTest is ListingsBase {
         Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
         _claimWith(_one(real), id, 10 ether);
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
         ls.correctCredit(squat);
         ls.show(_one(squat));
@@ -751,7 +751,7 @@ contract ListingsTest is ListingsBase {
         ls.showAndClaim(_one(copy), terms, b.vs, b.sigs, b.lines, b.proofs);
         (address c,,,) = s.entry(id);
         assertEq(c, copier, "the copy is credited for now");
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         ls.correctCredit(original);
         (c,,,) = s.entry(id);
         assertEq(c, alice, "no clock started: the original takes its content back");
@@ -767,7 +767,7 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
         ls.show(_one(real));
         _claimWith(_none(), id, 10 ether); // a plain claim: no listing carried
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
         ls.correctCredit(squat);
         (address c,,,) = s.entry(id);
@@ -782,7 +782,7 @@ contract ListingsTest is ListingsBase {
         bytes32 id = _id(CONTENT);
         ls.show(_one(copy));
         _claimWith(_none(), id, 0);
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         ls.correctCredit(original);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "no clock started: the original takes its content back");
@@ -826,7 +826,7 @@ contract ListingsTest is ListingsBase {
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT); // learned from the original's gossip
         bytes32 id = _id(CONTENT);
         ls.show(_one(copy)); // free, and nothing paid
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
         assertEq(earned(copier), 5.5 ether);
 
@@ -836,7 +836,7 @@ contract ListingsTest is ListingsBase {
         _claimWith(_none(), id, 10 ether);
         assertEq(earned(alice), 5.5 ether, "and is paid from then on");
 
-        vm.warp(vm.getBlockTimestamp() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
         ls.correctCredit(squat);
         (c,,,) = s.entry(id);
@@ -980,7 +980,7 @@ contract ListingsFraudTest is ListingsBase {
     }
 
     function _warp(uint64 epochs) internal {
-        vm.warp(block.timestamp + uint256(epochs) * EPOCH);
+        vm.roll(vm.getBlockNumber() + uint256(epochs) * EPOCH);
     }
 
     function _conflict(uint256 pk, string memory content)
@@ -1607,11 +1607,11 @@ contract ListingsVoteTest is ListingsBase {
         }
         // Each juror's stake counts in every epoch of the next 93: a payer's line served by its entry every third epoch
         // is its check, renewed before the stake would lapse (R6.27).
-        // The clock is kept here, not read back: under via-IR a loop may reuse one read of `block.timestamp`.
-        uint256 clock = block.timestamp;
+        // The clock is kept here, not read back: under via-IR a loop may reuse one read of `block.number`.
+        uint256 clock = vm.getBlockNumber();
         for (uint256 t; t < 31; ++t) {
             clock += 3 * EPOCH;
-            vm.warp(clock);
+            vm.roll(clock);
             for (uint256 j; j < 20; ++j) {
                 _pay(payers[t % 10], keys[t % 10], jurorIds[j], 0.01 ether, 1_000 + t * 20 + j);
             }
@@ -1626,7 +1626,7 @@ contract ListingsVoteTest is ListingsBase {
         vm.stopPrank();
         _claimWith(_one(_shownFor[_id(CONTENT)]), _id(CONTENT), 1 ether); // the payer's check through Alice's entry
         // A claim once its stake counts: the route's pool pays it, and the proof holds what it earned.
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
         Listings.Listing memory la = _listing(alice, CONTENT);
@@ -1661,7 +1661,7 @@ contract ListingsVoteTest is ListingsBase {
         unb.faucet(jurors[0], 1 ether);
         vm.prank(jurors[0]);
         st.stakeOn(route, 1 ether);
-        vm.warp(block.timestamp + (court.VOTE_EPOCHS() - 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + (court.VOTE_EPOCHS() - 1) * EPOCH);
         vm.prank(jurors[0]);
         vm.expectRevert(FraudCourt.NotAJuror.selector);
         court.revealVote(pair, true, bytes32(0));
@@ -1675,12 +1675,12 @@ contract ListingsVoteTest is ListingsBase {
             court.commitVote(pair, c, rsj);
         }
         uint64 ve = court.VOTE_EPOCHS();
-        vm.warp(block.timestamp + (ve - 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + (ve - 1) * EPOCH);
         for (uint256 j; j < n; ++j) {
             vm.prank(jurors[j]);
             court.revealVote(pair, j < accidental, bytes32(j));
         }
-        vm.warp(block.timestamp + EPOCH);
+        vm.roll(vm.getBlockNumber() + EPOCH);
         court.close(pair);
     }
 
@@ -1781,7 +1781,7 @@ contract ListingsVoteTest is ListingsBase {
         vm.expectRevert(FraudCourt.TooEarly.selector);
         court.revealVote(pair, true, bytes32(0));
         uint64 ve = court.VOTE_EPOCHS();
-        vm.warp(block.timestamp + (ve - 1) * EPOCH);
+        vm.roll(vm.getBlockNumber() + (ve - 1) * EPOCH);
         vm.prank(jurors[0]);
         vm.expectRevert(FraudCourt.BadVote.selector);
         court.revealVote(pair, false, bytes32(0));

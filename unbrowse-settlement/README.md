@@ -84,7 +84,7 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`. Every
+`constructor(usdc, unb, epochBlocks, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
@@ -97,8 +97,8 @@ epoch length: the deployer makes `RouteStakes` and then `Domains`, both naming t
 have, then Settlement (§3a). `bounties` is zero for none, or the bounties deployed just before Settlement and
 naming it (refused with `WrongStakes` otherwise); their one power is `bounty` (§2b).
 
-The node deploys it with the values in `chain.rs` (`EPOCH`, `UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`), and
-[`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones. The values the papers leave OPEN (owner)
+The node deploys it with the values in `chain.rs` (`UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`) and the network file's
+`epoch_blocks`, and [`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones, on a devnet's epoch. The values the papers leave OPEN (owner)
 have no default anywhere: `chain deploy` takes them as flags (`--juror-stake <unb> --domain-deposit <usdc>
 --witness-fee <usdc> --minority-loss <share>`, `chain::OpenValues`, checked before anything is sent) and the script as
 required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in smallest units, and
@@ -108,7 +108,7 @@ required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in sm
 
 | Parameter | Value |
 |---|---|
-| `epochLength` | 86,400 s |
+| `epochBlocks` | 24 hours of the chain's blocks, measured and set in the network's file (R1.28): no default; 14,400 on a devnet |
 | `unbondEpochs` | 30 |
 | `platform` | the deployer: it receives the 5% platform share, and nothing else |
 | `pool` | the network's pool, or the stand-in deployed just before |
@@ -142,7 +142,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | State | What it holds |
 |---|---|
 | `usdc`, `unb` (immutable) | the fee token and the bond token, fixed for the deployment's life |
-| `epochLength`, `unbondEpochs`, `platform`, `pool` (immutable) | the constructor's values; `pool` zero means none |
+| `epochBlocks`, `unbondEpochs`, `platform`, `pool` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec`, `domains` (immutable) | the domain proofs, checked by the constructor, and the verifier they made |
 | `listings` (immutable) | the `Listings` contract the constructor made |
 | `stakes` (immutable) | the `RouteStakes` books, checked by the constructor |
@@ -179,7 +179,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 
 | Function | Who may call | What it does |
 |---|---|---|
-| `authorizeAgent(agent, capPerEpoch, expiry)` | the payer | authorises or re-authorises a key, clearing a revocation. A higher cap or later expiry applies at once; a lower one only to later epochs' vouchers, because each still-claimable epoch keeps its more generous terms (`_keep`) |
+| `authorizeAgent(agent, capPerEpoch, expiry)` | the payer | authorises or re-authorises a key, clearing a revocation. `expiry` is a block number (R1.20), 0 for none. A higher cap or later expiry applies at once; a lower one only to later epochs' vouchers, because each still-claimable epoch keeps its more generous terms (`_keep`) |
 | `revokeAgent(agent)` | the payer | refuses the key's vouchers from the next epoch on; this epoch's stay claimable |
 | `termsFor(payer, agent, epoch)` | view | the cap and expiry a voucher for that epoch is judged by |
 | `agentOf(payer, agent)` | view | cap, expiry, revoked, and what was claimed under this epoch's vouchers |
@@ -270,9 +270,9 @@ only that contributor may list it again.
 | `stakeHeld(route)` | the wallet | swaps its withheld USDC waiting for `route` for UNB, at most 0.5% of the pool's USDC reserve at a time, and stakes it there; `Refused(why)` when the pool can't swap it yet, `ZeroAmount` when nothing waits |
 | `heldOf(wallet)`, `heldOn(wallet, route)`, `heldBuffer()` | view | withheld USDC waiting to be swapped: a wallet's, its part for a route, and everyone's |
 | `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
-| `epoch()` | view | `block.timestamp / epochLength` |
+| `epoch()` | view | `block.number / epochBlocks`, never a timestamp (R1.28) |
 
-The other public getters are `usdc`, `unb`, `epochLength`, `unbondEpochs`, `platform`,
+The other public getters are `usdc`, `unb`, `epochBlocks`, `unbondEpochs`, `platform`,
 `pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `domains`, `listings`, `stakes`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
 constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW`, `VEST_EPOCHS` and `MAX_SERVERS`.
 
@@ -450,7 +450,7 @@ test on both a 6-decimal and an 18-decimal USDC (§9).
 
 ## 2a. Domains: DNSSEC proofs, HTTP witnesses, the release and site policy
 
-`constructor(settlement, anchors, escrowWait, epochLength)`, deployed just before Settlement and naming it; it makes
+`constructor(settlement, anchors, escrowWait, epochBlocks)`, deployed just before Settlement and naming it; it makes
 `FixedDNSSEC` on `anchors`. It moved out of Settlement, DNSSEC proof and release included, when Settlement had 117 bytes
 left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no owner and no admin.
 

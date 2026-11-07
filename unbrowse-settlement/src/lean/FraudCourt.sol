@@ -402,7 +402,7 @@ contract FraudCourt {
         if (err != ECDSA.RecoverError.NoError) return false;
         (uint256 cap, uint64 expiry, bool revoked,) = stakes.settlement().agentOf(wallet, k);
         if (cap == 0) return false;
-        return !live || (!revoked && (expiry == 0 || expiry > block.timestamp));
+        return !live || (!revoked && (expiry == 0 || expiry > block.number));
     }
 
     /// @notice The key `pinned` keeps `sig` over `digest_` for `wallet` under.
@@ -436,7 +436,7 @@ contract FraudCourt {
         (uint256 cap, uint64 expiry,,) = s.agentOf(wallet, k);
         if (cap == 0) return false;
         uint64 r = s.revokedAt(wallet, k);
-        return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochLength());
+        return (r == 0 || at < r) && (expiry == 0 || expiry > uint256(at) * stakes.epochBlocks());
     }
 
     /// @dev The least a line pays for it to be a check: `MIN_CHECK_CENTS` in USDC's units.
