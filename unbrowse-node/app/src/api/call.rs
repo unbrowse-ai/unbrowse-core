@@ -179,6 +179,11 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     chain::check_agent(&node.chain, me, key).await.map_err(|e| (StatusCode::PAYMENT_REQUIRED, format!("this agent can't pay for routes: {e}. Nothing was paid and no node was asked; the owner renews or grants the key in the Unbrowse app, under Money")))?;
     let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    // The deposit above was this payer's. Its place is seen by a change of payer from here on (`chain::moving_payer`), so
+    // one made before it is seen now, and the call stands on the payer its line will name or doesn't go.
+    if chain::payer_of(node.keys.as_ref(), a.index, epoch).ok() != Some(me) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "this agent's key moved to another payer as the call began: nothing was paid and nothing reached the site, so call again".into()));
+    }
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,

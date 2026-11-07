@@ -1660,6 +1660,10 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// doesn't hold up the others: each is tried, and the first failure is reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
+    // The pass below visits only the windows still open. What closed unclaimed is said, or a node that was away never would.
+    if let Err(e) = chain::tell_lapsed(&node.chain, node.key()?, epoch).await {
+        eprintln!("claims: {e}");
+    }
     let mut n = 0;
     let mut failed = None;
     let mut count = |r: Result<Option<String>, String>| match r {
