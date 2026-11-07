@@ -218,15 +218,11 @@ pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
 
 /// The walk, for `who`, reporting what the browser sees to `eye` as it goes.
 pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, String> {
+    if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
+        return Err(why);
+    }
     let parsed: url::Url = url.trim().parse().map_err(|e| format!("not a URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("only http and https pages can be walked".into());
-    }
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
-    let excluded = store::load_settings().excluded;
-    if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(&host, e)) {
-        return Err(format!("{host} is excluded from mapping in Settings"));
-    }
     crate::browsers::apply();
     let id = id.to_string();
     let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
@@ -293,6 +289,19 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     });
     keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, at: std::time::Instant::now() });
     Ok(view)
+}
+
+/// Why `url` is never walked, whoever asks: nothing done on a page changes any of these.
+fn unwalkable(url: &str, excluded: &[String]) -> Option<String> {
+    let parsed: url::Url = match url.trim().parse() {
+        Ok(u) => u,
+        Err(e) => return Some(format!("not a URL: {e}")),
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Some("only http and https pages can be walked".into());
+    }
+    let Some(host) = parsed.host_str() else { return Some("the URL has no host".into()) };
+    excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)).then(|| format!("{host} is excluded from mapping in Settings"))
 }
 
 fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> WalkView {
@@ -1239,16 +1248,38 @@ fn lists_others(v: &serde_json::Value, subject: &[String]) -> bool {
 /// 410, and nothing after it), or sent the page to another that names it to come back to (a sign-in, a wall, a check).
 /// Whatever that page loads is that page's, so no call of the walk answers the one asked for.
 fn not_the_page(trace: &Trace, url: &str) -> Option<String> {
-    let asked = url::Url::parse(url).ok()?;
-    let pages: Vec<&Exchange> = trace.exchanges.iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https") && !(300..400).contains(&e.status)).collect();
+    page_gone(trace).or_else(|| page_detoured(trace, url))
+}
+
+/// The walk's main documents, as the browser loaded them: the redirects on the way are not pages.
+fn main_pages(trace: &Trace) -> Vec<&Exchange> {
+    trace.exchanges.iter().filter(|e| e.is_main_document() && matches!(e.url.scheme(), "http" | "https") && !(300..400).contains(&e.status)).collect()
+}
+
+/// What the site said when it answered that the page isn't there and never went on to serve one.
+fn page_gone(trace: &Trace) -> Option<String> {
+    let pages = main_pages(trace);
     let first = pages.first()?;
-    if matches!(first.status, 404 | 410) && !pages.iter().any(|e| (200..300).contains(&e.status)) {
-        let said = unbrowse_learn::answer::site_said(first.response_body.as_deref().unwrap_or_default());
-        return Some(if said.is_empty() { format!("the site answered {} for this page", first.status) } else { format!("the site answered {} for this page: {said}", first.status) });
+    if !matches!(first.status, 404 | 410) || pages.iter().any(|e| (200..300).contains(&e.status)) {
+        return None;
     }
-    // A site may answer the page first and move it on from a script, so the page it ended on is the one that counts.
+    let said = unbrowse_learn::answer::site_said(first.response_body.as_deref().unwrap_or_default());
+    Some(if said.is_empty() { format!("the site answered {} for this page", first.status) } else { format!("the site answered {} for this page: {said}", first.status) })
+}
+
+/// Where the site sent the page instead, naming it to come back to. A site may answer the page first and move it on
+/// from a script, so the page it ended on is the one that counts.
+fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
+    let asked = url::Url::parse(url).ok()?;
+    let pages = main_pages(trace);
     let last = pages.last()?;
     unbrowse_learn::answer::detour(&asked, &last.url).then(|| format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()))
+}
+
+/// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
+/// drive, and a sign-in or a wall it was sent to is what hands are for.
+fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
+    page_gone(trace).map(Unlearned::Gone).or_else(|| page_detoured(trace, url).map(Unlearned::Hands))
 }
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
@@ -1569,25 +1600,63 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     }
 }
 
+/// Why a walk of a page kept no route, which says what comes next. Handing the page over is right only where someone
+/// on the page could get further than loading it did: an address that can't be walked, or a page the site says isn't
+/// there, has nothing to click.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unlearned {
+    /// Loading the page sends no call that answers the goal: it is driven from here. The one kind a warm browser may
+    /// still answer.
+    Loading,
+    /// Something stood between the walk and an answer (a wall, a sign-in, a browser the site kept challenging):
+    /// someone on the page may pass it.
+    Hands(String),
+    /// The address is never walked, whoever asks: not a page, or the owner excluded it.
+    Unwalkable(String),
+    /// The site answered that the page isn't there, to a browser holding the site's session.
+    Gone(String),
+}
+
+impl std::fmt::Display for Unlearned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unlearned::Loading => NEEDS_HANDS,
+            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) => why,
+        })
+    }
+}
+
+impl From<String> for Unlearned {
+    fn from(why: String) -> Self {
+        Unlearned::Hands(why)
+    }
+}
+
+impl From<&str> for Unlearned {
+    fn from(why: &str) -> Self {
+        Unlearned::Hands(why.to_string())
+    }
+}
+
 /// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
 #[cfg(test)]
-pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'static str), String> {
+pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'static str), Unlearned> {
     learn_goal_as(walks, url, goal, "You", &no_eye, None)
 }
 
 /// The same, for agent `who`, with the walk reported to `eye` as it happens.
 /// `node` opens the vault, should the walk find the site asking for a sign-in the node knows.
-pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), String> {
+pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
     let id = walk_id(url);
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
     let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node);
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
-    if r.as_ref().is_err_and(|e| e == NEEDS_HANDS) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() {
+    if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() {
         r = pick_and_keep(walks, url, goal, who, &id, eye, node);
     }
     if let Err(e) = &r {
-        eye(Eye::Failed { walk: id, error: e.clone() });
+        eye(Eye::Failed { walk: id, error: e.to_string() });
     }
     r
 }
@@ -1697,9 +1766,14 @@ fn sign_in_asked(trace: &Trace, url: &str, site: &str) -> Option<unbrowse_learn:
     crate::setups::load(site).into_iter().find(|s| s.kind == unbrowse_learn::setup::Kind::SignIn && url::Url::parse(&s.page).ok().is_some_and(|p| same(&p, &landed.url)))
 }
 
-fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), String> {
+fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
+    if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
+        return Err(Unlearned::Unwalkable(why));
+    }
     let mut view = walk_as(walks, url, id, who, eye)?;
-    by_loading(goal)?;
+    if by_loading(goal).is_err() {
+        return Err(Unlearned::Loading);
+    }
     // The site asked what the owner's browsing already answered once: a question, or the sign-in its page was sent to.
     // It is answered the same way, in the browser the walk then runs in, so the walk reads what that leads to.
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
@@ -1725,7 +1799,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     }
     let guard = walks.0.locked();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
-    if let Some(why) = not_the_page(trace, url) {
+    if let Some(why) = page_unreached(trace, url) {
         return Err(why);
     }
     // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
@@ -1762,9 +1836,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             Ok((i, reasons)) => (i, "the rule", reasons),
             // No call answers, but a page the agent opened that serves the answer in its own content is the answer
             // itself: for a server-rendered page the route is just the GET that returns the HTML.
-            Err(e) => match document_answer(trace).filter(|&i| passes(i)) {
+            Err(_) => match document_answer(trace).filter(|&i| passes(i)) {
                 Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
-                None => return Err(e),
+                None => return Err(Unlearned::Loading),
             },
         },
     };
@@ -3133,6 +3207,25 @@ mod tests {
         assert!(not_the_page(&held, url).is_some_and(|w| w.contains("naming it to come back to")));
         let by_script = Trace { exchanges: vec![main_page(200, url, "<html><script>location.replace('…')</script></html>"), main_page(200, check, "<html></html>")], inputs: vec![] };
         assert!(not_the_page(&by_script, url).is_some(), "a page its own script moved on");
+    }
+
+    /// A page is handed over only where someone on it could get further: a sign-in or a wall is what hands are for, and
+    /// a page the site says isn't there, or an address never walked, has nothing to click.
+    #[test]
+    fn hands_are_for_a_page_that_was_reached() {
+        let url = "https://shop.example/items/9";
+        let page = |at: &str, status: u16| Exchange { method: "GET".into(), url: url::Url::parse(at).unwrap(), request_headers: Vec::new(), request_body: None, status, response_headers: Vec::new(), response_body: Some("<html></html>".into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), main_frame: Some(true) };
+        let walk = |exchanges| Trace { exchanges, inputs: Vec::new() };
+        assert!(matches!(page_unreached(&walk(vec![page(url, 404)]), url), Some(Unlearned::Gone(_))));
+        assert!(matches!(page_unreached(&walk(vec![page("https://shop.example/login?next=/items/9", 200)]), url), Some(Unlearned::Hands(_))));
+        assert_eq!(page_unreached(&walk(vec![page(url, 200)]), url), None);
+        assert!(unwalkable("not an address", &[]).is_some());
+        assert!(unwalkable("ftp://shop.example/x", &[]).is_some());
+        assert!(unwalkable(url, &["shop.example".to_string()]).is_some_and(|w| w.contains("excluded")));
+        assert_eq!(unwalkable(url, &[]), None);
+        // Refused before any browser starts, as what it is.
+        let walks = Walks::default();
+        assert!(matches!(learn_goal(&walks, "ftp://shop.example/x", "list items"), Err(Unlearned::Unwalkable(_))));
     }
 
     /// A choice in a select reaches the site as its option's value, not the label the browser logs. A write whose only
