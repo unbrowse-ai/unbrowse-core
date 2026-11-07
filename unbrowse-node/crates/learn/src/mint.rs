@@ -199,6 +199,9 @@ fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
     cmd
 }
 
+pub use agent_browser_core::session::SeedCookie;
+
+
 /// The fork's browser as the door-passer: it opens `url` (challenge included,
 /// retrying if one is served), reads the cookie jar that came out, and hands it
 /// back as the session. The browser must be given time; a challenge takes a few
@@ -229,6 +232,8 @@ pub struct BrowserMint {
     pub try_controls: bool,
     /// Where pictures of the walk go while it runs, for whoever watches it.
     pub frames: Option<agent_browser_core::screencast::FrameSink>,
+    /// The session the node keeps for the site, which the walk's browser starts with (`MintOptions::cookies`).
+    pub seed: Vec<agent_browser_core::session::SeedCookie>,
 }
 
 /// Passes a site's front door, returning the session it mints.
@@ -621,6 +626,7 @@ impl BrowserMint {
             // caller who asked for address pinning, not for every walk.
             intercept: false,
             executable_path: chromium(),
+            cookies: self.seed.clone(),
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
@@ -741,6 +747,7 @@ mod tests {
             profile: None,
             try_controls: false,
             frames: None,
+            seed: Vec::new(),
         }
     }
 

@@ -143,6 +143,21 @@ mod tests {
         assert_eq!(set_cookie_domain("sid=1; domain="), None, "an empty Domain says nothing");
     }
 
+    /// A session cookie the site set for its own host goes back to that host; one set for the whole site goes where it
+    /// said.
+    #[test]
+    fn a_walk_starts_with_the_session_where_the_site_set_it() {
+        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) };
+        assert_eq!(
+            seed_params(&[host, site], "https://bank.site.example/overview.htm"),
+            serde_json::json!({ "cookies": [
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/" },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/" },
+            ] })
+        );
+    }
+
     /// Every refusal loses one thing it could be about: first the memory, then
     /// the lack of a window. A refusal is never the site's answer while a
     /// browser the walk could still be has not asked.
@@ -451,6 +466,30 @@ pub struct MintOptions {
     /// The browser program to launch, any Chromium build; None: the engine's
     /// own pick (`cdp::chrome::find_chrome`). Ignored with `cdp_endpoint`.
     pub executable_path: Option<String>,
+    /// Cookies the walk's browser holds before it opens the page: the session the caller keeps for the site, so a
+    /// page that needs it is walked signed in. A session cookie dies with the browser that got it, and the walk's
+    /// browser is often a new one.
+    pub cookies: Vec<SeedCookie>,
+}
+
+/// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeedCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: Option<String>,
+}
+
+/// The cookies as `Network.setCookies` takes them, for a walk of `url`.
+pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = cookies
+        .iter()
+        .map(|c| match &c.domain {
+            Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": "/" }),
+            None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": "/" }),
+        })
+        .collect();
+    serde_json::json!({ "cookies": list })
 }
 
 /// One nudge of the reader: scroll to the end, and press the first visible control whose words ask for more.
@@ -974,6 +1013,13 @@ async fn walk_tab(
     } else {
         None
     };
+
+    // The session the caller keeps for the site, before the page asks for it.
+    if !opts.cookies.is_empty() {
+        if let Err(e) = client.send_command("Network.setCookies", Some(seed_params(&opts.cookies, &opts.url)), Some(&session_id)).await {
+            eprintln!("[mint] the walk starts without the site's session: {e}");
+        }
+    }
 
     // Pictures for whoever watches the walk: started before the page, so the first paint is in them.
     let mut cast = match opts.frames.clone() {
