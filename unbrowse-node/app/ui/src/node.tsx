@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, on, type ChainStatus, type Identity, type NodeInfo, type Settings } from "./core";
+import { runningSet } from "./lib/running";
 import { settingsPatcher } from "./lib/settings";
 
 // Live data from the node. A screen asks for a command's answer with useLive; it reloads when the node reports
@@ -33,11 +34,14 @@ export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: 
 }
 
 /** Runs a node command for an action, with its pending state and its error, and refreshes nothing itself:
- *  the node emits "activity" when it changes something, and every live view reloads. */
+ *  the node emits "activity" when it changes something, and every live view reloads. An action already running sends
+ *  nothing and answers undefined: a second press is not a second chain write. */
 export function useAction() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const running = useRef(runningSet());
   const run = useCallback(async <T,>(label: string, cmd: string, args?: Record<string, unknown>): Promise<T | undefined> => {
+    if (!running.current.start(label)) return undefined;
     setBusy(label);
     setError(null);
     try {
@@ -46,7 +50,7 @@ export function useAction() {
       setError(String(e));
       return undefined;
     } finally {
-      setBusy(null);
+      setBusy(running.current.finish(label));
     }
   }, []);
   return { busy, error, run, clear: () => setError(null) };

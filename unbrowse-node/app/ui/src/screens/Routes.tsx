@@ -302,7 +302,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
       {live && (
         <div className="flex items-center justify-between gap-4">
           <div className="type-label font-medium text-text-1">Hold this route for the network</div>
-          <Button size="sm" variant="secondary" pending={act.busy === "hold"} onClick={async () => { await act.run("hold", "hold_route", { id: route.id, on: !chain?.held }); onClose(); }}>
+          <Button size="sm" variant="secondary" pending={act.busy === "hold"} onClick={async () => { if ((await act.run("hold", "hold_route", { id: route.id, on: !chain?.held })) !== undefined) onClose(); }}>
             {chain?.held ? "Stop holding" : "Hold it"}
           </Button>
         </div>

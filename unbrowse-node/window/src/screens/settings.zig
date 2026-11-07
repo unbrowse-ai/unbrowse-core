@@ -17,7 +17,6 @@ pub fn view(a: *App, c: *ui.Context) void {
         const h = look.header(c, "Settings", "Changes save as you make them, to ~/.unbrowse/settings.json on this machine.");
         h.end();
     }
-    if (a.err.len > 0) look.failText(c, a.err.get());
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     {
         const sec = section(c, "This node", c.print("{s}, version {s}. Pausing stops agents' calls through the local API until you resume.", .{ a.nodeName(), version }));
@@ -216,7 +215,7 @@ fn browser(a: *App, c: *ui.Context) void {
     const sec = section(c, "Browser", "The browser the node walks and browses in. Any Chromium browser works: Chrome, Brave, Edge, Arc, Vivaldi. Safari and Firefox can't be driven the way the node records. A new choice applies to the next browser the node starts.");
     defer sec.end();
     const v = a.store.get(.browsers) orelse return look.body(c, a.store.err(.browsers) orelse "Looking for browsers…");
-    const busy = a.store.busy().len > 0;
+    const busy = a.store.anyBusy();
     if (v.using == null and !v.downloading) look.status(c, .fail, "No browser: agents can't browse until you install Chrome or download Chrome for Testing");
     var has_download = false;
     if (v.found.len > 0) {
