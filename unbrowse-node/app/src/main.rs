@@ -619,8 +619,67 @@ fn restored(done: unbrowse_core::Restored) -> RestoreView {
     }
 }
 
+/// What this home made under its root key and can't have under another, said for the owner. Each of these is derived
+/// from or sealed under that key, or signed by it, so a different key doesn't bring them over: it leaves them behind,
+/// reading wrong rather than gone. Agent keys aren't among them: each follows the root key (`agents::rekey`), and costs
+/// only a new token, so a new install, restoring its owner's key before it has done anything, has none of this.
+fn made_under_this_key(derived: usize, sealed: usize, passkeys: usize, listed: usize) -> Vec<String> {
+    let said = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    [
+        said(derived, "login whose password is made from the key", "logins whose passwords are made from the key"),
+        said(sealed, "secret sealed under the key", "secrets sealed under the key"),
+        said(passkeys, "passkey sealed under the key", "passkeys sealed under the key"),
+        said(listed, "route listed under the key", "routes listed under the key"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Refuses to put `key` in place of a different root key in a home with anything made under the one there: the logins
+/// would give other passwords, passkeys and sealed secrets would stop opening, and the node would go on naming the old
+/// identity and listings. It fails closed, with nothing changed: the data matters more than the restore, and a home with
+/// none of it, or the same key, goes on. The old key is kept aside by a restore, but that is no way back for what the
+/// node wrote after it.
+fn no_data_left_behind(keys: &dyn KeyStore, key: &[u8; 32]) -> Result<(), String> {
+    let current = keys.get().map_err(|e| e.to_string())?;
+    if current.is_none_or(|c| c.as_slice() == key.as_slice()) {
+        return Ok(());
+    }
+    let listed = store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).count();
+    let tied = made_under_this_key(vault::list().iter().filter(|l| l.kind == "derived").count(), vault::sealed_count(), passkey::list().len(), listed);
+    if tied.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was changed: this is a different key from the one this node runs on, and this node holds {} that would stop working under it. To use that key, stop the node and move its folder ({}) aside, then restore it into a new one",
+        tied.join(", "),
+        store::home().display()
+    ))
+}
+
+/// A different key is in place, in a home with nothing made under the old one (`no_data_left_behind`): what the node
+/// keeps naming the old key goes by the new one, or is dropped. An agent's token is made from the root key, so a token
+/// handed out before stops opening the node: the owner is told, not left to find out from an agent that stopped.
+fn after_new_key(keys: &dyn KeyStore, view: &RestoreView) {
+    if view.previous.is_some() {
+        if let Err(e) = agents::rekey(keys) {
+            eprintln!("restoring: the node's agent keys: {e}");
+        }
+        if agents::list().iter().any(|a| !a.revoked) {
+            log_key_event("The node's agents need new tokens: those made under the old key no longer open it (`unbrowse connect`, or `unbrowse-node agent token`)");
+        }
+    }
+}
+
 fn restore_root(keys: &dyn KeyStore, words: &str) -> Result<RestoreView, String> {
+    no_data_left_behind(keys, &unbrowse_core::recovery::key_of(words).map_err(|e| e.to_string())?.key)?;
     let view = restored(unbrowse_core::recovery::restore(keys, aside, words).map_err(|e| e.to_string())?);
+    after_new_key(keys, &view);
     log_key_event(&match &view.previous {
         Some(p) => format!("Restored the root key from its recovery phrase; the key for {p} is kept beside it"),
         None => "Checked the recovery phrase: it is this node's key".into(),
@@ -665,7 +724,9 @@ fn wallet_import(node: St, backup: String, passphrase: String) -> Result<Restore
 
 fn import_root(keys: &dyn KeyStore, backup: &str, passphrase: &str) -> Result<RestoreView, String> {
     let key = unbrowse_core::backup::key_of(backup, passphrase).map_err(|e| e.to_string())?;
+    no_data_left_behind(keys, &key)?;
     let view = restored(unbrowse_core::recovery::restore_key(keys, aside, &key).map_err(|e| e.to_string())?);
+    after_new_key(keys, &view);
     log_key_event(&match &view.previous {
         Some(p) => format!("Restored the node's key from its backup; the key for {p} is kept beside it"),
         None => "Restored the node's key from its backup".into(),
@@ -4080,6 +4141,38 @@ mod tests {
         let saved = save_settings(store::Settings { terms_accepted: Some(terms::TERMS_VERSION.into()), ..store::Settings::default() }).unwrap();
         assert_eq!(saved.terms_accepted, None);
         assert!(!network_on());
+    }
+
+    /// A different key never goes in over what the old one made: nothing changes, and the owner is told what is at stake.
+    #[test]
+    fn a_different_key_is_refused_while_the_home_holds_what_the_old_one_made() {
+        store::scratch_home("restore-keeps-the-data");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let before = chain::owner_address(&keys).unwrap();
+        let other = [7u8; 32];
+        assert!(no_data_left_behind(&keys, &other).is_ok(), "a home with nothing in it goes on");
+        agents::ensure_first(&keys, 7788).unwrap();
+        agents::create(&keys, "mine", 1.0, 30, 7788).unwrap();
+        assert!(no_data_left_behind(&keys, &other).is_ok(), "nor does an agent key hold it back: it follows the root key");
+        let keep = vault_keep(Ok(&keys as &dyn KeyStore)).unwrap();
+        vault::add(&keep, "shop.example", "me", "derived", None, "You").unwrap();
+        let why = no_data_left_behind(&keys, &other).unwrap_err();
+        assert!(why.contains("nothing was changed") && why.contains("1 login"), "{why}");
+        let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        assert!(restore_root(&keys, words).err().is_some_and(|e| e.contains("nothing was changed")), "the restore itself refuses");
+        let same: [u8; 32] = keys.get().unwrap().unwrap().as_slice().try_into().unwrap();
+        assert!(no_data_left_behind(&keys, &same).is_ok(), "the same key loses nothing");
+        assert_eq!(chain::owner_address(&keys).unwrap(), before);
+    }
+
+    #[test]
+    fn what_a_key_holds_is_said_by_what_it_is() {
+        assert!(made_under_this_key(0, 0, 0, 0).is_empty());
+        let said = made_under_this_key(2, 1, 3, 4).join(", ");
+        for part in ["2 logins", "1 secret", "3 passkeys", "4 routes"] {
+            assert!(said.contains(part), "{said}");
+        }
     }
 
     #[test]
