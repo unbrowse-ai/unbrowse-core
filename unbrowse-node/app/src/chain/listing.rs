@@ -145,6 +145,15 @@ pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block:
 
 /// Takes a credited entry of this wallet's out of the live set (`delistEntry`). A listing no claim has shown yet has no
 /// entry to delist: it is withdrawn between nodes (R2.16).
+/// What the wallet an entry is credited to sends to take it off the chain, or with `back` to put it back: the contract
+/// takes either from that wallet alone, and the node holds no key of a wallet linked to it.
+pub fn entry_call(chain: &Chain, entry: FixedBytes<32>, back: bool) -> Result<(Address, alloy::primitives::Bytes), String> {
+    use alloy::sol_types::SolCall;
+    let d = chain.deployed()?;
+    let data = if back { LeanSettlement::relistEntryCall { entryId: entry }.abi_encode() } else { LeanSettlement::delistEntryCall { entryId: entry }.abi_encode() };
+    Ok((d.settlement, data.into()))
+}
+
 pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
