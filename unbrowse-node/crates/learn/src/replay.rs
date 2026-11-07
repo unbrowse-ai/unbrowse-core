@@ -125,8 +125,9 @@ pub trait Fetch {
 
     /// The headers the page's own code adds to `req`: a runner that can run a recorded producer (a script sandbox, a
     /// page kept warm, `crate::signing`) answers with them, and one that can't answers None — the step then goes to
-    /// the browser as a step with a computed value always has.
-    fn sign_request(&self, _req: &Request) -> Option<Vec<(String, String)>> {
+    /// the browser as a step with a computed value always has. `inputs` are the caller's values, which the page is
+    /// booted with so its own code asks for what this call asks.
+    fn sign_request(&self, _req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
         None
     }
 
@@ -261,7 +262,8 @@ pub fn replay_reseeded(
         // A write the site may hold is never sent again, stale or not.
         Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() && ledger.sent_nothing() => {
             let step = &graph.steps[root - 1];
-            let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph))?;
+            let bridged = graph.page.is_some() && step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+            let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph), bridged)?;
             let url = request_url(step, &values)?;
             let mut headers: Vec<(String, String)> = Vec::new();
             let mut cookies = Vec::new();
@@ -361,7 +363,19 @@ pub fn replay_ledgered(
             responses.insert(step.exchange, ex);
             continue;
         }
-        let values = realize(graph, n, step, inputs, fetch, &responses, &fresh)?;
+        let bridged = graph.page.is_some()
+            && step.fields.iter().any(|f| matches!(f.class, Class::Script { .. } | Class::Computed));
+        let values = match realize(graph, n, step, inputs, fetch, &responses, &fresh, bridged) {
+            Ok(values) => values,
+            // A call the route can't put together — a value from the page the plain fetch doesn't hold — is the page's
+            // own, and one nothing after it reads is not this call's: the route goes on without it, as a browser that
+            // never made that call would.
+            Err(ReplayError::SourceMissing { .. }) if n < graph.steps.len() && !graph.feeds_later(n - 1) => {
+                eprintln!("   [replay] step {} {} has a value the page didn't hand over: skipped, nothing reads it", n + 1, step.url);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let url = request_url(step, &values)?;
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut cookies = Vec::new();
@@ -386,15 +400,41 @@ pub fn replay_ledgered(
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
-        // A value the page's own code makes (`Class::Script`) is asked of the transport now that the request stands:
-        // a signing bridge runs the recorded producer for it. A transport with no bridge says so, and the step goes to
-        // the browser as a computed value always has.
-        let script_signed = step.fields.iter().any(|f| matches!(f.class, Class::Script { .. }));
+        // A value the page's own code makes is asked of the transport now that the request stands: a signing bridge
+        // runs the page and reads the call it makes — its address, body and signatures together. That covers both a
+        // value whose producer the walk named (`Class::Script`) and one it couldn't place (`Class::Computed`): the
+        // page makes the call either way. A transport with no bridge says so, and the step goes to the browser, as a
+        // computed value always has.
+        let unplaced = step.fields.iter().find(|f| f.class == Class::Computed).map(|f| f.loc.clone());
+        let script_signed = unplaced.is_some() || step.fields.iter().any(|f| matches!(f.class, Class::Script { .. }));
         if script_signed {
-            match fetch.sign_request(&req) {
-                Some(signed) => req.headers.extend(signed),
+            match fetch.sign_request(&req, inputs) {
+                Some(signed) => {
+                    // The page's own request, as it made it: its address, body and signatures travel together. A
+                    // header the page set is *that* header, not a second copy beside the route's own value: a stale
+                    // value left in front of a signature is a signature the site reads as wrong.
+                    if let Ok(url) = signed.url.parse() {
+                        req.url = url;
+                    }
+                    for (name, value) in signed.headers {
+                        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+                        req.headers.push((name, value));
+                    }
+                    if signed.body.is_some() {
+                        req.body = signed.body;
+                    }
+                }
                 None => {
-                    let loc = step.fields.iter().find(|f| matches!(f.class, Class::Script { .. })).map(|f| f.loc.clone()).unwrap_or(Loc::Url);
+                    // A call the page didn't make, whose answer nothing after it reads, is the page's own: the route
+                    // goes on without it, as a browser that never made that call would. One a later step reads from
+                    // is not optional — that step would have nothing to send — so the call goes to the browser.
+                    if n < graph.steps.len() && !graph.feeds_later(n - 1) {
+                        eprintln!("   [replay] step {} {} is not one the page makes: skipped, nothing reads it", n + 1, req.url.path());
+                        continue;
+                    }
+                    let loc = unplaced
+                        .or_else(|| step.fields.iter().find(|f| matches!(f.class, Class::Script { .. })).map(|f| f.loc.clone()))
+                        .unwrap_or(Loc::Url);
                     return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc });
                 }
             }
@@ -592,6 +632,7 @@ fn realize(
     fetch: &impl Fetch,
     responses: &HashMap<usize, Exchange>,
     fresh: &HashMap<String, String>,
+    bridged: bool,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
     let mut out = Vec::new();
     for f in &step.fields {
@@ -634,12 +675,15 @@ fn realize(
                             Some(v) => v,
                             None => continue,
                         },
+                        // A step the page signs takes the page's own request whole, so a value the page didn't hand
+                        // over is not this request's: the signature and the body that carries it come from the page.
+                        _ if bridged => continue,
                         _ => return Err(missing()),
                     },
                 };
                 v
             }
-            Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+            Class::Computed => continue,
             // A producer's value is not realized here: it is asked of the transport once the request is built, from
             // the URL, method, body and fields this step knows (`Fetch::sign_request`).
             Class::Script { .. } => continue,
@@ -1042,10 +1086,75 @@ mod signing_tests {
             })
         }
 
-        fn sign_request(&self, req: &Request) -> Option<Vec<(String, String)>> {
+        fn sign_request(&self, req: &Request, _inputs: &std::collections::HashMap<String, String>) -> Option<crate::sandbox::Signed> {
             self.signed.borrow_mut().push(req.clone());
-            Some(vec![("x-sig".into(), format!("sig-of-{}", req.method))])
+            Some(crate::sandbox::Signed {
+                url: req.url.to_string(),
+                headers: vec![
+                    ("x-sig".into(), format!("sig-of-{}", req.method)),
+                    // The page's own content-type: it replaces the route's, never rides beside it.
+                    ("content-type".into(), "text/event-stream".into()),
+                ],
+                body: None,
+            })
         }
+    }
+
+    /// A call the page doesn't make, and whose answer nothing after it reads, is the page's own: the route goes on
+    /// without it instead of failing at it.
+    #[test]
+    fn an_unsignable_leaf_the_route_does_not_need_is_skipped() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/beacon", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-sig" }, "class": "script",
+                               "producer": { "script": "https://cdn.shop.example/app.js", "at": 3 } }] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        struct Sends(RefCell<Vec<Request>>);
+        impl Fetch for Sends {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.borrow_mut().push(req.clone());
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![], response_body: Some(r#"{"items":[]}"#.into()), response_mime: "application/json".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let mut stub = Sends(RefCell::new(vec![]));
+        replay(&graph, &HashMap::new(), &mut stub).expect("the route answers without the call the page never made");
+        let seen = stub.0.borrow();
+        assert_eq!(seen.len(), 1, "only the step the route needs was sent: {:?}", seen.iter().map(|r| r.url.path()).collect::<Vec<_>>());
+        assert_eq!(seen[0].url.path(), "/api/search");
+    }
+
+    /// A bridged step takes the page's own request whole, so a value the page didn't hand over is not this request's:
+    /// the call is made with what the page sent, not refused for a value the bridge replaces.
+    #[test]
+    fn a_bridged_step_does_not_need_the_pages_derived_value() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "header", "key": "x-sig" }, "class": "script",
+                      "producer": { "script": "https://cdn.shop.example/app.js", "at": 3 } },
+                    { "loc": { "in": "json", "key": "/ab" }, "class": "derived",
+                      "origin": { "exchange": 0, "url": "https://shop.example/search", "at": { "from": "text", "before": "ab:", "after": ";", "nth": 0 } } }
+                ]
+            }],
+            "provisional": false,
+            "page": "https://shop.example/search"
+        }))
+        .unwrap();
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        // The run's own answers are empty: the value the page's text held is not there.
+        replay(&graph, &HashMap::new(), &mut bridge).expect("the page's own request answers the step");
+        assert_eq!(bridge.signed.borrow().len(), 1);
+        assert_eq!(bridge.seen.borrow().len(), 1, "signed, then sent: not walled");
     }
 
     /// The producer is run once the request stands (URL, method, body, the fields already known), and what it answers
@@ -1062,8 +1171,9 @@ mod signing_tests {
         assert_eq!(sent.len(), 1, "the call was sent plain, not walled");
         let sig = sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str());
         assert_eq!(sig, Some("sig-of-POST"));
-        // The fields the walk knew are still sent beside it.
-        assert!(sent[0].headers.iter().any(|(k, v)| k == "content-type" && v == "application/json"));
+        // A header the page set is one header, its value: the route's own is replaced, not left in front of it.
+        let types: Vec<&str> = sent[0].headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
     }
 
     /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always
@@ -1259,7 +1369,7 @@ mod rekey_tests {
             foreign: false,
             held: vec![held(Loc::Query("data".into()), "kitchen", Written::Json), held(Loc::Query("from".into()), "kitchen", Written::Percent)],
         };
-        let graph = Graph { steps: vec![step], provisional: false, page_origin: None };
+        let graph = Graph { steps: vec![step], provisional: false, page_origin: None, ..Graph::default() };
         let mut seen = None;
         struct Sees<'a>(&'a mut Option<url::Url>);
         impl Fetch for Sees<'_> {

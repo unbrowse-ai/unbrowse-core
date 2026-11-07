@@ -29,6 +29,17 @@ pub struct Producer {
     pub at: usize,
 }
 
+/// A script the page loaded, kept on the route so a signing bridge can run it: its address, and its source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Script {
+    pub url: String,
+    pub body: String,
+}
+
+/// How much of a page's scripts a route carries. A page's bundle runs to megabytes (Trip.com's is 17 MB); the ones a
+/// producer is written in are far smaller, and a route stays small enough to list and share.
+const SCRIPTS_CAP: usize = 4_000_000;
+
 /// The scripts a walk fetched that could hold a producer: site code, not a stylesheet or an image.
 fn scripts(trace: &Trace) -> impl Iterator<Item = (&str, &str)> {
     trace.exchanges.iter().filter_map(|e| {
@@ -57,9 +68,12 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
         return 0;
     }
     let mut found = 0;
+    let mut kept: Vec<Script> = Vec::new();
     for step in &mut graph.steps {
         for field in &mut step.fields {
-            if field.class != Class::Computed {
+            // A value the page's code makes is either what the graph knows is computed, or one it saw once with no
+            // source of its own (`Unconfirmed`): a signature is exactly that — a value that changed every walk.
+            if !matches!(field.class, Class::Computed | Class::Unconfirmed { .. }) {
                 continue;
             }
             let Some(name) = named(&field.loc) else { continue };
@@ -73,12 +87,21 @@ pub fn discover(graph: &mut Graph, trace: &Trace) -> usize {
                 Some(Producer { script: url.to_string(), at })
             });
             let Some(producer) = producer else { continue };
+            // The script that writes the value is what a signing bridge runs, so it rides on the route.
+            if !kept.iter().any(|s| s.url == producer.script) {
+                if let Some((url, body)) = scripts.iter().find(|(url, _)| *url == producer.script) {
+                    if kept.iter().map(|s| s.body.len()).sum::<usize>() + body.len() <= SCRIPTS_CAP {
+                        kept.push(Script { url: url.to_string(), body: body.to_string() });
+                    }
+                }
+            }
             field.class = Class::Script { producer };
             found += 1;
         }
         // A step with nothing left to compute is a step plain HTTP can send.
         step.needs_browser = step.fields.iter().any(|f| f.class == Class::Computed);
     }
+    graph.scripts.extend(kept);
     found
 }
 
@@ -128,11 +151,15 @@ mod tests {
     fn a_header_the_pages_code_names_is_a_script_producer() {
         let body = r#"function add(t){var r=(0,n.md5)(t.body);t.headers["x-sig"]=window.sign(r)}"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
-        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None };
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace), 1);
         let class = &graph.steps[0].fields[0].class;
         assert!(matches!(class, Class::Script { producer } if producer.script == "https://cdn.example/app.js" && producer.at == body.find("x-sig").unwrap()), "{class:?}");
         assert!(!graph.steps[0].needs_browser);
+        // The producer's own script rides on the route, so a signing bridge can run it without the walk.
+        assert_eq!(graph.scripts.len(), 1);
+        assert_eq!(graph.scripts[0].url, "https://cdn.example/app.js");
+        assert!(graph.scripts[0].body.contains("x-sig"));
     }
 
     /// A name only inside a longer word (`x-sig` in `x-signature`) is no producer, and neither is a computed field no
@@ -141,7 +168,7 @@ mod tests {
     fn a_name_that_is_not_the_code_name_is_no_producer() {
         let body = r#"var a={["x-signed"]:1};headers["other"]=2"#;
         let trace = Trace { exchanges: vec![script(body)], inputs: vec![] };
-        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None };
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace), 0);
         assert_eq!(graph.steps[0].fields[0].class, Class::Computed);
         assert!(graph.steps[0].needs_browser);
@@ -154,12 +181,12 @@ mod tests {
         let trace = Trace { exchanges: vec![script(r#"headers["x-sig"]="1";headers["x-other"]="2""#)], inputs: vec![] };
         let mut mixed = step_with(Class::Computed, "x-sig");
         mixed.fields.push(Field { loc: Loc::Header("x-other".into()), class: Class::Computed });
-        let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None };
+        let mut graph = Graph { steps: vec![mixed], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &trace), 2, "both headers are named");
         assert!(!graph.steps[0].needs_browser);
 
         let none = Trace { exchanges: vec![], inputs: vec![] };
-        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None };
+        let mut graph = Graph { steps: vec![step_with(Class::Computed, "x-sig")], provisional: false, page_origin: None, ..Graph::default() };
         assert_eq!(discover(&mut graph, &none), 0);
         assert!(graph.steps[0].needs_browser);
     }
