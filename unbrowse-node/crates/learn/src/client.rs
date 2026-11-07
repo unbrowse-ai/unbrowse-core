@@ -1675,6 +1675,7 @@ mod tests {
             session: "walled".into(),
             profile: None,
             _host: "shop.example".into(),
+            seed: Vec::new(),
         });
         (r, log, plain)
     }
