@@ -634,8 +634,8 @@ lines' own payees), so any node may submit one (R3.28). This is Lightning's watc
   claim as its own, checked as a receipt is (`network::accept_receipt`, `Watch::hold`), and any other line is watched.
   A node too old to know its own line holds it as a watchtower, which claims it before the window closes.
 - **Claim.** `watchtower::claim_watched`, in the claim loop, does nothing until the last quarter of the window's last
-  epoch (`watchtower::due`, `TOWER_LEAD`), after the payer's claim (the first pass of e + 1) and the serving node's (half
-  way through it). Then it claims what is still unclaimed from its own gas, only when that gas is no more than the
+  epoch (`watchtower::due`, `TOWER_LEAD`), after the serving node's claim (once its lines are worth its gas) and the
+  payer's backstop (half way through e + 1, `chain::backstop_due`). Then it claims what is still unclaimed from its own gas, only when that gas is no more than the
   lines pay out. A line already claimed is seen spent and let go without a transaction.
 
 A tower can only cause a claim. It can't redirect a payment or change a line: the contract checks the signature and

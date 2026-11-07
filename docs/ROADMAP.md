@@ -51,7 +51,7 @@ Already done in the same spirit:
   - Every node can act as a watchtower for its peers, and holds what it was handed in a bounded store.
   - The site's own tower is the default watchtower. It pays the gas from its own wallet only in that last stretch
     before the window closes.
-  - The payer's own node keeps claiming first, as it does now (`chain::claim_due`). The watchtower is the backstop.
+  - A line's payee claims first and the payer's own node is the backstop (`chain::backstop_due`). The watchtower comes last.
   - A watchtower can only cause a claim to be made. It can't redirect a payment or change a line, because the
     contract checks the signatures and pays the lines' own payees.
 - **Code:**
