@@ -334,3 +334,18 @@ fn running_dashboard_rejects_configuration_changes() {
         .as_str()
         .is_some_and(|error| error.contains("dashboard stop")));
 }
+
+/// `dashboard start` says started only of a dashboard that is listening: one that couldn't take its port is a failure,
+/// and leaves nothing that says it runs.
+#[test]
+fn a_dashboard_that_cant_take_its_port_says_so() {
+    let tmp = TempDir::new().unwrap();
+    let _cleanup = DashboardCleanup(&tmp);
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+
+    let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port, "--json"]);
+
+    assert!(!started.status.success(), "{}", String::from_utf8_lossy(&started.stdout));
+    assert!(!socket_dir(&tmp).join("dashboard.pid").exists());
+}
