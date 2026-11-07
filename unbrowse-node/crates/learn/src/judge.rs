@@ -164,7 +164,7 @@ pub fn shape_of(v: &serde_json::Value) -> Vec<String> {
     }
     let mut lines = Vec::new();
     walk(v, String::new(), 0, 0, &mut lines);
-    lines.sort_by(|a, b| b.0.cmp(&a.0));
+    lines.sort_by_key(|l| std::cmp::Reverse(l.0));
     lines.into_iter().take(MOST_SHAPE).map(|(_, l)| l).collect()
 }
 

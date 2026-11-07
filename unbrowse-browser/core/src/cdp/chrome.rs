@@ -2445,6 +2445,7 @@ mod tests {
             pgid: Some(pid),
             #[cfg(target_os = "linux")]
             xvfb: None,
+            hold: None,
         };
         process.kill();
         assert_eq!(process.pgid, None);

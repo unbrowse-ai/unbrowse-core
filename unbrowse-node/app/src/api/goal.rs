@@ -695,7 +695,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
                 other.insert(i.name.clone(), value.clone());
             }
         }
-        let Some(second) = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true)) else { return None };
+        let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
         let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
         let stale = answers_the_walk(route, &other, &second["data"]);
         if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {
