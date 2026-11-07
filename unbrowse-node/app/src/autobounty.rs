@@ -24,7 +24,12 @@
 //!   stake never burns by silence.
 //!
 //! The owner's own `bounty verify` keeps a naming the same way, and namings are honoured with the steps switched off:
-//! they are the owner's word. A network whose Settlement names no bounties (a deployment from before they shipped) has
+//! they are the owner's word, so a named line is claimed and a spent naming forgotten either way.
+//!
+//! **Switched off, the node still watches the owner's own stakes (R8.35 departs).** The steps are off by default, so an
+//! owner who posted a stake is the only one answering it, and 30 epochs of silence on one report lets anyone burn the
+//! whole stake (`burnSilent`). The node decides nothing and sends nothing for it: it reads the board less often and tells
+//! the owner once, with `bounty.answer_lead` epochs left, what to do before the burn. A network whose Settlement names no bounties (a deployment from before they shipped) has
 //! none of this, and the node says nothing about it. What the agent said is kept per wallet
 //! (`<chain>/bounty-auto-<wallet>.json`), so it is never asked twice.
 
@@ -43,7 +48,8 @@ use crate::{agents::Agent, store, Node};
 
 /// How often a pass reads the bounties when nothing asked it to sooner: a respond window is 30 epochs of a day.
 const EVERY_SECS: u64 = 300;
-/// How long a node on a network with no bounties waits before it looks again.
+/// How long a node on a network with no bounties waits before it looks again, and how often one with the steps off
+/// reads the owner's stakes: an answer's lead is three epochs of a day.
 const NONE_SECS: u64 = 3_600;
 
 /// What the agent said, and when.
@@ -164,11 +170,15 @@ pub fn write_use(
     };
     let line = held.named_line(entry, server, passed, named.map(|(_, n)| n))?;
     if let Some((me, [id, rid])) = named {
-        edit(me, |m| {
+        // The line is written and paid for by now, so a memory that can't be kept is said, never the call's failure.
+        let kept = edit(me, |m| {
             if let Some(n) = m.named.get_mut(&report_key(id, rid)) {
                 n.line = Some((agent, epoch, line.index));
             }
-        })?;
+        });
+        if let Err(e) = kept {
+            note("A named call wasn't remembered", "failed", format!("Bounty {id}: the line naming report {rid} is written, and the node couldn't keep that it was ({e}), so your next paid call to the entry names it too."));
+        }
         note("Named a paid call for a bounty", "done", format!("Bounty {id}: this call to entry {entry:#x} names report {rid}, so the stake is released to its builder when the call is claimed (spec §84, R8.26)."));
     }
     Ok(line)
@@ -293,11 +303,31 @@ pub struct Plan {
     pub owed: Vec<Owed>,
 }
 
-/// What the node asks and does from `board`, given the routes it lists and what its agent said (R8.32 to R8.34).
-/// Nothing when the owner switched the steps off (R8.35).
+/// The reports on the owner's open stakes that can burn the stake within `lead` epochs and nobody answered, with no step
+/// to answer them: what the owner hears with the steps off. A report filed after a withdrawal request can't burn it.
+fn silent(board: &Board, lead: u64) -> Vec<Owed> {
+    let mut out = Vec::new();
+    for s in board.stakes.iter().filter(|s| s.state == 1 && s.poster == board.me) {
+        for r in board.unanswered(s).filter(|r| !s.late(r)) {
+            let left = match due(board.epoch, r.respond_by(), lead) {
+                Due::Nothing => continue,
+                Due::Tell { left } => left,
+                Due::Decline => 0,
+            };
+            out.push(Owed { bounty: s.id, report: r.rid, intent: s.text.clone(), entry: format!("{:#x}", r.entry), answer_by: r.respond_by(), epochs_left: left });
+        }
+    }
+    out
+}
+
+/// What the node asks and does from `board`, given the routes it lists and what its agent said (R8.32 to R8.34). With
+/// the steps switched off (R8.35) it asks and answers nothing: the owner's namings stand, as its word, and it hears of
+/// a stake nearing a burn.
 pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64) -> Plan {
     let mut out = Plan::default();
     if !on {
+        out.owed = silent(board, lead);
+        namings(board, said, &mut out);
         return out;
     }
     let me = board.me;
@@ -352,7 +382,12 @@ pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64
             }
         }
     }
-    // ---- the owner's namings: claimed at once while they can release, forgotten once they can't ----
+    namings(board, said, &mut out);
+    out
+}
+
+/// The owner's namings: claimed at once while they can release, forgotten once they can't.
+fn namings(board: &Board, said: &Memory, out: &mut Plan) {
     for n in said.named.values() {
         let open = board.stakes.iter().any(|s| s.id == n.bounty && s.state == 1);
         let live = board.reports.iter().any(|r| r.rid == n.report && r.id == n.bounty && r.status == chain::REPORT_LIVE);
@@ -362,7 +397,6 @@ pub fn plan(board: &Board, listed: &[Listed], said: &Memory, on: bool, lead: u64
             (true, None) => {}
         }
     }
-    out
 }
 
 // ---- the pass ----
@@ -478,14 +512,14 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), listed: &
     let fresh: Vec<&Owed> = plan.owed.iter().filter(|o| !memory.told.contains(&report_key(o.bounty, o.report))).collect();
     for o in &fresh {
         done.told.push((o.bounty, o.report));
-        note(
-            "A bounty report owes your answer",
-            "waiting",
-            format!(
+        let said = match on {
+            true => format!(
                 "Bounty {} (\"{}\"): report {} answers it with entry {}. Your agent is asked about it only if it calls that entry for a task of its own, and a release or a decline waits on your yes; with no answer by epoch {} the node declines it so the stake doesn't burn (spec §88, R8.34).",
                 o.bounty, o.intent, o.report, o.entry, o.answer_by
             ),
-        );
+            false => burn_warning(o),
+        };
+        note("A bounty report owes your answer", "waiting", said);
     }
     if !fresh.is_empty() {
         edit(me, |m| m.told.extend(fresh.iter().map(|o| report_key(o.bounty, o.report))))?;
@@ -494,6 +528,14 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), listed: &
         eprintln!("bounties: {}", errors.join("; "));
     }
     Ok(Some((board, done)))
+}
+
+/// What the owner hears of a report with the steps off: nothing will answer it, so it says what does.
+fn burn_warning(o: &Owed) -> String {
+    format!(
+        "Bounty {} (\"{}\"): report {} answers it with entry {}, and the node's bounty steps are off, so nothing answers it for you. With no answer by epoch {}, anyone can burn the whole stake. `unbrowse-node bounty decline {} {}` is free; `bounty verify` releases it instead.",
+        o.bounty, o.intent, o.report, o.entry, o.answer_by, o.bounty, o.report
+    )
 }
 
 fn note(what: &str, result: &str, note: String) {
@@ -519,18 +561,17 @@ pub async fn pass(node: &Arc<Node>) {
         return;
     }
     let (Ok(keys), Ok(_)) = (node.key(), node.chain.deployed()) else { return };
-    // Off, the node reads nothing and asks nothing (R8.35).
-    if !store::load_settings().bounty_auto {
+    // Off, the node asks nothing and answers nothing (R8.35), and watches the owner's stakes at a slower pace.
+    let on = store::load_settings().bounty_auto;
+    if !on {
         if let Ok(mut n) = NOW.lock() {
             *n = None;
         }
-        NEXT.store(now + EVERY_SECS, std::sync::atomic::Ordering::SeqCst);
-        return;
     }
-    let on = true;
     let result = tick(&node.chain, keys, &listed(), on).await;
     let wait = match &result {
         Ok(None) => NONE_SECS,
+        _ if !on => NONE_SECS,
         _ => EVERY_SECS,
     };
     NEXT.store(store::now() + wait, std::sync::atomic::Ordering::SeqCst);
