@@ -14876,6 +14876,7 @@ async fn e2e_a_drag_that_fails_after_its_press_leaves_no_button_down() {
     assert_eq!(dragged["success"], json!(false), "the page went: {dragged}");
     assert_eq!(state.mouse_state.buttons, 0, "the button stayed down");
     let _ = execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
+}
 
 /// `frame` says where commands act: a wait for text, or for a condition, is answered by the selected frame, whatever the
 /// top page holds.
