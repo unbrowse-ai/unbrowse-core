@@ -34,7 +34,8 @@ import {Bond} from "./Bond.sol";
 ///         so the clock never credits stake that wasn't there throughout.
 ///
 ///         **Forfeits.** A fraud proof forfeits the fraudster's whole bond (R6.16): `forfeitWallet` moves it to a new
-///         wallet generation, so every record of an older one is void and `clearVoid` takes it out of its route.
+///         wallet generation, so every record of an older one is void and `clearVoid` takes it out of its route. What an
+///         earlier proof froze of that wallet was part of the bond, so it went too: its `gen` says so at `unfreeze`.
 ///
 ///         **Backers answer for what they reviewed (R6.31, §73.5 item 1).** A proof about entry `e` on route `r` opens
 ///         proof `k` on the route (`openProof`), with the fraud's epoch `F`. It reaches a wallet's stake on `r` only if
@@ -89,10 +90,12 @@ library RoutePool {
         uint128 wWarm; // the weight of `warm`: at least `warm`
     }
 
-    /// @notice What a proof froze of one wallet's: its stake, and what it had earned on the route and not taken.
+    /// @notice What a proof froze of one wallet's: its stake, what it had earned on the route and not taken (at most the
+    ///         route's `held`), and the wallet's generation then.
     struct Frozen {
         uint128 stake;
-        uint128 usdc;
+        uint96 usdc;
+        uint32 gen;
     }
 
     /// @notice A fraud proof about an entry on a route (R6.31).
@@ -117,8 +120,6 @@ library RoutePool {
         mapping(bytes32 => mapping(uint32 => mapping(address => Frozen))) frozen;
         /// @dev route => wallet => entry => the epoch of its first check through the entry, plus one (zero: never).
         mapping(bytes32 => mapping(address => mapping(bytes32 => uint64))) checkedAt;
-        /// @dev Σ frozen per wallet: part of `assigned`, neither counting nor free.
-        mapping(address => uint256) frozenTotal;
         /// @dev USDC the books took to burn (a burned backer's held earnings), for the owner to hand on.
         uint256 burnUsdc;
         /// @dev Σ_r (σ_{a,r} + cooling_{a,r}): what the wallet has locked on routes. At most its bond when assigned.
@@ -399,8 +400,7 @@ library RoutePool {
         s.checked = false;
         s.run = 0;
         s.runStake = 0;
-        bk.frozen[r][k][who] = Frozen(uint128(x), owed);
-        bk.frozenTotal[who] += x;
+        bk.frozen[r][k][who] = Frozen(uint128(x), uint96(owed), s.gen);
         bk.proofs[r][k].frozen += uint128(x);
         return true;
     }
@@ -413,31 +413,29 @@ library RoutePool {
     /// @notice Unfreezes `who`'s stake frozen by proof `k` of `r` once the proof is decided. It leaves the wallet's
     ///         assignment; returns what of it is burned: none when the backers are spared, else its share of the cap,
     ///         pro rata over all the proof froze (§73.5 item 1). Its held earnings are paid back to its record on the
-    ///         route when spared, to be taken as any earnings are, and burned otherwise (R6.34).
+    ///         route when spared, to be taken as any earnings are, and burned otherwise (R6.34). When the wallet was itself
+    ///         convicted since the freeze, the stake went with its whole bond (R6.16) and no longer stands in `assigned`,
+    ///         which now counts only stake of its later generation: nothing more is taken, and its earnings go with its
+    ///         bond (`own` false).
     function unfreeze(Book storage bk, bytes32 r, uint32 k, address who, uint64 now_)
         internal
-        returns (uint256 burn, uint64 until)
+        returns (uint256 burn, uint64 until, bool own)
     {
         Proof storage P = bk.proofs[r][k];
         Frozen memory f = bk.frozen[r][k][who];
         uint256 x = f.stake;
         if (P.state == 0 || x == 0) revert NotDecided();
         delete bk.frozen[r][k][who];
-        bk.frozenTotal[who] -= x;
-        bk.assigned[who] -= x;
         until = P.until;
-        if (P.state == 1) {
-            burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
+        own = f.gen == bk.gen[who];
+        if (own) bk.assigned[who] -= x;
+        if (!own || P.state == 1) {
+            if (own) burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
             bk.burnUsdc += f.usdc;
         } else if (f.usdc != 0) {
             Route storage R = _fold(bk, r, now_);
-            Stake storage s = bk.stakes[r][who];
-            if (s.gen == bk.gen[who]) {
-                s.owed += f.usdc;
-                R.held += uint96(f.usdc);
-            } else {
-                bk.burnUsdc += f.usdc; // the backer was itself convicted since: its earnings go with its bond
-            }
+            bk.stakes[r][who].owed += f.usdc;
+            R.held += f.usdc;
         }
     }
 
