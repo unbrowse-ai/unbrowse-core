@@ -162,6 +162,16 @@ pub fn is_sealed(keys: &dyn unbrowse_core::KeyStore, l: &Link) -> bool {
     l.seal.as_deref().is_some_and(|mac| unbrowse_core::owner_pass::sealed_text(&root, SEAL_LABEL, &sealed_words(&id.address.to_checksum(), l), mac))
 }
 
+/// The wallet the owner confirmed for the node whose root key is in `keys`: the only one the node pays out to, lists
+/// under or takes a payer from without asking. A link file is this user's to write, and the signature in it is only
+/// that wallet's own say: a program that signs with a wallet of its own can make one that checks, so every use that
+/// moves money reads the seal, which takes the root key to make. None for no link, or one the node didn't seal.
+pub fn confirmed(keys: &dyn unbrowse_core::KeyStore) -> Option<Address> {
+    let me = unbrowse_core::identity::load_or_create(keys).ok()?.address.to_checksum();
+    let l = load(&me).filter(|l| is_sealed(keys, l))?;
+    l.owner.parse().ok()
+}
+
 /// The wallet withdrawals go to: the linked one, once the owner confirmed it. A link the node didn't seal (its file was
 /// written by something other than the node, or before links were sealed) is the wallet's signature alone, which
 /// whoever holds that wallet can make: the owner is asked, showing the address, and only a yes seals it and pays out
@@ -346,6 +356,24 @@ struct Waiting {
 
 static WAITING: Mutex<Waiting> = Mutex::new(Waiting { nonce: None, since: None, error: None, wallet: None });
 
+impl Waiting {
+    /// A sign-in at the website began under `nonce`, in place of any earlier one. A wallet of the owner's own being
+    /// signed with is another sign-in, and waits on: the signature it brings back still has its nonce to meet.
+    fn began(&mut self, nonce: &str) {
+        *self = Waiting { nonce: Some(nonce.into()), since: Some(Instant::now()), error: None, wallet: self.wallet.take() };
+    }
+
+    /// The sign-in under `nonce` ended, with `error` when it failed. Whether it was still the current one: a newer one
+    /// that took over keeps its wait.
+    fn ended(&mut self, nonce: &str, error: Option<&String>) -> bool {
+        if self.nonce.as_deref() != Some(nonce) {
+            return false;
+        }
+        *self = Waiting { error: error.cloned(), wallet: self.wallet.take(), ..Waiting::default() };
+        true
+    }
+}
+
 fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
     WAITING.locked()
 }
@@ -415,7 +443,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     // No agent grants ride on the sign-in: agents pay from the node's own balance by default. Paying from the owner's
     // account instead is an Advanced choice, which sends its grants from the same page on its own (`renew`).
     let url = page_with(&site, &me, &nonce, fund, &[], false);
-    *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), ..Waiting::default() };
+    waiting().began(&nonce);
     let opened = open(&url).is_ok();
     let n = node.clone();
     tokio::spawn(async move {
@@ -423,16 +451,12 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
             Ok(link) => keep_once_confirmed(n.key().ok(), link).await,
             Err(e) => Err(e),
         };
-        {
-            let mut w = waiting();
-            if w.nonce.as_deref() != Some(&nonce) {
-                return; // a newer sign-in took over
-            }
-            *w = Waiting { error: outcome.as_ref().err().cloned(), ..Waiting::default() };
-        }
+        let current = waiting().ended(&nonce, outcome.as_ref().err());
         match outcome {
+            // Kept, so it is said and acted on even when a newer sign-in began while the owner was asked about it.
             Ok(link) => linked(&n, &link),
-            Err(_) => n.events.emit("identity", ()),
+            Err(_) if current => n.events.emit("identity", ()),
+            Err(_) => {}
         }
     });
     Ok(json!({ "url": url, "opened": opened }))
@@ -444,8 +468,7 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
 /// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
 pub async fn renew(node: St<'_>) -> Result<Value, String> {
     let me = crate::identity(node)?.address;
-    let l = signed_in(node).ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
-    let owner: Address = address(&l.owner)?;
+    let owner = payout(node).await?.ok_or("no linked wallet, so no wallet grant to renew: this node pays from its own wallet")?;
     let grants = crate::owner_nodes::page_grants(node, Some(owner)).await;
     let calls = crate::owner_nodes::grant(node).await?.calls;
     if grants.is_empty() {
@@ -593,21 +616,36 @@ struct Signed {
 /// Asks the site for what the owner signed under `nonce` until it's there, the wait runs out, or a newer sign-in
 /// takes over, and checks it.
 async fn collect(site: &str, me: &str, nonce: &str) -> Result<Link, String> {
+    collect_for(site, me, nonce, WAIT).await
+}
+
+/// `collect`, waiting at most `wait`. An answer that never checks is refused: it is said when the wait ends.
+async fn collect_for(site: &str, me: &str, nonce: &str, wait: Duration) -> Result<Link, String> {
     let client = reqwest::Client::new();
     let started = Instant::now();
-    while started.elapsed() < WAIT {
+    let mut last = None;
+    while started.elapsed() < wait {
         if waiting().nonce.as_deref() != Some(nonce) {
             return Err("a newer sign-in took over".into());
         }
         let got = client.get(format!("{site}/relay/{nonce}")).timeout(Duration::from_secs(10)).send().await;
         if let Some(r) = got.ok().filter(|r| r.status().is_success()) {
-            let s: Signed = r.json().await.map_err(|e| format!("the site's answer: {e}"))?;
-            verify(me, &s.owner, nonce, &s.signature)?;
-            return Ok(Link { owner: address(&s.owner)?.to_checksum(None), nonce: nonce.into(), signature: s.signature, linked: store::now(), seal: None });
+            // An answer that doesn't read or doesn't check is one bad answer from the relay, which the owner can't see:
+            // their wait goes on, and it is said if nothing better comes.
+            match r.json::<Signed>().await.map_err(|e| format!("the site's answer: {e}")).and_then(|s| relayed(me, nonce, s)) {
+                Ok(link) => return Ok(link),
+                Err(e) => last = Some(e),
+            }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(2).min(wait)).await;
     }
-    Err("the sign-in wasn't finished in 15 minutes; start it again".into())
+    Err(last.unwrap_or_else(|| "the sign-in wasn't finished in 15 minutes; start it again".into()))
+}
+
+/// The link a relay's answer makes, when what it carries is `me`'s link under `nonce`.
+fn relayed(me: &str, nonce: &str, s: Signed) -> Result<Link, String> {
+    verify(me, &s.owner, nonce, &s.signature)?;
+    Ok(Link { owner: address(&s.owner)?.to_checksum(None), nonce: nonce.into(), signature: s.signature, linked: store::now(), seal: None })
 }
 
 /// Keeps the link a sign-in page answered with, once the owner confirmed the wallet it names in a dialog the node opens
@@ -651,6 +689,9 @@ mod tests {
     use super::*;
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
+
+    /// Held by a test that waits on the relay: the sign-in under way is one for the whole process.
+    static RELAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn signed(owner: &PrivateKeySigner, node: &str, nonce: &str) -> String {
         let sig = owner.sign_message_sync(message(node, &owner.address().to_string(), nonce).as_bytes()).unwrap();
@@ -699,13 +740,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let site = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _turn = RELAY_TESTS.lock().await;
         waiting().nonce = Some(nonce.into());
         let link = collect(&site, &node, nonce).await.unwrap();
         assert_eq!(link.owner, owner.address().to_checksum(None));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         // A relay answering for another node's link is refused.
         let other = PrivateKeySigner::random().address().to_string();
-        assert!(collect(&site, &other, nonce).await.is_err());
+        let refused = collect_for(&site, &other, nonce, Duration::from_millis(300)).await.unwrap_err();
+        assert!(refused.contains("signature"), "{refused}");
         *waiting() = Waiting::default();
     }
 
@@ -923,6 +966,58 @@ mod tests {
         note_joined(&node);
         forget().unwrap();
         assert_eq!(on_network_since(&node), Some(1000));
+    }
+
+    #[test]
+    fn only_a_link_the_node_sealed_is_a_confirmed_wallet() {
+        store::scratch_home("confirmed-wallet");
+        let keys = unbrowse_core::MemoryStore::default();
+        let me = unbrowse_core::load_or_create(&keys).unwrap().address.to_checksum();
+        let attacker = PrivateKeySigner::random();
+        let link = Link { owner: attacker.address().to_string(), nonce: "ab12".into(), signature: signed(&attacker, &me, "ab12"), linked: 1, seal: None };
+        store::write_json(&path(), &unbrowse_files::LINK, &link).unwrap();
+        assert!(load(&me).is_some(), "the wallet's own signature checks");
+        assert_eq!(confirmed(&keys), None, "and that is no confirmation");
+        store::write_json(&path(), &unbrowse_files::LINK, &Link { seal: Some("00".repeat(32)), ..link.clone() }).unwrap();
+        assert_eq!(confirmed(&keys), None, "nor is a seal another program made up");
+        store::write_json(&path(), &unbrowse_files::LINK, &seal(&keys, link).unwrap()).unwrap();
+        assert_eq!(confirmed(&keys), Some(attacker.address()), "the owner's yes is");
+    }
+
+    #[test]
+    fn a_sign_in_that_loses_its_place_keeps_the_others_wait() {
+        let wallet: Address = "0x00000000000000000000000000000000000000a1".parse().unwrap();
+        let mut w = Waiting { wallet: Some((wallet, "cd34".into())), ..Waiting::default() };
+        w.began("one");
+        assert_eq!(w.wallet, Some((wallet, "cd34".into())), "a wallet being signed with is no earlier website sign-in");
+        w.began("two");
+        assert!(!w.ended("one", None), "a newer sign-in took over");
+        assert_eq!(w.nonce.as_deref(), Some("two"), "and it keeps waiting");
+        assert!(w.ended("two", Some(&"it failed".to_string())));
+        assert_eq!((w.nonce, w.error, w.wallet), (None, Some("it failed".to_string()), Some((wallet, "cd34".into()))));
+    }
+
+    /// One bad answer from the relay never ends the owner's wait: the next good one is taken.
+    #[tokio::test]
+    async fn a_bad_answer_from_the_relay_leaves_the_wait_going() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (owner, me) = (PrivateKeySigner::random(), PrivateKeySigner::random().address().to_string());
+        let good = json!({ "owner": owner.address().to_string(), "signature": signed(&owner, &me, "ef56") }).to_string();
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route("/relay/ef56", get(move || {
+            let n = asked.fetch_add(1, Ordering::SeqCst);
+            let good = good.clone();
+            async move { if n == 0 { "<html>not this</html>".to_string() } else { good } }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _turn = RELAY_TESTS.lock().await;
+        waiting().began("ef56");
+        let link = collect(&site, &me, "ef56").await.expect("the good answer is taken");
+        assert_eq!(link.owner, owner.address().to_checksum(None));
+        *waiting() = Waiting::default();
     }
 
     #[test]
