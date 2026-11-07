@@ -239,6 +239,7 @@ pub fn types() -> Map<String, Value> {
             json!({ "anyOf": [
                 variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued", "preview"], json!({}), &[], false),
                 variant("why", &["local"], json!({ "signed_in": yes() }), &["signed_in"], false),
+                variant("why", &["unspread"], json!({ "poster": yes() }), &["poster"], false),
                 variant("why", &["excluded"], json!({ "host": s() }), &["host"], false),
                 variant("why", &["not_shareable"], json!({ "reason": s() }), &["reason"], false),
                 variant("why", &["below_threshold"], json!({ "days": int(), "runs": int(), "days_needed": int(), "runs_needed": int() }),

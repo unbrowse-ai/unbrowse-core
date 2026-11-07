@@ -274,6 +274,7 @@ pub const ShareRoute = struct {
     days_needed: f64 = 0,
     runs_needed: f64 = 0,
     per_day: f64 = 0,
+    poster: bool = false,
     host: []const u8 = "",
     reason: std.json.Value = .null,
     @"error": []const u8 = "",
